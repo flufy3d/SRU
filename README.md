@@ -27,4 +27,42 @@ P 环境准备 → A 灰模蒸馏 → B H3 鲸鱼娘 + 中间教师与独立运�
 
 ## 当前状态
 
-计划阶段,尚未开始实现。
+阶段 P（P1、P2，P3 按用户要求跳过）与阶段 A 已基本完成。关键数字：
+
+- **P1**：Blender 4.5.16 LTS + MPFB 2.0.18 + 52 个 ARKit 形变；5 秒 256×256 测试片段；0 帧对齐；两次渲染逐字节一致。
+- **P2**：一条命令训练→评估；真实 20 帧过拟合 **51.90dB**（MSE-only）；固定种子两次运行逐位一致。
+- **A1**：600 训练 + 40 组合 + 5 真实 ARKit 动捕，全部完成（645 段 / 77,400 帧）；组合集与训练集不相交；测试集与全量 manifest 已冻结/校验。
+- **A2**：两段式学生 0.406M 参数；256 组合测试 **33.48dB** / 真人动捕 **35.84dB**；512 版 **33.86/36.47dB**；带滑条查看器。
+- **A3**：INT8 + 纯整数参考；preview 模型下降 **0.73/0.95dB**，逐位一致；final stage1 模型 PTQ 掉 3.16dB，需 QAT / per-channel 激活。
+- **A4**：Motion 噪声 σ≈0.03 → 1dB；标签像素噪声 ≈1% → 1dB。
+- **A5**：Live Link Face / iFacialMocap UDP 通路与查看器；真实 iPad 待连接。
+- **A6**：20k 高斯 360° 灰模，验证 PSNR **35.59dB**，0.131 GMAC/帧，26.5ms/帧。
+
+详见 [阶段 P/A 总结](docs/results/phase_P_A_summary.md)。
+
+### 快速开始
+
+```bash
+# Python 环境（已在本机 .venv 中装好）
+uv venv --python 3.12 .venv
+uv pip install -r requirements.txt --index-url https://download.pytorch.org/whl/cu128
+
+# 环境自检
+.venv/Scripts/python.exe tools/check_env.py
+
+# 生成灰模场景
+"D:/Tools/blender-4.5.16-windows-x64/blender.exe" -b -P blender/build_scene.py
+
+# 渲染一段测试片段
+"D:/Tools/blender-4.5.16-windows-x64/blender.exe" -b assets/grey_model_fast.blend \
+  -P scripts/render_clip_fast.py -- --plan-json data/plans/train/clip_000000.json \
+  --out-dir tmp/clip --frames 120 --resolution 256 --mask
+
+# 训练 → 评估
+.venv/Scripts/python.exe -m nru.train --config configs/train_256.yaml
+
+# 查看器（18 个滑条；--ipad livelink 接 iPad）
+.venv/Scripts/python.exe -m nru.viewer --checkpoint runs/train_256/best.pth
+```
+
+详细验收记录见 `docs/spec/acceptance.md`、`docs/results/`。

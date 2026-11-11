@@ -1,0 +1,44 @@
+{
+  "seed": 1,
+  "frames": 3,
+  "resolution": 256,
+  "fps": 24,
+  "masks": true,
+  "clip_id": "train/repro_same",
+  "runs": {
+    "repro_a": {
+      "frames": {
+        "000000": "b54a62345b992daade0fac4645e56d3d678c536d7c8b1d8dd5098da98a4bfc89",
+        "000001": "86979a5a157863aad6fed2aa98f5d805b6e959c00fcd8197f04c9d36e46723d5",
+        "000002": "bcc163d16a9b05d362c0fa9233dbcf5e68b6c609510ab5f922c0cf33f0e27719"
+      },
+      "masks": {
+        "000000": "36ccfd2269dbed1bf881e7a33fb1296c0f1351e3a1365ed4cd145137ec0b4f40",
+        "000001": "b4113045d49333a545160308d1f9c2b7de82e1da93acc67c7708f05b9f82b91f",
+        "000002": "18723c94c6a7d59a9091b40817bfab8143473ba2fdeebc851ffe8fc929ad4d66"
+      },
+      "params_npz": "4ddd14dc4200753c85ff551b4648e5761d894f313d7cfc7096f44f3417fd7f02",
+      "meta_json": "d67a175b5d9fab5b8e37ee5128617c7179790711e1497afb3e791bfbd96d2453"
+    },
+    "repro_b": {
+      "frames": {
+        "000000": "b54a62345b992daade0fac4645e56d3d678c536d7c8b1d8dd5098da98a4bfc89",
+        "000001": "86979a5a157863aad6fed2aa98f5d805b6e959c00fcd8197f04c9d36e46723d5",
+        "000002": "bcc163d16a9b05d362c0fa9233dbcf5e68b6c609510ab5f922c0cf33f0e27719"
+      },
+      "masks": {
+        "000000": "36ccfd2269dbed1bf881e7a33fb1296c0f1351e3a1365ed4cd145137ec0b4f40",
+        "000001": "b4113045d49333a545160308d1f9c2b7de82e1da93acc67c7708f05b9f82b91f",
+        "000002": "18723c94c6a7d59a9091b40817bfab8143473ba2fdeebc851ffe8fc929ad4d66"
+      },
+      "params_npz": "4ddd14dc4200753c85ff551b4648e5761d894f313d7cfc7096f44f3417fd7f02",
+      "meta_json": "d67a175b5d9fab5b8e37ee5128617c7179790711e1497afb3e791bfbd96d2453"
+    }
+  },
+  "comparisons": {
+    "frames_identical": true,
+    "masks_identical": true,
+    "params_identical": true,
+    "meta_identical": true
+  }
+}

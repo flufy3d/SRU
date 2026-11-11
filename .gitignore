@@ -18,3 +18,8 @@ outputs/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local scratch / derived
+tmp/
+.pytest_cache/
+assets/*.blend1

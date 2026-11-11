@@ -1,0 +1,115 @@
+{
+  "log": "tmp\\blender\\testclip_final.log",
+  "frames": 120,
+  "per_frame": {
+    "full_all": {
+      "n": 120,
+      "mean": 0.30071583333333335,
+      "median": 0.2868,
+      "min": 0.1325,
+      "max": 1.5527,
+      "p90": 0.4075
+    },
+    "mask_all": {
+      "n": 120,
+      "mean": 0.21828166666666668,
+      "median": 0.2148,
+      "min": 0.1036,
+      "max": 0.3696,
+      "p90": 0.3173
+    },
+    "frame_total_all": {
+      "n": 120,
+      "mean": 0.5418416666666667,
+      "median": 0.5241,
+      "min": 0.2642,
+      "max": 1.7532,
+      "p90": 0.7544
+    },
+    "full_steady_trimmed": {
+      "n": 114,
+      "mean": 0.282040350877193,
+      "median": 0.28375,
+      "min": 0.1325,
+      "max": 0.4376,
+      "p90": 0.3895
+    },
+    "mask_steady_trimmed": {
+      "n": 114,
+      "mean": 0.21256929824561405,
+      "median": 0.20825,
+      "min": 0.1036,
+      "max": 0.3385,
+      "p90": 0.2864
+    },
+    "frame_total_steady_trimmed": {
+      "n": 114,
+      "mean": 0.5186482456140351,
+      "median": 0.5157,
+      "min": 0.2642,
+      "max": 0.7844,
+      "p90": 0.719
+    },
+    "first_frame": {
+      "frame": 0.0,
+      "apply": 0.0126,
+      "full": 1.5527,
+      "mask": 0.1874,
+      "total": 1.7532
+    }
+  },
+  "extrapolation": {
+    "clips": 600,
+    "frames_per_clip": 120,
+    "total_frames": 72000,
+    "seconds_using_steady_mean": 35611.89473684211,
+    "hours_using_steady_mean": 9.892192982456141,
+    "seconds_using_steady_median": 35424.0,
+    "hours_using_steady_median": 9.84,
+    "seconds_using_all_mean": 37367.82,
+    "hours_using_all_mean": 10.37995
+  },
+  "optimizations": {
+    "subsurf_assets": false,
+    "full_samples": 8,
+    "mask_samples": 1,
+    "mask_shadows": false,
+    "png_stamp_metadata": false
+  },
+  "single_frame_render_only": {
+    "note": "30 neutral base-camera frames, bpy.ops.render.render(write_still=False), no PNG I/O.",
+    "full_8spp_shadows": {
+      "n": 30,
+      "mean": 0.1959,
+      "median": 0.187,
+      "min": 0.1453,
+      "max": 0.2529
+    },
+    "full_8spp_shadows_1_4": {
+      "n": 20,
+      "mean": 0.1771,
+      "median": 0.179,
+      "min": 0.1239,
+      "max": 0.2248
+    },
+    "full_4spp_shadows": {
+      "n": 20,
+      "mean": 0.1696,
+      "median": 0.1649,
+      "min": 0.1108,
+      "max": 0.2222
+    },
+    "mask_1spp_no_shadows": {
+      "n": 30,
+      "mean": 0.1193,
+      "median": 0.1152,
+      "min": 0.073,
+      "max": 0.1724
+    }
+  },
+  "main_agent_reference": {
+    "full_s": 0.096,
+    "mask_s": 0.071,
+    "hours_600x120": 3.3399999999999994
+  }
+}
