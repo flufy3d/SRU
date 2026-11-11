@@ -40,6 +40,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .iris import IrisLayer
+
 __all__ = [
     "FrameNet",
     "WarpedFeatureRenderer",
@@ -492,12 +494,51 @@ class StudentModel(nn.Module):
         dyn_basis: int = 0,
         dyn_table: int = 128,
         dyn_window: Sequence[float] = (0.0, 0.0, 1.0, 1.0),
+        iris_layer: bool = False,
+        iris_boxes: Sequence[Sequence[float]] = (
+            (0.5285, 0.4028, 0.5917, 0.4628),
+            (0.4083, 0.4028, 0.4715, 0.4628),
+        ),
+        iris_texture_size: int = 64,
+        iris_gaze_scale: float = 0.15,
+        iris_alpha: float = 1.0,
+        iris_blink_scale: float = 0.9,
+        iris_only: bool = True,
+        iris_warp: bool = False,
+        iris_gaze_x_scale: float = 0.10,
+        iris_gaze_y_scale: float = 0.06,
     ) -> None:
         super().__init__()
         self.pos_enc = _pos_enc_channels(pos_enc)
         self.dyn_basis = int(dyn_basis)
         self.dyn_table = int(dyn_table)
         self.dyn_window = tuple(float(v) for v in dyn_window)
+        self.iris_layer = bool(iris_layer)
+        self.iris_boxes = tuple(tuple(float(v) for v in b) for b in iris_boxes)
+        self.iris_texture_size = int(iris_texture_size)
+        self.iris_gaze_scale = float(iris_gaze_scale)
+        self.iris_alpha = float(iris_alpha)
+        self.iris_blink_scale = float(iris_blink_scale)
+        self.iris_only = bool(iris_only)
+        self.iris_warp = bool(iris_warp)
+        self.iris_gaze_x_scale = float(iris_gaze_x_scale)
+        self.iris_gaze_y_scale = float(iris_gaze_y_scale)
+        self.iris = (
+            IrisLayer(
+                input_dim=int(input_dim),
+                boxes=self.iris_boxes,
+                texture_size=self.iris_texture_size,
+                gaze_scale=self.iris_gaze_scale,
+                alpha=self.iris_alpha,
+                blink_scale=self.iris_blink_scale,
+                iris_only=self.iris_only,
+                warp_only=self.iris_warp,
+                gaze_x_scale=self.iris_gaze_x_scale,
+                gaze_y_scale=self.iris_gaze_y_scale,
+            )
+            if self.iris_layer
+            else None
+        )
         self.input_dim = int(input_dim)
         self.z_dim = int(z_dim)
         self.warp_grid = int(warp_grid)
@@ -550,6 +591,16 @@ class StudentModel(nn.Module):
             "dyn_basis",
             "dyn_table",
             "dyn_window",
+            "iris_layer",
+            "iris_boxes",
+            "iris_texture_size",
+            "iris_gaze_scale",
+            "iris_alpha",
+            "iris_blink_scale",
+            "iris_only",
+            "iris_warp",
+            "iris_gaze_x_scale",
+            "iris_gaze_y_scale",
         }
         unknown = set(cfg) - known
         if unknown:
@@ -563,6 +614,19 @@ class StudentModel(nn.Module):
         if self.dyn_basis:
             extra.update(
                 dyn_basis=self.dyn_basis, dyn_table=self.dyn_table, dyn_window=list(self.dyn_window)
+            )
+        if self.iris_layer:
+            extra.update(
+                iris_layer=True,
+                iris_boxes=[list(b) for b in self.iris_boxes],
+                iris_texture_size=self.iris_texture_size,
+                iris_gaze_scale=self.iris_gaze_scale,
+                iris_alpha=self.iris_alpha,
+                iris_blink_scale=self.iris_blink_scale,
+                iris_only=self.iris_only,
+                iris_warp=self.iris_warp,
+                iris_gaze_x_scale=self.iris_gaze_x_scale,
+                iris_gaze_y_scale=self.iris_gaze_y_scale,
             )
         return {
             "input_dim": self.input_dim,
@@ -592,6 +656,10 @@ class StudentModel(nn.Module):
             resolution=resolution,
             dyn=frame.get("dyn"),
         )
+        if self.iris is not None:
+            eye_boxes = self.iris.predict_boxes(motion_input)
+            out["image"] = self.iris(out["image"], motion_input, boxes=eye_boxes)
+            out["eye_boxes"] = eye_boxes
         out.update(frame)
         return out
 
@@ -616,7 +684,16 @@ class StudentModel(nn.Module):
         return total
 
     def macs_per_pixel(self, detail: bool = False):
-        return self.renderer.macs_per_pixel(detail=detail)
+        value = self.renderer.macs_per_pixel(detail=detail)
+        if self.iris is None:
+            return value
+        extra = self.iris.macs_per_pixel()
+        if detail:
+            value = dict(value)
+            value["iris"] = extra
+            value["total"] = value["total"] + extra
+            return value
+        return value + extra
 
     def gmacs_per_frame(self, resolution: int | Sequence[int] | None = None, fps: float = 60.0) -> float:
         """Rough GFLOP/s estimate for the renderer at ``fps`` (2 ops per MAC)."""

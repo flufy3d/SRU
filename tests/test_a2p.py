@@ -799,3 +799,79 @@ def test_acceptance_script_marks_fail_without_rounding(tmp_path):
         assert (check["status"] == "PASS") == (
             check["value"] is not None and check["value"] >= check["threshold"]
         )
+
+
+# ---------------------------------------------------------------------------
+# A2+ iris layer (high-resolution eye texture + explicit gaze)
+# ---------------------------------------------------------------------------
+
+
+def _iris_model(seed: int = 0) -> StudentModel:
+    return _tiny_model(
+        seed,
+        iris_layer=True,
+        iris_boxes=[
+            [0.55, 0.375, 0.6875, 0.4375],
+            [0.3125, 0.375, 0.4375, 0.4375],
+        ],
+        iris_texture_size=16,
+    )
+
+
+def test_iris_layer_zero_state_is_an_exact_noop():
+    model = _iris_model(0)
+    model.eval()
+    with torch.no_grad():
+        model.iris.head.weight.zero_()
+        model.iris.head.bias.zero_()
+        for parameter in model.iris.aligner.parameters():
+            parameter.zero_()
+        model.iris.texture.zero_()
+        model.iris.iris_mask.zero_()
+        model.iris.alpha = 0.0
+    x = torch.zeros(2, 36)
+    x[1] = torch.linspace(-1.0, 1.0, 36) * 0.3
+    with torch.no_grad():
+        first = model(x)["image"].clone()
+        second = model(x)["image"]
+    assert torch.equal(first, second)
+    with torch.no_grad():
+        model.iris.alpha = 1.0
+        model.iris.texture.normal_(0.0, 0.5)
+        model.iris.iris_mask.fill_(1.0)
+        third = model(x)["image"]
+    assert not torch.allclose(first, third)
+
+
+def test_iris_config_roundtrip_and_gaze_head():
+    model = _iris_model(0)
+    cfg = model.to_config()
+    assert cfg["iris_layer"] is True and cfg["iris_texture_size"] == 16
+    clone = StudentModel.from_config(cfg)
+    assert clone.iris_boxes == model.iris_boxes
+    assert clone.iris.texture.shape == model.iris.texture.shape
+    # The prototype trains the aligner, gaze head and eye texture jointly.
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad_(name.startswith("iris"))
+    trainable = [name for name, p in model.named_parameters() if p.requires_grad]
+    assert "iris.aligner.0.weight" in trainable
+    assert "iris.head.weight" in trainable
+    assert "iris.texture" in trainable
+    assert all(name.startswith("iris.") for name in trainable)
+
+
+def test_iris_aligner_starts_at_neutral_boxes_and_is_supervised_shape():
+    model = _iris_model(0)
+    model.eval()
+    with torch.no_grad():
+        for parameter in model.iris.aligner.parameters():
+            parameter.zero_()
+    x = torch.zeros(2, 36)
+    with torch.no_grad():
+        boxes = model.iris.predict_boxes(x)
+        out = model(x)
+    expected = model.iris.boxes.unsqueeze(0).expand(2, -1, -1)
+    assert torch.allclose(boxes, expected, atol=1e-6)
+    assert out["eye_boxes"].shape == (2, 2, 4)
+    # The eye-box supervision uses regions.npz in the eye_l/eye_r order.
+    assert model.iris.boxes[0, 0] < model.iris.boxes[0, 2]

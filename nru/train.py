@@ -42,6 +42,7 @@ from .data import ClipDataset, FrameDataset, SyntheticDataset, build_dataloader,
 from .evaluate import evaluate_model
 from .losses import LossWeights, reconstruction_loss
 from .models import StudentModel
+from .regions import REGION_INDEX
 
 __all__ = ["DEFAULT_CONFIG", "main", "run_training", "set_seed"]
 
@@ -407,8 +408,15 @@ def build_model(config: dict) -> tuple[StudentModel, str | None]:
     model_cfg = dict(config.get("model") or {})
     init_from = model_cfg.pop("init_from", None)
     model_cfg.pop("init_expand", None)
+    iris_init = model_cfg.pop("iris_init", None)
     model_cfg.setdefault("resolution", config["data"].get("resolution", 256))
-    return StudentModel.from_config(model_cfg), init_from
+    model = StudentModel.from_config(model_cfg)
+    if iris_init:
+        if model.iris is None:
+            raise ValueError("model.iris_init requires model.iris_layer: true")
+        model.iris.load_init(iris_init)
+        print(f"[init] iris layer loaded from {iris_init}")
+    return model, init_from
 
 
 def _film_expand(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
@@ -862,6 +870,18 @@ def run_training(
         model = model.to(memory_format=torch.channels_last)
         train_model = train_model.to(memory_format=torch.channels_last)
 
+    trainable_prefix = cfg["train"].get("trainable_prefix")
+    if trainable_prefix:
+        prefix = str(trainable_prefix)
+        for name, param in model.named_parameters():
+            param.requires_grad_(name.startswith(prefix))
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_total = sum(p.numel() for p in model.parameters())
+        print(
+            f"[train] trainable_prefix={prefix!r}: {n_train}/{n_total} params"
+            f" ({100.0 * n_train / max(1, n_total):.3f}%)"
+        )
+
     run_name = str(cfg.get("run_name", "train"))
     actual_run_dir = _resolve_run_dir(
         run_base,
@@ -889,6 +909,9 @@ def run_training(
     # changes the exported model: the pyramid is a re-parametrisation of the two
     # feature tables whose sum is written back into the plain tables each step.
     pyramid_levels = int(cfg["train"].get("table_pyramid", 1) or 1)
+    if trainable_prefix and pyramid_levels > 1:
+        print("[train] table_pyramid disabled: trainable_prefix freezes the feature tables")
+        pyramid_levels = 1
     warp_smooth = float(cfg["train"].get("warp_smooth", 0.0) or 0.0)
     warp_freeze_steps = int(cfg["train"].get("warp_freeze_steps", 0) or 0)
     pyramids = None
@@ -906,6 +929,7 @@ def run_training(
         )
         print(f"[train] table pyramid: {pyramid_levels} levels (collapsed into the tables every step)")
     warp_heads = [model.frame_net.char_warp_head, model.frame_net.scene_warp_head]
+    optim_params = [p for p in optim_params if p.requires_grad]
 
     optimizer = torch.optim.AdamW(
         optim_params,
@@ -963,10 +987,15 @@ def run_training(
         ssim=float(loss_cfg.get("ssim", 0.0)),
         ssim_size=int(loss_cfg.get("ssim_size", 128)),
     )
+    eye_box_weight = float(cfg["train"].get("eye_box_weight", 0.0) or 0.0)
     # Regions are only moved to the device / used when a region term is on, so
     # the default configuration runs exactly the pre-A2+ code path.
-    use_regions = loss_weights.region_weighted or loss_weights.ssim > 0.0
-    if loss_weights.region_weighted and not bool(getattr(train_ds, "has_regions", False)):
+    use_regions = (
+        loss_weights.region_weighted or loss_weights.ssim > 0.0 or eye_box_weight > 0.0
+    )
+    if (loss_weights.region_weighted or eye_box_weight > 0.0) and not bool(
+        getattr(train_ds, "has_regions", False)
+    ):
         print(
             "[train] WARNING: face/eye/mouth weights are set but the training split"
             " has no regions.npz; the loss is unweighted"
@@ -1025,7 +1054,7 @@ def run_training(
     # Per-interval running loss accumulators.
     running = {
         "loss": 0.0, "mse": 0.0, "l1": 0.0, "bce": 0.0,
-        "mse_w": 0.0, "l1_w": 0.0, "ssim": 0.0, "count": 0,
+        "mse_w": 0.0, "l1_w": 0.0, "ssim": 0.0, "eye_box": 0.0, "count": 0,
     }
     last_parts: dict[str, float] = {}
     last_saved_step = global_step
@@ -1116,6 +1145,20 @@ def run_training(
                 regions=regions,
                 has_regions=has_regions,
             )
+            eye_box_l1 = 0.0
+            if eye_box_weight > 0.0 and regions is not None and out.get("eye_boxes") is not None:
+                valid = (
+                    has_regions.to(device=regions.device, dtype=torch.bool).reshape(-1)
+                    if has_regions is not None
+                    else torch.ones(regions.shape[0], dtype=torch.bool, device=regions.device)
+                )
+                if bool(valid.any()):
+                    target_boxes = regions[:, [REGION_INDEX["eye_l"], REGION_INDEX["eye_r"]]].float()
+                    pred_boxes = out["eye_boxes"].float()
+                    box_term = F.l1_loss(pred_boxes[valid], target_boxes[valid])
+                    eye_box_l1 = float(box_term.detach())
+                    loss = loss + eye_box_weight * box_term
+                    parts["eye_box"] = eye_box_l1
             if warp_smooth > 0.0:
                 loss = loss + warp_smooth * (
                     warp_smoothness(out["char_warp"].float())
@@ -1145,6 +1188,7 @@ def run_training(
             running["mse_w"] += parts["mse_w"]
             running["l1_w"] += parts["l1_w"]
             running["ssim"] += parts["ssim"]
+            running["eye_box"] += float(parts.get("eye_box", 0.0))
             running["count"] += 1
 
             if global_step % log_every == 0:
@@ -1159,10 +1203,16 @@ def run_training(
                     writer.add_scalar("train/weight_mean", parts["weight_mean"], global_step)
                     if loss_weights.ssim > 0.0:
                         writer.add_scalar("train/ssim", parts["ssim"], global_step)
+                if eye_box_weight > 0.0:
+                    writer.add_scalar("train/eye_box_l1", parts.get("eye_box", 0.0), global_step)
                 if progress:
+                    box_text = (
+                        f" | eye_box {parts.get('eye_box', 0.0):.4f}" if eye_box_weight > 0.0 else ""
+                    )
                     print(
                         f"step {global_step:6d}/{total_steps} | loss {parts['loss']:.5f}"
-                        f" | mse {parts['mse']:.5f} | bce {parts['bce']:.5f} | lr {lr:.2e}"
+                        f" | mse {parts['mse']:.5f} | bce {parts['bce']:.5f}"
+                        f"{box_text} | lr {lr:.2e}"
                     )
 
             due_eval = global_step % eval_every == 0 or global_step >= total_steps
@@ -1209,6 +1259,7 @@ def run_training(
                     "train_mse": f"{running['mse']/count:.8g}",
                     "train_l1": f"{running['l1']/count:.8g}",
                     "train_bce": f"{running['bce']/count:.8g}",
+                    "train_eye_box": f"{running['eye_box']/count:.8g}",
                     "val_psnr": f"{val['psnr']:.6f}",
                     "val_ssim": "" if val.get("ssim") is None else f"{val['ssim']:.6f}",
                     "val_mask_iou": ""
@@ -1263,7 +1314,7 @@ def run_training(
                     )
                 running = {
                     "loss": 0.0, "mse": 0.0, "l1": 0.0, "bce": 0.0,
-                    "mse_w": 0.0, "l1_w": 0.0, "ssim": 0.0, "count": 0,
+                    "mse_w": 0.0, "l1_w": 0.0, "ssim": 0.0, "eye_box": 0.0, "count": 0,
                 }
                 last_eval_step = global_step
 
