@@ -124,3 +124,25 @@ runs/<run_name>/
 - `model.frame_net`、`model.renderer.char_decoder`、`model.renderer.scene_decoder` 分别可导出 ONNX。
 - 量化脚本 `nru/quantize.py` 读取 `best.pth`，产出 `int8.pth`（含每层 scale）和 `int8.json`（逐层算力/位宽清单）。
 - 整数参考模型 `nru/reference_int.py` 与量化模型输出逐位一致（允许 0 误差）。
+
+## 10. A2+ 扩展（512 清晰学生，全部默认关闭）
+
+默认值下所有旧配置/旧 checkpoint 的行为与数值不变（同种子逐位一致）。
+
+- **数据**：clip 目录可选 `regions.npz`（`head/face/eye_l/eye_r/mouth`，各 `(T,4)`，归一化 `[x0,y0,x1,y1]`）。
+  样本多出 `regions`（`(5,4)`，固定顺序，clamp 到 [0,1]）与 `has_regions`；没有该文件则为全零 + False。工具函数在 `nru/regions.py`。
+- **模型** `model.pos_enc`（默认 0）：为 1 时把输出像素坐标 (x,y)∈[-1,1] 拼到两个像素解码器输入（+2 通道）。
+  仅在开启时写入 `to_config()`；INT8 量化对其抛 `NotImplementedError`。
+- **初始化** `model.init_from` 支持从更小的模型扩展（`channels`/`pixel_hidden`/`frame_hidden`/`z_dim`/`warp_grid`/特征表尺寸/`pos_enc`）；
+  `model.init_expand`: `preserve`（默认，新单元的输入权重置零，初始函数不变）| `fresh` | `skip`。
+- **损失** `train.loss`：`face_weight`/`eye_weight`/`mouth_weight`（默认 1.0）、`region_pad`（默认 0.25，眼/嘴框外扩比例）、
+  `ssim`（默认 0.0，人脸裁剪 `1-SSIM`，裁剪重采样到 `ssim_size`=128）。
+  像素权重取适用权重的最大值，MSE/L1 都除以 batch 的 `mean(w)`；无 regions 的样本 w=1。
+- **训练**：`train.val_metric`（默认 `psnr`；`face_psnr` 则按人脸裁剪 PSNR 选 `best.pth`，无 regions 时回退 psnr）；
+  `train.fast_grid_sample`（默认 false；true 且 `determinism: false` 时等同 `NRU_FAST_GRID_SAMPLE=1`）；
+  `train.amp: bf16` 时仅前向在 autocast 内，损失在 float32 中计算。
+  `metrics.csv` 在原 11 列之后追加 `train_mse_w,train_l1_w,train_ssim,val_face_psnr,val_face_ssim,val_score`；`train_mse`/`train_l1` 始终为未加权值。
+- **评估** `nru.evaluate`：有 regions 时额外输出 `face_psnr`、`face_psnr_p10`、`face_ssim`（裁剪重采样到 128×128）、
+  `head_psnr`、`eye_mae`、`mouth_mae`，并保存 `face_grid_XXX.png`（target | pred | error）。
+- **逐维响应** `python -m nru.response`（或 `scripts/a2p_response.py`）；**验收** `scripts/a2p_acceptance.py`。
+- 配置：`configs/a2p_512_base.yaml`、`configs/a2p_512_big.yaml`、`configs/a2p_512_smoke.yaml`。

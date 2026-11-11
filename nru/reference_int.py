@@ -21,6 +21,11 @@ Layouts
 * motion / velocity: ``(B, 18)`` float32 in, quantized immediately.
 * feature tables: ``(C, Ht, Wt)`` INT8.
 * pixel tensors: ``(B, C, H, W)`` integer.
+* optional per-frame expression layer (``dyn_basis``): INT8 coefficients
+  ``(B, K)`` blend the INT8 basis ``(K, C, D, D)`` into an INT8 ``(B, C, D, D)``
+  table once per frame; it is fetched bilinearly at window-local Q12
+  coordinates, multiplied by a Q12 border taper and added to the character
+  features before FiLM.
 * final image: ``(B, 3, H, W)`` uint8 / float32 in ``[0, 1]``.
 """
 
@@ -50,6 +55,7 @@ COORD_BITS = 12
 COORD_ONE = 1 << COORD_BITS          # 4096 == 1.0 in normalised grid space
 BILINEAR_BITS = 12                   # Q12 interpolation weights (INT16)
 SIGMOID_LEVELS = 255                 # alpha / RGB are 8-bit unsigned
+DYN_TAPER_GAIN = 10                  # border taper slope of the dyn window
 INT8_MIN = -127
 INT8_MAX = 127
 
@@ -206,6 +212,9 @@ class Int8Reference:
         self.warp_scale = float(self.config.get("warp_scale", 0.15))
         self._base_cache: dict[tuple[int, int], np.ndarray] = {}
         self._coord_cache: dict[tuple[int, int], np.ndarray] = {}
+        self.dyn_basis = int(self.config.get("dyn_basis", 0) or 0)
+        self._dyn_basis_cache: np.ndarray | None = None
+        self._dyn_basis_shape: tuple[int, ...] = ()
 
     # -- small accessors -------------------------------------------------
     def _scalar(self, key: str) -> float:
@@ -252,13 +261,20 @@ class Int8Reference:
         acc = np.transpose(acc, (0, 3, 1, 2))
         return self._requant(acc, self.p[f"{key}.M"], self.p[f"{key}.S"])
 
-    def _silu(self, x_q: np.ndarray, lut_key: str) -> np.ndarray:
+    def _lookup(self, x_q: np.ndarray, lut_key: str) -> np.ndarray:
+        """256-entry LUT; a ``(C, 256)`` LUT is indexed per channel (axis 1)."""
         lut = np.asarray(self.p[lut_key], dtype=np.int64)
-        return lut[np.clip(x_q, INT8_MIN, INT8_MAX) + 127]
+        index = np.clip(x_q, INT8_MIN, INT8_MAX) + 127
+        if lut.ndim == 1:
+            return lut[index]
+        channel = np.arange(lut.shape[0]).reshape((1, -1) + (1,) * (x_q.ndim - 2))
+        return lut[channel, index]
+
+    def _silu(self, x_q: np.ndarray, lut_key: str) -> np.ndarray:
+        return self._lookup(x_q, lut_key)
 
     def _sigmoid(self, x_q: np.ndarray, lut_key: str) -> np.ndarray:
-        lut = np.asarray(self.p[lut_key], dtype=np.int64)
-        return lut[np.clip(x_q, INT8_MIN, INT8_MAX) + 127]
+        return self._lookup(x_q, lut_key)
 
     # -- bilinear sampling ----------------------------------------------
     def _base_grid(self, height: int, width: int) -> np.ndarray:
@@ -354,6 +370,72 @@ class Int8Reference:
         v11 = self._gather_batch(values, y1, x1)
         return self._interpolate_corners(v00, v01, v10, v11, fx, fy)
 
+    # -- per-frame expression layer (dyn) -------------------------------
+    def _dyn_blend(self, dyn_q: np.ndarray) -> np.ndarray:
+        """Blend the INT8 basis with INT8 coefficients -> INT8 ``(B, C, D, D)``.
+
+        ``acc[b, c, y, x] = sum_k dyn_q[b, k] * basis_q[k, c, y, x]`` (INT32,
+        ``K`` MACs per texel), requantized per channel ``c``.
+        """
+        basis = self._dyn_basis_cache
+        if basis is None:
+            basis = np.asarray(self.p["char.dyn.basis.q"], dtype=np.int64)
+            self._dyn_basis_shape = basis.shape
+            basis = np.ascontiguousarray(basis.reshape(basis.shape[0], -1))
+            self._dyn_basis_cache = basis
+        _, channels, size_h, size_w = self._dyn_basis_shape
+        acc = dyn_q.astype(np.int64) @ basis
+        self._check_acc(acc, "char.dyn.blend")
+        acc = acc.reshape(dyn_q.shape[0], channels, size_h, size_w)
+        return self._requant(acc, self.p["char.dyn.blend_M"], self.p["char.dyn.blend_S"])
+
+    def _dyn_local(self, gx: np.ndarray, gy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Q12 character grid -> Q12 window-local coordinates ``(g - c) / half``."""
+        center = np.asarray(self.p["char.dyn.center_q12"], dtype=np.int64)
+        inv_m = np.asarray(self.p["char.dyn.inv_half_m"], dtype=np.int64)
+        inv_s = np.asarray(self.p["char.dyn.inv_half_s"], dtype=np.int64)
+        lx = round_away_shift((gx - center[0]) * inv_m[0], int(inv_s[0]))
+        ly = round_away_shift((gy - center[1]) * inv_m[1], int(inv_s[1]))
+        return lx, ly
+
+    @staticmethod
+    def _dyn_taper(lx: np.ndarray, ly: np.ndarray) -> np.ndarray:
+        """Q12 border taper ``clamp((1 - |l|) * 10, 0, 1)`` (x times y)."""
+        tx = np.clip((COORD_ONE - np.abs(lx)) * DYN_TAPER_GAIN, 0, COORD_ONE)
+        ty = np.clip((COORD_ONE - np.abs(ly)) * DYN_TAPER_GAIN, 0, COORD_ONE)
+        return round_away_shift(tx * ty, COORD_BITS)
+
+    def _sample_batch_table(self, table_q: np.ndarray, gx, gy) -> np.ndarray:
+        """Bilinear fetch from a per-frame ``(B, C, Ht, Wt)`` INT8 table.
+
+        Coordinates are clamped to the table; the caller multiplies by the
+        taper, which is exactly zero wherever ``|local| >= 1``, so the result
+        equals ``grid_sample(padding_mode="zeros")`` times the taper.
+        """
+        table_h, table_w = table_q.shape[2], table_q.shape[3]
+        x0, x1, y0, y1, fx, fy = self._source_index(gx, gy, table_h, table_w)
+        values = table_q.astype(np.int64)
+        v00 = self._gather_batch(values, y0, x0)
+        v01 = self._gather_batch(values, y0, x1)
+        v10 = self._gather_batch(values, y1, x0)
+        v11 = self._gather_batch(values, y1, x1)
+        return self._interpolate_corners(v00, v01, v10, v11, fx, fy)
+
+    def _dyn_add(self, feat_q: np.ndarray, dyn_feat_q: np.ndarray, taper: np.ndarray) -> np.ndarray:
+        """``feat + dyn_feat * taper`` with scale alignment -> INT8.
+
+        ``dyn_feat_q * taper`` is INT8 x Q12 (INT32).  Both terms are brought to
+        the output scale with per-channel multipliers sharing one shift.
+        """
+        m1 = np.asarray(self.p["char.dyn.add_M1"], dtype=np.int64).reshape(1, -1, 1, 1)
+        m2 = np.asarray(self.p["char.dyn.add_M2"], dtype=np.int64).reshape(1, -1, 1, 1)
+        shift = np.asarray(self.p["char.dyn.add_S"], dtype=np.int64).reshape(1, -1, 1, 1)
+        tapered = dyn_feat_q.astype(np.int64) * taper[:, None]
+        self._check_acc(tapered, "char.dyn.taper")
+        acc = feat_q.astype(np.int64) * m1 + tapered * m2
+        out = round_away_shift(acc, shift)
+        return np.clip(out, INT8_MIN, INT8_MAX).astype(np.int64)
+
     # -- FiLM ------------------------------------------------------------
     def _film(self, feat_q: np.ndarray, z_q: np.ndarray, prefix: str) -> np.ndarray:
         channels = self.channels
@@ -424,6 +506,13 @@ class Int8Reference:
             layers["frame.z.q"] = z_q.copy()
             layers["frame.char_warp.q"] = char_warp_q.copy()
             layers["frame.scene_warp.q"] = scene_warp_q.copy()
+        dyn_table_q = None
+        if self.dyn_basis:
+            dyn_q = self._linear(h, "frame.dyn")
+            dyn_table_q = self._dyn_blend(dyn_q)
+            if collect:
+                layers["frame.dyn.q"] = dyn_q.copy()
+                layers["char.dyn_table.q"] = dyn_table_q.copy()
 
         base = self._base_grid(height, width)
 
@@ -441,6 +530,16 @@ class Int8Reference:
                 layers[f"{name}.offset_q12.q"] = offset_q12.copy()
                 layers[f"{name}.grid_q12.q"] = np.stack([gx, gy], axis=-1).copy()
                 layers[f"{name}.feat.q"] = feat_q.copy()
+            if name == "char" and dyn_table_q is not None:
+                lx, ly = self._dyn_local(gx, gy)
+                taper = self._dyn_taper(lx, ly)
+                dyn_feat_q = self._sample_batch_table(dyn_table_q, lx, ly)
+                feat_q = self._dyn_add(feat_q, dyn_feat_q, taper)
+                if collect:
+                    layers["char.dyn_local_q12.q"] = np.stack([lx, ly], axis=-1).copy()
+                    layers["char.dyn_taper.q"] = taper.copy()
+                    layers["char.dyn_feat.q"] = dyn_feat_q.copy()
+                    layers["char.feat_sum.q"] = feat_q.copy()
             film_q = self._film(feat_q, z_q, name)
             if collect:
                 layers[f"{name}.film.q"] = film_q.copy()

@@ -4,6 +4,8 @@
 模型：`runs/train_256_stage1/best.pth`（A2 浮点学生，combo 33.08dB / mocap 35.47dB）  
 数据：`combo_test` 6 段、`mocap_test` 3 段，256×256，24fps
 
+> **最终模型请看第 5 节**：2026-11-11 在 A2+ 512 模型上复测，噪声容忍度比本文件第 1–4 节的 256 结论收紧约 8–10 倍。B2/B3 预算使用第 5 节数字。第 1–4 节保留为 256 历史记录。
+
 ## 1. 结果
 
 | 条件 | 幅度 | combo 下降 (dB) | mocap 下降 (dB) |
@@ -55,3 +57,67 @@
   --root data/pool/mocap_test --max-clips 3 \
   --out docs/results/a4_noise_mocap.md --json-out docs/results/a4_noise_mocap.json
 ```
+
+---
+
+## 5. 512 / A2+ 模型（2026-11-11）
+
+模型 `runs/a2p_512_final/best.pth`（A2+ 真 512，combo 40.60dB / mocap 48.46dB）。**第 1–4 节的 256 结论保留为历史记录，不再适用于最终 512 模型**：基线从 ~34dB 提到 45–48dB 后，同样的绝对扰动在 dB 上被放大，1dB 容忍度明显收紧。
+
+测试：`combo_test` 6 段（干净 **45.13dB**，face 39.65）、`mocap_test` 3 段（干净 **47.87dB**，face 39.74），512×512。
+
+### 5.1 Motion State 扰动（教师画面不变）
+
+| 条件 | 幅度 | combo 全图下降 | combo face 下降 | mocap 全图下降 | mocap face 下降 |
+|---|---:|---:|---:|---:|---:|
+| 高斯噪声 σ | 0.01 | 4.56 | 6.37 | 5.68 | 6.84 |
+| | 0.02 | 7.84 | 10.09 | 9.48 | 10.42 |
+| | 0.05 | 12.63 | 15.25 | 15.02 | 15.62 |
+| | 0.10 | 16.09 | 18.51 | 18.70 | 18.83 |
+| 平滑抖动 σ | 0.01 | 4.63 | 6.61 | 5.73 | 6.94 |
+| | 0.02 | 8.15 | 10.45 | 9.78 | 10.76 |
+| | 0.05 | 12.96 | 15.69 | 15.23 | 15.86 |
+| | 0.10 | 16.14 | 18.59 | 18.94 | 19.18 |
+| 时间延迟 | 1 帧 | 0.39 | 0.69 | 0.92 | 1.07 |
+| | 2 帧 | 0.91 | 1.47 | 1.76 | 2.05 |
+| | 4 帧 | 1.70 | 2.63 | 2.49 | 2.91 |
+| | 8 帧 | 2.78 | 4.17 | 3.06 | 3.65 |
+
+### 5.2 标签像素噪声 / 标签错位
+
+| 条件 | 幅度 | combo 全图下降 | combo face 下降 | mocap 全图下降 | mocap face 下降 |
+|---|---:|---:|---:|---:|---:|
+| 像素高斯 σ | 1/255 | 2.66 | 1.02 | 3.15 | 1.14 |
+| | 2/255 | 5.86 | 2.62 | 6.95 | 2.78 |
+| | 4/255 | 10.30 | 5.67 | 12.12 | 5.81 |
+| 标签错位 | 1 帧 | 0.40 | 0.63 | 0.93 | 1.09 |
+| | 2 帧 | 0.92 | 1.43 | 1.73 | 2.02 |
+| | 4 帧 | 1.67 | 2.57 | 2.44 | 2.89 |
+| | 8 帧 | 2.65 | 3.99 | 3.11 | 3.75 |
+
+### 5.3 对 B2/B3 的新预算
+
+以“下降 1dB”为阈值，按 MSE ∝ σ²（延迟按实测插值）从 0.01 档反推的近似值：
+
+- **Motion State 误差**：σ ≈ **0.003–0.004**（全图），face 更严约 0.003。比 256 时代的 0.03 收紧约 8–10 倍。建议 B2/B3 每维 RMS 误差 ≤0.003，峰值 ≤0.005。
+- **平滑抖动**：与高斯同量级，σ ≤0.003–0.004。
+- **标签像素噪声**：全图 1dB 约 **0.5/255（0.2%）**；face 约 1/255。建议 H3 视频/压缩噪声 ≤0.2%，不要超过 0.5%。
+- **时间对齐**：combo 1 帧 0.39/0.69dB，mocap 1 帧 0.92/1.07dB。**B3 必须 <1 帧，快速动作 <0.5 帧**；256 时代“1–8 帧 <0.1dB”的结论不适用于 512 锐利模型。
+- **解释**：dB 降幅变大不代表模型变差，而是基线更高、画面更锐利；同样的绝对误差在 45dB 基线上比 34dB 基线上更显眼。B2/B3 的预算应按上表重做，不能沿用旧 256 数字。
+
+复现命令见本节产物：
+
+```bash
+.venv/Scripts/python.exe -m nru.noise_experiment --mode eval \
+  --checkpoint runs/a2p_512_final/best.pth --resolution 512 \
+  --root data/pool512/combo_test --max-clips 6 \
+  --jitter-sigmas 0.01 0.02 0.05 0.1 \
+  --out docs/results/a4_noise_combo512.md --json-out docs/results/a4_noise_combo512.json
+.venv/Scripts/python.exe -m nru.noise_experiment --mode eval \
+  --checkpoint runs/a2p_512_final/best.pth --resolution 512 \
+  --root data/pool512/mocap_test --max-clips 3 \
+  --jitter-sigmas 0.01 0.02 0.05 0.1 \
+  --out docs/results/a4_noise_mocap512.md --json-out docs/results/a4_noise_mocap512.json
+```
+
+产物：`docs/results/a4_noise_combo512.md`、`a4_noise_combo512.json`、`a4_noise_mocap512.md`、`a4_noise_mocap512.json`。

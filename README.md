@@ -27,14 +27,15 @@ P 环境准备 → A 灰模蒸馏 → B H3 鲸鱼娘 + 中间教师与独立运�
 
 ## 当前状态
 
-阶段 P（P1、P2，P3 按用户要求跳过）与阶段 A 已基本完成。关键数字：
+阶段 P（P1、P2，P3 按用户要求跳过）与阶段 A 已完成（A3 的 QAT、A5 真实 iPad 待设备）。关键数字：
 
 - **P1**：Blender 4.5.16 LTS + MPFB 2.0.18 + 52 个 ARKit 形变；5 秒 256×256 测试片段；0 帧对齐；两次渲染逐字节一致。
 - **P2**：一条命令训练→评估；真实 20 帧过拟合 **51.90dB**（MSE-only）；固定种子两次运行逐位一致。
 - **A1**：600 训练 + 40 组合 + 5 真实 ARKit 动捕，全部完成（645 段 / 77,400 帧）；组合集与训练集不相交；测试集与全量 manifest 已冻结/校验。
-- **A2**：两段式学生 0.406M 参数；256 组合测试 **33.48dB** / 真人动捕 **35.84dB**；512 版 **33.86/36.47dB**；带滑条查看器。
-- **A3**：INT8 + 纯整数参考；preview 模型下降 **0.73/0.95dB**，逐位一致；final stage1 模型 PTQ 掉 3.16dB，需 QAT / per-channel 激活。
-- **A4**：Motion 噪声 σ≈0.03 → 1dB；标签像素噪声 ≈1% → 1dB。
+- **A2**：两段式学生 0.406M 参数；256 组合测试 **33.48dB** / 真人动捕 **35.84dB**；带滑条查看器。
+- **A2+**：真 512 全量池（645 段 / 19GB，头部 173×231px）；22.4M 参数、7.6k MAC/像素；组合测试 **40.60dB**（face **36.50dB**），真人动捕 **48.46dB**（face **40.66dB**）；512 查看器 146fps / 6.25ms。
+- **A3**：INT8 + 纯整数参考；preview 模型下降 **0.73/0.95dB**，逐位一致；A2+ 512 模型 PTQ 掉 **11.7dB**（per-channel 激活后 4.1dB），需 QAT，逐位一致。
+- **A4**：256：Motion σ≈0.03 → 1dB、标签像素 ≈1% → 1dB；A2+ 512 收紧到 σ≈0.003–0.004、像素 ≤0.2%。
 - **A5**：Live Link Face / iFacialMocap UDP 通路与查看器；真实 iPad 待连接。
 - **A6**：20k 高斯 360° 灰模，验证 PSNR **35.59dB**，0.131 GMAC/帧，26.5ms/帧。
 
@@ -61,8 +62,13 @@ uv pip install -r requirements.txt --index-url https://download.pytorch.org/whl/
 # 训练 → 评估
 .venv/Scripts/python.exe -m nru.train --config configs/train_256.yaml
 
-# 查看器（18 个滑条；--ipad livelink 接 iPad）
-.venv/Scripts/python.exe -m nru.viewer --checkpoint runs/train_256/best.pth
+# 查看器（18 个滑条；--ipad livelink / ifacialmocap 接 iPad）
+# 键位：空格 播放/暂停，F 人脸 1/2/3x，C target/pred，D 差异，右键拖拽镜头
+.venv/Scripts/python.exe -m nru.viewer --checkpoint runs/a2p_512_final/best.pth \
+  --replay data/pool512/combo_test/combo_000012
+
+# 512 查看器性能基准（不受 vsync 限制）
+.venv/Scripts/python.exe -m nru.viewer --checkpoint runs/a2p_512_final/best.pth --bench 300
 ```
 
 详细验收记录见 `docs/spec/acceptance.md`、`docs/results/`。

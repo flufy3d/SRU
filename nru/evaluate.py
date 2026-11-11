@@ -28,8 +28,12 @@ from torch.utils.data import Dataset, Subset
 from .data import ClipDataset, SyntheticDataset, build_dataloader
 from .metrics import mask_iou, psnr, ssim
 from .models import StudentModel
+from .regions import REGION_INDEX, box_to_pixels, crop_resize
 
-__all__ = ["evaluate_model", "load_checkpoint_model", "main"]
+__all__ = ["evaluate_model", "load_checkpoint_model", "main", "FACE_SSIM_SIZE"]
+
+# Face crops are resampled to this square size before SSIM.
+FACE_SSIM_SIZE = 128
 
 
 def _to_u8(array: np.ndarray) -> np.ndarray:
@@ -77,6 +81,60 @@ def _compose_grid(
     return canvas
 
 
+def _compose_face_grid(
+    target: np.ndarray,
+    pred: np.ndarray,
+    box_px: tuple[int, int, int, int],
+    label: str,
+    min_side: int = 256,
+) -> Image.Image:
+    """Face crop: target | pred | error, upscaled so the short side >= min_side."""
+    y0, y1, x0, x1 = box_px
+    t = np.transpose(target[:, y0:y1, x0:x1], (1, 2, 0))
+    q = np.transpose(pred[:, y0:y1, x0:x1], (1, 2, 0))
+    error_u8 = _error_heatmap(np.abs(q - t).mean(axis=2))
+    height, width = t.shape[:2]
+    scale = max(1.0, float(min_side) / float(max(1, min(height, width))))
+    out_w = max(1, int(round(width * scale)))
+    out_h = max(1, int(round(height * scale)))
+    panels = [
+        Image.fromarray(_to_u8(t), mode="RGB").resize((out_w, out_h), Image.Resampling.BICUBIC),
+        Image.fromarray(_to_u8(q), mode="RGB").resize((out_w, out_h), Image.Resampling.BICUBIC),
+        Image.fromarray(error_u8, mode="RGB").resize((out_w, out_h), Image.Resampling.NEAREST),
+    ]
+    labels = ["target", "pred", "error (0..0.10)"]
+    bar = 18
+    canvas = Image.new("RGB", (out_w * 3, out_h + bar), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    for i, panel in enumerate(panels):
+        canvas.paste(panel, (i * out_w, bar))
+        text = f"{label} face {labels[i]}" if i == 0 else labels[i]
+        draw.text((i * out_w + 4, 3), text, fill=(230, 230, 230))
+    return canvas
+
+
+def _crop_psnr(pred: np.ndarray, target: np.ndarray, box_px: tuple[int, int, int, int]) -> float:
+    y0, y1, x0, x1 = box_px
+    diff = pred[:, y0:y1, x0:x1].astype(np.float64) - target[:, y0:y1, x0:x1].astype(np.float64)
+    mse = max(float(np.mean(diff * diff)), 1e-12)
+    return float(10.0 * np.log10(1.0 / mse))
+
+
+def _boxes_mae(
+    pred: np.ndarray, target: np.ndarray, boxes: Sequence[Sequence[float]]
+) -> float | None:
+    """Mean |pred - target| over the union of the given normalised boxes."""
+    height, width = pred.shape[-2:]
+    union = np.zeros((height, width), dtype=bool)
+    for box in boxes:
+        px = box_to_pixels(box, height, width)
+        if px is not None:
+            union[px[0] : px[1], px[2] : px[3]] = True
+    if not union.any():
+        return None
+    return float(np.abs(pred[:, union].astype(np.float64) - target[:, union].astype(np.float64)).mean())
+
+
 def _subset(dataset: Dataset, max_samples: int | None) -> Dataset:
     if max_samples is None or int(max_samples) <= 0 or len(dataset) <= int(max_samples):
         return dataset
@@ -102,7 +160,13 @@ def evaluate_model(
     seed: int = 0,
     progress: bool = False,
 ) -> dict[str, Any]:
-    """Run PSNR / SSIM / mask IoU and save target|pred|alpha|error grids."""
+    """Run PSNR / SSIM / mask IoU and save target|pred|alpha|error grids.
+
+    When samples carry face regions (``regions`` / ``has_regions`` from
+    ``regions.npz``) the result also has ``face_psnr`` / ``face_psnr_p10`` /
+    ``face_ssim`` / ``head_psnr`` / ``eye_mae`` / ``mouth_mae`` and face-crop
+    grids (``face_grid_XXX.png``); otherwise those keys are ``None``.
+    """
     device = torch.device(device)
     model.eval()
     dataset = _subset(dataset, max_samples)
@@ -120,6 +184,14 @@ def evaluate_model(
     iou_values: list[float] = []
     grid_paths: list[str] = []
     grid_count = 0
+    face_psnr_values: list[float] = []
+    head_psnr_values: list[float] = []
+    face_ssim_values: list[float] = []
+    eye_mae_values: list[float] = []
+    mouth_mae_values: list[float] = []
+    face_grid_paths: list[str] = []
+    face_grid_count = 0
+    region_frames = 0
     count = 0
     ssim_limit = len(dataset) if ssim_max_samples is None else int(ssim_max_samples)
     started = time.time()
@@ -160,6 +232,50 @@ def evaluate_model(
             ious = mask_iou(alpha_np[valid], mask_np[valid])
             iou_values.extend(float(v) for v in ious)
 
+        has_regions = batch.get("has_regions")
+        regions = batch.get("regions")
+        if has_regions is not None and regions is not None and bool(has_regions.any()):
+            regions_np = regions.cpu().numpy().astype(np.float32)
+            region_valid = has_regions.cpu().numpy().astype(bool)
+            height, width = pred_np.shape[-2:]
+            ssim_rows: list[int] = []
+            for i in np.nonzero(region_valid)[0]:
+                boxes = regions_np[i]
+                region_frames += 1
+                face_px = box_to_pixels(boxes[REGION_INDEX["face"]], height, width)
+                if face_px is not None:
+                    face_psnr_values.append(_crop_psnr(pred_np[i], target_np[i], face_px))
+                    if count + int(i) < ssim_limit:
+                        ssim_rows.append(int(i))
+                    if grid_dir is not None and face_grid_count < num_grids:
+                        face_dir = Path(grid_dir)
+                        face_dir.mkdir(parents=True, exist_ok=True)
+                        label = f"{batch['clip_id'][i]} f{int(batch['frame'][i])}"
+                        face_path = face_dir / f"face_grid_{face_grid_count:03d}.png"
+                        _compose_face_grid(target_np[i], pred_np[i], face_px, label).save(face_path)
+                        face_grid_paths.append(str(face_path))
+                        face_grid_count += 1
+                head_px = box_to_pixels(boxes[REGION_INDEX["head"]], height, width)
+                if head_px is not None:
+                    head_psnr_values.append(_crop_psnr(pred_np[i], target_np[i], head_px))
+                eye = _boxes_mae(
+                    pred_np[i], target_np[i],
+                    [boxes[REGION_INDEX["eye_l"]], boxes[REGION_INDEX["eye_r"]]],
+                )
+                if eye is not None:
+                    eye_mae_values.append(eye)
+                mouth = _boxes_mae(pred_np[i], target_np[i], [boxes[REGION_INDEX["mouth"]]])
+                if mouth is not None:
+                    mouth_mae_values.append(mouth)
+            if ssim_rows:
+                rows = torch.as_tensor(ssim_rows, device=device)
+                face_boxes = regions.to(device=device, dtype=torch.float32)[rows][:, REGION_INDEX["face"]]
+                pred_crop = crop_resize(pred[rows], face_boxes, FACE_SSIM_SIZE).clamp(0.0, 1.0)
+                target_crop = crop_resize(image[rows], face_boxes, FACE_SSIM_SIZE).clamp(0.0, 1.0)
+                face_ssim_values.extend(
+                    float(v) for v in ssim(pred_crop.cpu().numpy(), target_crop.cpu().numpy())
+                )
+
         if grid_dir is not None and grid_count < num_grids:
             grid_dir_path = Path(grid_dir)
             grid_dir_path.mkdir(parents=True, exist_ok=True)
@@ -190,6 +306,18 @@ def evaluate_model(
         "num_masked": len(iou_values),
         "elapsed_s": round(elapsed, 3),
         "grids": grid_paths,
+        # Face-region metrics (None when the split has no regions.npz).
+        "psnr_p10": float(np.percentile(psnr_values, 10)) if psnr_values else None,
+        "num_region_frames": int(region_frames),
+        "face_psnr": float(np.mean(face_psnr_values)) if face_psnr_values else None,
+        "face_psnr_p10": float(np.percentile(face_psnr_values, 10)) if face_psnr_values else None,
+        "face_psnr_min": float(np.min(face_psnr_values)) if face_psnr_values else None,
+        "face_ssim": float(np.mean(face_ssim_values)) if face_ssim_values else None,
+        "face_ssim_num_samples": len(face_ssim_values),
+        "head_psnr": float(np.mean(head_psnr_values)) if head_psnr_values else None,
+        "eye_mae": float(np.mean(eye_mae_values)) if eye_mae_values else None,
+        "mouth_mae": float(np.mean(mouth_mae_values)) if mouth_mae_values else None,
+        "face_grids": face_grid_paths,
     }
     return result
 

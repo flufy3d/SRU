@@ -1,0 +1,445 @@
+{
+  "camera_override": {
+    "name": "tight512",
+    "lens_mm": 50.0,
+    "sensor_fit": "HORIZONTAL",
+    "sensor_width_mm": 10.9,
+    "shift_x": 0.0,
+    "shift_y": -0.142,
+    "base_sensor_width_mm": 14.0,
+    "zoom": 1.284404,
+    "crop_window_xyxy": [
+      0.110714,
+      0.221271,
+      0.889286,
+      0.999843
+    ]
+  },
+  "neutral_sizes": {
+    "head": {
+      "old256_w": 67.27169799804688,
+      "old256_h": 89.7187271118164,
+      "old_up512_w": 134.54339599609375,
+      "old_up512_h": 179.4374542236328,
+      "tight512_w": 172.80804443359375,
+      "tight512_h": 230.47015380859375,
+      "old_frac_h": 0.35046377778053284,
+      "tight_frac_h": 0.45013701915740967,
+      "crop_mapping_max_err": 4.2486066650915255e-07
+    },
+    "face": {
+      "old256_w": 53.880470275878906,
+      "old256_h": 66.65664672851562,
+      "old_up512_w": 107.76094055175781,
+      "old_up512_h": 133.31329345703125,
+      "tight512_w": 138.4085693359375,
+      "tight512_h": 171.2281036376953,
+      "old_frac_h": 0.26037752628326416,
+      "tight_frac_h": 0.33442988991737366,
+      "crop_mapping_max_err": 3.376140434996344e-07
+    },
+    "eye_l": {
+      "old256_w": 12.614974975585938,
+      "old256_h": 11.949172973632812,
+      "old_up512_w": 25.229949951171875,
+      "old_up512_h": 23.898345947265625,
+      "tight512_w": 32.40545654296875,
+      "tight512_h": 30.69512939453125,
+      "old_frac_h": 0.046676456928253174,
+      "tight_frac_h": 0.05995142459869385,
+      "crop_mapping_max_err": 2.9131964202067095e-07
+    },
+    "eye_r": {
+      "old256_w": 12.614982604980469,
+      "old256_h": 11.949172973632812,
+      "old_up512_w": 25.229965209960938,
+      "old_up512_h": 23.898345947265625,
+      "tight512_w": 32.40545654296875,
+      "tight512_h": 30.69512939453125,
+      "old_frac_h": 0.046676456928253174,
+      "tight_frac_h": 0.05995142459869385,
+      "crop_mapping_max_err": 2.9131964202067095e-07
+    },
+    "mouth": {
+      "old256_w": 34.76685333251953,
+      "old256_h": 15.720794677734375,
+      "old_up512_w": 69.53370666503906,
+      "old_up512_h": 31.44158935546875,
+      "tight512_w": 89.30934143066406,
+      "tight512_h": 40.383697509765625,
+      "old_frac_h": 0.0614093542098999,
+      "tight_frac_h": 0.07887440919876099,
+      "crop_mapping_max_err": 1.391436491582354e-07
+    }
+  },
+  "neutral_head_box_tight": [
+    0.3312421441078186,
+    0.21098901331424713,
+    0.6687578558921814,
+    0.6611260175704956
+  ],
+  "extreme_margins": {
+    "combos": 1458,
+    "dims": [
+      "head_yaw",
+      "head_pitch",
+      "head_roll",
+      "cam_orbit_x",
+      "cam_orbit_y",
+      "cam_distance",
+      "mouth_open"
+    ],
+    "left": {
+      "margin_frac": 0.17628068852244436,
+      "margin_px512": 90.25571252349151,
+      "combo": [
+        1,
+        -1,
+        1,
+        -1,
+        -1,
+        -1,
+        0
+      ]
+    },
+    "top": {
+      "margin_frac": 0.15133185467084773,
+      "margin_px512": 77.48190959147404,
+      "combo": [
+        0,
+        -1,
+        0,
+        0,
+        -1,
+        -1,
+        0
+      ]
+    },
+    "right": {
+      "margin_frac": 0.17628070766153647,
+      "margin_px512": 90.25572232270667,
+      "combo": [
+        -1,
+        -1,
+        -1,
+        1,
+        -1,
+        -1,
+        0
+      ]
+    },
+    "bottom": {
+      "margin_frac": 0.19324396587547887,
+      "margin_px512": 98.94091052824518,
+      "combo": [
+        0,
+        -1,
+        0,
+        0,
+        1,
+        -1,
+        1
+      ]
+    },
+    "max_head_height_frac": 0.595672967511184
+  },
+  "pilot_margins": {
+    "clips": 40,
+    "frames": 4800,
+    "left": 0.29061460494995117,
+    "top": 0.17784520983695984,
+    "right": 0.30463987588882446,
+    "bottom": 0.24989008903503418,
+    "head_height_frac_min": 0.3780362606048584,
+    "head_height_frac_max": 0.5317195653915405
+  },
+  "comparisons": [
+    {
+      "tag": "mouth_open",
+      "clip": "train/clip_000018",
+      "frame": 119,
+      "motion_nonzero": {
+        "head_pitch": 0.121,
+        "head_roll": 0.207,
+        "eye_blink_l": 0.391,
+        "eye_gaze_x": -0.418,
+        "mouth_open": 0.887,
+        "mouth_close": 0.069,
+        "cam_orbit_x": 0.576,
+        "cam_orbit_y": -0.428,
+        "cam_distance": -0.102
+      },
+      "face": {
+        "src_px_256": [
+          62.3,
+          87.2
+        ],
+        "src_px_512": [
+          160.0,
+          224.1
+        ],
+        "lap_var_256up": 14.71,
+        "lap_var_512": 103.91,
+        "grad_256up": 3.49,
+        "grad_512": 4.32
+      },
+      "eye_l": {
+        "src_px_256": [
+          29.6,
+          26.8
+        ],
+        "src_px_512": [
+          76.2,
+          68.9
+        ],
+        "lap_var_256up": 27.51,
+        "lap_var_512": 242.32,
+        "grad_256up": 5.08,
+        "grad_512": 6.35
+      },
+      "mouth": {
+        "src_px_256": [
+          49.1,
+          35.7
+        ],
+        "src_px_512": [
+          126.1,
+          91.7
+        ],
+        "lap_var_256up": 13.67,
+        "lap_var_512": 135.27,
+        "grad_256up": 4.124,
+        "grad_512": 5.035
+      },
+      "image": "cmp_mouth_open_train_clip_000018_000119.png"
+    },
+    {
+      "tag": "smile",
+      "clip": "train/clip_000017",
+      "frame": 60,
+      "motion_nonzero": {
+        "mouth_open": 0.398,
+        "mouth_smile": 0.802,
+        "mouth_frown": 0.608,
+        "cam_orbit_x": -0.587,
+        "cam_orbit_y": 0.666,
+        "cam_distance": 0.335
+      },
+      "face": {
+        "src_px_256": [
+          59.1,
+          72.5
+        ],
+        "src_px_512": [
+          151.9,
+          186.3
+        ],
+        "lap_var_256up": 18.35,
+        "lap_var_512": 108.79,
+        "grad_256up": 3.76,
+        "grad_512": 4.707
+      },
+      "eye_l": {
+        "src_px_256": [
+          26.1,
+          25.3
+        ],
+        "src_px_512": [
+          67.1,
+          64.9
+        ],
+        "lap_var_256up": 37.58,
+        "lap_var_512": 190.12,
+        "grad_256up": 5.435,
+        "grad_512": 6.839
+      },
+      "mouth": {
+        "src_px_256": [
+          51.2,
+          25.9
+        ],
+        "src_px_512": [
+          131.4,
+          66.6
+        ],
+        "lap_var_256up": 15.25,
+        "lap_var_512": 123.87,
+        "grad_256up": 4.192,
+        "grad_512": 5.231
+      },
+      "image": "cmp_smile_train_clip_000017_000060.png"
+    },
+    {
+      "tag": "blink",
+      "clip": "combo_test/combo_000011",
+      "frame": 80,
+      "motion_nonzero": {
+        "eye_blink_l": 0.847,
+        "brow_furrow": 0.432,
+        "mouth_open": 0.37,
+        "mouth_smile": 0.689,
+        "mouth_o": 0.452,
+        "mouth_u": 0.36
+      },
+      "face": {
+        "src_px_256": [
+          62.6,
+          78.5
+        ],
+        "src_px_512": [
+          160.7,
+          201.6
+        ],
+        "lap_var_256up": 13.48,
+        "lap_var_512": 90.66,
+        "grad_256up": 3.376,
+        "grad_512": 4.236
+      },
+      "eye_l": {
+        "src_px_256": [
+          27.3,
+          26.3
+        ],
+        "src_px_512": [
+          70.2,
+          67.5
+        ],
+        "lap_var_256up": 21.4,
+        "lap_var_512": 169.17,
+        "grad_256up": 4.52,
+        "grad_512": 5.534
+      },
+      "mouth": {
+        "src_px_256": [
+          51.9,
+          25.5
+        ],
+        "src_px_512": [
+          133.2,
+          65.4
+        ],
+        "lap_var_256up": 14.76,
+        "lap_var_512": 129.93,
+        "grad_256up": 4.115,
+        "grad_512": 5.118
+      },
+      "image": "cmp_blink_combo_test_combo_000011_000080.png"
+    },
+    {
+      "tag": "brow_raise",
+      "clip": "train/clip_000012",
+      "frame": 119,
+      "motion_nonzero": {
+        "head_yaw": -0.807,
+        "head_roll": -0.07,
+        "eye_gaze_y": 0.043,
+        "brow_raise": 0.652,
+        "mouth_frown": 0.186,
+        "mouth_u": 0.076,
+        "cam_orbit_x": 0.458,
+        "cam_orbit_y": 0.354,
+        "cam_distance": 0.088
+      },
+      "face": {
+        "src_px_256": [
+          59.6,
+          74.6
+        ],
+        "src_px_512": [
+          153.1,
+          191.7
+        ],
+        "lap_var_256up": 10.9,
+        "lap_var_512": 70.62,
+        "grad_256up": 2.79,
+        "grad_512": 3.365
+      },
+      "eye_l": {
+        "src_px_256": [
+          29.7,
+          25.9
+        ],
+        "src_px_512": [
+          76.4,
+          66.5
+        ],
+        "lap_var_256up": 23.45,
+        "lap_var_512": 154.67,
+        "grad_256up": 5.377,
+        "grad_512": 6.319
+      },
+      "mouth": {
+        "src_px_256": [
+          44.5,
+          24.4
+        ],
+        "src_px_512": [
+          114.3,
+          62.8
+        ],
+        "lap_var_256up": 5.2,
+        "lap_var_512": 22.11,
+        "grad_256up": 2.55,
+        "grad_512": 3.115
+      },
+      "image": "cmp_brow_raise_train_clip_000012_000119.png"
+    },
+    {
+      "tag": "mocap",
+      "clip": "mocap_test/mocap_000002",
+      "frame": 57,
+      "motion_nonzero": {
+        "eye_gaze_y": -0.072,
+        "brow_raise": 0.094,
+        "mouth_open": 0.522,
+        "mouth_frown": 0.036,
+        "mouth_o": 0.464,
+        "mouth_u": 0.201,
+        "mouth_close": 0.208
+      },
+      "face": {
+        "src_px_256": [
+          62.4,
+          80.1
+        ],
+        "src_px_512": [
+          160.3,
+          205.7
+        ],
+        "lap_var_256up": 14.55,
+        "lap_var_512": 128.77,
+        "grad_256up": 3.457,
+        "grad_512": 4.361
+      },
+      "eye_l": {
+        "src_px_256": [
+          27.7,
+          26.2
+        ],
+        "src_px_512": [
+          71.1,
+          67.4
+        ],
+        "lap_var_256up": 30.02,
+        "lap_var_512": 256.08,
+        "grad_256up": 5.443,
+        "grad_512": 6.706
+      },
+      "mouth": {
+        "src_px_256": [
+          49.7,
+          25.0
+        ],
+        "src_px_512": [
+          127.7,
+          64.2
+        ],
+        "lap_var_256up": 13.58,
+        "lap_var_512": 94.29,
+        "grad_256up": 3.789,
+        "grad_512": 4.578
+      },
+      "image": "cmp_mocap_mocap_test_mocap_000002_000057.png"
+    }
+  ]
+}

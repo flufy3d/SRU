@@ -15,6 +15,8 @@ CLI::
 
 The JSON report contains ``float.psnr``, ``int8.psnr``, ``delta_db``,
 ``mask_iou`` for both, and ``bitwise.layers`` with ``max_abs_diff`` per layer.
+When the split has ``regions.npz`` (``data/pool512``) it also has
+``float.face_psnr`` / ``int8.face_psnr`` / ``delta_face_db`` and eye / mouth MAE.
 A non-zero bitwise difference raises ``RuntimeError``: the acceptance contract
 is 0 error, not "close enough".
 """
@@ -35,10 +37,11 @@ from PIL import Image, ImageDraw
 from torch.utils.data import Dataset, Subset
 
 from .data import ClipDataset, SyntheticDataset, build_dataloader
-from .evaluate import load_checkpoint_model
+from .evaluate import _boxes_mae, _crop_psnr, load_checkpoint_model
 from .metrics import mask_iou, psnr, ssim
 from .quantized_torch import QuantizedTorchModel
 from .reference_int import Int8Reference, load_int8
+from .regions import REGION_INDEX, box_to_pixels
 
 __all__ = ["evaluate_int8", "main"]
 
@@ -218,6 +221,13 @@ def evaluate_int8(
     int_ssim: list[float] = []
     float_iou: list[float] = []
     int_iou: list[float] = []
+    # Face-region metrics (only when the split has regions.npz).
+    region = {
+        key: []
+        for key in (
+            "float_face", "int_face", "float_eye", "int_eye", "float_mouth", "int_mouth",
+        )
+    }
     max_diff = 0.0
     squared_error = 0.0
     compared_values = 0
@@ -273,6 +283,25 @@ def evaluate_int8(
             float_iou.extend(float(v) for v in mask_iou(alpha_np[valid], mask_np[valid]))
             int_iou.extend(float(v) for v in mask_iou(int_alpha_np[valid], mask_np[valid]))
 
+        has_regions = batch.get("has_regions")
+        regions = batch.get("regions")
+        if has_regions is not None and regions is not None and bool(has_regions.any()):
+            regions_np = regions.cpu().numpy().astype(np.float32)
+            for i in np.nonzero(has_regions.cpu().numpy().astype(bool))[0]:
+                boxes = regions_np[i]
+                face_px = box_to_pixels(boxes[REGION_INDEX["face"]], height, width)
+                if face_px is not None:
+                    region["float_face"].append(_crop_psnr(pred_np[i], target_np[i], face_px))
+                    region["int_face"].append(_crop_psnr(int_np[i], target_np[i], face_px))
+                eyes = [boxes[REGION_INDEX["eye_l"]], boxes[REGION_INDEX["eye_r"]]]
+                mouth = [boxes[REGION_INDEX["mouth"]]]
+                for name, group in (("eye", eyes), ("mouth", mouth)):
+                    float_mae = _boxes_mae(pred_np[i], target_np[i], group)
+                    int_mae = _boxes_mae(int_np[i], target_np[i], group)
+                    if float_mae is not None and int_mae is not None:
+                        region[f"float_{name}"].append(float_mae)
+                        region[f"int_{name}"].append(int_mae)
+
         if grid_dir is not None and grid_count < num_grids:
             grid_path = Path(grid_dir)
             grid_path.mkdir(parents=True, exist_ok=True)
@@ -291,6 +320,14 @@ def evaluate_int8(
 
     float_mean = float(np.mean(float_psnr)) if float_psnr else float("nan")
     int_mean = float(np.mean(int_psnr)) if int_psnr else float("nan")
+
+    def _mean(values: list[float]) -> float | None:
+        return float(np.mean(values)) if values else None
+
+    def _p10(values: list[float]) -> float | None:
+        return float(np.percentile(values, 10)) if values else None
+
+    float_face, int_face = _mean(region["float_face"]), _mean(region["int_face"])
     result = {
         "split": split_name,
         "num_samples": int(count),
@@ -299,12 +336,24 @@ def evaluate_int8(
             "psnr": float_mean,
             "ssim": float(np.mean(float_ssim)) if float_ssim else None,
             "mask_iou": float(np.mean(float_iou)) if float_iou else None,
+            "psnr_p10": _p10(float_psnr),
+            "face_psnr": float_face,
+            "face_psnr_p10": _p10(region["float_face"]),
+            "eye_mae": _mean(region["float_eye"]),
+            "mouth_mae": _mean(region["float_mouth"]),
         },
         "int8": {
             "psnr": int_mean,
             "ssim": float(np.mean(int_ssim)) if int_ssim else None,
             "mask_iou": float(np.mean(int_iou)) if int_iou else None,
+            "psnr_p10": _p10(int_psnr),
+            "face_psnr": int_face,
+            "face_psnr_p10": _p10(region["int_face"]),
+            "eye_mae": _mean(region["int_eye"]),
+            "mouth_mae": _mean(region["int_mouth"]),
         },
+        "delta_face_db": None if float_face is None or int_face is None else float_face - int_face,
+        "num_region_frames": len(region["float_face"]),
         "delta_db": float_mean - int_mean,
         "target_db": 1.0,
         "within_target": bool(float_mean - int_mean <= 1.0),
@@ -427,11 +476,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "float_psnr": round(result["float"]["psnr"], 4),
                 "int8_psnr": round(result["int8"]["psnr"], 4),
                 "delta_db": round(result["delta_db"], 4),
+                "float_face_psnr": result["float"]["face_psnr"],
+                "int8_face_psnr": result["int8"]["face_psnr"],
+                "delta_face_db": result["delta_face_db"],
                 "within_target": result["within_target"],
                 "float_iou": result["float"]["mask_iou"],
                 "int8_iou": result["int8"]["mask_iou"],
                 "bitwise_max_abs_diff": bitwise["max_abs_diff"],
                 "bitwise_frames": bitwise["frames"],
+                "bitwise_layers": len(bitwise["layers"]),
                 "report": str(report_path),
             },
             indent=2,

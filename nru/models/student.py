@@ -211,6 +211,18 @@ def _zero_init(linear: nn.Linear) -> None:
     nn.init.zeros_(linear.bias)
 
 
+def _pos_enc_channels(value) -> int:
+    """``pos_enc`` config value -> number of extra decoder input channels."""
+    if value is None or value is False:
+        return 0
+    if value is True:
+        return 2
+    value = int(value)
+    if value not in (0, 1, 2):
+        raise ValueError(f"pos_enc must be 0 (off) or 1/2 (x,y position channels), got {value}")
+    return 2 if value else 0
+
+
 def _as_pair(value: int | Sequence[int]) -> tuple[int, int]:
     if isinstance(value, (int,)):
         return int(value), int(value)
@@ -228,8 +240,10 @@ class FrameNet(nn.Module):
         z_dim: int = 16,
         warp_grid: int = 16,
         hidden: int = 64,
+        dyn_basis: int = 0,
     ) -> None:
         super().__init__()
+        self.dyn_basis = int(dyn_basis)
         self.input_dim = int(input_dim)
         self.z_dim = int(z_dim)
         self.warp_grid = int(warp_grid)
@@ -248,6 +262,9 @@ class FrameNet(nn.Module):
         # Identity sampling at step 0 (model-v0.md section 3).
         _zero_init(self.char_warp_head)
         _zero_init(self.scene_warp_head)
+        if self.dyn_basis:
+            # Blend coefficients of the per-frame expression feature basis.
+            self.dyn_head = nn.Linear(self.hidden, self.dyn_basis)
 
     def forward(self, motion_input: torch.Tensor) -> dict[str, torch.Tensor]:
         if motion_input.ndim != 2 or motion_input.shape[1] != self.input_dim:
@@ -258,7 +275,10 @@ class FrameNet(nn.Module):
         z = self.z_head(h)
         char_warp = self.char_warp_head(h).view(-1, 2, self.warp_grid, self.warp_grid)
         scene_warp = self.scene_warp_head(h).view(-1, 2, self.warp_grid, self.warp_grid)
-        return {"z": z, "char_warp": char_warp, "scene_warp": scene_warp}
+        out = {"z": z, "char_warp": char_warp, "scene_warp": scene_warp}
+        if self.dyn_basis:
+            out["dyn"] = self.dyn_head(h)
+        return out
 
 
 class WarpedFeatureRenderer(nn.Module):
@@ -274,9 +294,36 @@ class WarpedFeatureRenderer(nn.Module):
         z_dim: int = 16,
         pixel_hidden: int = 32,
         resolution: int | Sequence[int] = 256,
+        pos_enc: int = 0,
+        dyn_basis: int = 0,
+        dyn_table: int = 128,
+        dyn_window: Sequence[float] = (0.0, 0.0, 1.0, 1.0),
     ) -> None:
         super().__init__()
         self.channels = int(channels)
+        # Optional (default off) per-frame expression layer: ``dyn_basis``
+        # feature tables of ``dyn_table`` texels covering ``dyn_window`` (x0, y0,
+        # x1, y1 in 0..1 of the character table).  Once per frame they are
+        # blended with FrameNet coefficients into one small table that is
+        # sampled with the character warp and added to the character features.
+        # Global FiLM cannot express local appearance changes (lids, mouth
+        # cavity, teeth); this can, at one extra bilinear fetch per pixel.
+        self.dyn_basis = int(dyn_basis)
+        self.dyn_table = int(dyn_table)
+        self.dyn_window = tuple(float(v) for v in dyn_window)
+        if self.dyn_basis:
+            x0, y0, x1, y1 = self.dyn_window
+            if not (x1 > x0 and y1 > y0):
+                raise ValueError(f"bad dyn_window {self.dyn_window}")
+            self.char_dyn_basis = nn.Parameter(
+                torch.zeros(self.dyn_basis, self.channels, self.dyn_table, self.dyn_table)
+            )
+            self.register_buffer(
+                "dyn_center", torch.tensor([x0 + x1 - 1.0, y0 + y1 - 1.0]), persistent=False
+            )
+            self.register_buffer(
+                "dyn_half", torch.tensor([x1 - x0, y1 - y0]), persistent=False
+            )
         self.char_table_size = _as_pair(char_table)
         self.scene_table_size = _as_pair(scene_table)
         self.warp_grid = int(warp_grid)
@@ -284,6 +331,9 @@ class WarpedFeatureRenderer(nn.Module):
         self.z_dim = int(z_dim)
         self.pixel_hidden = int(pixel_hidden)
         self.resolution = _as_pair(resolution)
+        # Optional (default off): feed the output pixel position (x, y in
+        # [-1, 1]) to both pixel decoders as two extra input channels.
+        self.pos_enc = _pos_enc_channels(pos_enc)
 
         self.char_feature_table = nn.Parameter(
             _smooth_feature_table((self.channels, *self.char_table_size), lowres=8)
@@ -299,15 +349,16 @@ class WarpedFeatureRenderer(nn.Module):
         _zero_init(self.scene_film)
 
         hid = self.pixel_hidden
+        dec_in = self.channels + self.pos_enc
         self.char_decoder = nn.Sequential(
-            nn.Conv2d(self.channels, hid, 1),
+            nn.Conv2d(dec_in, hid, 1),
             nn.SiLU(inplace=True),
             nn.Conv2d(hid, hid, 1),
             nn.SiLU(inplace=True),
             nn.Conv2d(hid, 4, 1),
         )
         self.scene_decoder = nn.Sequential(
-            nn.Conv2d(self.channels, hid, 1),
+            nn.Conv2d(dec_in, hid, 1),
             nn.SiLU(inplace=True),
             nn.Conv2d(hid, hid, 1),
             nn.SiLU(inplace=True),
@@ -342,6 +393,7 @@ class WarpedFeatureRenderer(nn.Module):
         char_warp: torch.Tensor,
         scene_warp: torch.Tensor,
         resolution: int | Sequence[int] | None = None,
+        dyn: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if z.ndim != 2 or z.shape[1] != self.z_dim:
             raise ValueError(f"expected z (B,{self.z_dim}), got {tuple(z.shape)}")
@@ -360,13 +412,33 @@ class WarpedFeatureRenderer(nn.Module):
         char_feat = grid_sample_deterministic(self.char_feature_table, char_grid)
         scene_feat = grid_sample_deterministic(self.scene_feature_table, scene_grid)
 
+        if self.dyn_basis:
+            if dyn is None or dyn.shape[1] != self.dyn_basis:
+                raise ValueError("dyn coefficients (B, dyn_basis) are required")
+            # Per frame: blend the basis into one (C, D, D) table.
+            dyn_table = torch.einsum("bk,kchw->bchw", dyn.to(char_feat.dtype), self.char_dyn_basis.to(char_feat.dtype))
+            local = (char_grid - self.dyn_center.to(char_grid.dtype)) / self.dyn_half.to(char_grid.dtype)
+            dyn_feat = F.grid_sample(
+                dyn_table, local, mode="bilinear", padding_mode="zeros", align_corners=True
+            )
+            # Smooth fade to zero at the window border (no visible seam).
+            taper = ((1.0 - local.abs()) * 10.0).clamp(0.0, 1.0)
+            char_feat = char_feat + dyn_feat * (taper[..., 0] * taper[..., 1]).unsqueeze(1)
+
         gamma, beta = self.char_film(z).chunk(2, dim=1)
         char_feat = char_feat * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
         gamma, beta = self.scene_film(z).chunk(2, dim=1)
         scene_feat = scene_feat * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
 
-        char_out = torch.sigmoid(self.char_decoder(char_feat))
-        scene_rgb = torch.sigmoid(self.scene_decoder(scene_feat))
+        if self.pos_enc:
+            # base is (B,H,W,2) with (x, y) of the *output* pixel grid.
+            pos = base.permute(0, 3, 1, 2).to(char_feat.dtype)
+            char_in = torch.cat([char_feat, pos], dim=1)
+            scene_in = torch.cat([scene_feat, pos], dim=1)
+        else:
+            char_in, scene_in = char_feat, scene_feat
+        char_out = torch.sigmoid(self.char_decoder(char_in))
+        scene_rgb = torch.sigmoid(self.scene_decoder(scene_in))
         char_rgb = char_out[:, :3]
         alpha = char_out[:, 3:4]
         image = alpha * char_rgb + (1.0 - alpha) * scene_rgb
@@ -383,10 +455,11 @@ class WarpedFeatureRenderer(nn.Module):
     def macs_per_pixel(self, detail: bool = False):
         c = self.channels
         p = self.pixel_hidden
-        char_mlp = c * p + p * p + p * 4
-        scene_mlp = c * p + p * p + p * 3
+        cin = c + self.pos_enc
+        char_mlp = cin * p + p * p + p * 4
+        scene_mlp = cin * p + p * p + p * 3
         # Bilinear fetch: four taps per channel per layer.
-        sampling = 4 * c * 2
+        sampling = 4 * c * 2 + (4 * c + 2 if self.dyn_basis else 0)
         film = 2 * c * 2
         total = char_mlp + scene_mlp + sampling + film
         if detail:
@@ -415,8 +488,16 @@ class StudentModel(nn.Module):
         frame_hidden: int = 64,
         pixel_hidden: int = 32,
         resolution: int | Sequence[int] = 256,
+        pos_enc: int = 0,
+        dyn_basis: int = 0,
+        dyn_table: int = 128,
+        dyn_window: Sequence[float] = (0.0, 0.0, 1.0, 1.0),
     ) -> None:
         super().__init__()
+        self.pos_enc = _pos_enc_channels(pos_enc)
+        self.dyn_basis = int(dyn_basis)
+        self.dyn_table = int(dyn_table)
+        self.dyn_window = tuple(float(v) for v in dyn_window)
         self.input_dim = int(input_dim)
         self.z_dim = int(z_dim)
         self.warp_grid = int(warp_grid)
@@ -433,6 +514,7 @@ class StudentModel(nn.Module):
             z_dim=self.z_dim,
             warp_grid=self.warp_grid,
             hidden=self.frame_hidden,
+            dyn_basis=self.dyn_basis,
         )
         self.renderer = WarpedFeatureRenderer(
             channels=self.channels,
@@ -443,6 +525,10 @@ class StudentModel(nn.Module):
             z_dim=self.z_dim,
             pixel_hidden=self.pixel_hidden,
             resolution=self.resolution,
+            pos_enc=self.pos_enc,
+            dyn_basis=self.dyn_basis,
+            dyn_table=self.dyn_table,
+            dyn_window=self.dyn_window,
         )
 
     # -- config ----------------------------------------------------------
@@ -460,6 +546,10 @@ class StudentModel(nn.Module):
             "frame_hidden",
             "pixel_hidden",
             "resolution",
+            "pos_enc",
+            "dyn_basis",
+            "dyn_table",
+            "dyn_window",
         }
         unknown = set(cfg) - known
         if unknown:
@@ -467,6 +557,13 @@ class StudentModel(nn.Module):
         return cls(**cfg)
 
     def to_config(self) -> dict:
+        # ``pos_enc`` is only emitted when enabled so configs / manifests of
+        # models without it stay byte-identical to the pre-A2+ format.
+        extra = {"pos_enc": self.pos_enc} if self.pos_enc else {}
+        if self.dyn_basis:
+            extra.update(
+                dyn_basis=self.dyn_basis, dyn_table=self.dyn_table, dyn_window=list(self.dyn_window)
+            )
         return {
             "input_dim": self.input_dim,
             "z_dim": self.z_dim,
@@ -478,6 +575,7 @@ class StudentModel(nn.Module):
             "frame_hidden": self.frame_hidden,
             "pixel_hidden": self.pixel_hidden,
             "resolution": list(self.resolution),
+            **extra,
         }
 
     # -- forward ---------------------------------------------------------
@@ -492,6 +590,7 @@ class StudentModel(nn.Module):
             frame["char_warp"],
             frame["scene_warp"],
             resolution=resolution,
+            dyn=frame.get("dyn"),
         )
         out.update(frame)
         return out

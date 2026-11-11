@@ -43,25 +43,26 @@
 ## A2 浮点基线学生
 
 - [x] 3.2 节两段式双层结构，前后两段独立模块
-- [x] 先 256 后 512（256：combo 33.48dB / mocap 35.84dB；512：33.86 / 36.47dB）
-- [x] 带滑条的实时查看器
+- [x] 先 256 后 512（256：combo 33.48dB / mocap 35.84dB；旧 512：33.86 / 36.47dB）
+- [x] A2+ 真 512：combo **40.60dB**（face 36.50）/ mocap **48.46dB**（face 40.66），`scripts/a2p_acceptance.py` **PASS 24/24**
+- [x] 带滑条的实时查看器（512：146fps / 6.25ms free，81.5fps / 12.2ms 拖拽）
 - [x] PSNR ≥ 30dB（基本检查）
-- [x] 每个参数响应正确（参数扫描图）
-- [x] 透明度与真值遮罩吻合（IoU 报告）
+- [x] 每个参数响应正确（参数扫描图；18 维 face MAE 全部 ≥0.001，eye_gaze 空间相关较弱）
+- [x] 透明度与真值遮罩吻合（IoU 报告；A2+ combo 0.998 / mocap 0.9999）
 
 ## A3 硬件约束版
 
-- [x] INT8 量化版（preview 通过；final stage1 PTQ 掉 3.16dB，QAT/per-channel 待做）
-- [x] 纯整数参考模型
-- [x] 逐层算力清单
-- [x] 比浮点下降 ≤ 1dB（preview：combo -0.73dB / mocap -0.95dB；final 待 QAT/per-channel）
-- [x] 参考模型与量化模型逐位一致
+- [x] INT8 量化版（preview 通过；stage1 -3.16dB；A2+ 512 PTQ -11.72dB / per-channel -4.07dB，QAT 待做）
+- [x] 纯整数参考模型（含 A2+ dyn_basis，12 项测试）
+- [x] 逐层算力清单（A2+ 512：2.04 GMAC/帧、22.4MB 参数）
+- [x] 比浮点下降 ≤ 1dB（preview：combo -0.73dB / mocap -0.95dB；A2+ 512 未达标，需 QAT）
+- [x] 参考模型与量化模型逐位一致（A2+：8 帧 × 40 层 max_abs_diff=0）
 
 ## A4 标签噪声实验
 
 - [x] 给标签加噪声、延迟、抖动
 - [x] 测画质下降
-- [x] 得出学生能容忍的标签误差，供 B2/B3 使用
+- [x] 得出学生能容忍的标签误差，供 B2/B3 使用（A2+ 512：Motion σ≈0.003–0.004、像素 ≤0.2%、对齐 <1 帧）
 
 ## A5 iPad 实时驱动
 

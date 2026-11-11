@@ -50,9 +50,13 @@ def clip_complete(
     clip_id: str | None = None,
     split: str | None = None,
     source: str | None = None,
+    expect_regions: bool = False,
+    resolution: int | None = None,
 ) -> bool:
     meta_path = out_dir / "meta.json"
     if not meta_path.is_file():
+        return False
+    if expect_regions and not (out_dir / "regions.npz").is_file():
         return False
     if not (out_dir / "params.npz").is_file():
         return False
@@ -70,6 +74,8 @@ def clip_complete(
         return False
     if source is not None and meta.get("source") != source:
         return False
+    if resolution is not None and meta.get("resolution") != [int(resolution), int(resolution)]:
+        return False
     return True
 
 
@@ -85,6 +91,9 @@ def load_items(
     blend: Path,
     render_script: Path,
     expect_mask: bool,
+    extra_render_args: Sequence[str] = (),
+    limit_per_split: int | None = None,
+    clip_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     items: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -95,7 +104,10 @@ def load_items(
         if not split_dir.is_dir():
             errors.append(f"plan directory missing: {split_dir}")
             continue
+        taken = 0
         for plan_path in sorted(split_dir.glob("*.json")):
+            if limit_per_split is not None and taken >= max(0, int(limit_per_split)):
+                break
             try:
                 plan = json.loads(plan_path.read_text(encoding="utf-8"))
             except Exception as exc:  # noqa: BLE001
@@ -105,6 +117,8 @@ def load_items(
                 errors.append(f"{plan_path}: plan has no clip_id")
                 continue
             clip_id = str(plan["clip_id"])
+            if clip_ids is not None and clip_id not in clip_ids:
+                continue
             if clip_id in seen_ids:
                 errors.append(f"duplicate clip_id {clip_id!r} ({plan_path})")
                 continue
@@ -153,6 +167,8 @@ def load_items(
                     errors.append(f"{plan_path}: mocap motion_npz missing: {npz_path}")
                     continue
                 cmd += ["--motion-npz", str(npz_path)]
+            cmd += list(extra_render_args)
+            taken += 1
             items.append(
                 {
                     "clip_id": clip_id,
@@ -181,7 +197,8 @@ def write_report(report: dict[str, Any], logs_root: Path) -> Path:
     return path
 
 
-def run_one(item: dict[str, Any], logs_root: Path, timeout: float | None, expect_mask: bool) -> dict[str, Any]:
+def run_one(item: dict[str, Any], logs_root: Path, timeout: float | None, expect_mask: bool,
+            complete_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
     out_dir = Path(item["out_dir"])
     log_path = logs_root / "pool" / item["split"] / f"{Path(item['clip_id']).name}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +227,7 @@ def run_one(item: dict[str, Any], logs_root: Path, timeout: float | None, expect
             clip_id=item["clip_id"],
             split=item["split"],
             source=item["source"],
+            **(complete_kwargs or {}),
         ):
             result["error"] = f"Blender exited 0 but output is incomplete: {out_dir}"
         else:
@@ -240,6 +258,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true", help="skip clips that already look complete")
     parser.add_argument("--dry-run", action="store_true", help="print commands and write a report, run nothing")
     parser.add_argument("--timeout", type=float, default=None, help="per-clip timeout in seconds")
+    # --- opt-in extensions; when absent the Blender command line is unchanged ---
+    parser.add_argument("--samples", type=int, default=None, help="pass --samples to the render script")
+    parser.add_argument("--framing", type=str, default=None,
+                        help="pass --framing (camera override preset, e.g. tight512)")
+    parser.add_argument("--regions", action="store_true",
+                        help="pass --regions (write regions.npz) and require it for --resume")
+    parser.add_argument("--limit-per-split", type=int, default=None,
+                        help="take only the first N plans of every split")
+    parser.add_argument("--clip-list", type=Path, default=None,
+                        help="text file with one clip_id per line (e.g. train/clip_000007); others are ignored")
     return parser.parse_args(argv)
 
 
@@ -252,6 +280,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
 
     expect_mask = not args.no_mask
+    extra_render_args: list[str] = []
+    complete_kwargs: dict[str, Any] = {}
+    if args.samples is not None:
+        extra_render_args += ["--samples", str(int(args.samples))]
+    if args.framing:
+        extra_render_args += ["--framing", str(args.framing)]
+    if args.regions:
+        extra_render_args.append("--regions")
+        complete_kwargs["expect_regions"] = True
+    if extra_render_args:
+        # An extended pool must not "resume" over clips of another resolution.
+        complete_kwargs["resolution"] = int(args.resolution)
+    clip_ids = None
+    if args.clip_list is not None:
+        clip_ids = {
+            line.strip() for line in args.clip_list.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
     items, load_errors = load_items(
         plans_root=args.plans_root,
         pool_root=args.pool_root,
@@ -264,6 +310,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         blend=args.blend,
         render_script=args.render_script,
         expect_mask=expect_mask,
+        extra_render_args=extra_render_args,
+        limit_per_split=args.limit_per_split,
+        clip_ids=clip_ids,
     )
     if load_errors:
         for error in load_errors:
@@ -287,6 +336,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "render_script": str(args.render_script),
         "resolution": args.resolution,
         "mask": expect_mask,
+        **({"extra_render_args": extra_render_args} if extra_render_args else {}),
         "dependencies": {
             "blender": args.blender.is_file(),
             "blend": args.blend.is_file(),
@@ -313,6 +363,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             clip_id=item["clip_id"],
             split=item["split"],
             source=item["source"],
+            **complete_kwargs,
         ):
             skipped.append({**item, "status": "skipped", "returncode": None, "duration_s": 0.0,
                             "log": None, "error": None})
@@ -370,7 +421,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(run_one, item, args.logs_root, args.timeout, expect_mask): item
+                pool.submit(run_one, item, args.logs_root, args.timeout, expect_mask, complete_kwargs): item
                 for item in selected
             }
             for future in as_completed(futures):

@@ -392,3 +392,103 @@ $ pytest tests/test_int_reference.py tests/test_quantize.py -q
 - **A3 工程成立**：整数参考、PyTorch 整数仿真、`int8.npz`/`int8.json`、逐层算力清单、逐位 0 误差、pytest 测试全部可用。
 - **A3 的 ≤1 dB 验收在 preview A2 模型上通过**（combo -0.7264 dB，mocap -0.9471 dB）。
 - **final stage1 模型仍需 QAT 或 per-channel 激活量化才能达标**（PTQ -3.1627 dB）；这是模型激活分布 + per-tensor 量化约定的问题，不是整数实现问题。
+
+---
+
+## A3-final-2: a2p_512_final（A2+ dyn_basis 16，512）
+
+本节记录阶段 A 收官模型（`runs/a2p_512_final/best.pth`，22.376M 参数，7,634 MAC/像素）的 INT8 实测。旧的 preview / stage1 结果全部保留，验收依据不变。
+
+### 1. 结论
+
+- **PTQ 未达标（>1 dB）**：
+  - `combo_test` 全量 4,800 帧：float **40.601 dB** → int8 **28.877 dB**，**-11.724 dB**；face 36.499 → 24.112，**-12.387 dB**；IoU 0.99797 → 0.99552。
+  - `mocap_test` 全量 600 帧：float **48.463 dB** → int8 **29.595 dB**，**-18.867 dB**；face 40.663 → 24.411，**-16.252 dB**；IoU 0.99992 → 0.99687。
+- **整数链路仍然精确**：8 帧 × **40 个**中间张量 + 最终 `image.q`，numpy 参考 vs PyTorch 整数仿真 `max_abs_diff = 0`。问题在 PTQ 精度，不在整数实现。
+- **可选 per-channel 激活量化**（`--act-per-channel char scene`，同 checkpoint、combo_test 同 1,200 帧子集）：float 40.581 → int8 **36.510 dB**（**-4.070 dB**），face 36.488 → 32.044（**-4.444 dB**）。比 per-tensor 的 -11.706 / -12.375 改善约 7.6 dB，但**仍 >1 dB**。
+- **结论：最终 512 模型需要 QAT（并保留 per-channel 激活），仅 per-channel PTQ 不够。** 另见 §5 的 dyn 表量化问题。
+
+### 2. dyn_basis 的 INT8 设计
+
+`nru/quantize.py` / `nru/reference_int.py` / `nru/quantized_torch.py` 对 A2+ 的 per-frame 表情层实现了完整整数路径：
+
+| 步骤 | 实现 |
+|---|---|
+| `frame.dyn` 头 | INT8 线性层，`K` 个输出用**逐系数** scale `s_dyn[k]`（线性层 requant 本来就逐输出通道，无额外代价） |
+| basis `(K,C,D,D)` | `s_dyn[k]` 折进 basis 第 k 片，再按**特征通道** `s_B[c]` 量化 INT8（blend 对 k 求和，scale 不能依赖 k） |
+| 每帧 blend | `acc = Σ_k dyn_q[k] * basis_q[k,c,y,x]`，INT32，`K*C*D*D` MAC → 逐通道 requant → INT8 表 `(C,D,D)`，scale `s_T[c]` |
+| 窗口采样 | 窗口局部 Q12 坐标 `(grid-center)*(1/half)`；与特征表相同的两遍 Q12 双线性；taper = `clamp((1-|l|)*10,0,1)` 的 x·y，窗口外恒 0 |
+| 加回 | `feat_sum = clamp(round_away((feat_q*M1 + dyn_feat_q*taper*M2[c]) / 2^S))`，对齐到 `char.feat_sum` 的校准 scale，作为 FiLM 输入 |
+| 算力 | dyn 采样 + 加回 **171 MAC/像素**；每帧 blend **14.16 MMAC**；basis 存储 **14,155,776 B** |
+
+### 3. 测试
+
+```text
+$ pytest tests/test_int_dyn.py -q
+............                                                             [100%]
+12 passed in 2.10s
+$ pytest -q
+100 passed, 2 warnings in 65.65s
+```
+
+`tests/test_int_dyn.py` 覆盖：`frame.dyn` 逐系数 scale、整数 blend、窗口局部坐标/taper、窗口外为 0、`feat_sum` 对齐、逐层 MAC/字节清单、`logit_clip` 与 `act_per_channel` 开关、numpy 参考与 torch 仿真的逐位一致。
+
+### 4. 512 成本（`runs/a2p_512_final/int8/int8.json`）
+
+| 项 | 数值 |
+|---|---:|
+| MAC/像素（含采样/合成） | **7,729** |
+| MAC/帧 @512 | **2,040,611,840**（2.04 GMAC） |
+| GMAC/s @60fps, 512 | **122.44** |
+| GMAC/s @60fps, 256 | 31.26 |
+| 权重字节 | 353,872 |
+| 特征表字节（char 256² + scene 512²，24ch） | 7,864,320 |
+| dyn basis 字节（16×24×192²） | **14,155,776** |
+| 参数总计 | **22,383,468 B（约 21.3 MiB）** |
+| FrameNet 激活/帧 | 1,604 B |
+| FPGA 估算（512@60，250MHz，2 MAC/DSP/cycle，70%） | **DSP 350 / ALM 875 / M10K 18,177** |
+| FPGA 估算（256@60，同假设） | DSP 90 |
+
+> dyn basis 一项就占 14.2 MB，22.4 MB 总参数放不进片上存储；M10K 18,177 说明该结构对 C 阶段的小 FPGA 不友好，需要外部存储或改用更小的 basis（C1 再评估）。
+
+### 5. 误差定位（实测，不是推测）
+
+1. **per-tensor 激活是主因**：同一帧 neutral，int8 与 float 的差在窗口内外都约 29.6 dB；换 per-channel 后窗口外升到 42.5 dB、窗口内 neutral 37.0 / 表情帧 34.6 dB。说明 per-tensor 激活 scale 先把整幅图拖到 ~30 dB 天花板。
+2. **特征表量化是第二层天花板**：char/scene 表仍是 per-tensor scale（0.045 / 0.040），per-channel 激活后窗口外约 42.5 dB，与表量化噪声量级一致。
+3. **dyn 表 scale 过粗**：`char.dyn.table.scale` 逐通道 0.048–0.133，而 float dyn 表 std 约 0.23、max 约 3；典型帧只有约 2–3 个量化级。当前按全帧固定 scale 量化；建议 per-frame scale（每帧 24 个 scale）或对 basis 做 QAT。
+4. **`char.feat_sum` 有局部截断**：calibration p99.99 = 4.82、max = 16.9，scale = 0.038；抽检两帧的 `|feat_sum|` 最大 5.8，超出 4.82 的像素约 1e-5（强表情帧会更多），这些像素被 clamp 到 ±127。per-channel 不能解决这一项。
+5. 输入/权重未单独隔离；preview/stage1 的隔离实验表明输入量化可忽略，权重不是主因，本轮未重复。
+
+### 6. 复现命令
+
+```bash
+# 基准 PTQ（本报告 §1 的 -11.7 dB）
+.venv/Scripts/python.exe -m nru.quantize \
+  --checkpoint runs/a2p_512_final/best.pth --out runs/a2p_512_final/int8 \
+  --data-root data/pool512 --resolution 512 --calib-split train \
+  --calib-samples 256 --calib-sample-mode random
+.venv/Scripts/python.exe -m nru.evaluate_int \
+  --int8 runs/a2p_512_final/int8 --float-checkpoint runs/a2p_512_final/best.pth \
+  --split combo_test --data-root data/pool512 --resolution 512 \
+  --out runs/a2p_512_final/int8/eval_combo_test
+.venv/Scripts/python.exe -m nru.evaluate_int \
+  --int8 runs/a2p_512_final/int8 --float-checkpoint runs/a2p_512_final/best.pth \
+  --split mocap_test --data-root data/pool512 --resolution 512 \
+  --out runs/a2p_512_final/int8/eval_mocap_test
+
+# per-channel 诊断（combo 1,200 帧；-4.07 dB）
+.venv/Scripts/python.exe -m nru.quantize \
+  --checkpoint runs/a2p_512_final/best.pth --out runs/a2p_512_final/int8_pc \
+  --data-root data/pool512 --resolution 512 --calib-split train \
+  --calib-samples 256 --calib-sample-mode random --act-per-channel char scene
+.venv/Scripts/python.exe -m nru.evaluate_int \
+  --int8 runs/a2p_512_final/int8_pc --float-checkpoint runs/a2p_512_final/best.pth \
+  --split combo_test --data-root data/pool512 --resolution 512 --max-samples 1200 \
+  --out runs/a2p_512_final/int8_pc/eval_combo_test
+```
+
+### 7. 产物
+
+- `runs/a2p_512_final/int8/`：`int8.npz`、`int8.json`、`eval_combo_test/`（全量 4,800 帧）、`eval_combo_test_1200/`（同子集基线）、`eval_mocap_test/`（600 帧）。
+- `runs/a2p_512_final/int8_pc/`：per-channel 激活导出 + `eval_combo_test/`（1,200 帧）。
+- 关键数字：`eval_combo_test/metrics_int8.json` 的 `delta_db=-11.7245`、`delta_face_db=-12.3869`、`bitwise.max_abs_diff=0`；`int8_pc/eval_combo_test/metrics_int8.json` 的 `delta_db=-4.0703`、`delta_face_db=-4.4439`。

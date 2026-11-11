@@ -303,6 +303,81 @@ def apply_camera(scene, camera_params: dict) -> None:
     cam.rotation_euler = (target - loc).to_track_quat("-Z", "Y").to_euler()
 
 
+# ---------------------------------------------------------------------------
+# Opt-in camera framing override (2-D crop-zoom of the stock view)
+# ---------------------------------------------------------------------------
+# The stock camera (50 mm lens, 14 mm sensor, no shift) is never moved: a
+# smaller sensor_width plus a lens shift selects a sub-window of the very same
+# perspective image, so Motion State v0 orbit geometry is untouched.
+# reset_camera()/apply_camera() only write location/rotation, therefore the
+# camera *data* values set here survive the per-frame calls.
+#
+# tight512: window = 0.7786 x the stock frame, bottom edge on the stock bottom
+# edge (x 0.111..0.889, y 0.221..1.000 of the stock picture).
+FRAMINGS = {
+    "tight512": {"sensor_width": 10.9, "shift_x": 0.0, "shift_y": -0.142},
+}
+_CAMERA_OVERRIDE: dict | None = None
+
+
+def set_camera_override(scene, *, framing: str | None = None,
+                        sensor_width: float | None = None,
+                        shift_x: float | None = None,
+                        shift_y: float | None = None) -> dict | None:
+    """Apply an opt-in framing override to the active camera's data block.
+
+    ``framing`` picks a named preset; explicit values win over the preset.
+    Returns the record that write_clip_meta() stores, or None when nothing
+    was requested (stock behaviour, nothing is touched).
+    """
+    global _CAMERA_OVERRIDE
+    if framing is None and sensor_width is None and shift_x is None and shift_y is None:
+        return None
+    cam = scene.camera
+    if cam is None:
+        raise RuntimeError("scene has no active camera")
+    base_sensor = float(scene.get("nru_camera_sensor_width", cam.data.sensor_width))
+    values = {"sensor_width": base_sensor, "shift_x": 0.0, "shift_y": 0.0}
+    name = "custom"
+    if framing is not None:
+        if framing not in FRAMINGS:
+            raise KeyError(f"unknown framing {framing!r}; known: {sorted(FRAMINGS)}")
+        values.update(FRAMINGS[framing])
+        name = framing
+    explicit = {"sensor_width": sensor_width, "shift_x": shift_x, "shift_y": shift_y}
+    for key, value in explicit.items():
+        if value is not None:
+            if framing is not None and float(value) != float(values[key]):
+                name = f"{framing}-custom"
+            values[key] = float(value)
+    cam.data.sensor_width = values["sensor_width"]
+    cam.data.shift_x = values["shift_x"]
+    cam.data.shift_y = values["shift_y"]
+    zoom = base_sensor / values["sensor_width"]
+    scale = values["sensor_width"] / base_sensor
+    # Crop window in stock-frame coordinates (x right, y down, 0..1); assumes
+    # a square picture with horizontal sensor fit, as every NRU render uses.
+    cx = 0.5 + values["shift_x"] * scale
+    cy = 0.5 - values["shift_y"] * scale
+    _CAMERA_OVERRIDE = {
+        "name": name,
+        "lens_mm": float(cam.data.lens),
+        "sensor_fit": str(cam.data.sensor_fit),
+        "sensor_width_mm": values["sensor_width"],
+        "shift_x": values["shift_x"],
+        "shift_y": values["shift_y"],
+        "base_sensor_width_mm": base_sensor,
+        "zoom": round(zoom, 6),
+        "crop_window_xyxy": [round(cx - scale / 2, 6), round(cy - scale / 2, 6),
+                             round(cx + scale / 2, 6), round(cy + scale / 2, 6)],
+    }
+    return dict(_CAMERA_OVERRIDE)
+
+
+def camera_override() -> dict | None:
+    return dict(_CAMERA_OVERRIDE) if _CAMERA_OVERRIDE else None
+
+
 def add_area_light(name: str, location, target, energy: float, size: float,
                    color=(1.0, 1.0, 1.0)):
     data = bpy.data.lights.new(name, type="AREA")
@@ -570,7 +645,8 @@ def read_motion_npz(path: Path) -> tuple[np.ndarray, dict]:
 def write_clip_meta(path: Path, *, clip_id: str, split: str, source: str, fps: int,
                     num_frames: int, resolution: int, seed: int,
                     params_path: Path, frame_paths: list[Path],
-                    mask_paths: list[Path] | None) -> dict:
+                    mask_paths: list[Path] | None,
+                    extra_meta: dict | None = None) -> dict:
     meta = {
         "clip_id": clip_id,
         "split": split,
@@ -586,6 +662,13 @@ def write_clip_meta(path: Path, *, clip_id: str, split: str, source: str, fps: i
         "frames_sha256": aggregate_sha256(frame_paths),
         "mask_sha256": aggregate_sha256(mask_paths) if mask_paths else "",
     }
+    # Opt-in additions only; a stock render keeps the exact v0 key set.
+    override = camera_override()
+    if override:
+        meta["scene_version"] = f"{meta['scene_version']}+{override['name']}"
+        meta["camera_override"] = override
+    if extra_meta:
+        meta.update(extra_meta)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return meta
@@ -608,6 +691,8 @@ def render_clip_arrays(
     split: str = "train",
     source: str = "procedural",
     seed: int | None = None,
+    regions: bool = False,
+    extra_meta: dict | None = None,
 ) -> dict:
     """Render one clip.  Shared by render_clip.py and render_arkit_demo.py.
 
@@ -644,6 +729,13 @@ def render_clip_arrays(
     scene.frame_start = 0
     scene.frame_end = max(0, total_frames - 1)
 
+    region_projector = None
+    region_boxes: dict[int, dict] = {}
+    if regions:
+        import nru_regions
+
+        region_projector = nru_regions.RegionProjector(scene, rig)
+
     total = 0.0
     full_times: list[float] = []
     mask_times: list[float] = []
@@ -664,6 +756,9 @@ def render_clip_arrays(
         t_frame0 = time.perf_counter()
         apply_motion(scene, motion[i], rig)
         scene.frame_set(i)
+        if region_projector is not None:
+            # Same scene state as the frame rendered right below.
+            region_boxes[i] = region_projector.boxes(scene)
         t_apply = time.perf_counter() - t_frame0
 
         t_full = 0.0
@@ -704,6 +799,28 @@ def render_clip_arrays(
         except OSError:
             pass
 
+    if region_projector is not None:
+        import nru_regions
+
+        # Frames skipped above (resume / partial range) are projection-only.
+        for i in range(total_frames):
+            if i not in region_boxes:
+                apply_motion(scene, motion[i], rig)
+                scene.frame_set(i)
+                region_boxes[i] = region_projector.boxes(scene)
+        regions_path = out_dir / "regions.npz"
+        nru_regions.save_regions_npz(regions_path, {
+            name: np.stack([region_boxes[i][name] for i in range(total_frames)])
+            for name in nru_regions.REGION_NAMES
+        })
+        extra_meta = dict(extra_meta or {})
+        extra_meta["regions"] = {
+            "file": "regions.npz",
+            "version": "regions-v0",
+            "names": list(nru_regions.REGION_NAMES),
+            "sha256": sha256_file(regions_path),
+        }
+
     frame_paths = [frames_dir / f"{i:06d}.png" for i in range(total_frames)
                    if (frames_dir / f"{i:06d}.png").exists()]
     mask_paths = None
@@ -723,6 +840,7 @@ def render_clip_arrays(
         params_path=params_path,
         frame_paths=frame_paths,
         mask_paths=mask_paths,
+        extra_meta=extra_meta,
     )
 
     wall = time.perf_counter() - t_clip0

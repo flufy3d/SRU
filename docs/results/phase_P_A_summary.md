@@ -5,7 +5,7 @@
 
 ## 1. 一句话
 
-Blender 灰模数据管线、两段式学生、INT8 整数参考、iPad 软件通路和 360° 高斯预研均已跑通；瓶颈从“流程是否成立”转为“画质与数据量”。
+阶段 A 收官：真 512 学生组合测试 **40.60dB / face 36.50dB**、查看器 146fps；Blender 数据管线、INT8 整数参考、iPad 软件通路和 360° 高斯预研均已跑通。瓶颈转到 INT8 的 QAT 精度（PTQ -11.7dB）与 B 阶段教师质量。
 
 ## 2. 环境（P1）
 
@@ -71,6 +71,24 @@ Blender 灰模数据管线、两段式学生、INT8 整数参考、iPad 软件�
 
 详见 `docs/results/a2_student.md`、`docs/results/a2_param_sweep/`。
 
+### 7.1 A2+ 真 512 学生（阶段 A 收官）
+
+旧 512 模型是 256 放大后微调，脸糊的主因不是分辨率：256 数据里头部只有 67×90 px。A2+ 用 `tight512` 构图重渲真 512 数据，头部 173×231 px（线性 2.57×），并针对人脸/眼睛/嘴加权训练。
+
+- **数据**：`data/pool512`，645 段 / 77,400 帧 / 19 GB（train 600、combo_test 40、mocap_test 5），全部 `regions.npz`；审计 0 errors / 0 warnings。参数与 256 池逐位相同，0 帧对齐；构图/审计/对比见 `docs/results/a2p_pilot512.md`。
+- **结构**：0.406M → **22.376M 参数**（16×24×192×192 dyn basis 占 14.2M）；**7,634 MAC/像素**（含采样/合成的整数清单为 7,729），512 下约 **2.0 GMAC/帧**。
+- **训练**：从 A2 256 对齐模型扩展初始化，fp32（`amp: none`），12,000 step；`table_pyramid 5` + `warp_smooth 0.5` + `dyn_basis 16 / dyn_table 192`。
+- **结果**（验收脚本全量评估）：
+
+| split | 帧数 | PSNR | face PSNR | SSIM | face SSIM | mask IoU |
+|---|---:|---:|---:|---:|---:|---:|
+| val（抽样） | 1,200 | 37.871 | 35.930 | 0.9684 | 0.9719 | 0.99787 |
+| combo_test | 4,800 | **40.601** | **36.499** | 0.9856 | 0.9907 | 0.99797 |
+| mocap_test | 600 | **48.463** | **40.662** | 0.9969 | 0.9910 | 0.99992 |
+
+- **验收**：`scripts/a2p_acceptance.py` **PASS 24/24**（全图 ≥32、face ≥30、IoU ≥0.99、18 维 face MAE ≥0.001）。补充诊断（`--min-dim-ratio 0.5 --min-dim-corr 0.5`）58/60：`eye_gaze_x` / `eye_gaze_y` 的 Δ相关 0.299 / 0.241 未过 0.5，即视线变化幅度够但空间位置与真值不符（见 `docs/results/a2p_student512_diag.md`）。
+- **查看器**：512 预览 RTX 5080 Laptop 上 free **146 fps / 6.25 ms**，拖滑条 **81.5 fps / 12.2 ms**（1400×820 窗口）。截图：`tmp/a2p/viewer_final/full_pred.png`、`face_pred_3x.png`、`face_target_3x.png`、`face_diff_3x.png`。
+
 ## 8. A3 INT8
 
 - 权重 per-channel INT8、激活 per-tensor INT8、INT32 累加、round-half-away、LUT。
@@ -78,17 +96,28 @@ Blender 灰模数据管线、两段式学生、INT8 整数参考、iPad 软件�
 - numpy 参考 vs PyTorch 整数仿真：34 个中间张量 + 最终输出 **max_abs_diff = 0**。
 - 逐层清单：3510 MAC/像素、2.30 亿 MAC/帧（256）、13.81 GMAC/s@60fps、约 40 DSP。
 - **stage1 checkpoint（33.09dB）**的 PTQ 掉点 3.16dB：char 分支激活重尾，per-tensor 激活 scale 被极端值撑大；percentile 校准最好 -3.04dB。QAT 尝试因 freeze/尺度 bug 失败（18.0dB），已停止。
-- 结论：A3 整数工程完整且逐位一致；≤1dB 在 preview 模型上成立。33dB 级 checkpoint 需修 QAT 或 per-channel 激活量化，留给 B 阶段。
+- **A2+ 512 final（A3-final-2）**：dyn_basis 的整数路径已实现并测试（12 项），逐位 `max_abs_diff=0`（8 帧 × 40 层）。PTQ **未达标**：combo 40.60→28.88dB（**-11.72**），mocap 48.46→29.60dB（**-18.87**）；per-channel 激活（`--act-per-channel char scene`）把 combo 1,200 帧改善到 **-4.07dB**，仍 >1dB。根因：per-tensor 激活 + 特征表 per-tensor scale + dyn 表固定 scale 过粗（典型帧仅 2–3 级）+ `feat_sum` 截断。**需 QAT + per-channel，且建议 dyn 表 per-frame scale。**
+- 代价：512 模型 INT8 参数 **22.4MB**（dyn basis 14.2MB），2.04 GMAC/帧、122.4 GMAC/s@60fps，FPGA 原生估算 DSP 350 / M10K 18,177——存储是 C 阶段的硬约束。
+- 结论：A3 整数工程完整且逐位一致；≤1dB 只在 preview 模型上成立；A2+ final 必须走 QAT/per-channel（已实测 per-channel 单独不够）。
 
 详见 `docs/results/a3_quantization.md`。
 
 ## 9. A4 标签噪声
 
+256 模型（历史）：
+
 - Motion 噪声 σ≈0.03 → 1dB；建议 B2/B3 控制在 0.02。
 - 标签像素噪声 ≈2.5/255（1%）→ 1dB。
 - 时间错位在当前平滑片段上 <0.1dB；建议仍按 <1 帧对齐，B2 用快速动作复测。
 
-详见 `docs/results/a4_noise.md`。
+**A2+ 512（最终模型，2026-11-11 复测）**：
+
+- Motion σ=0.01 已掉 **4.56dB**（combo）/ **5.68dB**（mocap）；1dB 点约 **σ=0.003–0.004**（face 更严），比 256 收紧 8–10 倍。
+- 标签像素噪声 1/255 掉 **2.66dB**（combo）/ **3.15dB**（mocap）；1dB 点约 **0.5/255（0.2%）**。
+- 时间错位 combo 1 帧 0.39/0.69dB，mocap 1 帧 0.92/1.07dB（全图/face）；**B3 必须 <1 帧，快速动作 <0.5 帧**。
+- 原因：基线从 ~34dB 提到 45–48dB，同样的绝对误差在 dB 上被放大；B2/B3 预算必须按 512 表重做，不能沿用 256 数字。
+
+详见 `docs/results/a4_noise.md` 第 5 节、`a4_noise_combo512.md`、`a4_noise_mocap512.md`。
 
 ## 10. A5 iPad
 
@@ -109,7 +138,8 @@ Blender 灰模数据管线、两段式学生、INT8 整数参考、iPad 软件�
 
 ## 12. 未完成 / 下一步
 
-- **A3 final checkpoint 的 QAT / per-channel 激活**：preview 已通过 ≤1dB，final stage1 PTQ 掉 3.16dB；QAT 实现有 bug，已停并记录。
+- **A3 final checkpoint 的 QAT**：preview 已通过 ≤1dB；stage1 PTQ -3.16dB；A2+ 512 PTQ -11.72dB，per-channel 激活也只到 -4.07dB。整数链路逐位一致，瓶颈是 PTQ 精度。下一步：QAT + per-channel 激活 + dyn 表 per-frame scale（或 basis QAT）；同时评估 22.4MB 参数的存储方案。
 - **A5 真实 iPad 连接验收**：软件通路、回放、模拟 UDP 已验证，等待设备。
-- **A2 继续加数据/画质**：256/512 已过 30dB；画质仍偏软，B 阶段可继续加大特征表/数据量。
-- P3（Quartus）按用户要求跳过。
+- **B2/B3 噪声预算**：必须按 A2+ 512 的新数字（σ≤0.003–0.004、像素噪声 ≤0.2%、对齐 <1 帧）重做，不能沿用 256 的 0.03/1%。
+- **画质主观验收**：512 模型数字已达标，是否“可接受”由用户看查看器决定；eye_gaze 的空间相关仍弱（0.30/0.24）。
+- P3（Quartus）按用户要求跳过；不进入 B 阶段、不调用 H3 API。

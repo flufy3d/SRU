@@ -346,6 +346,64 @@ def _check_meta(clip: str, meta: dict[str, Any], audit: Audit) -> tuple[int, int
     return parsed
 
 
+REGION_NAMES = ("head", "face", "eye_l", "eye_r", "mouth")
+REGION_RANGE = (-0.5, 1.5)
+
+
+def _check_regions(clip: str, clip_dir: Path, meta: dict[str, Any], num_frames: int | None,
+                   audit: Audit) -> None:
+    """Opt-in (--regions): regions.npz written by render_clip.py --regions."""
+    path = clip_dir / "regions.npz"
+    if not path.is_file():
+        audit.error(clip, "regions", "missing regions.npz")
+        return
+    declared = (meta.get("regions") or {}).get("sha256") if isinstance(meta.get("regions"), dict) else None
+    if not declared:
+        audit.error(clip, "regions_meta", "meta.json has no regions.sha256")
+    elif sha256_file(path) != declared:
+        audit.error(clip, "regions_meta", "meta.regions.sha256 does not match regions.npz")
+    try:
+        with np.load(path, allow_pickle=False) as npz:
+            arrays = {key: npz[key] for key in npz.files}
+    except Exception as exc:  # noqa: BLE001
+        audit.error(clip, "regions", f"cannot load regions.npz: {exc}")
+        return
+    for name in REGION_NAMES:
+        box = arrays.get(name)
+        if box is None:
+            audit.error(clip, "regions", f"missing key {name!r}")
+            continue
+        if box.dtype != np.float32:
+            audit.error(clip, "regions_dtype", f"{name} dtype {box.dtype}, expected float32")
+        if box.ndim != 2 or box.shape[1] != 4 or (num_frames is not None and box.shape[0] != num_frames):
+            audit.error(clip, "regions_shape", f"{name} shape {box.shape}, expected ({num_frames},4)")
+            continue
+        if not np.isfinite(box).all():
+            audit.error(clip, "regions_finite", f"{name} contains NaN/Inf")
+            continue
+        if not ((box[:, 0] < box[:, 2]).all() and (box[:, 1] < box[:, 3]).all()):
+            audit.error(clip, "regions_order", f"{name}: x0<x1 / y0<y1 violated")
+        if box.min() < REGION_RANGE[0] or box.max() > REGION_RANGE[1]:
+            audit.error(clip, "regions_range",
+                        f"{name}: values [{float(box.min()):.3f}, {float(box.max()):.3f}] outside {REGION_RANGE}")
+    head = arrays.get("head")
+    if head is not None and head.ndim == 2 and head.shape[1] == 4:
+        if head[:, 0].min() < 0.0 or head[:, 1].min() < 0.0 or head[:, 2].max() > 1.0 or head[:, 3].max() > 1.0:
+            audit.warning(clip, "regions_head_in_frame",
+                          f"head box leaves the picture (min {head[:, :2].min(axis=0).round(3).tolist()}, "
+                          f"max {head[:, 2:].max(axis=0).round(3).tolist()})")
+        for name in REGION_NAMES[1:]:
+            box = arrays.get(name)
+            if box is None or box.shape != head.shape:
+                continue
+            cx = (box[:, 0] + box[:, 2]) / 2
+            cy = (box[:, 1] + box[:, 3]) / 2
+            inside = (cx >= head[:, 0]) & (cx <= head[:, 2]) & (cy >= head[:, 1]) & (cy <= head[:, 3])
+            if not inside.all():
+                audit.error(clip, "regions_nesting",
+                            f"{name} box centre outside the head box in {int((~inside).sum())} frames")
+
+
 def audit_clip(
     clip_dir: Path,
     root: Path,
@@ -353,6 +411,7 @@ def audit_clip(
     require_plan: bool,
     audit: Audit,
     first_frames: dict[tuple[str, int, int], set[str]],
+    options: argparse.Namespace | None = None,
 ) -> None:
     rel = clip_dir.relative_to(root).as_posix()
     meta_path = clip_dir / "meta.json"
@@ -368,6 +427,17 @@ def audit_clip(
         audit.error(clip, "meta_split", f"meta.split {meta.get('split')!r} != directory {path_split!r}")
     resolution = _check_meta(clip, meta, audit)
     motion, num_frames, _fps = _check_params(clip, meta, clip_dir / "params.npz", audit)
+    if options is not None:
+        if options.regions:
+            _check_regions(clip, clip_dir, meta, num_frames, audit)
+        if options.expect_resolution is not None and resolution != (
+            int(options.expect_resolution), int(options.expect_resolution)
+        ):
+            audit.error(clip, "expect_resolution",
+                        f"meta resolution {resolution} != expected {options.expect_resolution}")
+        if options.expect_scene_version is not None and meta.get("scene_version") != options.expect_scene_version:
+            audit.error(clip, "expect_scene_version",
+                        f"scene_version {meta.get('scene_version')!r} != expected {options.expect_scene_version!r}")
     _check_plan(clip, meta, motion, plan_index, require_plan, audit)
 
     frames = _png_files(clip_dir / "frames")
@@ -524,6 +594,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--report", type=Path, default=None)
     parser.add_argument("--plans-root", type=Path, default=REPO_ROOT / "data" / "plans")
     parser.add_argument("--require-plan", action="store_true", help="missing plan JSON is an error")
+    # --- opt-in extensions; default checks are unchanged when these are absent ---
+    parser.add_argument("--regions", action="store_true",
+                        help="also audit regions.npz (shape/finite/order/range/nesting/meta sha)")
+    parser.add_argument("--expect-resolution", type=int, default=None,
+                        help="every clip must have this square resolution")
+    parser.add_argument("--expect-scene-version", type=str, default=None,
+                        help="every clip must carry exactly this meta.scene_version")
     return parser.parse_args(argv)
 
 
@@ -551,7 +628,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan_index = load_plan_index(args.plans_root)
     first_frames: dict[tuple[str, int, int], set[str]] = defaultdict(set)
     for clip_dir in clip_dirs:
-        audit_clip(clip_dir, root, plan_index, args.require_plan, audit, first_frames)
+        audit_clip(clip_dir, root, plan_index, args.require_plan, audit, first_frames, args)
 
     for key, hashes in sorted(first_frames.items()):
         if len(hashes) > 1:
@@ -564,6 +641,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     manifest_results = check_manifests(args.manifest, root, audit)
     report = build_report(root, audit, args.manifest, manifest_results, len(plan_index))
+    extras = []
+    if args.regions:
+        extras.append("- regions.npz: keys/dtype/shape (T,4), finite, x0<x1 & y0<y1, range, "
+                      "centres inside head box, meta.regions.sha256; head box inside the picture (warning)")
+    if args.expect_resolution is not None:
+        extras.append(f"- every clip resolution == {args.expect_resolution}")
+    if args.expect_scene_version is not None:
+        extras.append(f"- every clip scene_version == `{args.expect_scene_version}`")
+    if extras:
+        nl = chr(10)
+        block = nl + "## Opt-in checks" + nl + nl + nl.join(extras) + nl + nl + "## Errors"
+        report = report.replace(nl + "## Errors", block, 1)
 
     print(
         f"audited {len(audit.clips)} clips: {len(audit.errors)} errors, "

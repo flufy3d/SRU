@@ -51,6 +51,15 @@ def parse_args():
                         help="defaults to the plan split, or 'train' for seed mode")
     parser.add_argument("--source", type=str, default="procedural",
                         choices=["procedural", "mocap", "combo"])
+    # --- opt-in extensions (absent => stock 256 behaviour, v0 meta) ---
+    parser.add_argument("--framing", type=str, default=None,
+                        help="named camera framing override, e.g. tight512")
+    parser.add_argument("--sensor-width", type=float, default=None,
+                        help="override camera sensor width in mm (crop-zoom)")
+    parser.add_argument("--shift-x", type=float, default=None, help="override lens shift_x")
+    parser.add_argument("--shift-y", type=float, default=None, help="override lens shift_y")
+    parser.add_argument("--regions", action="store_true",
+                        help="also write regions.npz (projected head/face/eye/mouth boxes)")
     return parser.parse_args(argv)
 
 
@@ -129,6 +138,16 @@ def main() -> int:
     motion, plan, fps = load_clip(args)
     split = args.split or plan.split
     plan.split = split
+    extra = {}
+    override = nb.set_camera_override(
+        scene, framing=args.framing, sensor_width=args.sensor_width,
+        shift_x=args.shift_x, shift_y=args.shift_y)
+    if override:
+        print("nru render_clip: camera override " + str(override))
+    if override or args.regions:
+        extra["extra_meta"] = {"render_samples": int(args.samples)}
+    if args.regions:
+        extra["regions"] = True
     nb.render_clip_arrays(
         scene,
         nb.find_rig(),
@@ -145,6 +164,7 @@ def main() -> int:
         split=split,
         source=args.source,
         seed=int(plan.seed),
+        **extra,
     )
     return 0
 

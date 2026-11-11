@@ -93,7 +93,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "save_every_steps": None,
         "channels_last": False,
         "compile": False,
-        "loss": {"mse": 1.0, "l1": 0.5, "bce": 0.1, "composite": 0.0},
+        # True = native (non bit-reproducible, faster) grid_sample backward,
+        # same as NRU_FAST_GRID_SAMPLE=1; only honoured with determinism off.
+        "fast_grid_sample": False,
+        # Which validation metric selects best.pth: "psnr" (default) or any
+        # numeric key of evaluate_model, e.g. "face_psnr" (needs regions.npz).
+        "val_metric": "psnr",
+        "loss": {
+            "mse": 1.0,
+            "l1": 0.5,
+            "bce": 0.1,
+            "composite": 0.0,
+            # Region weighting (needs regions.npz; 1.0 = off) and SSIM term.
+            "face_weight": 1.0,
+            "eye_weight": 1.0,
+            "mouth_weight": 1.0,
+            "region_pad": 0.25,
+            "ssim": 0.0,
+            "ssim_size": 128,
+        },
     },
     "eval": {
         "batch_size": 16,
@@ -388,16 +406,112 @@ def build_datasets(
 def build_model(config: dict) -> tuple[StudentModel, str | None]:
     model_cfg = dict(config.get("model") or {})
     init_from = model_cfg.pop("init_from", None)
+    model_cfg.pop("init_expand", None)
     model_cfg.setdefault("resolution", config["data"].get("resolution", 256))
     return StudentModel.from_config(model_cfg), init_from
 
 
-def load_initial_weights(model: StudentModel, path: str | Path) -> None:
-    """Load 256 weights into a 512 model, resizing feature tables if needed."""
+def _film_expand(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """FiLM linear ``(2C, z)`` / bias ``(2C,)``: rows are [gamma(C), beta(C)]."""
+    out = dst.clone()
+    c_src, c_dst = src.shape[0] // 2, dst.shape[0] // 2
+    c = min(c_src, c_dst)
+    if dst.ndim == 2:
+        if dst.shape[1] > src.shape[1]:
+            out[:, src.shape[1]:] = 0.0  # new z dims: no effect at start
+        z = min(src.shape[1], dst.shape[1])
+        out[:c, :z] = src[:c, :z]
+        out[c_dst : c_dst + c, :z] = src[c_src : c_src + c, :z]
+    else:
+        out[:c] = src[:c]
+        out[c_dst : c_dst + c] = src[c_src : c_src + c]
+    return out
+
+
+def _overlap_copy(src: torch.Tensor, dst: torch.Tensor, zero_new_inputs: bool) -> torch.Tensor:
+    """Copy the overlapping slice of ``src`` into (fresh-init) ``dst``.
+
+    With ``zero_new_inputs`` the weights reading from *new* input units
+    (``dim 1`` beyond the source size) are zeroed, so the widened network
+    starts out computing exactly what the source network computed.
+    """
+    out = dst.clone()
+    if zero_new_inputs and dst.ndim >= 2 and dst.shape[1] > src.shape[1]:
+        out[:, src.shape[1]:] = 0.0
+    index = tuple(slice(0, min(a, b)) for a, b in zip(src.shape, dst.shape))
+    out[index] = src[index].to(out.dtype)
+    return out
+
+
+def _decoder_in_expand(
+    src: torch.Tensor, dst: torch.Tensor, src_pos: int, dst_pos: int, zero_new_inputs: bool
+) -> torch.Tensor:
+    """First decoder conv ``(hid, C + pos, 1, 1)``: feature and position
+    input channels are matched separately."""
+    out = dst.clone()
+    c_src, c_dst = src.shape[1] - src_pos, dst.shape[1] - dst_pos
+    hid = min(src.shape[0], dst.shape[0])
+    c = min(c_src, c_dst)
+    if zero_new_inputs:
+        out[:, c:c_dst] = 0.0
+        if dst_pos and not src_pos:
+            out[:, c_dst:] = 0.0
+    out[:hid, :c] = src[:hid, :c]
+    if src_pos and dst_pos:
+        out[:hid, c_dst:] = src[:hid, c_src:]
+    return out
+
+
+def _warp_head_expand(src: torch.Tensor, dst: torch.Tensor, zero_new_inputs: bool) -> torch.Tensor | None:
+    """Warp head ``(2*g*g, hidden)`` / bias ``(2*g*g,)`` -> another grid size."""
+    g_src = int(round(math.sqrt(src.shape[0] / 2)))
+    g_dst = int(round(math.sqrt(dst.shape[0] / 2)))
+    if 2 * g_src * g_src != src.shape[0] or 2 * g_dst * g_dst != dst.shape[0]:
+        return None
+    if src.ndim == 2:
+        fields = src.t().reshape(src.shape[1], 2, g_src, g_src).float()
+    else:
+        fields = src.reshape(1, 2, g_src, g_src).float()
+    if g_src != g_dst:
+        fields = F.interpolate(fields, size=(g_dst, g_dst), mode="bilinear", align_corners=True)
+    if src.ndim == 2:
+        resized = fields.reshape(src.shape[1], 2 * g_dst * g_dst).t()
+        out = dst.clone()
+        if zero_new_inputs and dst.shape[1] > src.shape[1]:
+            out[:, src.shape[1]:] = 0.0
+        h = min(src.shape[1], dst.shape[1])
+        out[:, :h] = resized[:, :h].to(out.dtype)
+        return out
+    return fields.reshape(2 * g_dst * g_dst).to(dst.dtype)
+
+
+def load_initial_weights(
+    model: StudentModel, path: str | Path, expand: str = "preserve"
+) -> dict[str, list]:
+    """Initialise ``model`` from a checkpoint of a (possibly smaller) model.
+
+    * identical shapes are copied;
+    * feature tables are resized bilinearly (and, when ``channels`` differs,
+      the overlapping channels are copied, the new ones keep their fresh init);
+    * warp heads are re-gridded bilinearly when ``warp_grid`` differs;
+    * other layers whose width differs (``channels`` / ``pixel_hidden`` /
+      ``frame_hidden`` / ``z_dim`` / ``pos_enc``) get the overlapping slice.
+      ``expand="preserve"`` (default) additionally zeroes the weights that read
+      from new units so the widened model starts as the same function;
+      ``expand="fresh"`` leaves everything outside the overlap at fresh init;
+      ``expand="skip"`` skips every mismatched tensor except feature tables.
+
+    Returns a report ``{"copied", "resized", "expanded", "skipped", "missing"}``.
+    """
+    if expand not in ("preserve", "fresh", "skip"):
+        raise ValueError(f"init_expand must be preserve|fresh|skip, got {expand!r}")
     path = Path(path)
     payload = torch.load(path, map_location="cpu", weights_only=False)
+    src_config: dict = {}
     if isinstance(payload, dict) and isinstance(payload.get("model"), dict):
         state = payload["model"]
+        if isinstance(payload.get("model_config"), dict):
+            src_config = payload["model_config"]
     elif isinstance(payload, dict) and "frame_net" in payload and "renderer" in payload:
         # Raw StudentModel state_dict.
         state = payload
@@ -405,40 +519,85 @@ def load_initial_weights(model: StudentModel, path: str | Path) -> None:
         state = payload
     if not isinstance(state, dict):
         raise RuntimeError(f"unsupported checkpoint format: {path}")
+    src_pos = 2 if src_config.get("pos_enc") else 0
+    dst_pos = int(getattr(model, "pos_enc", 0))
+    zero_new = expand == "preserve"
 
     target = model.state_dict()
     converted: dict[str, torch.Tensor] = {}
+    copied: list[str] = []
+    resized_keys: list[str] = []
+    expanded: list[str] = []
     skipped: list[tuple[str, tuple, tuple]] = []
     for key, value in state.items():
         if key not in target:
             skipped.append((key, tuple(value.shape), ()))
             continue
-        if tuple(value.shape) == tuple(target[key].shape):
+        dst = target[key]
+        if tuple(value.shape) == tuple(dst.shape):
             converted[key] = value
+            copied.append(key)
             continue
-        if (
-            key.endswith("feature_table")
-            and value.ndim == 3
-            and target[key].ndim == 3
-            and value.shape[0] == target[key].shape[0]
-        ):
-            resized = F.interpolate(
-                value.unsqueeze(0).float(),
-                size=tuple(target[key].shape[1:]),
-                mode="bilinear",
-                align_corners=True,
-            )[0]
-            converted[key] = resized.to(dtype=target[key].dtype)
-            print(f"[init] resized {key}: {tuple(value.shape)} -> {tuple(target[key].shape)}")
+        if value.ndim != dst.ndim:
+            skipped.append((key, tuple(value.shape), tuple(dst.shape)))
+            continue
+        if key.endswith("feature_table") and value.ndim == 3:
+            resized = value.float()
+            if tuple(value.shape[1:]) != tuple(dst.shape[1:]):
+                resized = F.interpolate(
+                    resized.unsqueeze(0),
+                    size=tuple(dst.shape[1:]),
+                    mode="bilinear",
+                    align_corners=True,
+                )[0]
+            if value.shape[0] == dst.shape[0]:
+                converted[key] = resized.to(dtype=dst.dtype)
+            elif expand == "skip":
+                skipped.append((key, tuple(value.shape), tuple(dst.shape)))
+                continue
+            else:
+                merged = dst.clone()
+                c = min(value.shape[0], dst.shape[0])
+                merged[:c] = resized[:c].to(dtype=dst.dtype)
+                converted[key] = merged
+            resized_keys.append(key)
+            print(f"[init] resized {key}: {tuple(value.shape)} -> {tuple(dst.shape)}")
+            continue
+        if expand == "skip":
+            skipped.append((key, tuple(value.shape), tuple(dst.shape)))
+            continue
+        new_value: torch.Tensor | None
+        if "warp_head" in key:
+            new_value = _warp_head_expand(value, dst, zero_new)
+        elif key.endswith(("char_film.weight", "char_film.bias", "scene_film.weight", "scene_film.bias")):
+            new_value = _film_expand(value, dst)
+        elif key.endswith(("char_decoder.0.weight", "scene_decoder.0.weight")):
+            new_value = _decoder_in_expand(value, dst, src_pos, dst_pos, zero_new)
         else:
-            skipped.append((key, tuple(value.shape), tuple(target[key].shape)))
+            new_value = _overlap_copy(value, dst, zero_new)
+        if new_value is None:
+            skipped.append((key, tuple(value.shape), tuple(dst.shape)))
+            continue
+        converted[key] = new_value
+        expanded.append(key)
+        print(f"[init] expanded {key}: {tuple(value.shape)} -> {tuple(dst.shape)} ({expand})")
     missing = [k for k in target if k not in converted]
     model.load_state_dict(converted, strict=False)
-    print(f"[init] loaded {path} ({len(converted)} tensors)")
+    print(
+        f"[init] loaded {path}: {len(copied)} copied, {len(resized_keys)} tables resized,"
+        f" {len(expanded)} expanded, {len(skipped)} skipped, {len(missing)} fresh"
+    )
     if skipped:
         print(f"[init] skipped {len(skipped)} incompatible tensors: {skipped[:5]}")
     if missing:
         print(f"[init] missing {len(missing)} tensors (fresh init): {missing[:8]}")
+    return {
+        "copied": copied,
+        "resized": resized_keys,
+        "expanded": expanded,
+        "skipped": skipped,
+        "missing": missing,
+    }
 
 
 def _rng_state() -> dict[str, Any]:
@@ -473,8 +632,19 @@ def _checkpoint_payload(
     global_step: int,
     best_psnr: float,
     seed: int,
+    best_score: float | None = None,
+    val_metric: str = "psnr",
 ) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    if val_metric != "psnr":
+        # Only written for non-default selection so default checkpoints keep
+        # the exact pre-A2+ payload layout.
+        extra = {
+            "val_metric": str(val_metric),
+            "best_score": float(best_psnr if best_score is None else best_score),
+        }
     return {
+        **extra,
         "version": 1,
         "model_config": model.to_config(),
         "model": model.state_dict(),
@@ -491,6 +661,49 @@ def _checkpoint_payload(
 def _save_checkpoint(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(payload, path)
+
+
+# ---------------------------------------------------------------------------
+# Training-time aids (do not change the exported model)
+# ---------------------------------------------------------------------------
+
+
+class TablePyramid(torch.nn.Module):
+    """Coarse-to-fine re-parametrisation of a ``(C, H, W)`` feature table.
+
+    The table is the sum of bilinearly upsampled levels (H/2^k ... H).  Adam
+    moves every level at the same rate, so low spatial frequencies converge
+    first; that keeps the table smooth while the warps are still aligning.
+    """
+
+    def __init__(self, table: torch.Tensor, levels: int) -> None:
+        super().__init__()
+        channels, height, width = table.shape
+        self.size = (int(height), int(width))
+        params = []
+        for k in range(int(levels) - 1, 0, -1):
+            h, w = max(4, height >> k), max(4, width >> k)
+            params.append(torch.nn.Parameter(torch.zeros(channels, h, w, dtype=table.dtype)))
+        params.append(torch.nn.Parameter(table.detach().clone()))
+        self.levels = torch.nn.ParameterList(params)
+
+    def forward(self) -> torch.Tensor:
+        out = self.levels[-1]
+        for level in list(self.levels)[:-1]:
+            out = out + F.interpolate(
+                level.unsqueeze(0), size=self.size, mode="bilinear", align_corners=True
+            )[0]
+        return out
+
+
+def warp_smoothness(warp: torch.Tensor) -> torch.Tensor:
+    """Mean squared second difference of a ``(B, 2, G, G)`` warp field.
+
+    Affine warps (translation, rotation, scale) cost nothing; folds and tears do.
+    """
+    dxx = warp[:, :, :, 2:] - 2.0 * warp[:, :, :, 1:-1] + warp[:, :, :, :-2]
+    dyy = warp[:, :, 2:, :] - 2.0 * warp[:, :, 1:-1, :] + warp[:, :, :-2, :]
+    return dxx.pow(2).mean() + dyy.pow(2).mean()
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +777,14 @@ def _metrics_csv_header() -> list[str]:
         "val_ssim",
         "val_mask_iou",
         "elapsed_s",
+        # A2+ columns are appended so positional readers of the first 11
+        # columns keep working.  train_mse / train_l1 stay *unweighted*.
+        "train_mse_w",
+        "train_l1_w",
+        "train_ssim",
+        "val_face_psnr",
+        "val_face_ssim",
+        "val_score",
     ]
 
 
@@ -605,6 +826,12 @@ def run_training(
     torch_device = resolve_device(cfg.get("device", "auto"))
     set_seed(seed)
     determinism = configure_determinism(bool(cfg.get("determinism", True)))
+    if bool(cfg["train"].get("fast_grid_sample", False)):
+        if determinism["enabled"]:
+            print("[train] fast_grid_sample ignored: determinism is on")
+        else:
+            os.environ["NRU_FAST_GRID_SAMPLE"] = "1"
+            print("[train] NRU_FAST_GRID_SAMPLE=1 (native grid_sample backward)")
 
     datasets = build_datasets(cfg, overfit_frames=cfg["data"].get("overfit_frames"), seed=seed)
     train_ds: Dataset = datasets["train"]
@@ -614,7 +841,11 @@ def run_training(
     if init_from:
         init_path = Path(init_from)
         if init_path.exists():
-            load_initial_weights(model, init_path)
+            load_initial_weights(
+                model,
+                init_path,
+                expand=str((cfg.get("model") or {}).get("init_expand") or "preserve"),
+            )
         else:
             print(f"[init] WARNING: init_from not found: {init_path} (training from scratch)")
     if bool(cfg["train"].get("compile", False)):
@@ -654,8 +885,30 @@ def run_training(
     )
     total_steps = max(1, total_steps)
 
+    # Optional training-time aids for warp/table co-adaptation.  None of them
+    # changes the exported model: the pyramid is a re-parametrisation of the two
+    # feature tables whose sum is written back into the plain tables each step.
+    pyramid_levels = int(cfg["train"].get("table_pyramid", 1) or 1)
+    warp_smooth = float(cfg["train"].get("warp_smooth", 0.0) or 0.0)
+    warp_freeze_steps = int(cfg["train"].get("warp_freeze_steps", 0) or 0)
+    pyramids = None
+    optim_params = list(model.parameters())
+    if pyramid_levels > 1:
+        pyramids = torch.nn.ModuleDict(
+            {
+                "char": TablePyramid(model.renderer.char_feature_table, pyramid_levels),
+                "scene": TablePyramid(model.renderer.scene_feature_table, pyramid_levels),
+            }
+        ).to(torch_device)
+        table_ids = {id(model.renderer.char_feature_table), id(model.renderer.scene_feature_table)}
+        optim_params = [q for q in model.parameters() if id(q) not in table_ids] + list(
+            pyramids.parameters()
+        )
+        print(f"[train] table pyramid: {pyramid_levels} levels (collapsed into the tables every step)")
+    warp_heads = [model.frame_net.char_warp_head, model.frame_net.scene_warp_head]
+
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        optim_params,
         lr=float(cfg["train"].get("lr", 1e-3)),
         weight_decay=float(cfg["train"].get("weight_decay", 1e-4)),
         foreach=False,
@@ -664,6 +917,11 @@ def run_training(
     global_step = 0
     start_epoch = 0
     best_psnr = -float("inf")
+    # best.pth is selected by ``best_score`` = val[val_metric]; ``best_psnr``
+    # keeps the full-image val PSNR of that checkpoint.
+    val_metric = str(cfg["train"].get("val_metric") or "psnr")
+    best_score = -float("inf")
+    warned_metric = False
     best_path = actual_run_dir / "best.pth"
     last_path = actual_run_dir / "last.pth"
 
@@ -682,18 +940,37 @@ def run_training(
         global_step = int(payload.get("global_step", 0))
         start_epoch = int(payload.get("epoch", -1)) + 1
         best_psnr = float(payload.get("best_psnr", -float("inf")))
+        if str(payload.get("val_metric", "psnr")) == val_metric:
+            best_score = float(payload.get("best_score", best_psnr))
+        else:
+            print(f"[resume] val_metric changed to {val_metric!r}; best score reset")
         _restore_rng_state(payload.get("rng"))
         print(
             f"[resume] {resume_path} at step {global_step}, epoch {start_epoch - 1},"
             f" best_psnr={best_psnr:.3f}"
         )
 
+    loss_cfg = cfg["train"].get("loss", {}) or {}
     loss_weights = LossWeights(
-        mse=float(cfg["train"].get("loss", {}).get("mse", 1.0)),
-        l1=float(cfg["train"].get("loss", {}).get("l1", 0.5)),
-        bce=float(cfg["train"].get("loss", {}).get("bce", 0.1)),
-        composite=float(cfg["train"].get("loss", {}).get("composite", 0.0)),
+        mse=float(loss_cfg.get("mse", 1.0)),
+        l1=float(loss_cfg.get("l1", 0.5)),
+        bce=float(loss_cfg.get("bce", 0.1)),
+        composite=float(loss_cfg.get("composite", 0.0)),
+        face_weight=float(loss_cfg.get("face_weight", 1.0)),
+        eye_weight=float(loss_cfg.get("eye_weight", 1.0)),
+        mouth_weight=float(loss_cfg.get("mouth_weight", 1.0)),
+        region_pad=float(loss_cfg.get("region_pad", 0.25)),
+        ssim=float(loss_cfg.get("ssim", 0.0)),
+        ssim_size=int(loss_cfg.get("ssim_size", 128)),
     )
+    # Regions are only moved to the device / used when a region term is on, so
+    # the default configuration runs exactly the pre-A2+ code path.
+    use_regions = loss_weights.region_weighted or loss_weights.ssim > 0.0
+    if loss_weights.region_weighted and not bool(getattr(train_ds, "has_regions", False)):
+        print(
+            "[train] WARNING: face/eye/mouth weights are set but the training split"
+            " has no regions.npz; the loss is unweighted"
+        )
 
     print("=" * 78)
     print(f"NRU student training | run={actual_run_dir}")
@@ -709,6 +986,12 @@ def run_training(
     )
     for name, summary in datasets["summaries"].items():
         print(f"data[{name}]: {summary}")
+    if use_regions:
+        print(
+            f"loss: face x{loss_weights.face_weight:g} | eye x{loss_weights.eye_weight:g}"
+            f" | mouth x{loss_weights.mouth_weight:g} | pad {loss_weights.region_pad:g}"
+            f" | ssim {loss_weights.ssim:g} | best.pth by val {val_metric}"
+        )
     print("=" * 78)
 
     writer = SummaryWriter(log_dir=str(actual_run_dir))
@@ -740,7 +1023,10 @@ def run_training(
     min_lr_ratio = float(cfg["train"].get("min_lr_ratio", 0.01))
 
     # Per-interval running loss accumulators.
-    running = {"loss": 0.0, "mse": 0.0, "l1": 0.0, "bce": 0.0, "count": 0}
+    running = {
+        "loss": 0.0, "mse": 0.0, "l1": 0.0, "bce": 0.0,
+        "mse_w": 0.0, "l1_w": 0.0, "ssim": 0.0, "count": 0,
+    }
     last_parts: dict[str, float] = {}
     last_saved_step = global_step
     last_eval_step = global_step
@@ -786,29 +1072,69 @@ def run_training(
             has_mask = batch.get("has_mask")
             if has_mask is not None:
                 has_mask = has_mask.to(torch_device, non_blocking=True)
+            regions = has_regions = None
+            if use_regions and batch.get("regions") is not None:
+                regions = batch["regions"].to(torch_device, non_blocking=True)
+                has_regions = batch.get("has_regions")
+                if has_regions is not None:
+                    has_regions = has_regions.to(torch_device, non_blocking=True)
 
             with torch.autocast(
                 device_type=torch_device.type,
                 dtype=amp_dtype,
                 enabled=amp_dtype is not None,
             ):
-                out = train_model(
-                    torch.cat([motion, velocity], dim=1), resolution=image.shape[-2:]
-                )
-                loss, parts = reconstruction_loss(
-                    out["image"],
-                    image,
-                    alpha=out["alpha"],
-                    mask=mask,
-                    has_mask=has_mask,
-                    char_rgb=out["char_rgb"],
-                    weights=loss_weights,
+                model_input = torch.cat([motion, velocity], dim=1)
+                if pyramids is not None:
+                    out = torch.func.functional_call(
+                        train_model,
+                        {
+                            "renderer.char_feature_table": pyramids["char"](),
+                            "renderer.scene_feature_table": pyramids["scene"](),
+                        },
+                        (model_input,),
+                        {"resolution": image.shape[-2:]},
+                    )
+                else:
+                    out = train_model(model_input, resolution=image.shape[-2:])
+            if amp_dtype is not None:
+                # The loss runs in float32 outside autocast (BCE is not
+                # autocast-safe and bf16 MSE would lose precision).
+                out_image = out["image"].float()
+                out_alpha = out["alpha"].float()
+                out_char = out["char_rgb"].float()
+            else:
+                out_image, out_alpha, out_char = out["image"], out["alpha"], out["char_rgb"]
+            loss, parts = reconstruction_loss(
+                out_image,
+                image,
+                alpha=out_alpha,
+                mask=mask,
+                has_mask=has_mask,
+                char_rgb=out_char,
+                weights=loss_weights,
+                regions=regions,
+                has_regions=has_regions,
+            )
+            if warp_smooth > 0.0:
+                loss = loss + warp_smooth * (
+                    warp_smoothness(out["char_warp"].float())
+                    + warp_smoothness(out["scene_warp"].float())
                 )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            if global_step < warp_freeze_steps:
+                # Let the tables settle on the mean image before the warps move.
+                for head in warp_heads:
+                    for q in head.parameters():
+                        q.grad = None
             if grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
+            if pyramids is not None:
+                with torch.no_grad():
+                    model.renderer.char_feature_table.copy_(pyramids["char"]())
+                    model.renderer.scene_feature_table.copy_(pyramids["scene"]())
 
             global_step += 1
             last_parts = dict(parts)
@@ -816,6 +1142,9 @@ def run_training(
             running["mse"] += parts["mse"]
             running["l1"] += parts["l1"]
             running["bce"] += parts["bce"]
+            running["mse_w"] += parts["mse_w"]
+            running["l1_w"] += parts["l1_w"]
+            running["ssim"] += parts["ssim"]
             running["count"] += 1
 
             if global_step % log_every == 0:
@@ -824,6 +1153,12 @@ def run_training(
                 writer.add_scalar("train/l1", parts["l1"], global_step)
                 writer.add_scalar("train/bce", parts["bce"], global_step)
                 writer.add_scalar("train/lr", lr, global_step)
+                if use_regions:
+                    writer.add_scalar("train/mse_weighted", parts["mse_w"], global_step)
+                    writer.add_scalar("train/l1_weighted", parts["l1_w"], global_step)
+                    writer.add_scalar("train/weight_mean", parts["weight_mean"], global_step)
+                    if loss_weights.ssim > 0.0:
+                        writer.add_scalar("train/ssim", parts["ssim"], global_step)
                 if progress:
                     print(
                         f"step {global_step:6d}/{total_steps} | loss {parts['loss']:.5f}"
@@ -852,6 +1187,19 @@ def run_training(
                     writer.add_scalar("val/ssim", val["ssim"], global_step)
                 if val.get("mask_iou") is not None:
                     writer.add_scalar("val/mask_iou", val["mask_iou"], global_step)
+                for face_key in ("face_psnr", "face_psnr_p10", "face_ssim", "head_psnr", "eye_mae", "mouth_mae"):
+                    if val.get(face_key) is not None:
+                        writer.add_scalar(f"val/{face_key}", val[face_key], global_step)
+                score = val.get(val_metric) if val_metric != "psnr" else val["psnr"]
+                if not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+                    if not warned_metric:
+                        print(
+                            f"[train] WARNING: val_metric {val_metric!r} is not available on"
+                            f" split {datasets['val_name']!r} (no regions.npz?); using psnr"
+                        )
+                        warned_metric = True
+                    score = val["psnr"]
+                score = float(score)
                 count = max(1, running["count"])
                 row = {
                     "epoch": epoch,
@@ -867,11 +1215,22 @@ def run_training(
                     if val.get("mask_iou") is None
                     else f"{val['mask_iou']:.6f}",
                     "elapsed_s": f"{time.time()-started:.3f}",
+                    "train_mse_w": f"{running['mse_w']/count:.8g}",
+                    "train_l1_w": f"{running['l1_w']/count:.8g}",
+                    "train_ssim": f"{running['ssim']/count:.8g}" if loss_weights.ssim > 0.0 else "",
+                    "val_face_psnr": ""
+                    if val.get("face_psnr") is None
+                    else f"{val['face_psnr']:.6f}",
+                    "val_face_ssim": ""
+                    if val.get("face_ssim") is None
+                    else f"{val['face_ssim']:.6f}",
+                    "val_score": f"{score:.6f}",
                 }
                 _append_metrics_csv(csv_path, row, write_header=not csv_written)
                 csv_written = True
-                is_best = val["psnr"] > best_psnr
+                is_best = score > best_score
                 if is_best:
+                    best_score = score
                     best_psnr = float(val["psnr"])
                     _save_checkpoint(
                         best_path,
@@ -883,6 +1242,8 @@ def run_training(
                             global_step=global_step,
                             best_psnr=best_psnr,
                             seed=seed,
+                            best_score=best_score,
+                            val_metric=val_metric,
                         ),
                     )
                 if progress:
@@ -892,8 +1253,18 @@ def run_training(
                         f"  eval @ {global_step}: PSNR {val['psnr']:.3f} dB"
                         f" | SSIM {val.get('ssim')} | IoU {iou_text}"
                         f" | best {best_psnr:.3f}"
+                        + (
+                            ""
+                            if val.get("face_psnr") is None
+                            else f" | face PSNR {val['face_psnr']:.3f}"
+                            f" (p10 {val['face_psnr_p10']:.3f})"
+                        )
+                        + ("" if val_metric == "psnr" else f" | best {val_metric} {best_score:.4f}")
                     )
-                running = {"loss": 0.0, "mse": 0.0, "l1": 0.0, "bce": 0.0, "count": 0}
+                running = {
+                    "loss": 0.0, "mse": 0.0, "l1": 0.0, "bce": 0.0,
+                    "mse_w": 0.0, "l1_w": 0.0, "ssim": 0.0, "count": 0,
+                }
                 last_eval_step = global_step
 
                 if (
@@ -925,6 +1296,8 @@ def run_training(
                         global_step=global_step,
                         best_psnr=best_psnr,
                         seed=seed,
+                        best_score=best_score,
+                        val_metric=val_metric,
                     ),
                 )
                 last_saved_step = global_step
@@ -943,6 +1316,8 @@ def run_training(
                     global_step=global_step,
                     best_psnr=best_psnr,
                     seed=seed,
+                    best_score=best_score,
+                    val_metric=val_metric,
                 ),
             )
             last_saved_step = global_step
@@ -962,6 +1337,8 @@ def run_training(
             global_step=global_step,
             best_psnr=best_psnr,
             seed=seed,
+            best_score=best_score,
+            val_metric=val_metric,
         ),
     )
 
@@ -1001,6 +1378,11 @@ def run_training(
             f"[final] {name}: PSNR {result['psnr']:.3f} dB"
             f" | SSIM {result.get('ssim')} | IoU {result.get('mask_iou')}"
             f" | {result['num_samples']} frames"
+            + (
+                ""
+                if result.get("face_psnr") is None
+                else f" | face PSNR {result['face_psnr']:.3f} | face SSIM {result.get('face_ssim')}"
+            )
         )
 
     primary_result = final_eval.get(primary) or next(iter(final_eval.values()))
@@ -1013,6 +1395,8 @@ def run_training(
         "psnr": primary_result["psnr"],
         "ssim": primary_result.get("ssim"),
         "mask_iou": primary_result.get("mask_iou"),
+        "face_psnr": primary_result.get("face_psnr"),
+        "face_ssim": primary_result.get("face_ssim"),
         "num_samples": primary_result.get("num_samples"),
         "splits": final_eval,
         "model": model.to_config(),
@@ -1024,6 +1408,8 @@ def run_training(
             "global_step": global_step,
             "epoch": epoch,
             "best_val_psnr": None if best_psnr == -float("inf") else best_psnr,
+            "val_metric": val_metric,
+            "best_val_score": None if best_score == -float("inf") else best_score,
             "elapsed_train_s": round(elapsed_train, 3),
             "elapsed_eval_s": round(time.time() - eval_started, 3),
             "batch_size": batch_size,
