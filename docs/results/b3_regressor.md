@@ -2,6 +2,11 @@
 
 日期：2026-11-12　状态：完成（训练 + 灰模/H3 评估）
 
+> 后续（2026-11-12）：弱维度攻坚的诊断、E1/E2/E3/E5 实验与推荐路线见
+> `docs/results/b3_weak_dims_final.md`。要点：逐维仿射校准把 face15 0.0464→0.0297；
+> E2 快速瞬态/硬组合数据把它进一步降到 0.0277、blink 事件 F1 0.888→0.966、
+> O/U 0.032/0.029→0.016/0.017；E1 分类辅助头是负结果；H3 blink/gaze 仍是域 gap。
+
 本文件是 W2 的交付报告。代码在 `nru/labels/regressor/`，训练入口
 `scripts/train_label_regressor.py`，配置 `configs/label_regressor.yaml`，
 权重与曲线在 `runs/label_regressor/`。
