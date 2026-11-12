@@ -16,7 +16,7 @@
 ## 路线
 
 ```text
-P 环境准备 → A 灰模蒸馏 → B H3 鲸鱼娘 + 中间教师与独立运行时 → C 专用化研究 → D FPGA 实现 → E 第二代
+P 环境准备 → A 灰模蒸馏 → B H3 鲸鱼娘 + 标签反推 + 独立运行时 → C 专用化研究 → D FPGA 实现 → E 第二代
 ```
 
 关键关卡:流程跑通(A)、H3 遵守驱动(B)、中间教师是否成立(G3b)、画质是否值得继续(G4)、专用电路相对集显的倍数(G5)、三维路线可行性(G6/G7)。
@@ -41,13 +41,14 @@ P 环境准备 → A 灰模蒸馏 → B H3 鲸鱼娘 + 中间教师与独立运�
 
 详见 [阶段 P/A 总结](docs/results/phase_P_A_summary.md)。
 
-### 阶段 B（进行中）
+### 阶段 B（进行中，2026-11-12 路线修订）
 
-- **B1 参考图**：选定 **3D CG / CGI 卡通**，用 Gemini 3.1 Flash 图像编辑，以 `大肥鱼.png` 真脸 + Live2D 官方全身渲染为参考。定稿：`data/teacher/b1/final/mingyue_b1_final.png`（2048×2048）。
-- **B 相机**：新增 `b1_closeup` preset（50mm / 9.5mm sensor，shift_y -0.18，zoom 1.47），与 B1 近景对齐；A 阶段 256 数据不变。
-- **B2 教师视频**：RunningHub 消费级 Key 走自定义 ComfyUI workflow（`POST /task/openapi/create` + 完整 `workflow` JSON）跑通 MiniMax H3 Ref2VA。关键经验：不能喂完整 5 秒灰模视频，只喂 **1 秒动作参考**，输出 5 秒 512×512 / 124 帧；实测全片为 3D CG 溟月，**8~12 积分/条**。
-- 配方、失败模式、模型文件名与可复现脚本：[B2 H3 配方](docs/results/b2_h3_recipe.md)、[tools/runninghub](tools/runninghub/README.md)。
-- B2 的 4 段批量尚未运行；下一步从该配方生成转头、表情、相机、绕角色 4 段，进入 G3 评审。
+- **B1 参考图**：选定 **3D CG / CGI 卡通**，定稿 `data/teacher/b1/final/mingyue_b1_final.png`（2048×2048）。
+- **B 相机**：`b1_closeup` preset（50mm / 9.5mm sensor，shift_y -0.18，zoom 1.47），与 B1 近景对齐。
+- **B2 旧路线（已归档）**：4 段 H3 教师试验 + 4 个受控试验完成；**G3 FAIL**——相机会抄灰模、环绕段几乎全灰、头部偏航被压回正面、表情滞后 3–8 帧。证据：[G3 复核](docs/results/g3_review.md)、[B2 批次](docs/results/b2_batch.md)。
+- **新主线**：H3 不再输入灰模驱动视频，改为**文本表演脚本自由生成 10~15 秒**；用**视频→18D 标签反推器**给每帧打标签；学生拆为**共享 base + 每角色 asset**。**Gemini 退出主链路**，只作为可选素材工具。
+- 新路线施工图与子代理分工：[阶段 B 计划](docs/results/phase_B_plan.md)。旧 B4/B4.5/B5/B7 组件保留：关键姿态覆盖表、中间教师框架、teacher clip 构建器、ONNX/DirectML 运行时。
+- 下一步从三个并行工作流开始：MediaPipe 标签反推 baseline（零 API）、H3 自由表演配方、base/asset 拆分。
 
 ### 快速开始
 

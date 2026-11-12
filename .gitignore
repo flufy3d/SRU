@@ -5,11 +5,11 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Training artifacts
-runs/
-checkpoints/
-data/
-outputs/
+# Training artifacts (root only: nru/data/ is source code)
+/runs/
+/checkpoints/
+/data/
+/outputs/
 *.pth
 *.onnx
 

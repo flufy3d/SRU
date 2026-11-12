@@ -1,0 +1,6 @@
+# B7 deployment runtime (optional; the training environment does not need it).
+# Install with:
+#   uv pip install --python .venv/Scripts/python.exe -r requirements-deploy.txt
+# onnxruntime-directml is Windows-only and provides DmlExecutionProvider.
+onnx==1.23.2
+onnxruntime-directml==1.24.4

@@ -1,0 +1,67 @@
+# B4.5 middle teacher — overfit proof on the single proto_1s pair.
+#
+# 1 s grey driver (24 frames) -> first 24 frames of the H3 5 s output.
+# The goal is a plumbing/overfit proof, NOT the final teacher: 20 train frames,
+# 4 tail frames held out, then evaluate on all 24.
+
+run_name: midteacher_overfit
+seed: 20261112
+device: auto
+determinism: true          # reproducible cuDNN kernels for the overfit proof
+
+data:
+  driver: data/teacher/b2/drivers/clip_000000_b1_closeup_1s.mp4
+  target: data/teacher/b2/proto_1s/proto_0.mp4
+  num_frames: 24          # only the aligned first second
+  input_frames: 5         # 5 grey RGB frames -> 15 channels
+  frame_gap: 1            # optional temporal stride (frames); dt is reported
+  resolution: 512
+  val_fraction: 0.1666667 # 4 tail frames held out
+  val_mode: tail
+  batch_size: 4
+  num_workers: 0
+  pin_memory: true
+  clip_id: clip_000000
+
+model:
+  in_channels: 15
+  out_channels: 3
+  base: 48
+  depth: 3
+  blocks: 2
+  bottleneck_blocks: 1
+  max_level: 3
+  init_from: null
+
+loss:
+  l1_weight: 1.0
+  perceptual_weight: 0.05
+  temporal_weight: 0.5
+  flicker_weight: 0.0
+  face_weight: 2.0
+  face_box: [0.27, 0.30, 0.72, 0.72]
+  face_feather: 0.08
+  perceptual:
+    layers: [3, 8, 15]    # relu1_2, relu2_2, relu3_3 (torchvision VGG16)
+    layer_weights: [1.0, 1.0, 1.0]
+    resize: 256           # perceptual at 256 keeps 512 training affordable
+    pretrained: true
+
+train:
+  max_steps: 500
+  lr: 2.5e-4
+  min_lr_ratio: 0.1
+  weight_decay: 1.0e-4
+  warmup_steps: 20
+  grad_clip: 1.0
+  amp: bf16
+  log_every: 10
+  val_every: 50
+  save_every: 100
+  max_minutes: 22         # hard wall-clock guard for the 30 min budget
+  overwrite: true
+  val_metric: psnr
+
+eval:
+  batch_size: 4
+  rows_per_page: 6

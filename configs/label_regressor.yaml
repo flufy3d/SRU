@@ -1,0 +1,49 @@
+# W2: single-frame face crop -> 18D Motion State regressor (A1 grey pool).
+#
+#   python scripts/train_label_regressor.py --config configs/label_regressor.yaml --build-cache
+#
+# Camera note: the A1 pool contains real camera orbits.  A face crop cannot
+# separate them from head rotation, so head_yaw/head_pitch are only supervised
+# on frames whose camera orbit is near zero (40% of the pool); head_roll and
+# all expression dims use every frame.  The three camera output dims stay 0.
+run_name: label_regressor
+seed: 20261112
+device: auto
+
+data:
+  root: data/pool512
+  split: train
+  cache_dir: runs/label_regressor/cache
+  cache_size: 256
+  crop_pad: 0.30
+  split_file: runs/label_regressor/split.json
+  val_fraction: 0.05
+  batch_size: 128
+  num_workers: 10
+  val_num_workers: 4
+  val_clips: 8
+  pin_memory: false
+  gpu_augment: true
+  apparent_head: true
+  head_cam_threshold: 0.15
+  val_augment: false
+
+model:
+  backbone: resnet18
+  pretrained: true
+  dropout: 0.10
+
+loss:
+  dim_weights: [2.0, 2.0, 2.0, 1.5, 1.5, 1.0, 1.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+  blink_bce: 0.1
+
+train:
+  epochs: 25
+  lr: 0.0003
+  weight_decay: 0.0001
+  warmup_epochs: 2.0
+  min_lr_ratio: 0.02
+  amp: bf16
+  grad_clip: 1.0
+  log_every: 20
+  channels_last: false

@@ -12,6 +12,10 @@ error `1014` for a `NORMAL` key.
 | `b1_gemini.py` | Generate Mingyue B1 key visuals with Gemini 3.1 Flash (AI App `2027290461697740801`) |
 | `h3_video.py` | Run MiniMax H3 Ref2VA via a custom ComfyUI workflow (`/task/openapi/create`) |
 | `h3_ref2va_api.json` | API-format H3 Ref2VA workflow template used by `h3_video.py` |
+| `b2_drivers.py` | Render the four B2 1 s drivers (head turn / expression / camera / orbit) |
+| `b2_test_drivers.py` | Render the 2 s, 5 s skin-proxy and camera-proxy test drivers |
+| `b2_h3_batch.py` | Serial H3 batch with retry, budget guard and `chargedPoint` ledger |
+| `b2_qa.py` | B2 contact sheets + grey-leak / background / identity / motion / flicker QA |
 
 ## Setup
 

@@ -58,6 +58,9 @@ def parse_args() -> argparse.Namespace:
                         help="comma separated view indices to render (meta still lists all)")
     parser.add_argument("--limit", type=int, default=None,
                         help="render only the first N view indices")
+    parser.add_argument("--framing", type=str, default=None,
+                        help="opt-in camera framing override: tight512 | b1_closeup "
+                             "(default: stock camera, unchanged)")
     parser.add_argument("--force", action="store_true", help="re-render existing files")
     return parser.parse_args(argv)
 
@@ -227,6 +230,11 @@ def main() -> int:
     nb.configure_render(scene, resolution=int(args.resolution), samples=int(args.samples),
                         fps=24, transparent=False)
     nb.set_character_only(scene, True)
+    # Opt-in crop-zoom framing (camera data only; orbit geometry is untouched).
+    # None keeps the historical stock-camera behaviour and meta shape.
+    framing_override = nb.set_camera_override(scene, framing=args.framing)
+    if framing_override:
+        print("nru orbit: camera override " + str(framing_override))
 
     elevations = [float(v) for v in args.elevations.split(",") if v.strip()]
     azimuths = [360.0 * i / int(args.azimuths) for i in range(int(args.azimuths))]
@@ -266,6 +274,8 @@ def main() -> int:
         "camera_base_position": [float(v) for v in scene_vector(scene, "nru_camera_base_position", (0, -2.2, 1.45))],
         "camera_target": [float(v) for v in scene_vector(scene, "nru_camera_target", (0, 0, 1.42))],
     }
+    if framing_override:
+        meta_common["camera_override"] = framing_override
 
     views_meta = []
     t_start = time.perf_counter()

@@ -1,0 +1,92 @@
+# B5 whale-girl student, 512x512, initialised from the A2+ grey-model student.
+#
+# Data comes from `scripts/build_teacher_clips.py`: H3 teacher frames + the
+# matching grey-mannequin Motion State (first 24 frames only, the aligned part).
+#
+# Smoke (2 steps, proves dataset -> model -> loss -> backward):
+#   .venv/Scripts/python.exe -m nru.train --config configs/b5_whale_512.yaml \
+#       --run-dir runs/b5_smoke --max-steps 2
+#
+# This is not the formal B5 recipe yet: max_steps/eval are deliberately tiny and
+# the router is a single proto clip.  After B4.5 scales the paired data, raise
+# max_steps, warmup_steps and table_pyramid.
+
+run_name: b5_whale_512
+seed: 20261111
+device: auto
+determinism: false
+
+data:
+  root: data/teacher_whale/proto
+  split: train
+  val_split: val
+  eval_splits: []          # no held-out teacher split yet
+  resolution: 512
+  load_mask: true
+  batch_size: 2
+  num_workers: 0
+  val_fraction: 0.05
+  synthetic_fallback: false
+  synthetic_clips: 0
+  synthetic_frames: 0
+  overfit_frames: null
+
+model:
+  input_dim: 36
+  z_dim: 16
+  warp_grid: 16
+  warp_scale: 0.15
+  channels: 24
+  char_table: 256
+  scene_table: 512
+  frame_hidden: 256
+  pixel_hidden: 48
+  resolution: 512
+  pos_enc: 0
+  dyn_basis: 16                         # per-frame expression feature basis
+  dyn_table: 192
+  dyn_window: [0.30, 0.27, 0.70, 0.70]  # neutral head region of the tight512 framing
+  init_from: runs/a2p_512_final/best.pth
+  init_expand: preserve
+
+train:
+  epochs: 1
+  lr: 0.0001
+  weight_decay: 0.0001
+  warmup_steps: 2            # smoke only; use ~300 for a real run
+  min_lr_ratio: 0.02
+  amp: none
+  grad_clip: 0.0
+  max_steps: 10              # smoke; override with --max-steps on the CLI
+  min_steps: 0
+  target_psnr: null
+  log_every: 1
+  save_every_steps: null
+  channels_last: false
+  compile: false
+  fast_grid_sample: true
+  val_metric: psnr           # teacher clips carry no regions.npz -> full-image PSNR
+  table_pyramid: 1           # training-time aid; enable 5 for the real run
+  warp_smooth: 0.5
+  warp_freeze_steps: 0
+  loss:
+    mse: 1.0
+    l1: 0.5
+    bce: 0.1
+    composite: 0.0
+    face_weight: 1.0         # no regions yet: region weights are inactive
+    eye_weight: 1.0
+    mouth_weight: 1.0
+    region_pad: 0.25
+    ssim: 0.0
+    ssim_size: 128
+
+eval:
+  batch_size: 2
+  num_workers: 0
+  num_grids: 1
+  every_steps: 1000          # tiny intermediate eval; final eval still runs
+  val_max_samples: 2
+  val_ssim_max_samples: 2
+  max_samples: 24
+  ssim_max_samples: 8
