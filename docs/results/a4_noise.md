@@ -121,3 +121,9 @@
 ```
 
 产物：`docs/results/a4_noise_combo512.md`、`a4_noise_combo512.json`、`a4_noise_mocap512.md`、`a4_noise_mocap512.json`。
+
+### 5.4 2026-11-12 复测（final vs iris-fix）
+
+`a2p_512_final` 的 512 表已逐值复现。新增的 stage-1 iris-fix checkpoint 在同协议下**没有退化**：A4 的 9 段中 7 段与 final 逐值一致、2 段提升（+2.58 / +1.19 dB）。细网格实测把 Motion 1 dB 预算收紧到 face ≈0.0018 / 全图 ≈0.0026–0.0030（旧的反推值 0.003 偏松约 1.7×）；像素噪声 ≈0.46–0.52/255（与旧估计一致）；错位 face ≈0.90 帧。
+
+完整表格、逐段配对证据与 B2/B3 预算见 `docs/results/a4_noise_512_recheck.md`。
