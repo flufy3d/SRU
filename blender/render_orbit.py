@@ -6,7 +6,7 @@
 
 Run with Blender:
 
-    blender -b assets/grey_model.blend -P a6/render_orbit.py -- \
+    blender -b assets/grey_model.blend -P blender/render_orbit.py -- \
         --out data/gauss/orbit [--only 1] [--limit 8] [--force]
 
 Outputs:
@@ -37,7 +37,7 @@ from mathutils import Vector
 
 HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parent
-sys.path.insert(0, str(PROJECT_ROOT / "blender"))
+sys.path.insert(0, str(HERE))
 
 import nru_blender as nb  # noqa: E402
 

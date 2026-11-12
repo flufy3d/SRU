@@ -5,7 +5,7 @@ matrices and checks that they land inside the rendered silhouette.  A large
 fraction outside means the intrinsics/extrinsics in ``meta.json`` are wrong
 (and therefore that the Gaussian camera model would be wrong too).
 
-    python a6/verify_orbit.py --root data/gauss/orbit [--views 1,19,37,55,73,91]
+    python scripts/verify_orbit.py --root data/gauss/orbit [--views 1,19,37,55,73,91]
 """
 
 from __future__ import annotations

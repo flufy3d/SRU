@@ -40,11 +40,11 @@ val PSNR 35.59 dB / SSIM 0.9785 / mask IoU 0.9816；按实测覆盖像素估算�
 
 ### 2.1 渲染设置
 
-脚本：`a6/render_orbit.py`，Blender 4.5.16：
+脚本：`blender/render_orbit.py`，Blender 4.5.16：
 
 ```bash
 "D:/Tools/blender-4.5.16-windows-x64/blender.exe" -b assets/grey_model.blend \
-  -P a6/render_orbit.py -- --out data/gauss/orbit --force
+  -P blender/render_orbit.py -- --out data/gauss/orbit --force
 ```
 
 - 加载 `assets/grey_model.blend`，`apply_motion(zeros(18))` 固定中立表情/姿态。
@@ -75,7 +75,7 @@ val PSNR 35.59 dB / SSIM 0.9785 / mask IoU 0.9816；按实测覆盖像素估算�
 
 像素坐标按**像素中心 `(i+0.5, j+0.5)`** 处理，与 Blender 的针孔相机一致。
 
-`a6/verify_orbit.py` 用 meta 的相机矩阵把 17,960 个 mesh 顶点反投影回图像，
+`scripts/verify_orbit.py` 用 meta 的相机矩阵把 17,960 个 mesh 顶点反投影回图像，
 检查是否落在渲染 mask 内：
 
 ```text
@@ -407,10 +407,10 @@ CUDA kernel（或至少用 CUDA Graph / `torch.compile` 融合），本次预研
 ```bash
 # 数据（约 38 s）
 "D:/Tools/blender-4.5.16-windows-x64/blender.exe" -b assets/grey_model.blend \
-  -P a6/render_orbit.py -- --out data/gauss/orbit --force
+  -P blender/render_orbit.py -- --out data/gauss/orbit --force
 
 # 相机/mask 校验（可选）
-.venv/Scripts/python.exe a6/verify_orbit.py --root data/gauss/orbit \
+.venv/Scripts/python.exe scripts/verify_orbit.py --root data/gauss/orbit \
   --views 1,19,37,55,73,91
 
 # 训练（约 409.9 s）
@@ -431,7 +431,7 @@ CUDA kernel（或至少用 CUDA Graph / `torch.compile` 融合），本次预研
 只跑单视角构图检查：
 
 ```bash
-blender -b assets/grey_model.blend -P a6/render_orbit.py -- \
+blender -b assets/grey_model.blend -P blender/render_orbit.py -- \
   --out data/gauss/orbit_test --only 1
 ```
 
@@ -439,9 +439,8 @@ blender -b assets/grey_model.blend -P a6/render_orbit.py -- \
 
 | 路径 | 内容 |
 |---|---|
-| `a6/render_orbit.py` | Blender 360° 渲染 |
-| `a6/verify_orbit.py` | 相机/mask 反投影校验 |
-| `a6/README.md` | 命令与约定 |
+| `blender/render_orbit.py` | Blender 360° 渲染 |
+| `scripts/verify_orbit.py` | 相机/mask 反投影校验 |
 | `nru/gauss/model.py` | 高斯参数、EWA 投影、向量化 splat、A2 解码器 |
 | `nru/gauss/init.py` | mesh 表面采样 / 尺度 / quaternion / feature 初始化 |
 | `nru/gauss/data.py` | orbit 数据加载与 train/val 划分 |
