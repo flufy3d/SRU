@@ -1,0 +1,122 @@
+# A2+ screen-space iris warp, fixed variant (stage 1 follow-up).
+#
+# The legacy warp (configs/a2p_512_iris_warp.yaml) resampled a broad soft disc
+# centred on the upper lid, so it warped sclera/eyelids and lost PSNR.  This
+# variant keeps the aligner and restricts the warp to a tight iris ellipse:
+#   * tight analytic ellipse mask (centre/radius in eye-box units),
+#   * union mask: also covers the displaced iris footprint, so the leading
+#     edge is not clipped and sclera is sampled behind the trailing edge,
+#   * soft gaze response: tiny |gaze| noise is ignored; full at |gaze| >= hi,
+#   * stronger x displacement (matches the measured GT iris motion) and a
+#     conservative y response (the y control is much noisier in the data).
+# Everything is default-off in the model; old checkpoints are unchanged.
+#
+#   python -m nru.train --config configs/a2p_512_iris_fix.yaml
+#
+# The frozen base is runs/a2p_512_final/best.pth; the aligner starts from the
+# already-aligned runs/a2p_512_iris_warp/best.pth and is fine-tuned here.
+run_name: a2p_512_iris_fix
+seed: 20261111
+device: auto
+determinism: false
+
+data:
+  root: data/pool512
+  split: train
+  val_split: val
+  eval_splits: [combo_test, mocap_test]
+  resolution: 512
+  load_mask: true
+  batch_size: 8
+  num_workers: 8
+  val_fraction: 0.05
+  synthetic_fallback: false
+  synthetic_clips: 0
+  synthetic_frames: 0
+  overfit_frames: null
+
+model:
+  input_dim: 36
+  z_dim: 16
+  warp_grid: 16
+  warp_scale: 0.15
+  channels: 24
+  char_table: 256
+  scene_table: 512
+  frame_hidden: 256
+  pixel_hidden: 48
+  resolution: 512
+  pos_enc: 0
+  dyn_basis: 16
+  dyn_table: 192
+  dyn_window: [0.30, 0.27, 0.70, 0.70]
+  iris_layer: true
+  iris_init: assets/iris_neutral.npz
+  iris_boxes:
+    - [0.5285, 0.4028, 0.5917, 0.4628]
+    - [0.4083, 0.4028, 0.4715, 0.4628]
+  iris_texture_size: 64
+  iris_gaze_scale: 0.15
+  iris_alpha: 1.0
+  iris_only: true
+  iris_warp: true
+  iris_gaze_x_scale: 0.28
+  iris_gaze_y_scale: 0.20
+  iris_blink_scale: 0.9
+  iris_warp_mask: tight
+  iris_warp_mask_center: [0.50, 0.58]
+  iris_warp_mask_radius: 0.30
+  iris_warp_mask_radius_y: 0.30
+  iris_warp_mask_feather: 0.15
+  iris_warp_mask_union: true
+  iris_gaze_soft_lo: 0.05
+  iris_gaze_soft_hi: 0.25
+  iris_gaze_soft_y_lo: 0.30
+  iris_gaze_soft_y_hi: 0.80
+  init_from: runs/a2p_512_iris_warp/best.pth
+  init_expand: preserve
+
+train:
+  epochs: 30
+  lr: 0.0005
+  weight_decay: 0.0001
+  warmup_steps: 100
+  min_lr_ratio: 0.05
+  amp: none
+  grad_clip: 0.0
+  max_steps: 1500
+  min_steps: 0
+  target_psnr: null
+  log_every: 20
+  save_every_steps: 500
+  channels_last: false
+  compile: false
+  fast_grid_sample: true
+  val_metric: face_psnr
+  table_pyramid: 1
+  warp_smooth: 0.0
+  warp_freeze_steps: 0
+  trainable_prefix: iris.aligner
+  eye_box_weight: 10.0
+  loss:
+    mse: 1.0
+    l1: 0.5
+    bce: 0.1
+    composite: 0.0
+    face_weight: 3.0
+    eye_weight: 5.0
+    mouth_weight: 5.0
+    region_pad: 0.25
+    ssim: 0.0
+    ssim_size: 128
+    grad: 0.0
+
+eval:
+  batch_size: 8
+  num_workers: 8
+  num_grids: 8
+  every_steps: 500
+  val_max_samples: 240
+  val_ssim_max_samples: 32
+  max_samples: 1200
+  ssim_max_samples: 128

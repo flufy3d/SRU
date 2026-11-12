@@ -507,6 +507,16 @@ class StudentModel(nn.Module):
         iris_warp: bool = False,
         iris_gaze_x_scale: float = 0.10,
         iris_gaze_y_scale: float = 0.06,
+        iris_warp_mask: str = "iris",
+        iris_warp_mask_center: Sequence[float] = (0.5, 0.5625),
+        iris_warp_mask_radius: float = 0.28,
+        iris_warp_mask_radius_y: float | None = None,
+        iris_warp_mask_feather: float = 0.15,
+        iris_warp_mask_union: bool = False,
+        iris_gaze_soft_lo: float = 0.0,
+        iris_gaze_soft_hi: float = 0.0,
+        iris_gaze_soft_y_lo: float | None = None,
+        iris_gaze_soft_y_hi: float | None = None,
     ) -> None:
         super().__init__()
         self.pos_enc = _pos_enc_channels(pos_enc)
@@ -523,6 +533,28 @@ class StudentModel(nn.Module):
         self.iris_warp = bool(iris_warp)
         self.iris_gaze_x_scale = float(iris_gaze_x_scale)
         self.iris_gaze_y_scale = float(iris_gaze_y_scale)
+        self.iris_warp_mask = str(iris_warp_mask)
+        self.iris_warp_mask_center = tuple(float(v) for v in iris_warp_mask_center)
+        self.iris_warp_mask_radius = float(iris_warp_mask_radius)
+        self.iris_warp_mask_radius_y = (
+            float(iris_warp_mask_radius)
+            if iris_warp_mask_radius_y is None
+            else float(iris_warp_mask_radius_y)
+        )
+        self.iris_warp_mask_feather = float(iris_warp_mask_feather)
+        self.iris_warp_mask_union = bool(iris_warp_mask_union)
+        self.iris_gaze_soft_lo = float(iris_gaze_soft_lo)
+        self.iris_gaze_soft_hi = float(iris_gaze_soft_hi)
+        self.iris_gaze_soft_y_lo = (
+            self.iris_gaze_soft_lo
+            if iris_gaze_soft_y_lo is None
+            else float(iris_gaze_soft_y_lo)
+        )
+        self.iris_gaze_soft_y_hi = (
+            self.iris_gaze_soft_hi
+            if iris_gaze_soft_y_hi is None
+            else float(iris_gaze_soft_y_hi)
+        )
         self.iris = (
             IrisLayer(
                 input_dim=int(input_dim),
@@ -535,6 +567,16 @@ class StudentModel(nn.Module):
                 warp_only=self.iris_warp,
                 gaze_x_scale=self.iris_gaze_x_scale,
                 gaze_y_scale=self.iris_gaze_y_scale,
+                warp_mask_mode=self.iris_warp_mask,
+                warp_mask_center=self.iris_warp_mask_center,
+                warp_mask_radius=self.iris_warp_mask_radius,
+                warp_mask_radius_y=self.iris_warp_mask_radius_y,
+                warp_mask_feather=self.iris_warp_mask_feather,
+                warp_mask_union=self.iris_warp_mask_union,
+                gaze_soft_lo=self.iris_gaze_soft_lo,
+                gaze_soft_hi=self.iris_gaze_soft_hi,
+                gaze_soft_y_lo=self.iris_gaze_soft_y_lo,
+                gaze_soft_y_hi=self.iris_gaze_soft_y_hi,
             )
             if self.iris_layer
             else None
@@ -601,6 +643,16 @@ class StudentModel(nn.Module):
             "iris_warp",
             "iris_gaze_x_scale",
             "iris_gaze_y_scale",
+            "iris_warp_mask",
+            "iris_warp_mask_center",
+            "iris_warp_mask_radius",
+            "iris_warp_mask_radius_y",
+            "iris_warp_mask_feather",
+            "iris_warp_mask_union",
+            "iris_gaze_soft_lo",
+            "iris_gaze_soft_hi",
+            "iris_gaze_soft_y_lo",
+            "iris_gaze_soft_y_hi",
         }
         unknown = set(cfg) - known
         if unknown:
@@ -628,6 +680,27 @@ class StudentModel(nn.Module):
                 iris_gaze_x_scale=self.iris_gaze_x_scale,
                 iris_gaze_y_scale=self.iris_gaze_y_scale,
             )
+            # Only emit the new (default-off) knobs when they differ, so old
+            # checkpoints/configs keep their original byte-level shape.
+            if self.iris_warp_mask != "iris":
+                extra.update(
+                    iris_warp_mask=self.iris_warp_mask,
+                    iris_warp_mask_center=list(self.iris_warp_mask_center),
+                    iris_warp_mask_radius=self.iris_warp_mask_radius,
+                    iris_warp_mask_radius_y=self.iris_warp_mask_radius_y,
+                    iris_warp_mask_feather=self.iris_warp_mask_feather,
+                    iris_warp_mask_union=self.iris_warp_mask_union,
+                )
+            if self.iris_gaze_soft_hi > 0.0 or self.iris_gaze_soft_y_hi > 0.0:
+                extra.update(
+                    iris_gaze_soft_lo=self.iris_gaze_soft_lo,
+                    iris_gaze_soft_hi=self.iris_gaze_soft_hi,
+                )
+                if self.iris_gaze_soft_y_hi != self.iris_gaze_soft_hi:
+                    extra.update(
+                        iris_gaze_soft_y_lo=self.iris_gaze_soft_y_lo,
+                        iris_gaze_soft_y_hi=self.iris_gaze_soft_y_hi,
+                    )
         return {
             "input_dim": self.input_dim,
             "z_dim": self.z_dim,

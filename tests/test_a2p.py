@@ -875,3 +875,113 @@ def test_iris_aligner_starts_at_neutral_boxes_and_is_supervised_shape():
     assert out["eye_boxes"].shape == (2, 2, 4)
     # The eye-box supervision uses regions.npz in the eye_l/eye_r order.
     assert model.iris.boxes[0, 0] < model.iris.boxes[0, 2]
+
+
+def _tight_iris_model(seed: int = 0) -> StudentModel:
+    return _tiny_model(
+        seed,
+        iris_layer=True,
+        iris_warp=True,
+        iris_boxes=[
+            [0.55, 0.375, 0.6875, 0.4375],
+            [0.3125, 0.375, 0.4375, 0.4375],
+        ],
+        iris_texture_size=16,
+        iris_warp_mask="tight",
+        iris_warp_mask_center=(0.5, 0.58),
+        iris_warp_mask_radius=0.30,
+        iris_warp_mask_feather=0.15,
+        iris_warp_mask_union=True,
+        iris_gaze_x_scale=0.28,
+        iris_gaze_y_scale=0.20,
+        iris_gaze_soft_lo=0.05,
+        iris_gaze_soft_hi=0.25,
+        iris_gaze_soft_y_lo=0.30,
+        iris_gaze_soft_y_hi=0.80,
+    )
+
+
+def test_iris_tight_warp_config_roundtrip_and_default_off():
+    legacy = _iris_model(0)
+    legacy_cfg = legacy.to_config()
+    assert "iris_warp_mask" not in legacy_cfg
+    assert "iris_gaze_soft_hi" not in legacy_cfg
+    assert not hasattr(legacy.iris, "warp_mask")
+
+    model = _tight_iris_model(0)
+    cfg = model.to_config()
+    assert cfg["iris_warp_mask"] == "tight"
+    assert cfg["iris_warp_mask_union"] is True
+    assert cfg["iris_gaze_soft_lo"] == pytest.approx(0.05)
+    assert cfg["iris_gaze_soft_y_hi"] == pytest.approx(0.80)
+    clone = StudentModel.from_config(cfg)
+    clone.load_state_dict(model.state_dict())
+    assert clone.iris.warp_mask.shape == (2, 1, 16, 16)
+    assert torch.allclose(clone.iris.warp_mask, model.iris.warp_mask)
+    assert clone.iris.warp_mask_center == model.iris.warp_mask_center
+
+    x = torch.zeros(2, 36)
+    x[1, 5:7] = torch.tensor([0.8, -0.6])
+    model.eval()
+    clone.eval()
+    with torch.no_grad():
+        a = model(x)["image"]
+        b = clone(x)["image"]
+    assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_iris_tight_warp_zero_gaze_and_local_support():
+    model = _tight_iris_model(1)
+    model.eval()
+    with torch.no_grad():
+        for parameter in model.iris.aligner.parameters():
+            parameter.zero_()
+        model.iris.head.weight.zero_()
+        model.iris.head.bias.zero_()
+    base = _tiny_model(
+        1,
+        iris_layer=False,
+        iris_boxes=[
+            [0.55, 0.375, 0.6875, 0.4375],
+            [0.3125, 0.375, 0.4375, 0.4375],
+        ],
+        iris_texture_size=16,
+    )
+    base.load_state_dict(
+        {k: v for k, v in model.state_dict().items() if not k.startswith("iris.")},
+        strict=False,
+    )
+    base.eval()
+    x = torch.zeros(3, 36)
+    x[1, 5] = 0.8   # +x gaze
+    x[2, 6] = -0.9  # -y gaze
+    with torch.no_grad():
+        out = model(x, resolution=(96, 96))["image"]
+        ref = base(x, resolution=(96, 96))["image"]
+        boxes = model.iris.predict_boxes(x)
+    # Zero gaze is a no-op (the blend is algebraically the identity).
+    assert torch.allclose(out[0], ref[0], atol=1e-6)
+    # With gaze the image changes, but only inside the predicted eye boxes.
+    assert not torch.allclose(out[1], ref[1], atol=1e-6)
+    height, width = out.shape[-2:]
+    outside = torch.ones(height, width, dtype=torch.bool)
+    for index in range(2):
+        x0, y0, x1, y1 = boxes[1, index].tolist()
+        px0, px1 = max(0, int(x0 * width) - 1), min(width, int(x1 * width) + 2)
+        py0, py1 = max(0, int(y0 * height) - 1), min(height, int(y1 * height) + 2)
+        outside[py0:py1, px0:px1] = False
+    assert torch.equal(out[1][:, outside], ref[1][:, outside])
+
+
+def test_iris_gaze_soft_response_ignores_noise_and_passes_full_gaze():
+    model = _tight_iris_model(0)
+    control = torch.tensor(
+        [[0.0, 0.0], [0.04, -0.2], [0.10, 0.30], [1.0, 1.0], [-1.0, -1.0]]
+    )
+    out = model.iris._gaze_response(control)
+    assert torch.equal(out[0], torch.zeros(2))          # below dead-zone
+    assert out[1, 0] == 0.0                             # x noise removed
+    assert out[1, 1] == 0.0                             # y below its dead-zone
+    assert 0.0 < abs(out[2, 0]) < 0.10                  # x mid response
+    assert torch.equal(out[3], control[3])              # full at |gaze| >= hi
+    assert torch.equal(out[4], control[4])

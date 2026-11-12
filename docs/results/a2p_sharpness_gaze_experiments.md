@@ -185,3 +185,44 @@ gaze 的真值虹膜位移只有约 2px；模型只有 0.1–0.3px，且方向�
 - sharpness 仍应回到独立的高频分支，不要和 gaze warp 混在一起。
 
 当前工作配置：`configs/a2p_512_iris_warp.yaml`，checkpoint：`runs/a2p_512_iris_warp/best.pth`。默认关闭，旧 checkpoint 行为不变。
+
+---
+
+## 10. Stage-1 修复：收窄 warp mask + 软 gaze 响应（2026-11-11 晚）
+
+### 10.1 诊断
+
+把第 9 节的 checkpoint 与 `a2p_512_final` 逐帧对比后，回归主要不是 aligner，而是 **warp mask 本身**：
+
+1. 资产 `iris_mask` 的中心在 64² 眼框纹理的 `(32, 27)`，而虹膜实际中心约 `(32, 36)`；圆盘半径 27 texels（约 13 px），虹膜半径只有约 9 px。mask 因此覆盖了上眼睑/眼白，并只覆盖虹膜的上半部分。
+2. 回归集中在 **gaze 很小** 的帧：combo_test 240 帧子集里 198 帧 `|eye_gaze_x| < 0.05`，这些帧的 eye-box MSE 从 0.00163 升到 0.00215（+32%）；真正大 gaze 的帧反而略有改善。旧实现没有死区，0.05 的控制量也会产生约 0.16 px 的重采样。
+3. y 方向的控制量在数据里噪声很大：`mocap_test` 内去均值后 GT 虹膜质心对 `eye_gaze_y` 的斜率只有 +0.69 px/unit、相关 0.19（combo 为 −4.56、−0.49），因此 y warp 在 mocap 上主要是引入误差。
+
+### 10.2 修复
+
+`nru/models/iris.py` / `nru/models/student.py` 新增默认关闭的选项：
+
+- `iris_warp_mask: tight`：解析式虹膜椭圆（`center=(0.50,0.58)`，`radius=0.30`，feather 0.15×半径），不再使用宽大的资产 mask。
+- `iris_warp_mask_union: true`：mask 与位移后的 mask 取并集。前缘不会被裁掉，后缘从虹膜后方采样眼白修补，避免“旧虹膜残留 + 新虹膜缺边”。
+- `iris_gaze_soft_lo/hi`：平滑死区，`|gaze|<=lo` 不响应，`>=hi` 全响应；x 用 `(0.05,0.25)`，y 单独用 `(0.30,0.80)`（数据里 y 控制量噪声大）。
+- x 位移提高到 0.28（GT 实测约 −2.8 px/unit），y 保持 0.20。旧配置/旧 checkpoint 完全不受影响。
+
+### 10.3 结果（完整 1200 / 600 帧）
+
+| 指标 | final 基线 | 旧 iris warp | 新 fix |
+|---|---:|---:|---:|
+| combo full PSNR | 40.601 | 40.406 | **40.668** |
+| combo face PSNR | 36.499 | 36.133 | **36.542** |
+| mocap full PSNR | 48.463 | 47.666 | **48.712** |
+| mocap face PSNR | 40.663 | 39.331 | **40.976** |
+| 48 帧 face Laplacian / GT | 0.781 | 0.771 | **0.782** |
+| 48 帧 eye Laplacian / GT | 0.838 | 0.817 | **0.842** |
+| gaze x+ / x− | 0.03 / 0.14 | 0.57 / 0.67 | **0.92 / 1.10** |
+| gaze y+ / y− | 0.03 / 0.17 | 0.46 / 0.92 | **0.56 / 1.25** |
+| aligner center error combo / mocap | — | 0.60 / 0.22 px | **0.53 / 0.25 px** |
+
+- 新的四项 PSNR 全部 **高于** 基线；Laplacian 也不再回退。
+- 代价：gaze x 有一定过冲（1.10×GT），y+ 只有 0.56；y− 的 GT 本身方向不一致，指标只看位移模长。
+- 训练：只放开 `iris.aligner`，1,500 step（约 3 分钟，`runs/a2p_512_iris_fix`）；最佳 checkpoint 在 step 500，与冻结权重版本几乎一致。
+- 配置：`configs/a2p_512_iris_fix.yaml`；checkpoint：`runs/a2p_512_iris_fix/best.pth`；证据 JSON：`tmp/a2p/fix_*.json`、`tmp/a2p/stage1_final_evidence.json`。
+- 默认关闭；已验证旧 checkpoint（final 与 iris warp）在新代码下 CPU 输出逐 bit 相同，`pytest -q` 106 passed。
