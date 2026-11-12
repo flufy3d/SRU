@@ -130,6 +130,24 @@ def test_reference_matches_torch_simulation(quantized):
     assert ref["image"].std() > 1e-3
 
 
+def test_int8_renderer_matches_simulation(quantized):
+    from nru.runtime import Int8Renderer
+
+    _model, params, config, _manifest, root = quantized
+    renderer = Int8Renderer(root / "int8", device="cpu")
+    simulation = QuantizedTorchModel(params, config, device="cpu")
+
+    generator = torch.Generator().manual_seed(5)
+    motion = torch.rand(4, 18, generator=generator) * 2.0 - 1.0
+    motion[:, 3:15] = torch.rand(4, 12, generator=generator)
+    velocity = (torch.rand(4, 18, generator=generator) * 2.0 - 1.0) * 0.05
+    expected = simulation.forward(motion, velocity, resolution=RESOLUTION)
+    actual = renderer.render_batch(motion.numpy(), velocity.numpy())
+
+    assert torch.equal(actual["image"], expected["image"].clamp(0, 1))
+    assert torch.equal(actual["alpha"], expected["alpha"].clamp(0, 1))
+
+
 def test_non_square_resolution(quantized):
     _model, params, config, _manifest, _root = quantized
     reference = Int8Reference(params, config, check_overflow=True)

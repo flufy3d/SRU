@@ -140,3 +140,80 @@ class NeuralRenderer:
         for m, v in zip(motion, velocity):
             frames.append(self.render(m, v)["image"])
         return np.stack(frames)
+
+
+class Int8Renderer:
+    """Run an exported ``int8.npz`` with the same API as :class:`NeuralRenderer`.
+
+    This is the PyTorch integer simulation used by ``nru.evaluate_int``, not an
+    optimized deployment runtime.  On a modern GPU expect roughly 10-15 fps at
+    512 and 30-35 fps at 256 (slider-drag frames are slower because they render
+    a second image for the response heatmap).
+    """
+
+    def __init__(
+        self,
+        int8: str | Path,
+        device: str = "cuda",
+        resolution: int | None = None,
+    ) -> None:
+        from .quantized_torch import QuantizedTorchModel
+
+        if device == "cuda" and not torch.cuda.is_available():
+            device = "cpu"
+        source = Path(int8)
+        if source.is_dir():
+            source = source / "int8.npz"
+        self.device = torch.device(device)
+        self.model = QuantizedTorchModel(source, device=self.device)
+        configured = self.model.config.get("resolution", (256, 256))
+        if isinstance(configured, (int, np.integer)):
+            configured = (int(configured), int(configured))
+        self.resolution = int(resolution) if resolution else int(configured[0])
+        self.face_box = _load_face_box(
+            {"face_box": self.model.config.get("face_box")}, source
+        )
+        self._velocity = np.zeros(NUM_DIMS, dtype=np.float32)
+
+    @torch.inference_mode()
+    def render(
+        self,
+        motion: Sequence[float],
+        velocity: Sequence[float] | None = None,
+        resolution: int | None = None,
+    ) -> dict:
+        m = clamp_motion(np.asarray(motion, dtype=np.float32).reshape(1, NUM_DIMS))
+        if velocity is None:
+            v = self._velocity[None]
+        else:
+            v = np.asarray(velocity, dtype=np.float32).reshape(1, NUM_DIMS)
+        self._velocity = v[0].copy()
+        out = self.render_batch(m, v, resolution=resolution)
+        image = out["image"][0].permute(1, 2, 0).cpu().numpy()
+        alpha = out["alpha"][0, 0].cpu().numpy()
+        return {"image": image, "alpha": alpha}
+
+    @torch.inference_mode()
+    def render_batch(
+        self,
+        motion: np.ndarray,
+        velocity: np.ndarray | None = None,
+        resolution: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Render ``(N, 18)`` motions with the integer pipeline."""
+        m = clamp_motion(np.asarray(motion, dtype=np.float32).reshape(-1, NUM_DIMS))
+        if velocity is None:
+            v = np.zeros_like(m)
+        else:
+            v = np.asarray(velocity, dtype=np.float32).reshape(-1, NUM_DIMS)
+        out = self.model.forward(
+            m,
+            v,
+            resolution=resolution or self.resolution,
+        )
+        return {"image": out["image"].clamp(0, 1), "alpha": out["alpha"].clamp(0, 1)}
+
+    def render_sequence(self, motion: np.ndarray, fps: float = 24.0) -> np.ndarray:
+        motion = clamp_motion(np.asarray(motion, dtype=np.float32))
+        velocity = velocity_from_motion(motion, fps)
+        return self.render_batch(motion, velocity)["image"].cpu().numpy()

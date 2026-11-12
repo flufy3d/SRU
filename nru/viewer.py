@@ -2,10 +2,15 @@
 
 Usage:
     python -m nru.viewer --checkpoint runs/.../best.pth
+    python -m nru.viewer --int8 runs/.../int8 --replay data/pool512/combo_test/combo_000012
     python -m nru.viewer --checkpoint ... --replay data/pool/combo_test/combo_000012
     python -m nru.viewer --checkpoint ... --ipad livelink
     python -m nru.viewer --checkpoint ... --headless --out tmp/viewer.png
     python -m nru.viewer --checkpoint ... --bench 300
+
+``--int8`` uses the PyTorch integer simulation from :mod:`nru.evaluate_int`.
+For older INT8 exports without a stored ``face_box``, pass ``--face-box`` or
+use ``--replay`` so the face view is taken from the clip's ``regions.npz``.
 
 Input model
 -----------
@@ -28,7 +33,7 @@ from pathlib import Path
 import numpy as np
 
 from .motion import DIM_NAMES, DIM_RANGES, NUM_DIMS, clamp_motion
-from .runtime import NeuralRenderer
+from .runtime import Int8Renderer, NeuralRenderer
 
 SLIDER_ORDER = list(range(NUM_DIMS))
 LABELS = {
@@ -71,6 +76,27 @@ def _parse_box(text: str | None):
     return tuple(parts)
 
 
+def _face_box_from_replay(path: Path) -> tuple[float, float, float, float] | None:
+    """Use the replay clip's ``regions.npz`` to place the face view.
+
+    INT8 exports did not historically store ``face_box``; the clip sidecar is
+    the most reliable source when the viewer is driven by ``--replay``.
+    """
+    regions = path / "regions.npz" if path.is_dir() else path.parent / "regions.npz"
+    if not regions.is_file():
+        return None
+    with np.load(regions) as data:
+        if "face" not in data:
+            return None
+        boxes = np.asarray(data["face"], dtype=np.float32)
+    if boxes.ndim != 2 or boxes.shape[1] != 4 or len(boxes) == 0:
+        return None
+    x0, y0, x1, y1 = (float(v) for v in boxes.mean(axis=0))
+    if x1 - x0 < 0.02 or y1 - y0 < 0.02:
+        return None
+    return (x0, y0, x1, y1)
+
+
 class Viewer:
     def __init__(self, args):
         import os
@@ -90,7 +116,12 @@ class Viewer:
         self.font_small = pygame.font.SysFont("consolas", 12)
         self.font_big = pygame.font.SysFont("consolas", 20, bold=True)
         self.args = args
-        self.renderer = NeuralRenderer(args.checkpoint, device=args.device, resolution=args.resolution)
+        if args.int8 is not None:
+            self.renderer = Int8Renderer(args.int8, device=args.device, resolution=args.resolution)
+        else:
+            self.renderer = NeuralRenderer(
+                args.checkpoint, device=args.device, resolution=args.resolution
+            )
         self.resolution = int(self.renderer.resolution)
         self.face_box = _parse_box(args.face_box) or self.renderer.face_box
         self.target_fps = int(args.fps)
@@ -140,6 +171,10 @@ class Viewer:
         self._target_cache: dict[int, object] = {}
         if args.replay:
             self._load_replay(Path(args.replay))
+            if args.int8 is not None and args.face_box is None:
+                inferred = _face_box_from_replay(Path(args.replay))
+                if inferred is not None:
+                    self.face_box = inferred
 
         # -- iPad --------------------------------------------------------
         self.ipad = None
@@ -672,7 +707,13 @@ class Viewer:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="NRU real-time viewer")
-    parser.add_argument("--checkpoint", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checkpoint", type=Path, help="float student checkpoint")
+    source.add_argument(
+        "--int8",
+        type=Path,
+        help="int8 directory or int8.npz (PyTorch integer simulation)",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--resolution", type=int, default=None)
     parser.add_argument("--width", type=int, default=1400)

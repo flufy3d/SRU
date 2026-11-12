@@ -67,6 +67,10 @@ uv pip install -r requirements.txt --index-url https://download.pytorch.org/whl/
 .venv/Scripts/python.exe -m nru.viewer --checkpoint runs/a2p_512_final/best.pth \
   --replay data/pool512/combo_test/combo_000012
 
+# INT8 查看器（PyTorch 整数仿真；512 约 12fps，256 约 34fps）
+.venv/Scripts/python.exe -m nru.viewer --int8 runs/a2p_512_qat2_distill/int8_qat_best \
+  --replay data/pool512/combo_test/combo_000012
+
 # 512 查看器性能基准（不受 vsync 限制）
 .venv/Scripts/python.exe -m nru.viewer --checkpoint runs/a2p_512_final/best.pth --bench 300
 ```
