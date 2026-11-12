@@ -8,8 +8,8 @@ import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECKPOINT = ROOT / "runs" / "train_256_final" / "best.pth"
-CLIP = ROOT / "data" / "pool" / "combo_test" / "combo_000012"
+CHECKPOINT = ROOT / "runs" / "a2p_512_final" / "best.pth"
+CLIP = ROOT / "data" / "pool512" / "combo_test" / "combo_000012"
 
 pytestmark = pytest.mark.skipif(
     not (CHECKPOINT.is_file() and CLIP.is_dir()), reason="needs a trained checkpoint and a clip"

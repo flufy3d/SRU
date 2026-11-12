@@ -296,6 +296,8 @@ eye MAE −0.003），但 mouth MAE 略差、视觉差异几乎不可见。W5 �
 
 产物：`runs/b5_asset_mingyue_hybrid_full/`、`data/teacher_whale/asset_mingyue_hybrid/`、
 `configs/asset_mingyue_hybrid.yaml`、`scripts/compare_asset_runs.py`。
+旧 asset-only 的 `runs/b5_asset_mingyue/` 已清理，只保留
+`runs/archive/b5_asset_mingyue/summary.json` 与 `eval/compare_asset_vs_full.png`。
 
 ---
 
@@ -430,3 +432,58 @@ eye MAE −0.003），但 mouth MAE 略差、视觉差异几乎不可见。W5 �
 | `docs/results/b3_h3_audit.md` | E3 报告 |
 | `runs/b5_asset_mingyue_hybrid_full/` | E5 下游 hybrid 标签 full 训练 |
 | `docs/results/b3_weak_dims_final.md` | 本文件 |
+
+---
+
+## 11. 最终保留与清理（2026-11-12）
+
+用户要求“保留一个版本的过程数据，清理过时内容”。本次按**激进清理**执行，
+工作区从约 45GB 降到约 26GB（回收约 19GB）。
+
+### 11.1 保留（最终链路）
+
+| 路径 | 内容 |
+|---|---|
+| `runs/label_regressor/` | W2 基线 + 校准系数 + val/combo 曲线（cache 已删） |
+| `runs/label_regressor_hard/` | **E2 最佳灰模** checkpoint/eval/contact sheet/cache |
+| `runs/b5_asset_mingyue_full/` | W5 基线 full（best.pth/summary/final eval） |
+| `runs/b5_asset_mingyue_hybrid_full/` | **W5 最佳** hybrid full（best.pth/summary/final eval） |
+| `runs/a2p_512_final/` | A2+ 基础学生 |
+| `runs/a2p_512_qat2_distill/` | A3 INT8 部署权重 |
+| `runs/assets/`、`runs/onnx/` | base/asset 与 ONNX 运行时 |
+| `runs/h3_audit/` | 141 帧 H3 人工审计 + 6 张 sheet + metrics |
+| `runs/weak_dims_audit/` | 诊断 JSON、contact sheet、几何/三档渲染（原始 crop 缓存已删） |
+| `runs/labels_baseline/` | MediaPipe face_landmarker 模型 + 基线标签 |
+| `runs/archive/b5_asset_mingyue/` | 旧 asset-only 的 summary + compare 图 |
+| `data/pool512/` | A1 600 train + 80 hard + combo/mocap test |
+| `data/teacher/b2free/` | H3 pilot 源视频 |
+| `data/teacher_whale/asset_mingyue{,_hybrid}/` | W5 基线/最佳 248 帧 |
+| `tmp/b5_asset/`、`tmp/hard_motion/`、`tmp/verify/labels18/` | W5 masks/aux、硬池 motion、H3 labels |
+
+### 11.2 删除（过时/可重建）
+
+- E1 负结果：`runs/label_regressor_heads/`、`nru/labels/regressor/heads.py`、
+  `train_heads.py`、`scripts/*heads*`、`configs/label_regressor_heads.yaml`
+  （报告 `docs/results/b3_heads.md` 保留）。
+- 旧 W2 v1：`runs/label_regressor_masked_v1/`。
+- 旧 asset-only：`runs/b5_asset_mingyue/`（仅 archive 保留 summary/compare）。
+- 旧 phase-A/B 消融：`runs/a2p_*`（除 `a2p_512_final`/`a2p_512_qat2_distill`）、
+  `runs/midteacher_*`、`runs/b5_smoke`、`runs/overfit20*`、`runs/train_256*`、
+  `runs/train_512` 等。
+- 旧数据：`data/pool`（256 旧池）、`data/teacher/b2`、`data/teacher_whale/asset_mingyue_w2`、
+  `data/sweep512`、`data/gauss`、`data/pool512/train/hard_000000..3`、
+  `hard_fastblink_000000`、`ceiling_*`。
+- 缓存/中间：`runs/label_regressor/cache`、`runs/weak_dims_audit/{regions,probe}_*.npz`、
+  W5 `last.pth` 与 `eval/step_{000000,000500,001000,001500}`、
+  `tmp/labels_env`、`tmp/a2p*`、`tmp/a2q`、`tmp/a3` 等。
+- `data/pool512/train` 的 600 + 80 hard clip 保留；E2 cache 保留，W2 cache 删除。
+
+### 11.3 复现注意
+
+- 重跑 W2 val/combo 评估前需重建 cache：
+  `scripts/train_label_regressor.py --config configs/label_regressor.yaml --build-cache`
+  （会同时训练；只想建 cache 可调用 `nru.labels.regressor.dataset.build_cache`）。
+- 重跑诊断 `--analyse`/区域探针前需先 `--extract`。
+- 重跑 H3 几何/MediaPipe 审计需按 `b3_label_extractor.md` §10 重建 `tmp/labels_env`。
+- E2 的 `runs/label_regressor_hard/cache` 保留，`eval_hard_pool.py` 可直接复跑。
+- W5 的 `best.pth`/summary/final eval 保留；`last.pth` 与中间 eval 已删。
