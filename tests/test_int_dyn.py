@@ -21,6 +21,7 @@ from nru.quantize import (
     float_dyn_intermediates,
     per_channel_act_names,
 )
+from nru.group_decoder import Int8GroupReference, QuantizedGroupTorchModel
 from nru.quantized_torch import QuantizedTorchModel
 from nru.reference_int import COORD_ONE, Int8Reference, load_int8
 
@@ -523,6 +524,82 @@ def test_per_channel_film_bitwise(tmp_path):
     reference = Int8Reference(params, config, check_overflow=True)
     simulation = QuantizedTorchModel(params, config, device="cpu")
     motion, velocity = _frames(79, 4)
+    _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
+
+
+def test_frame_per_channel_bitwise(tmp_path):
+    """FrameNet per-channel scales: vector input scale + C x 256 SiLU LUTs."""
+    model = _dyn_model()
+    calibration = calibrate(
+        model,
+        _batches(),
+        resolution=RESOLUTION,
+        method="max-abs",
+        per_channel=per_channel_act_names(["frame"]),
+    )
+    manifest = export_int8(
+        model,
+        calibration,
+        tmp_path / "frame_pc",
+        resolution=RESOLUTION,
+        act_per_channel=["frame"],
+    )
+    params, config = load_int8(tmp_path / "frame_pc" / "int8.npz")
+    assert params["frame.input_scale"].shape == (36,)
+    assert params["frame.silu0.lut"].shape == (16, 256)
+    assert params["frame.silu1.lut"].shape == (16, 256)
+    assert params["frame.trunk0.in_scale"].shape == (36,)
+    assert params["frame.trunk2.in_scale"].shape == (16,)
+    assert manifest["quantization"]["activation_per_channel"] == sorted(
+        per_channel_act_names(["frame"])
+    )
+    # The vector input scale is really used (a constant scale would be a scalar).
+    assert np.all(np.asarray(params["frame.input_scale"]) > 0)
+
+    reference = Int8Reference(params, config, check_overflow=True)
+    simulation = QuantizedTorchModel(params, config, device="cpu")
+    motion, velocity = _frames(83, 4)
+    _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
+    # FrameNet-only per-channel scales must not disturb the decoder path.
+    plain_cal = calibrate(model, _batches(), resolution=RESOLUTION, method="max-abs")
+    export_int8(model, plain_cal, tmp_path / "plain", resolution=RESOLUTION)
+    plain, _ = load_int8(tmp_path / "plain" / "int8.npz")
+    for key in ("char.conv0.wq", "char.silu0.lut", "char.conv4.bq"):
+        assert np.array_equal(plain[key], params[key]), key
+
+
+def test_decoder_block_bitwise(tmp_path):
+    """Group/tile block-floating-point decoder (pure INT8) is bit-exact."""
+    model = _dyn_model()
+    calibration = calibrate(
+        model,
+        _batches(),
+        resolution=RESOLUTION,
+        method="max-abs",
+        per_channel=per_channel_act_names(["char", "scene", "feat", "film"]),
+    )
+    export_int8(
+        model,
+        calibration,
+        tmp_path / "block",
+        resolution=RESOLUTION,
+        act_per_channel=["char", "scene", "feat", "film"],
+        table_per_channel=["char", "scene"],
+        dyn_table_dynamic=True,
+        decoder_block=True,
+        block_groups=4,
+        block_tile=4,
+        block_exponents=8,
+    )
+    params, config = load_int8(tmp_path / "block" / "int8.npz")
+    assert "decoder_block_json" in params
+    assert params["char.silu0.lut"].ndim == 3
+    assert params["char.sigmoid.lut"].ndim == 3
+    assert params["char.film.act.block.table"].shape == (4, 8)
+    assert "char.conv0.M" not in params
+    reference = Int8GroupReference(params, config, check_overflow=True)
+    simulation = QuantizedGroupTorchModel(tmp_path / "block" / "int8.npz", device="cpu")
+    motion, velocity = _frames(84, 3)
     _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
 
 

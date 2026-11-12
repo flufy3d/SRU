@@ -552,14 +552,24 @@ class Int8Reference:
         layers: dict[str, np.ndarray] = {}
 
         # --- FrameNet ---------------------------------------------------
-        input_scale = self._scalar("frame.input_scale")
+        input_scale = np.asarray(self.p["frame.input_scale"], dtype=np.float64)
         input_qmax = int(np.asarray(self.p.get("frame.input_qmax", INT8_MAX)).reshape(()))
-        x_q = quantize_symmetric(
-            np.concatenate([motion, velocity], axis=1),
-            input_scale,
-            qmin=-input_qmax,
-            qmax=input_qmax,
-        )
+        x = np.concatenate([motion, velocity], axis=1)
+        if input_scale.ndim == 0:
+            x_q = quantize_symmetric(
+                x,
+                float(input_scale),
+                qmin=-input_qmax,
+                qmax=input_qmax,
+            )
+        else:
+            if input_scale.shape != (x.shape[1],):
+                raise ValueError(
+                    f"frame.input_scale has shape {input_scale.shape}, expected ({x.shape[1]},)"
+                )
+            x_q = np.clip(
+                round_away(x / input_scale[None, :]), -input_qmax, input_qmax
+            ).astype(np.int64)
         if collect:
             layers["frame.input_q"] = x_q.copy()
 
@@ -655,8 +665,10 @@ class Int8Reference:
 
         char_rgb_q = char_probs[:, :3]
         alpha_q = char_probs[:, 3:4]
+        alpha = alpha_q.astype(np.int64)
         image_q = round_away_div(
-            alpha_q * char_rgb_q + (SIGMOID_LEVELS - alpha_q) * scene_probs,
+            alpha * char_rgb_q.astype(np.int64)
+            + (SIGMOID_LEVELS - alpha) * scene_probs.astype(np.int64),
             SIGMOID_LEVELS,
         )
         image_q = np.clip(image_q, 0, 255).astype(np.uint8)

@@ -82,6 +82,16 @@ import torch.nn.functional as F
 
 from .data import ClipDataset, SyntheticDataset
 from .evaluate import load_checkpoint_model
+from .block_quant import (
+    BLOCK_EXPONENTS,
+    BLOCK_GROUPS,
+    BLOCK_STEP,
+    BLOCK_TILE,
+    build_sigmoid_bank,
+    build_silu_bank,
+    group_base_from_channel_max,
+    scale_table,
+)
 from .reference_int import (
     BILINEAR_BITS,
     COORD_BITS,
@@ -230,6 +240,21 @@ class _ChannelRecorder:
 # per-channel scales (FiLM output .. sigmoid input).
 _PER_CHANNEL_ACTS = ("film.act", "conv0.out", "conv2.in", "conv2.out", "conv4.in", "conv4.out")
 
+# FrameNet is a per-frame MLP: the 256-wide hidden layers have very different
+# per-channel ranges, and the 36 input features mix motion (0..1) with velocity
+# (~0.05), so a single per-tensor scale is a poor fit.  These are the same grid
+# points the integer program already has; switching to per-channel scales only
+# changes the scale words (and makes the SiLU LUTs C x 256).
+_FRAME_ACTS = (
+    "frame.input",
+    "frame.trunk0.out",
+    "frame.trunk2.in",
+    "frame.trunk2.out",
+    "frame.heads.in",
+    "frame.z.out",
+    "frame.dyn.out",
+)
+
 
 def per_channel_act_names(branches: Sequence[str] | None) -> list[str]:
     names: list[str] = []
@@ -248,12 +273,17 @@ def per_channel_act_names(branches: Sequence[str] | None) -> list[str]:
                         f"{name}.film.gain",
                     )
                 )
+        elif branch == "frame":
+            names.extend(_FRAME_ACTS)
+        elif branch == "all":
+            names.extend(per_channel_act_names(("frame", "char", "scene", "feat", "film")))
         else:
             raise ValueError(
-                "act_per_channel branch must be 'char', 'scene' or"
-                f" 'feat', got {branch!r}"
+                "act_per_channel branch must be 'frame', 'char', 'scene', 'feat'"
+                f" or 'film', got {branch!r}"
             )
-    return names
+    # Preserve order, drop duplicates ("all" overlaps).
+    return list(dict.fromkeys(names))
 
 
 def float_dyn_intermediates(
@@ -704,6 +734,12 @@ def quantize_model_weights(
     in_scale_overrides: Mapping[str, float] | None = None,
     qmax_overrides: Mapping[str, int] | None = None,
     logit_clip: float | None = None,
+    decoder_block: bool = False,
+    block_groups: int = BLOCK_GROUPS,
+    block_tile: int = BLOCK_TILE,
+    block_exponents: int = BLOCK_EXPONENTS,
+    block_step: float = BLOCK_STEP,
+    act_stats: Mapping[str, Any] | None = None,
 ) -> dict[str, np.ndarray]:
     """Quantize every weight/bias/LUT and return the int8.npz parameter dict.
 
@@ -748,6 +784,11 @@ def quantize_model_weights(
     qmax_overrides = {
         str(k): int(v) for k, v in (qmax_overrides or {}).items()
     }
+    block_names = {
+        f"{branch}.conv{index}"
+        for branch in ("char", "scene")
+        for index in (0, 2, 4)
+    } if decoder_block else set()
     table_channels = set(table_per_channel or ())
     unknown_tables = table_channels - {"char", "scene"}
     if unknown_tables:
@@ -797,6 +838,60 @@ def quantize_model_weights(
             raise ValueError(f"{spec.name}: bad weight shape {weight.shape}")
         if not np.isfinite(weight).all() or not np.isfinite(bias).all():
             raise ValueError(f"{spec.name}: non-finite weights")
+
+        if spec.name in block_names:
+            # Group/tile block-floating-point decoder: the input scale is a
+            # runtime per-group/per-tile value, so the weights are not folded.
+            # The accumulator is int8 x int8 -> int32 per channel group; the
+            # exporter stores raw per-output-channel weight scales and an
+            # INT32 bias in s_w units.  The runtime combine is in
+            # nru.group_decoder / nru.block_quant.
+            w_scale = _per_channel_scale(weight)
+            if spec.name in weight_overrides:
+                w_scale = weight_overrides[spec.name]
+                if w_scale.shape != (spec.out_ch,):
+                    raise ValueError(
+                        f"{spec.name}: weight scale override has shape {w_scale.shape}"
+                    )
+                if not np.all(w_scale > 0):
+                    raise ValueError(f"{spec.name}: weight scale override must be positive")
+            weight_q = np.clip(
+                round_away(weight / w_scale[:, None]), INT8_MIN, INT8_MAX
+            ).astype(np.int8)
+            bias_f = round_away(bias / w_scale)
+            if float(np.abs(bias_f).max()) > float((1 << 31) - 1):
+                raise OverflowError(f"{spec.name}: bias does not fit INT32")
+            params[f"{spec.name}.wq"] = weight_q
+            params[f"{spec.name}.bq"] = bias_f.astype(np.int32)
+            params[f"{spec.name}.ws"] = w_scale.astype(np.float32)
+            save_scalar(f"{spec.name}.in_scale", in_scale)
+            save_scalar(f"{spec.name}.out_scale", out_scale)
+            continue
+
+        # Group/tile block decoder: weights are still per-output-channel
+        # INT8, but the input scale is dynamic (per group/tile), so it is not
+        # folded into the weights and no per-layer M/S is stored.
+        if decoder_block and spec.kind == "conv1x1":
+            raw_w_scale = _per_channel_scale(weight)
+            if spec.name in weight_overrides:
+                raw_w_scale = weight_overrides[spec.name]
+                if raw_w_scale.shape != (spec.out_ch,):
+                    raise ValueError(
+                        f"{spec.name}: weight scale override has shape {raw_w_scale.shape}"
+                    )
+                if not np.all(raw_w_scale > 0):
+                    raise ValueError(f"{spec.name}: weight scale override must be positive")
+            params[f"{spec.name}.wq"] = np.clip(
+                round_away(weight / raw_w_scale[:, None]), INT8_MIN, INT8_MAX
+            ).astype(np.int8)
+            bias_q = round_away(bias / raw_w_scale)
+            if float(np.abs(bias_q).max()) > float((1 << 31) - 1):
+                raise OverflowError(f"{spec.name}: bias does not fit INT32")
+            params[f"{spec.name}.bq"] = bias_q.astype(np.int32)
+            params[f"{spec.name}.ws"] = raw_w_scale.astype(np.float32)
+            save_scalar(f"{spec.name}.in_scale", in_scale)
+            save_scalar(f"{spec.name}.out_scale", out_scale)
+            continue
 
         in_scale_eff = in_scale
         if isinstance(in_scale, np.ndarray):
@@ -850,11 +945,18 @@ def quantize_model_weights(
     z = int(config.get("z_dim", 16))
     warp_scale = float(config.get("warp_scale", 0.15))
 
-    if "frame.input" not in act_scales:
+    if "frame.input" not in act_scales and "frame.input" not in channel_scales:
         raise KeyError("missing activation scale 'frame.input'")
     frame_input_qmax = 32767 if frame_int16 else INT8_MAX
     if "frame.input" in in_overrides:
         frame_input_scale = float(in_overrides["frame.input"])
+    elif "frame.input" in channel_scales:
+        frame_input_scale = np.asarray(channel_scales["frame.input"], dtype=np.float64).reshape(-1)
+        if frame_input_scale.shape != (int(config.get("input_dim", 36)),):
+            raise ValueError(
+                "frame.input per-channel scale has wrong shape"
+                f" {frame_input_scale.shape}"
+            )
     else:
         frame_input_scale = float(act_scales["frame.input"])
     save_scalar("frame.input_scale", frame_input_scale)
@@ -1075,11 +1177,15 @@ def quantize_model_weights(
             out_qmax=32767,
         )
     else:
-        params["frame.silu0.lut"] = build_silu_lut(
-            float(act_scales["frame.trunk0.out"]), float(act_scales["frame.trunk2.in"])
+        params["frame.silu0.lut"] = _stack_luts(
+            build_silu_lut,
+            scale_of("frame.trunk0.out"),
+            scale_of("frame.trunk2.in"),
         )
-        params["frame.silu1.lut"] = build_silu_lut(
-            float(act_scales["frame.trunk2.out"]), float(act_scales["frame.heads.in"])
+        params["frame.silu1.lut"] = _stack_luts(
+            build_silu_lut,
+            scale_of("frame.trunk2.out"),
+            scale_of("frame.heads.in"),
         )
 
     # -- renderer FiLM + decoder LUTs -----------------------------------
@@ -1200,6 +1306,109 @@ def quantize_model_weights(
                 build_sigmoid_lut, scale_of(f"{name}.conv4.out")
             )
 
+    if decoder_block:
+        ph = int(config.get("pixel_hidden", 32))
+        stats = act_stats or {}
+        block_acts: dict[str, dict[str, int]] = {}
+        block_conv: dict[str, dict[str, Any]] = {}
+        block_silu: dict[str, dict[str, str]] = {}
+        block_sigmoid: dict[str, dict[str, str]] = {}
+
+        def _channel_max(name: str, channels: int) -> np.ndarray:
+            entry = stats.get(name, {})
+            if "channel_max_abs" in entry:
+                values = np.asarray(entry["channel_max_abs"], dtype=np.float64).reshape(-1)
+            elif name in channel_scales:
+                values = np.asarray(channel_scales[name], dtype=np.float64).reshape(-1) * 127.0
+            else:
+                values = np.full(channels, float(act_scales.get(name, 1.0 / 127.0)) * 127.0)
+            if values.size != channels:
+                raise ValueError(f"{name}: channel stats have size {values.size}, expected {channels}")
+            return np.maximum(values, 1e-8)
+
+        for name in ("char", "scene"):
+            out_channels = 4 if name == "char" else 3
+            act_channels = {
+                f"{name}.film.act": c,
+                f"{name}.conv0.out": ph,
+                f"{name}.conv2.out": ph,
+                f"{name}.conv4.out": out_channels,
+            }
+            for act, channels in act_channels.items():
+                groups = int(block_groups) if channels % int(block_groups) == 0 else channels
+                base = group_base_from_channel_max(_channel_max(act, channels), channels, groups)
+                table = scale_table(base, block_exponents, block_step)
+                params[f"{act}.block.base"] = base.astype(np.float64)
+                params[f"{act}.block.table"] = table.astype(np.float64)
+                params[f"{act}.block.groups"] = np.asarray(groups, dtype=np.int32)
+                block_acts[act] = {"groups": groups}
+
+            params[f"{name}.silu0.lut"] = build_silu_bank(
+                params[f"{name}.conv0.out.block.table"]
+            )
+            params[f"{name}.silu1.lut"] = build_silu_bank(
+                params[f"{name}.conv2.out.block.table"]
+            )
+            params[f"{name}.sigmoid.lut"] = build_sigmoid_bank(
+                params[f"{name}.conv4.out.block.table"]
+            )
+            g_film = block_acts[f"{name}.film.act"]["groups"]
+            g_hidden = block_acts[f"{name}.conv0.out"]["groups"]
+            g_out = block_acts[f"{name}.conv4.out"]["groups"]
+            block_conv.update(
+                {
+                    f"{name}.conv0": {
+                        "in": f"{name}.film.act",
+                        "in_scale": f"{name}.film.act",
+                        "out": f"{name}.conv0.out",
+                        "groups_in": g_film,
+                        "groups_out": g_hidden,
+                    },
+                    f"{name}.conv2": {
+                        "in": f"{name}.conv2.in",
+                        "in_scale": f"{name}.conv0.out",
+                        "out": f"{name}.conv2.out",
+                        "groups_in": g_hidden,
+                        "groups_out": g_hidden,
+                    },
+                    f"{name}.conv4": {
+                        "in": f"{name}.conv4.in",
+                        "in_scale": f"{name}.conv2.out",
+                        "out": f"{name}.conv4.out",
+                        "groups_in": g_hidden,
+                        "groups_out": g_out,
+                    },
+                }
+            )
+            block_silu.update(
+                {
+                    f"{name}.silu0.lut": {
+                        "in": f"{name}.conv0.out",
+                        "out": f"{name}.conv2.in",
+                    },
+                    f"{name}.silu1.lut": {
+                        "in": f"{name}.conv2.out",
+                        "out": f"{name}.conv4.in",
+                    },
+                }
+            )
+            block_sigmoid[f"{name}.sigmoid.lut"] = {"in": f"{name}.conv4.out"}
+
+        params["decoder_block_json"] = np.asarray(
+            json.dumps(
+                {
+                    "tile": int(block_tile),
+                    "step": float(block_step),
+                    "exponents": int(block_exponents),
+                    "acts": block_acts,
+                    "conv": block_conv,
+                    "silu": block_silu,
+                    "sigmoid": block_sigmoid,
+                },
+                sort_keys=True,
+            )
+        )
+
     # -- model config / format version (self-contained npz) -------------
     params["config_json"] = np.asarray(json.dumps(dict(config), sort_keys=True))
     params["coord_bits"] = np.asarray(COORD_BITS, dtype=np.int32)
@@ -1258,6 +1467,28 @@ def _summary_numbers(
     dyn_add = 3 * c if dyn_k else 0  # taper multiply + two alignment multipliers
     frame_macs += dyn_head_macs + dyn_blend_macs
     renderer_macs += dyn_sampling + dyn_add
+
+    block_info = None
+    block_combine = 0
+    if params is not None and "decoder_block_json" in params:
+        block_cfg = json.loads(str(np.asarray(params["decoder_block_json"]).item()))
+        out_channels = {"char.conv0": ph, "char.conv2": ph, "char.conv4": 4,
+                        "scene.conv0": ph, "scene.conv2": ph, "scene.conv4": 3}
+        for conv_name, cfg in block_cfg["conv"].items():
+            block_combine += int(cfg["groups_in"]) * int(out_channels[conv_name])
+        renderer_macs += block_combine
+        block_info = {
+            "tile": int(block_cfg["tile"]),
+            "groups": {name: int(v["groups"]) for name, v in block_cfg["acts"].items()},
+            "exponents": int(block_cfg["exponents"]),
+            "step": float(block_cfg["step"]),
+            "group_combine_macs_per_pixel": int(block_combine),
+            "lut_bank_bytes": int(sum(
+                int(np.asarray(value).size)
+                for key, value in params.items()
+                if key.endswith(".lut") and np.asarray(value).ndim == 3
+            )),
+        }
 
     hw256 = 256 * 256
     hw512 = 512 * 512
@@ -1326,6 +1557,7 @@ def _summary_numbers(
         frame_activation_bytes += dyn_k
         detail["dyn_sampling"] = int(dyn_sampling)
         detail["dyn_add"] = int(dyn_add)
+        extra["decoder_block"] = block_info
         extra["dyn"] = {
             "basis": int(dyn_k),
             "table": int(dyn_d),
@@ -1669,6 +1901,11 @@ def _lut_manifest(params: Mapping[str, np.ndarray]) -> list[dict[str, Any]]:
                 "name": key[: -len(".lut")],
                 "entries": int(lut.shape[-1]),
                 **({"channels": int(lut.shape[0])} if lut.ndim == 2 else {}),
+                **(
+                    {"groups": int(lut.shape[0]), "exponents": int(lut.shape[1])}
+                    if lut.ndim == 3
+                    else {}
+                ),
                 "bytes": int(lut.size),
                 "dtype": str(lut.dtype),
                 "min": int(lut.min()),
@@ -1701,6 +1938,11 @@ def export_int8(
     decoder_int16: bool = False,
     renderer_int16: bool = False,
     frame_int16: bool = False,
+    decoder_block: bool = False,
+    block_groups: int = BLOCK_GROUPS,
+    block_tile: int = BLOCK_TILE,
+    block_exponents: int = BLOCK_EXPONENTS,
+    block_step: float = BLOCK_STEP,
 ) -> dict[str, Any]:
     """Quantize ``model`` and write ``int8.npz`` + ``int8.json``.
 
@@ -1862,6 +2104,12 @@ def export_int8(
         in_scale_overrides=in_overrides or None,
         qmax_overrides=qmax_overrides or None,
         logit_clip=logit_clip,
+        decoder_block=decoder_block,
+        block_groups=block_groups,
+        block_tile=block_tile,
+        block_exponents=block_exponents,
+        block_step=block_step,
+        act_stats=calibration.get("acts"),
     )
     npz_path = out_dir / "int8.npz"
     np.savez(npz_path, **params)
@@ -1901,6 +2149,18 @@ def export_int8(
             "warp_offset": "Q12 fixed point, INT16 bilinear weights",
             "silu": "256-entry LUT, input scale aligned",
             "sigmoid": "256-entry LUT, output 8-bit unsigned",
+            **(
+                {
+                    "decoder_block": True,
+                    "decoder_block_note": "pixel decoder activations are INT8 "
+                    "with one scale per (channel group, 8x8 tile); the scale is "
+                    "selected from a quarter-octave table and the SiLU/sigmoid "
+                    "LUT banks are (group, exponent, 256). MACs are INT8xINT8 -> "
+                    "INT32 per group; group accumulators are combined in INT64.",
+                }
+                if decoder_block
+                else {}
+            ),
             **(
                 {
                     "dyn": "coefficients INT8 (per-coefficient scale folded into the basis); "
@@ -2072,10 +2332,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--act-per-channel",
         nargs="*",
         default=None,
-        choices=("char", "scene", "feat", "film"),
-        help="opt-in: per-channel activation scales for these pixel-decoder branches"
-        " ('feat' = char.feat_sum, the FiLM input of a dyn_basis model;"
-        " 'film' = FiLM outputs and per-channel (1+gamma) gain)",
+        choices=("frame", "char", "scene", "feat", "film", "all"),
+        help="opt-in: per-channel activation scales for these branches"
+        " ('frame' = FrameNet input/hidden/heads; 'feat' = char.feat_sum,"
+        " the FiLM input of a dyn_basis model; 'film' = FiLM outputs and"
+        " per-channel (1+gamma) gain; 'all' = every branch)",
     )
     parser.add_argument(
         "--table-per-channel",
@@ -2110,6 +2371,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="opt-in: INT16 FrameNet activations (INT8 weights, 65536-entry SiLU LUTs)",
     )
+    parser.add_argument(
+        "--decoder-block",
+        action="store_true",
+        help="opt-in: group/tile block-floating-point INT8 pixel decoder "
+        "(8x8 tiles, per-group scales, 8-bit SiLU/sigmoid LUT banks)",
+    )
+    parser.add_argument("--block-groups", type=int, default=BLOCK_GROUPS)
+    parser.add_argument("--block-tile", type=int, default=BLOCK_TILE)
+    parser.add_argument("--block-exponents", type=int, default=BLOCK_EXPONENTS)
+    parser.add_argument("--block-step", type=float, default=BLOCK_STEP)
     args = parser.parse_args(argv)
 
     device_name = args.device
@@ -2159,6 +2430,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         decoder_int16=args.decoder_int16,
         renderer_int16=args.renderer_int16,
         frame_int16=args.frame_int16 or args.renderer_int16,
+        decoder_block=args.decoder_block,
+        block_groups=args.block_groups,
+        block_tile=args.block_tile,
+        block_exponents=args.block_exponents,
+        block_step=args.block_step,
     )
     summary = manifest["summary"]
     print(

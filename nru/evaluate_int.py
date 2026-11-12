@@ -417,8 +417,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     int_device_name = args.int_device
     if int_device_name == "auto":
         int_device_name = "cuda" if torch.cuda.is_available() else "cpu"
-    simulation = QuantizedTorchModel(npz_path, device=int_device_name)
-    reference = Int8Reference(*load_int8(npz_path))
+    params, config = load_int8(npz_path)
+    if "decoder_block_json" in params:
+        from .group_decoder import Int8GroupReference, QuantizedGroupTorchModel
+
+        simulation = QuantizedGroupTorchModel(npz_path, device=int_device_name)
+        reference = Int8GroupReference(params, config)
+        if int(args.batch_size) > 4:
+            print(
+                f"[evaluate_int] block decoder: capping batch-size at 4 "
+                f"(was {args.batch_size}) to bound group-accumulator memory"
+            )
+            args.batch_size = 4
+    else:
+        simulation = QuantizedTorchModel(npz_path, device=int_device_name)
+        reference = Int8Reference(params, config)
     dataset, split_name = _build_dataset(args)
     if len(dataset) == 0:
         raise SystemExit(f"empty dataset for split={args.split!r}")

@@ -418,7 +418,7 @@ class QuantizedTorchModel:
         layers: dict[str, torch.Tensor] = {}
 
         # Quantize the float input in float64 so the result matches NumPy.
-        input_scale = self._scalar("frame.input_scale")
+        input_scale = self.q["frame.input_scale"].to(torch.float64)
         input_qmax = int(
             self.q.get("frame.input_qmax", torch.tensor(INT8_MAX)).reshape(()).item()
         )

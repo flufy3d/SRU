@@ -812,6 +812,11 @@ def export_qat_checkpoint(
     resolution: Sequence[int] | None = None,
     fps: float = 60.0,
     device: torch.device | str = "cpu",
+    decoder_block: bool = False,
+    block_groups: int = 8,
+    block_tile: int = 8,
+    block_exponents: int = 32,
+    block_step: float = 0.25,
 ) -> dict[str, Any]:
     """Export a frozen QAT checkpoint with the scales it was trained on."""
     payload = torch.load(Path(checkpoint), map_location="cpu", weights_only=False)
@@ -821,6 +826,13 @@ def export_qat_checkpoint(
     model, _config, _payload = load_checkpoint_model(checkpoint, device=device)
     if resolution is None:
         resolution = model.resolution
+    weight_scales = {k: np.asarray(v) for k, v in meta["weight_scales"].items()}
+    if decoder_block:
+        # Block-decoder weights are quantized raw (no input-scale folding), so
+        # the per-channel QAT overrides are not valid for those layers.
+        for name in ("char.conv0", "char.conv2", "char.conv4",
+                     "scene.conv0", "scene.conv2", "scene.conv4"):
+            weight_scales.pop(name, None)
     export = export_int8(
         model,
         meta["calibration"],
@@ -835,9 +847,14 @@ def export_qat_checkpoint(
         decoder_int16=bool(meta.get("decoder_int16", False)),
         renderer_int16=bool(meta.get("renderer_int16", False)),
         frame_int16=bool(meta.get("frame_int16", False)),
-        weight_scales={k: np.asarray(v) for k, v in meta["weight_scales"].items()},
+        weight_scales=weight_scales,
         table_scales={k: np.asarray(v) for k, v in meta["table_scales"].items()},
         dyn_basis_scale=meta.get("dyn_basis_scale"),
+        decoder_block=decoder_block,
+        block_groups=block_groups,
+        block_tile=block_tile,
+        block_exponents=block_exponents,
+        block_step=block_step,
     )
     return export
 
@@ -1196,7 +1213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument(
         "--act-per-channel", nargs="*", default=("char", "scene", "feat", "film"),
-        choices=("char", "scene", "feat", "film"),
+        choices=("frame", "char", "scene", "feat", "film", "all"),
     )
     parser.add_argument(
         "--table-per-channel", nargs="*", default=("char", "scene"),
@@ -1242,6 +1259,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="all",
         help="'decoder' trains FiLM+decoders only; 'no_decoder' freezes the "
         "domain-sensitive FiLM/decoders and trains FrameNet/tables",
+    )
+    parser.add_argument(
+        "--val-fraction",
+        type=float,
+        default=0.0,
+        help="carve this fraction of clips out of --split as a held-out val "
+        "split when --val-split has no clips (default 0 keeps legacy behaviour)",
     )
     parser.add_argument("--val-every", type=int, default=250)
     parser.add_argument("--val-frames", type=int, default=32)
@@ -1304,6 +1328,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolution=args.resolution,
         load_mask=True,
     )
+    if len(val_dataset) == 0 and float(args.val_fraction) > 0.0 and args.split == "train":
+        from .train import _split_entries
+
+        train_entries, val_entries = _split_entries(
+            dataset.clips, float(args.val_fraction)
+        )
+        if len(train_entries) < len(dataset.clips):
+            dataset = ClipDataset(
+                args.data_root,
+                split=args.split,
+                resolution=args.resolution,
+                load_mask=True,
+                entries=train_entries,
+            )
+            val_dataset = ClipDataset(
+                args.data_root,
+                split=args.split,
+                resolution=args.resolution,
+                load_mask=True,
+                entries=val_entries,
+            )
+            print(
+                f"[qat] held-out val: {len(val_entries)} clips / "
+                f"{len(val_dataset)} frames; train {len(dataset)} frames"
+            )
     if len(val_dataset) == 0:
         print(f"[qat] no val split {args.val_split!r}; validation disabled")
         val_dataset = None
