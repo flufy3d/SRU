@@ -51,9 +51,9 @@ __all__ = [
 ]
 
 # Fixed-point conventions -----------------------------------------------------
-COORD_BITS = 12
+COORD_BITS = 16
 COORD_ONE = 1 << COORD_BITS          # 4096 == 1.0 in normalised grid space
-BILINEAR_BITS = 12                   # Q12 interpolation weights (INT16)
+BILINEAR_BITS = 16                   # Q16 interpolation weights (INT16/int32)
 SIGMOID_LEVELS = 255                 # alpha / RGB are 8-bit unsigned
 DYN_TAPER_GAIN = 10                  # border taper slope of the dyn window
 INT8_MIN = -127
@@ -204,6 +204,17 @@ class Int8Reference:
         check_overflow: bool = False,
     ):
         self.p = {str(k): np.asarray(v) for k, v in params.items()}
+        if "coord_bits" not in self.p:
+            raise ValueError(
+                "legacy int8.npz without coord_bits (exported with Q12); re-export"
+                " with the current nru.quantize before evaluating"
+            )
+        stored_bits = int(np.asarray(self.p["coord_bits"]).reshape(()))
+        if stored_bits != COORD_BITS:
+            raise ValueError(
+                f"int8.npz was exported with coord_bits={stored_bits}, but this "
+                f"build uses COORD_BITS={COORD_BITS}; re-export or pin the build"
+            )
         self.config = dict(config)
         self.check_overflow = bool(check_overflow)
         self.channels = int(self.config.get("channels", 16))
@@ -213,6 +224,7 @@ class Int8Reference:
         self._base_cache: dict[tuple[int, int], np.ndarray] = {}
         self._coord_cache: dict[tuple[int, int], np.ndarray] = {}
         self.dyn_basis = int(self.config.get("dyn_basis", 0) or 0)
+        self.dyn_dynamic = bool(int(np.asarray(self.p.get("char.dyn.dynamic", 0)).reshape(())))
         self._dyn_basis_cache: np.ndarray | None = None
         self._dyn_basis_shape: tuple[int, ...] = ()
 
@@ -232,8 +244,14 @@ class Int8Reference:
         if bound >= 1 << 31:
             raise OverflowError(f"{name}: accumulator reaches {bound}, exceeds INT32")
 
-    def _requant(self, acc: np.ndarray, multiplier: np.ndarray, shift: np.ndarray) -> np.ndarray:
-        """Per-output-channel fixed-point requantization to INT8."""
+    def _requant(
+        self,
+        acc: np.ndarray,
+        multiplier: np.ndarray,
+        shift: np.ndarray,
+        qmax: int = INT8_MAX,
+    ) -> np.ndarray:
+        """Per-output-channel fixed-point requantization to the layer grid."""
         m = np.asarray(multiplier, dtype=np.int64)
         s = np.asarray(shift, dtype=np.int64)
         if acc.ndim == 4:
@@ -241,14 +259,15 @@ class Int8Reference:
             s = s.reshape(1, -1, 1, 1)
         product = acc.astype(np.int64) * m
         out = round_away_shift(product, s)
-        return np.clip(out, INT8_MIN, INT8_MAX).astype(np.int64)
+        return np.clip(out, -qmax, qmax).astype(np.int64)
 
     def _linear(self, x_q: np.ndarray, key: str) -> np.ndarray:
         weight = np.asarray(self.p[f"{key}.wq"], dtype=np.int64)
         bias = np.asarray(self.p[f"{key}.bq"], dtype=np.int64)
         acc = x_q.astype(np.int64) @ weight.T + bias
         self._check_acc(acc, key)
-        return self._requant(acc, self.p[f"{key}.M"], self.p[f"{key}.S"])
+        qmax = int(np.asarray(self.p.get(f"{key}.qmax", INT8_MAX)).reshape(()))
+        return self._requant(acc, self.p[f"{key}.M"], self.p[f"{key}.S"], qmax)
 
     def _conv1x1(self, feat_q: np.ndarray, key: str) -> np.ndarray:
         weight = np.asarray(self.p[f"{key}.wq"], dtype=np.int64)
@@ -259,11 +278,15 @@ class Int8Reference:
         self._check_acc(acc, key)
         acc = acc.reshape(batch, height, width, weight.shape[0])
         acc = np.transpose(acc, (0, 3, 1, 2))
-        return self._requant(acc, self.p[f"{key}.M"], self.p[f"{key}.S"])
+        qmax = int(np.asarray(self.p.get(f"{key}.qmax", INT8_MAX)).reshape(()))
+        return self._requant(acc, self.p[f"{key}.M"], self.p[f"{key}.S"], qmax)
 
     def _lookup(self, x_q: np.ndarray, lut_key: str) -> np.ndarray:
-        """256-entry LUT; a ``(C, 256)`` LUT is indexed per channel (axis 1)."""
+        """LUT; 256 entries (INT8) or 65536 entries (INT16), optional per channel."""
         lut = np.asarray(self.p[lut_key], dtype=np.int64)
+        if lut.ndim == 1 and lut.size > 256:
+            index = np.clip(x_q, -32767, 32767) + 32767
+            return lut[index]
         index = np.clip(x_q, INT8_MIN, INT8_MAX) + 127
         if lut.ndim == 1:
             return lut[index]
@@ -371,11 +394,15 @@ class Int8Reference:
         return self._interpolate_corners(v00, v01, v10, v11, fx, fy)
 
     # -- per-frame expression layer (dyn) -------------------------------
-    def _dyn_blend(self, dyn_q: np.ndarray) -> np.ndarray:
+    def _dyn_blend(self, dyn_q: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Blend the INT8 basis with INT8 coefficients -> INT8 ``(B, C, D, D)``.
 
         ``acc[b, c, y, x] = sum_k dyn_q[b, k] * basis_q[k, c, y, x]`` (INT32,
         ``K`` MACs per texel), requantized per channel ``c``.
+
+        With ``char.dyn.dynamic`` the requantize scale is derived per frame and
+        channel from ``max|acc|``; the max is returned so the aligned add can
+        use the same per-frame scale.
         """
         basis = self._dyn_basis_cache
         if basis is None:
@@ -387,7 +414,19 @@ class Int8Reference:
         acc = dyn_q.astype(np.int64) @ basis
         self._check_acc(acc, "char.dyn.blend")
         acc = acc.reshape(dyn_q.shape[0], channels, size_h, size_w)
-        return self._requant(acc, self.p["char.dyn.blend_M"], self.p["char.dyn.blend_S"])
+        if self.dyn_dynamic:
+            acc_max = np.abs(acc).max(axis=(2, 3))
+            self._check_acc(acc_max, "char.dyn.blend.max")
+            shift = self._int("char.dyn.blend_shift")
+            qmax = int(np.asarray(self.p.get("char.dyn.blend_qmax", INT8_MAX)).reshape(()))
+            safe = np.maximum(acc_max, 1)
+            numerator = np.full_like(safe, qmax * (1 << shift))
+            # Positive numerator/denominator: (n + d//2)//d == round-half-up.
+            multiplier = (numerator + safe // 2) // safe
+            multiplier = np.where(acc_max > 0, multiplier, 0)
+            out = round_away_shift(acc * multiplier[:, :, None, None], shift)
+            return np.clip(out, -qmax, qmax).astype(np.int64), acc_max
+        return self._requant(acc, self.p["char.dyn.blend_M"], self.p["char.dyn.blend_S"]), None
 
     def _dyn_local(self, gx: np.ndarray, gy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Q12 character grid -> Q12 window-local coordinates ``(g - c) / half``."""
@@ -421,17 +460,42 @@ class Int8Reference:
         v11 = self._gather_batch(values, y1, x1)
         return self._interpolate_corners(v00, v01, v10, v11, fx, fy)
 
-    def _dyn_add(self, feat_q: np.ndarray, dyn_feat_q: np.ndarray, taper: np.ndarray) -> np.ndarray:
+    def _dyn_add(
+        self,
+        feat_q: np.ndarray,
+        dyn_feat_q: np.ndarray,
+        taper: np.ndarray,
+        acc_max: np.ndarray | None = None,
+    ) -> np.ndarray:
         """``feat + dyn_feat * taper`` with scale alignment -> INT8.
 
         ``dyn_feat_q * taper`` is INT8 x Q12 (INT32).  Both terms are brought to
-        the output scale with per-channel multipliers sharing one shift.
+        the output scale with per-channel multipliers sharing one shift.  With a
+        dynamic table scale the dyn term's multiplier depends on the per-frame
+        ``max|acc|`` returned by :meth:`_dyn_blend`.
         """
         m1 = np.asarray(self.p["char.dyn.add_M1"], dtype=np.int64).reshape(1, -1, 1, 1)
-        m2 = np.asarray(self.p["char.dyn.add_M2"], dtype=np.int64).reshape(1, -1, 1, 1)
-        shift = np.asarray(self.p["char.dyn.add_S"], dtype=np.int64).reshape(1, -1, 1, 1)
         tapered = dyn_feat_q.astype(np.int64) * taper[:, None]
         self._check_acc(tapered, "char.dyn.taper")
+        feat_qmax = int(np.asarray(self.p.get("char.feat_sum.qmax", INT8_MAX)).reshape(()))
+        if self.dyn_dynamic:
+            if acc_max is None:
+                raise RuntimeError("dynamic dyn table requires the blend max")
+            base = np.asarray(self.p["char.dyn.add_M2"], dtype=np.int64).reshape(
+                1, -1, 1, 1
+            )
+            norm_shift = self._int("char.dyn.add_norm_shift")
+            m2 = round_away_shift(
+                acc_max[:, :, None, None] * base, norm_shift
+            )
+            shift = self._int("char.dyn.add_S")
+            # The aligned add is a requantize combine (not a MAC); its
+            # intermediate is INT64, like the acc*M product above.
+            acc = feat_q.astype(np.int64) * m1 + tapered * m2
+            out = round_away_shift(acc, shift)
+            return np.clip(out, -feat_qmax, feat_qmax).astype(np.int64)
+        m2 = np.asarray(self.p["char.dyn.add_M2"], dtype=np.int64).reshape(1, -1, 1, 1)
+        shift = np.asarray(self.p["char.dyn.add_S"], dtype=np.int64).reshape(1, -1, 1, 1)
         acc = feat_q.astype(np.int64) * m1 + tapered * m2
         out = round_away_shift(acc, shift)
         return np.clip(out, INT8_MIN, INT8_MAX).astype(np.int64)
@@ -442,14 +506,24 @@ class Int8Reference:
         gamma_beta = self._linear(z_q, f"{prefix}.film")
         gamma_q = gamma_beta[:, :channels]
         beta_q = gamma_beta[:, channels:]
-        lut = np.asarray(self.p[f"{prefix}.film.gamma_lut"], dtype=np.int64)
-        gain = lut[np.clip(gamma_q, INT8_MIN, INT8_MAX) + 127]
-        beta_m = self._int(f"{prefix}.film.beta_m")
-        beta_s = self._int(f"{prefix}.film.beta_s")
+        gain = self._lookup(gamma_q, f"{prefix}.film.gamma_lut")
+        beta_m = np.asarray(self.p[f"{prefix}.film.beta_m"], dtype=np.int64)
+        beta_s = np.asarray(self.p[f"{prefix}.film.beta_s"], dtype=np.int64)
+        if beta_m.ndim:
+            beta_m = beta_m.reshape(1, -1)
+            beta_s = beta_s.reshape(1, -1)
         beta = round_away_shift(beta_q.astype(np.int64) * beta_m, beta_s)
         acc = feat_q.astype(np.int64) * gain[:, :, None, None] + beta[:, :, None, None]
         self._check_acc(acc, f"{prefix}.film")
-        return self._requant(acc, self.p[f"{prefix}.film.act_M"], self.p[f"{prefix}.film.act_S"])
+        act_qmax = int(
+            np.asarray(self.p.get(f"{prefix}.film.act_qmax", INT8_MAX)).reshape(())
+        )
+        return self._requant(
+            acc,
+            self.p[f"{prefix}.film.act_M"],
+            self.p[f"{prefix}.film.act_S"],
+            act_qmax,
+        )
 
     # -- forward ---------------------------------------------------------
     def forward(
@@ -479,7 +553,13 @@ class Int8Reference:
 
         # --- FrameNet ---------------------------------------------------
         input_scale = self._scalar("frame.input_scale")
-        x_q = quantize_symmetric(np.concatenate([motion, velocity], axis=1), input_scale)
+        input_qmax = int(np.asarray(self.p.get("frame.input_qmax", INT8_MAX)).reshape(()))
+        x_q = quantize_symmetric(
+            np.concatenate([motion, velocity], axis=1),
+            input_scale,
+            qmin=-input_qmax,
+            qmax=input_qmax,
+        )
         if collect:
             layers["frame.input_q"] = x_q.copy()
 
@@ -507,20 +587,26 @@ class Int8Reference:
             layers["frame.char_warp.q"] = char_warp_q.copy()
             layers["frame.scene_warp.q"] = scene_warp_q.copy()
         dyn_table_q = None
+        dyn_max = None
         if self.dyn_basis:
             dyn_q = self._linear(h, "frame.dyn")
-            dyn_table_q = self._dyn_blend(dyn_q)
+            dyn_table_q, dyn_max = self._dyn_blend(dyn_q)
             if collect:
                 layers["frame.dyn.q"] = dyn_q.copy()
                 layers["char.dyn_table.q"] = dyn_table_q.copy()
+                if dyn_max is not None:
+                    layers["char.dyn_table.max.q"] = dyn_max.copy()
 
         base = self._base_grid(height, width)
 
         def render(name: str, warp_q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             table_q = np.asarray(self.p[f"{name}.table.q"], dtype=np.int64)
             up_q = self._upsample_warp(warp_q, height, width)
-            warp_m = self._int(f"warp.{name}.m")
-            warp_s = self._int(f"warp.{name}.s")
+            warp_m = np.asarray(self.p[f"warp.{name}.m"], dtype=np.int64)
+            warp_s = np.asarray(self.p[f"warp.{name}.s"], dtype=np.int64)
+            if warp_m.ndim:
+                warp_m = warp_m.reshape(1, -1, 1, 1)
+                warp_s = warp_s.reshape(1, -1, 1, 1)
             offset_q12 = round_away_shift(up_q * warp_m, warp_s)
             gx = base[None, :, :, 0] + offset_q12[:, 0]
             gy = base[None, :, :, 1] + offset_q12[:, 1]
@@ -534,7 +620,7 @@ class Int8Reference:
                 lx, ly = self._dyn_local(gx, gy)
                 taper = self._dyn_taper(lx, ly)
                 dyn_feat_q = self._sample_batch_table(dyn_table_q, lx, ly)
-                feat_q = self._dyn_add(feat_q, dyn_feat_q, taper)
+                feat_q = self._dyn_add(feat_q, dyn_feat_q, taper, dyn_max)
                 if collect:
                     layers["char.dyn_local_q12.q"] = np.stack([lx, ly], axis=-1).copy()
                     layers["char.dyn_taper.q"] = taper.copy()

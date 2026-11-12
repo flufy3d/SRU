@@ -27,6 +27,8 @@ import numpy as np
 import torch
 
 from .reference_int import (
+    BILINEAR_BITS,
+    COORD_BITS,
     COORD_ONE,
     DYN_TAPER_GAIN,
     INT8_MAX,
@@ -60,6 +62,17 @@ class QuantizedTorchModel:
                 else {}
             )
         self.p = params
+        if "coord_bits" not in params:
+            raise ValueError(
+                "legacy int8.npz without coord_bits (exported with Q12); re-export"
+                " with the current nru.quantize before evaluating"
+            )
+        stored_bits = int(np.asarray(params["coord_bits"]).reshape(()))
+        if stored_bits != COORD_BITS:
+            raise ValueError(
+                f"int8.npz was exported with coord_bits={stored_bits}, but this "
+                f"build uses COORD_BITS={COORD_BITS}; re-export or pin the build"
+            )
         self.config = dict(config or stored_config)
         if not self.config:
             raise ValueError("int8 config missing")
@@ -94,6 +107,9 @@ class QuantizedTorchModel:
         self._base_cache: dict[tuple[int, int], torch.Tensor] = {}
         self._coord_cache: dict[tuple[int, int], torch.Tensor] = {}
         self.dyn_basis = int(self.config.get("dyn_basis", 0) or 0)
+        self.dyn_dynamic = bool(
+            int(np.asarray(self.p.get("char.dyn.dynamic", 0)).reshape(()))
+        )
         self._dyn_basis_f: torch.Tensor | None = None
         self._dyn_basis_shape: tuple[int, ...] = ()
 
@@ -120,13 +136,19 @@ class QuantizedTorchModel:
         out = torch.where(num < 0, -magnitude, magnitude)
         return torch.where(sh == 0, num, out)
 
-    def _requant(self, acc: torch.Tensor, multiplier: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
+    def _requant(
+        self,
+        acc: torch.Tensor,
+        multiplier: torch.Tensor,
+        shift: torch.Tensor,
+        qmax: int = INT8_MAX,
+    ) -> torch.Tensor:
         if acc.dim() == 4:
             multiplier = multiplier.reshape(1, -1, 1, 1)
             shift = shift.reshape(1, -1, 1, 1)
         product = acc.to(torch.int64) * multiplier.to(torch.int64)
         out = self._round_away_shift(product, shift)
-        return out.clamp(INT8_MIN, INT8_MAX)
+        return out.clamp(-qmax, qmax)
 
     def _matmul(self, x_q: torch.Tensor, key: str) -> torch.Tensor:
         weight = self.wf[key]
@@ -137,8 +159,9 @@ class QuantizedTorchModel:
         return torch.round(acc_float).to(torch.int64) + self.bi[key]
 
     def _linear(self, x_q: torch.Tensor, key: str) -> torch.Tensor:
+        qmax = int(self.q.get(f"{key}.qmax", torch.tensor(INT8_MAX)).reshape(()).item())
         return self._requant(
-            self._matmul(x_q, key), self.q[f"{key}.M"], self.q[f"{key}.S"]
+            self._matmul(x_q, key), self.q[f"{key}.M"], self.q[f"{key}.S"], qmax
         )
 
     def _conv1x1(self, feat_q: torch.Tensor, key: str) -> torch.Tensor:
@@ -146,10 +169,14 @@ class QuantizedTorchModel:
         flat = feat_q.permute(0, 2, 3, 1).reshape(-1, channels)
         acc = self._matmul(flat, key)
         acc = acc.reshape(batch, height, width, -1).permute(0, 3, 1, 2)
-        return self._requant(acc, self.q[f"{key}.M"], self.q[f"{key}.S"])
+        qmax = int(self.q.get(f"{key}.qmax", torch.tensor(INT8_MAX)).reshape(()).item())
+        return self._requant(acc, self.q[f"{key}.M"], self.q[f"{key}.S"], qmax)
 
     def _lookup(self, x_q: torch.Tensor, key: str) -> torch.Tensor:
         lut = self.q[key]
+        if lut.dim() == 1 and lut.numel() > 256:
+            index = x_q.clamp(-32767, 32767) + 32767
+            return lut[index]
         index = x_q.clamp(INT8_MIN, INT8_MAX) + 127
         if lut.dim() == 1:
             return lut[index]
@@ -193,8 +220,8 @@ class QuantizedTorchModel:
     def _pixel_index(ix: torch.Tensor, iy: torch.Tensor, table_h: int, table_w: int):
         ix = ix.clamp(0, (table_w - 1) * COORD_ONE)
         iy = iy.clamp(0, (table_h - 1) * COORD_ONE)
-        x0 = torch.bitwise_right_shift(ix, 12).clamp(0, table_w - 1)
-        y0 = torch.bitwise_right_shift(iy, 12).clamp(0, table_h - 1)
+        x0 = torch.bitwise_right_shift(ix, COORD_BITS).clamp(0, table_w - 1)
+        y0 = torch.bitwise_right_shift(iy, COORD_BITS).clamp(0, table_h - 1)
         fx = ix - x0 * COORD_ONE
         fy = iy - y0 * COORD_ONE
         x1 = (x0 + 1).clamp(max=table_w - 1)
@@ -207,9 +234,9 @@ class QuantizedTorchModel:
         fy = fy[:, None]
         wx0 = COORD_ONE - fx
         wy0 = COORD_ONE - fy
-        h0 = QuantizedTorchModel._round_away_shift(v00 * wx0 + v01 * fx, 12)
-        h1 = QuantizedTorchModel._round_away_shift(v10 * wx0 + v11 * fx, 12)
-        return QuantizedTorchModel._round_away_shift(h0 * wy0 + h1 * fy, 12)
+        h0 = QuantizedTorchModel._round_away_shift(v00 * wx0 + v01 * fx, BILINEAR_BITS)
+        h1 = QuantizedTorchModel._round_away_shift(v10 * wx0 + v11 * fx, BILINEAR_BITS)
+        return QuantizedTorchModel._round_away_shift(h0 * wy0 + h1 * fy, BILINEAR_BITS)
 
     @staticmethod
     def _gather_shared(table: torch.Tensor, y0, x0) -> torch.Tensor:
@@ -256,7 +283,7 @@ class QuantizedTorchModel:
         return self._interpolate_corners(v00, v01, v10, v11, fx, fy)
 
     # -- per-frame expression layer (dyn) -------------------------------
-    def _dyn_blend(self, dyn_q: torch.Tensor) -> torch.Tensor:
+    def _dyn_blend(self, dyn_q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         basis = self._dyn_basis_f
         if basis is None:
             raw = self.q["char.dyn.basis.q"]
@@ -269,7 +296,24 @@ class QuantizedTorchModel:
         _, channels, size_h, size_w = self._dyn_basis_shape
         acc = torch.round(torch.matmul(dyn_q.to(basis.dtype), basis)).to(torch.int64)
         acc = acc.reshape(dyn_q.shape[0], channels, size_h, size_w)
-        return self._requant(acc, self.q["char.dyn.blend_M"], self.q["char.dyn.blend_S"])
+        if self.dyn_dynamic:
+            acc_max = acc.abs().amax(dim=(2, 3))
+            shift = self._int("char.dyn.blend_shift")
+            qmax = int(
+                self.q.get("char.dyn.blend_qmax", torch.tensor(INT8_MAX)).reshape(()).item()
+            )
+            safe = acc_max.clamp(min=1)
+            numerator = torch.full_like(safe, qmax << shift)
+            multiplier = torch.div(
+                numerator + safe // 2, safe, rounding_mode="floor"
+            )
+            multiplier = torch.where(acc_max > 0, multiplier, torch.zeros_like(multiplier))
+            out = self._round_away_shift(acc * multiplier[:, :, None, None], shift)
+            return out.clamp(-qmax, qmax), acc_max
+        return (
+            self._requant(acc, self.q["char.dyn.blend_M"], self.q["char.dyn.blend_S"]),
+            None,
+        )
 
     def _dyn_local(self, gx: torch.Tensor, gy: torch.Tensor):
         center = self.q["char.dyn.center_q12"]
@@ -283,7 +327,7 @@ class QuantizedTorchModel:
     def _dyn_taper(lx: torch.Tensor, ly: torch.Tensor) -> torch.Tensor:
         tx = ((COORD_ONE - lx.abs()) * DYN_TAPER_GAIN).clamp(0, COORD_ONE)
         ty = ((COORD_ONE - ly.abs()) * DYN_TAPER_GAIN).clamp(0, COORD_ONE)
-        return QuantizedTorchModel._round_away_shift(tx * ty, 12)
+        return QuantizedTorchModel._round_away_shift(tx * ty, COORD_BITS)
 
     def _sample_batch_table(self, table_q: torch.Tensor, gx, gy) -> torch.Tensor:
         table_h, table_w = table_q.shape[2], table_q.shape[3]
@@ -295,11 +339,30 @@ class QuantizedTorchModel:
         v11 = self._gather_batch(values, y1, x1)
         return self._interpolate_corners(v00, v01, v10, v11, fx, fy)
 
-    def _dyn_add(self, feat_q: torch.Tensor, dyn_feat_q: torch.Tensor, taper: torch.Tensor) -> torch.Tensor:
+    def _dyn_add(
+        self,
+        feat_q: torch.Tensor,
+        dyn_feat_q: torch.Tensor,
+        taper: torch.Tensor,
+        acc_max: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         m1 = self.q["char.dyn.add_M1"].reshape(1, -1, 1, 1)
+        feat_qmax = int(
+            self.q.get("char.feat_sum.qmax", torch.tensor(INT8_MAX)).reshape(()).item()
+        )
+        tapered = dyn_feat_q.to(torch.int64) * taper[:, None]
+        if self.dyn_dynamic:
+            if acc_max is None:
+                raise RuntimeError("dynamic dyn table requires the blend max")
+            base = self.q["char.dyn.add_M2"].reshape(1, -1, 1, 1)
+            norm_shift = self._int("char.dyn.add_norm_shift")
+            m2 = self._round_away_shift(acc_max[:, :, None, None] * base, norm_shift)
+            shift = self._int("char.dyn.add_S")
+            acc = feat_q.to(torch.int64) * m1 + tapered * m2
+            return self._round_away_shift(acc, shift).clamp(-feat_qmax, feat_qmax)
         m2 = self.q["char.dyn.add_M2"].reshape(1, -1, 1, 1)
         shift = self.q["char.dyn.add_S"].reshape(1, -1, 1, 1)
-        acc = feat_q.to(torch.int64) * m1 + (dyn_feat_q.to(torch.int64) * taper[:, None]) * m2
+        acc = feat_q.to(torch.int64) * m1 + tapered * m2
         return self._round_away_shift(acc, shift).clamp(INT8_MIN, INT8_MAX)
 
     # -- FiLM ------------------------------------------------------------
@@ -308,12 +371,25 @@ class QuantizedTorchModel:
         gamma_beta = self._linear(z_q, f"{prefix}.film")
         gamma_q = gamma_beta[:, :channels]
         beta_q = gamma_beta[:, channels:]
-        gain = self.q[f"{prefix}.film.gamma_lut"][gamma_q.clamp(INT8_MIN, INT8_MAX) + 127]
-        beta = self._round_away_shift(
-            beta_q * self._int(f"{prefix}.film.beta_m"), self._int(f"{prefix}.film.beta_s")
-        )
+        gain = self._lookup(gamma_q, f"{prefix}.film.gamma_lut")
+        beta_m = self.q[f"{prefix}.film.beta_m"]
+        beta_s = self.q[f"{prefix}.film.beta_s"]
+        if beta_m.dim():
+            beta_m = beta_m.reshape(1, -1)
+            beta_s = beta_s.reshape(1, -1)
+        beta = self._round_away_shift(beta_q * beta_m, beta_s)
         acc = feat_q.to(torch.int64) * gain[:, :, None, None] + beta[:, :, None, None]
-        return self._requant(acc, self.q[f"{prefix}.film.act_M"], self.q[f"{prefix}.film.act_S"])
+        act_qmax = int(
+            self.q.get(
+                f"{prefix}.film.act_qmax", torch.tensor(INT8_MAX)
+            ).reshape(()).item()
+        )
+        return self._requant(
+            acc,
+            self.q[f"{prefix}.film.act_M"],
+            self.q[f"{prefix}.film.act_S"],
+            act_qmax,
+        )
 
     # -- forward ---------------------------------------------------------
     @torch.no_grad()
@@ -343,11 +419,14 @@ class QuantizedTorchModel:
 
         # Quantize the float input in float64 so the result matches NumPy.
         input_scale = self._scalar("frame.input_scale")
+        input_qmax = int(
+            self.q.get("frame.input_qmax", torch.tensor(INT8_MAX)).reshape(()).item()
+        )
         x = torch.cat([motion, velocity], dim=1).to(torch.float64)
         x_q = torch.clamp(
             torch.sign(x / input_scale) * torch.floor(torch.abs(x / input_scale) + 0.5),
-            INT8_MIN,
-            INT8_MAX,
+            -input_qmax,
+            input_qmax,
         ).to(torch.int64)
         if collect:
             layers["frame.input_q"] = x_q.clone()
@@ -377,20 +456,26 @@ class QuantizedTorchModel:
             layers["frame.char_warp.q"] = char_warp_q.clone()
             layers["frame.scene_warp.q"] = scene_warp_q.clone()
         dyn_table_q = None
+        dyn_max = None
         if self.dyn_basis:
             dyn_q = self._linear(h, "frame.dyn")
-            dyn_table_q = self._dyn_blend(dyn_q)
+            dyn_table_q, dyn_max = self._dyn_blend(dyn_q)
             if collect:
                 layers["frame.dyn.q"] = dyn_q.clone()
                 layers["char.dyn_table.q"] = dyn_table_q.clone()
+                if dyn_max is not None:
+                    layers["char.dyn_table.max.q"] = dyn_max.clone()
 
         base = self._base_grid(height, width)
 
         def render(name: str, warp_q: torch.Tensor):
             table_q = self.q[f"{name}.table.q"].to(torch.int64)
             up_q = self._upsample_warp(warp_q, height, width)
-            warp_m = self._int(f"warp.{name}.m")
-            warp_s = self._int(f"warp.{name}.s")
+            warp_m = self.q[f"warp.{name}.m"]
+            warp_s = self.q[f"warp.{name}.s"]
+            if warp_m.dim():
+                warp_m = warp_m.reshape(1, -1, 1, 1)
+                warp_s = warp_s.reshape(1, -1, 1, 1)
             offset_q12 = self._round_away_shift(up_q * warp_m, warp_s)
             gx = base[None, :, :, 0] + offset_q12[:, 0]
             gy = base[None, :, :, 1] + offset_q12[:, 1]
@@ -404,7 +489,7 @@ class QuantizedTorchModel:
                 lx, ly = self._dyn_local(gx, gy)
                 taper = self._dyn_taper(lx, ly)
                 dyn_feat_q = self._sample_batch_table(dyn_table_q, lx, ly)
-                feat_q = self._dyn_add(feat_q, dyn_feat_q, taper)
+                feat_q = self._dyn_add(feat_q, dyn_feat_q, taper, dyn_max)
                 if collect:
                     layers["char.dyn_local_q12.q"] = torch.stack([lx, ly], dim=-1).clone()
                     layers["char.dyn_taper.q"] = taper.clone()

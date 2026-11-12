@@ -452,3 +452,117 @@ def test_per_channel_works_without_dyn(tmp_path):
     )
     with pytest.raises(KeyError):
         export_int8(model, calibration, tmp_path / "bad", resolution=(32, 32), act_per_channel=["scene"])
+
+
+# ---------------------------------------------------------------------------
+# Stage-2 A3 options: per-channel tables, dynamic dyn scale, INT16 warp heads
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_dyn_and_per_channel_tables_bitwise(tmp_path):
+    model = _dyn_model()
+    calibration, manifest, params, config = _export(
+        model,
+        tmp_path / "adv",
+        act_per_channel=["char", "scene", "feat"],
+        table_per_channel=["char", "scene"],
+        dyn_table_dynamic=True,
+    )
+    assert "char.dyn.dynamic" in params and int(params["char.dyn.dynamic"]) == 1
+    assert "char.dyn.table.scale" not in params
+    assert params["char.table.scale"].shape == (C,)
+    assert params["char.feat_sum.scale"].shape == (C,)
+    assert params["char.dyn.add_norm_shift"].shape == ()
+    layers = {entry["name"]: entry for entry in manifest["layers"]}
+    assert layers["char.dyn_blend"]["out_scale"] == "per-frame/per-channel"
+    assert manifest["quantization"]["dyn_table_dynamic"] is True
+
+    reference = Int8Reference(params, config, check_overflow=True)
+    simulation = QuantizedTorchModel(params, config, device="cpu")
+    motion, velocity = _frames(77, 4)
+    ref, _sim = _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
+    # The per-frame scale is derived from the accumulator max, so every frame
+    # uses the full signed range and the max differs between frames.
+    maxima = ref["layers"]["char.dyn_table.max.q"]
+    assert maxima.shape == (4, C)
+    assert np.all(maxima >= 0)
+    assert np.abs(ref["layers"]["char.dyn_table.q"]).max() <= 127
+
+
+def test_warp_heads_int16_bitwise(tmp_path):
+    model = _dyn_model()
+    _cal, manifest, params, config = _export(model, tmp_path / "w16", warp_heads_int16=True)
+    assert int(params["frame.char_warp.qmax"]) == 32767
+    assert int(params["frame.scene_warp.qmax"]) == 32767
+    layers = {entry["name"]: entry for entry in manifest["layers"]}
+    assert layers["frame.char_warp"]["act_bits"] == 16
+    assert layers["frame.char_warp"]["acc_bound"] < 1 << 31
+    assert manifest["quantization"]["warp_heads_int16"] is True
+
+    reference = Int8Reference(params, config, check_overflow=True)
+    simulation = QuantizedTorchModel(params, config, device="cpu")
+    motion, velocity = _frames(78, 4)
+    ref, _sim = _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
+    warp = ref["layers"]["frame.char_warp.q"]
+    assert np.abs(warp).max() <= 32767
+    assert np.abs(warp).max() > 127  # the wider grid is actually used
+
+
+def test_per_channel_film_bitwise(tmp_path):
+    model = _dyn_model()
+    calibration, manifest, params, config = _export(
+        model, tmp_path / "film_pc", act_per_channel=["char", "scene", "film"]
+    )
+    assert params["char.film.gamma_lut"].shape == (C, 256)
+    assert params["scene.film.gamma_lut"].shape == (C, 256)
+    assert params["char.film.beta_m"].shape == (C,)
+    assert params["char.film.gain_scale"].shape == (C,)
+    assert manifest["quantization"]["activation_per_channel"] == sorted(
+        per_channel_act_names(["char", "scene", "film"])
+    )
+    reference = Int8Reference(params, config, check_overflow=True)
+    simulation = QuantizedTorchModel(params, config, device="cpu")
+    motion, velocity = _frames(79, 4)
+    _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
+
+
+def test_renderer_int16_bitwise(tmp_path):
+    """Full 16-bit renderer + FrameNet activations (INT8 weights)."""
+    model = _dyn_model()
+    calibration, manifest, params, config = _export(
+        model,
+        tmp_path / "r16",
+        act_per_channel=["char", "scene", "feat", "film"],
+        table_per_channel=["char", "scene"],
+        dyn_table_dynamic=True,
+        renderer_int16=True,
+    )
+    assert manifest["quantization"]["renderer_int16"] is True
+    assert manifest["quantization"]["frame_int16"] is True
+    assert params["char.table.q"].dtype == np.int16
+    assert params["scene.table.q"].dtype == np.int16
+    assert params["frame.silu0.lut"].shape == (65536,)
+    assert params["frame.silu1.lut"].shape == (65536,)
+    assert params["char.silu0.lut"].shape == (65536,)
+    assert params["char.sigmoid.lut"].shape == (65536,)
+    assert int(params["frame.input_qmax"]) == 32767
+    assert int(params["char.dyn.blend_qmax"]) == 32767
+    assert int(params["char.feat_sum.qmax"]) == 32767
+    assert int(params["char.film.act_qmax"]) == 32767
+    assert params["char.feat_sum.scale"].shape == (C,)
+    layers = {entry["name"]: entry for entry in manifest["layers"]}
+    assert layers["char.conv0"]["act_bits"] == 16
+    assert layers["frame.trunk0"]["act_bits"] == 16
+    assert layers["char.table_sample"]["act_bits"] == 16
+    assert layers["char.table"]["weight_bits"] == 16
+    # Every matmul accumulator must still fit INT32.
+    for entry in layers.values():
+        if entry.get("acc_bits") == 32:
+            assert entry["acc_bound"] < 1 << 31, entry["name"]
+
+    reference = Int8Reference(params, config, check_overflow=True)
+    simulation = QuantizedTorchModel(params, config, device="cpu")
+    motion, velocity = _frames(81, 4)
+    ref, _sim = _compare(reference, simulation, motion.numpy(), velocity.numpy(), RESOLUTION)
+    assert np.abs(ref["layers"]["frame.char_warp.q"]).max() > 127  # wider grid
+    assert np.abs(ref["layers"]["char.feat_sum.q"]).max() > 127
