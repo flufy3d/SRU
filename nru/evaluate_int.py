@@ -418,7 +418,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if int_device_name == "auto":
         int_device_name = "cuda" if torch.cuda.is_available() else "cpu"
     params, config = load_int8(npz_path)
-    if "decoder_block_json" in params:
+    if "bfp_json" in params:
+        from .bfp import BfpReference
+        from .bfp_torch import BfpTorchModel
+
+        simulation = BfpTorchModel(npz_path, device=int_device_name)
+        reference = BfpReference(params, config, check_overflow=True)
+        if int(args.batch_size) > 4:
+            print(
+                f"[evaluate_int] bfp: capping batch-size at 4 (was {args.batch_size}) "
+                "to bound the float64 accumulator memory"
+            )
+            args.batch_size = 4
+    elif "decoder_block_json" in params:
         from .group_decoder import Int8GroupReference, QuantizedGroupTorchModel
 
         simulation = QuantizedGroupTorchModel(npz_path, device=int_device_name)
