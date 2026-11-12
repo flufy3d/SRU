@@ -53,7 +53,7 @@ def parse_args():
                         choices=["procedural", "mocap", "combo"])
     # --- opt-in extensions (absent => stock 256 behaviour, v0 meta) ---
     parser.add_argument("--framing", type=str, default=None,
-                        help="named camera framing override, e.g. tight512")
+                        help="named camera framing override: tight512 | b1_closeup")
     parser.add_argument("--sensor-width", type=float, default=None,
                         help="override camera sensor width in mm (crop-zoom)")
     parser.add_argument("--shift-x", type=float, default=None, help="override lens shift_x")

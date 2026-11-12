@@ -314,8 +314,11 @@ def apply_camera(scene, camera_params: dict) -> None:
 #
 # tight512: window = 0.7786 x the stock frame, bottom edge on the stock bottom
 # edge (x 0.111..0.889, y 0.221..1.000 of the stock picture).
+# b1_closeup: tighter B-phase portrait framing matched to the B1 key visual
+# (zoom 1.47, head ~60% of frame height, shoulders at the bottom edge).
 FRAMINGS = {
     "tight512": {"sensor_width": 10.9, "shift_x": 0.0, "shift_y": -0.142},
+    "b1_closeup": {"sensor_width": 9.5, "shift_x": 0.0, "shift_y": -0.18},
 }
 _CAMERA_OVERRIDE: dict | None = None
 

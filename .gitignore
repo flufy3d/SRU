@@ -23,3 +23,7 @@ Thumbs.db
 tmp/
 .pytest_cache/
 assets/*.blend1
+
+# Local secrets (never commit)
+configs/runninghub.local.json
+configs/*.local.json

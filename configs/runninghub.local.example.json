@@ -1,0 +1,10 @@
+{
+  "api_key": "PUT_YOUR_RUNNINGHUB_API_KEY_HERE",
+  "base_url": "https://www.runninghub.ai/openapi/v2",
+  "account_status_url": "https://www.runninghub.ai/uc/openapi/accountStatus",
+  "max_concurrency": 3,
+  "poll_interval_s": 5,
+  "image_timeout_s": 600,
+  "video_timeout_s": 1800,
+  "max_consecutive_poll_errors": 3
+}
