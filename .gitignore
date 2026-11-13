@@ -8,7 +8,7 @@ venv/
 # Training artifacts
 runs/
 checkpoints/
-data/
+/data/
 outputs/
 *.pth
 *.onnx
