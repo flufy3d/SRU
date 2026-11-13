@@ -31,10 +31,9 @@ export const HEAD_LIMITS = {
   roll_deg: 20,
 };
 
-export const EYE_LIMITS = {
-  x_deg: 25,
-  y_deg: 20,
-};
+// VRM look-at input is in degrees; the model's range maps compress ±90°
+// input to roughly ±10° of eye-bone rotation. 90 keeps the full designed range.
+export const GAZE_INPUT_DEG = 90;
 
 const DEG = Math.PI / 180;
 const AXIS_X = new THREE.Vector3(1, 0, 0);
@@ -79,8 +78,6 @@ export class VrmMotionBridge {
     this.restQuaternions = new Map();
     for (const node of [
       this.head,
-      this.eyeL,
-      this.eyeR,
       this.leftUpperArm,
       this.rightUpperArm,
       this.leftLowerArm,
@@ -92,10 +89,15 @@ export class VrmMotionBridge {
     this.pose = 'relaxed';
     this.setPose('relaxed');
 
-    // This model does not bind the lookAt expressions; drive the eye bones
-    // directly instead and keep three-vrm from overwriting the weights.
-    if (vrm.lookAt) {
-      vrm.lookAt.autoUpdate = false;
+    // The repaired VRM uses lookAt.type = "expression" with morph binds on
+    // lookLeft/Right/Up/Down, so let three-vrm apply the gaze through its
+    // VRMLookAtExpressionApplier (including the asset's range maps).
+    // Disable target-following; we write yaw/pitch ourselves.
+    this.lookAt = vrm.lookAt ?? null;
+    if (this.lookAt) {
+      this.lookAt.autoUpdate = false;
+      this.lookAt.yaw = 0;
+      this.lookAt.pitch = 0;
     }
   }
 
@@ -164,13 +166,12 @@ export class VrmMotionBridge {
       );
     }
 
-    const gazeYaw = -m('eye_gaze_x') * EYE_LIMITS.x_deg * DEG;
-    const gazePitch = -m('eye_gaze_y') * EYE_LIMITS.y_deg * DEG;
-    for (const eye of [this.eyeL, this.eyeR]) {
-      const rest = eye ? this.restQuaternions.get(eye) : null;
-      if (eye && rest) {
-        setWorldAxisRotation(eye, rest, gazeYaw, gazePitch, 0);
-      }
+    if (this.lookAt) {
+      // +eye_gaze_x = character's right; VRM +yaw = character's left.
+      // +eye_gaze_y = up; VRM +pitch = down. The asset's range map turns this
+      // ±90° input into a full look expression (iris morph).
+      this.lookAt.yaw = -clamp(m('eye_gaze_x'), -1, 1) * GAZE_INPUT_DEG;
+      this.lookAt.pitch = -clamp(m('eye_gaze_y'), -1, 1) * GAZE_INPUT_DEG;
     }
 
     // three-vrm does not call expressionManager.update() until vrm.update().

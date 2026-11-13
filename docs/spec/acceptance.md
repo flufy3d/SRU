@@ -84,7 +84,8 @@ B 阶段 H3 停止后的第一阶段验收。详细记录见 `docs/results/vrm_v
 - [x] DeepSeek-chan VRM 1.0 载入（41 个表情、humanoid、40 条 spring 链）
 - [x] Motion State v0 18 维滑条 / JSON 导入导出 / 鼠标镜头
 - [x] `params.npz` → JSON 片段 → 浏览器逐帧回放（示例 `combo_000037`）
-- [x] 18 维响应验证：16/18 PASS，`eye_gaze_x/y` 因资产无眼骨权重为 WEAK
+- [x] 18 维响应验证：**18/18 PASS**
 - [x] 自然垂手 / T-pose 查看姿态（仅查看器，不属于 18 维）
-- [ ] 眼球绑定修复（模型侧；修复后应 18/18）
+- [x] 视线修复（模型侧：虹膜形态键 + lookLeft/Right/Up/Down 绑定）
+- [x] 领口宝石随头部拉伸修复（模型侧：顶部顶点改绑 chest）
 - [ ] iPad UDP → WebSocket → 查看器

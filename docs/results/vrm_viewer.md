@@ -13,10 +13,11 @@ B 阶段 H3 路线停止后，第一条可检查的替代链路已经打通：**
 |---|---|
 | `vrm-viewer/` | Vite + three.js + `@pixiv/three-vrm` 浏览器查看器 |
 | `vrm-viewer/src/motion.js` | 18 维 schema、范围、分组、预设、JSON 片段解析 |
-| `vrm-viewer/src/vrmBridge.js` | 18 维 → VRM 表情 / humanoid 骨骼 / 相机；自然垂手姿态 |
+| `vrm-viewer/src/vrmBridge.js` | 18 维 → VRM 表情 / lookAt / humanoid 骨骼 / 相机；自然垂手姿态 |
 | `vrm-viewer/src/main.js` | 渲染、滑条、鼠标、片段播放、响应验证、截图/导出 |
 | `scripts/export_motion_clip.py` | `params.npz` → 查看器 JSON |
 | `vrm-viewer/public/samples/combo_000037.motion.json` | 来自 A 阶段组合测试集的 120 帧示例（9 个维度同时激活） |
+| `vrm-viewer/public/samples/combo_000034.motion.json` | 另一个 9 维示例，含 `eye_gaze_x`，可直接看修复后的视线 |
 | `docs/spec/vrm-motion-bridge-v0.md` | 映射、轴向、限制、片段格式 |
 
 DeepSeek-chan 的 VRM（33 MB，CC BY-NC-SA 4.0）不进入 NRU 仓库；本地复制到
@@ -64,13 +65,13 @@ npm run preview
 
 | 参数 | mean Δ | changed | 结果 |
 |---|---:|---:|---|
-| `head_yaw` | 37.126 | 39.96% | PASS |
-| `head_pitch` | 32.881 | 37.73% | PASS |
-| `head_roll` | 37.778 | 39.05% | PASS |
+| `head_yaw` | 36.955 | 39.79% | PASS |
+| `head_pitch` | 32.738 | 37.56% | PASS |
+| `head_roll` | 37.607 | 38.85% | PASS |
 | `eye_blink_l` | 0.506 | 0.59% | PASS |
 | `eye_blink_r` | 0.507 | 0.59% | PASS |
-| `eye_gaze_x` | 0.010 | 0.04% | **WEAK** |
-| `eye_gaze_y` | 0.011 | 0.05% | **WEAK** |
+| `eye_gaze_x` | 0.247 | 0.31% | PASS |
+| `eye_gaze_y` | 0.197 | 0.24% | PASS |
 | `brow_raise` | 0.058 | 0.12% | PASS |
 | `brow_furrow` | 0.112 | 0.16% | PASS |
 | `mouth_open` | 0.104 | 0.09% | PASS |
@@ -79,24 +80,30 @@ npm run preview
 | `mouth_o` | 0.038 | 0.04% | PASS |
 | `mouth_u` | 0.025 | 0.05% | PASS |
 | `mouth_close` | 0.025 | 0.04% | PASS |
-| `cam_orbit_x` | 43.691 | 51.34% | PASS |
-| `cam_orbit_y` | 39.727 | 51.15% | PASS |
-| `cam_distance` | 39.260 | 47.72% | PASS |
+| `cam_orbit_x` | 43.573 | 51.42% | PASS |
+| `cam_orbit_y` | 39.728 | 51.31% | PASS |
+| `cam_distance` | 39.294 | 47.87% | PASS |
 
-**16/18 PASS**。两维 `WEAK` 不是接线错误，是资产限制：
+**18/18 PASS**。
 
-- `Head` 网格所有顶点 100% 绑定到 `head` 骨；
-- `eye.L` / `eye.R` 骨在 skin 里没有有效权重（只有 body 网格 83 个顶点有少量权重）；
-- VRM 的 `lookLeft/Right/Up/Down` 表情没有 `morphTargetBinds`，`lookAt` 也不会产生形变。
+### 5.1 模型侧修复（2026-11-13）
 
-因此查看器仍把 `eye_gaze_x/y` 写进标准化眼骨（接口完整），但模型画面不动。
-修复需要在 Blender 侧把眼球顶点绑到眼骨，或加视线形变/UV 动画后重新导出；这属于模型资产工作，
-不在本次查看器范围。
+查看器本身没有改 18 维契约；这次修的是 DeepSeek-chan 资产：
+
+- **领口宝石**：顶部 8 个顶点原先约 98% 绑定到 `head`，抬头/低头时会跟着下巴拉成长条。
+  现在刚性绑定到 `chest`，头部动作不再影响宝石形状。
+- **视线**：`Head` 上新增 4 个虹膜形态键（`EA_look_left/right/up/down`），只平移两块虹膜网格
+  （约 ±1.2cm / ±0.7cm）；VRM 的 `lookLeft/Right/Up/Down` preset 绑定到这些形态键，
+  `lookAt.type` 保持 `expression`。`eye_gaze_x/y` 通过 `vrm.lookAt` 驱动，眼白和眼睑不动。
+- 修复后的 `.vrm` 与 `.blend` 已提交到
+  [flufy3d/deepseek-chan-vrm](https://github.com/flufy3d/deepseek-chan-vrm)。
+  旧的 `.vrm` 仍然会在这两维显示 `WEAK`。
 
 ## 6. 片段回放
 
 `combo_000037` 同时激活 9 个维度：`head_pitch`、`head_roll`、`eye_blink_r`、`brow_furrow`、
-`mouth_o`、`mouth_close`、`cam_orbit_x`、`cam_orbit_y`、`cam_distance`。回放验证了：
+`mouth_o`、`mouth_close`、`cam_orbit_x`、`cam_orbit_y`、`cam_distance`。`combo_000034`
+额外覆盖 `eye_gaze_x`，可以直接检查修复后的视线。回放验证了：
 
 - `params.npz` 的 18 维可以直接导出并在浏览器中逐帧驱动 VRM；
 - 片段播放与滑条是同一个状态：拖动滑条会暂停，空格继续；
@@ -116,14 +123,13 @@ npm run preview
 - 没有身体动作、手指、下半身；只有自然垂手/ T-pose 两种查看姿态。
 - 没有 iPad UDP 输入（现有 `nru/ipad.py` 仍可用于旧链路；接到 viewer 需要 WebSocket 桥）。
 - 没有表情混合/口型同步策略；滑条直接写权重。
-- 没有修复 VRM 的眼球权重。
+- 没有做身体动作/手指/下半身；VRM 的 T-pose 和自然垂手是仅查看器姿态。
 
 ## 9. 下一步（如果要继续）
 
-1. 在 Blender 里修 DeepSeek-chan 的眼球绑定或视线形变，让 `eye_gaze_x/y` 真正可见。
-2. 把 `nru/ipad.py` 的 UDP 数据经一个本地 WebSocket 桥接到 viewer，验证 iPad 实时驱动。
-3. 给 viewer 加片段录制/导出（当前只导出单帧），以及表情预设的命名/保存。
-4. 再决定是否回到神经渲染/训练；当前链路已经可以独立作为「参数 → 角色」的验收工具。
+1. 把 `nru/ipad.py` 的 UDP 数据经一个本地 WebSocket 桥接到 viewer，验证 iPad 实时驱动。
+2. 给 viewer 加片段录制/导出（当前只导出单帧），以及表情预设的命名/保存。
+3. 再决定是否回到神经渲染/训练；当前链路已经可以独立作为「参数 → 角色」的验收工具。
 
 ## 10. 许可与署名
 

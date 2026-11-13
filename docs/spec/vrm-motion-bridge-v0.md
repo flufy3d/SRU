@@ -59,21 +59,21 @@ VRM 表情 + humanoid 骨骼 + 相机
 
 | # | Motion State | 骨骼 | 幅度 | 轴向 |
 |---|---|---|---|---|
-| 0 | `head_yaw` | `head` | ±30° | 绕 Y；`+` 为角色向右转，所以取负 |
-| 1 | `head_pitch` | `head` | ±20° | 绕 X；`+` 为抬头，所以取负 |
-| 2 | `head_roll` | `head` | ±20° | 绕 Z；`+` 为角色向右倾，取正 |
-| 5 | `eye_gaze_x` | `leftEye` / `rightEye` | ±25° | 绕 Y；`+` 为角色向右看，取负 |
-| 6 | `eye_gaze_y` | `leftEye` / `rightEye` | ±20° | 绕 X；`+` 为向上看，取负 |
+| 0 | `head_yaw` | `head` 骨 | ±30° | 绕 Y；`+` 为角色向右转，所以取负 |
+| 1 | `head_pitch` | `head` 骨 | ±20° | 绕 X；`+` 为抬头，所以取负 |
+| 2 | `head_roll` | `head` 骨 | ±20° | 绕 Z；`+` 为角色向右倾，取正 |
+| 5 | `eye_gaze_x` | `lookLeft` / `lookRight` 表情 → 虹膜形态键 | lookAt 输入 ±90° | `+` 为角色向右看，查看器写 `yaw = -90×x` |
+| 6 | `eye_gaze_y` | `lookUp` / `lookDown` 表情 → 虹膜形态键 | lookAt 输入 ±90° | `+` 为向上看，查看器写 `pitch = -90×y` |
 
 头部只驱动 `head` 骨，和旧 Blender 后端的语义一致；不额外分给 `neck`，避免同一角度被放大。
-视线不使用 `vrm.lookAt`（该模型的 `lookLeft/Right/Up/Down` 表情没有 `morphTargetBinds`，
-`lookAt` 打开也不会产生形变），而是直接旋转标准化眼骨；同时设置 `vrm.lookAt.autoUpdate = false`
-防止运行时覆盖。
+视线通过 VRM 的 `lookAt`（`type: "expression"`）驱动：`lookLeft/Right/Up/Down` 四个 preset
+绑定到 `Head` 的 `EA_look_*` 形态键，只平移两块虹膜网格（约 ±1.2cm / ±0.7cm），眼白和眼睑不动。
+查看器把 `vrm.lookAt.autoUpdate` 关掉，直接写 `yaw` / `pitch`，让模型自己的 range map 决定
+最终表情权重。
 
-**已知限制（模型侧）**：DeepSeek-chan 的 `Head` 网格全部顶点只绑定到 `head` 骨，
-`eye.L` / `eye.R` 骨没有有效蒙皮权重，也没有视线形变/UV 动画。因此 `eye_gaze_x/y`
-在接口上已接线，但在这个资产上画面不响应；查看器的 18 维响应验证会把这两维标为 `WEAK`。
-要真正动眼球，需要在 Blender 里把眼球顶点绑到眼骨，或增加视线形变/UV 动画后重新导出 VRM。
+> **2026-11-13 模型修复**：旧版 DeepSeek-chan 的 `lookLeft/Right/Up/Down` 没有
+> `morphTargetBinds`，`Head` 又全部绑定到 `head` 骨，所以视线完全不响应。现在的模型已经
+> 补上 4 个虹膜形态键并重新绑定；旧模型仍会显示 `WEAK`，请使用修复后的 `.vrm`。
 
 ### 3.3 相机
 
@@ -133,6 +133,6 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 
 - 18 维全部在查看器中可写、可读、可导出。
 - 18 维响应验证：逐维推到极值，与中性帧比较 256×256 渲染的 RGB 差。
-- DeepSeek-chan 上 **16/18** 维有可测响应；`eye_gaze_x` / `eye_gaze_y` 因资产缺少眼骨权重为 `WEAK`。
+- DeepSeek-chan 上 **18/18** 维有可测响应（2026-11-13 修复视线与领口宝石之后）。
 - 详细数字、截图和运行方式见 `docs/results/vrm_viewer.md`。
 - 模型许可：CC BY-NC-SA 4.0；模型文件不进入 NRU 仓库。

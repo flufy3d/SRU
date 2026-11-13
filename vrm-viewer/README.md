@@ -51,7 +51,7 @@ npm run preview
 | `R` | 全部归零 |
 | `1`–`7` | 预设：中性、微笑、眨眼、看右、惊讶、皱眉、镜头右 |
 | `S` | 保存当前画面 PNG |
-| 「验证 18 维」 | 逐维推到极值，与中性帧做像素差，确认每一维都有响应（本资产 16/18） |
+| 「验证 18 维」 | 逐维推到极值，与中性帧做像素差，确认每一维都有响应（本资产 18/18） |
 | 「姿态」 | 自然垂手 / T-pose；只影响查看器，不写入 18 维 |
 
 ## 参数片段
@@ -64,8 +64,10 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 ```
 
 然后点「载入片段」，或直接把 JSON 拖进画面。片段按 `fps` 播放，帧间线性插值；
-拖动滑条会自动暂停，进入手动模式。仓库里带了一个 `public/samples/combo_000037.motion.json`
-作为示例（来自 A 阶段组合测试集）。
+拖动滑条会自动暂停，进入手动模式。仓库里带了两个示例（来自 A 阶段组合测试集）：
+
+- `public/samples/combo_000037.motion.json`：9 维同时激活，含头部/相机/表情；
+- `public/samples/combo_000034.motion.json`：9 维同时激活，含 `eye_gaze_x`，可直接看修复后的视线。
 
 ## 映射
 
@@ -77,9 +79,12 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 - 眨眼、眉毛、嘴型 → VRM 表情（优先用 `detail_*` 自定义表情，避免 preset 把眼睛和嘴绑在一起）；
 - 相机三维 → 围绕头部目标点的方位角 / 仰角 / 距离。
 
-已知限制：DeepSeek-chan 的 `Head` 网格没有绑定 `eye.L/R` 眼骨，VRM 的
-`lookLeft/Right/Up/Down` 表情也没有 `morphTargetBinds`。所以 `eye_gaze_x/y` 已接线但画面不动，
-「验证 18 维」会显示 WEAK；需要在 Blender 侧修模型后才能 18/18。
+2026-11-13 的 DeepSeek-chan 模型修复了视线：`lookLeft/Right/Up/Down` 现在绑定到
+`Head` 的虹膜形态键，`eye_gaze_x/y` 通过 VRM lookAt 驱动虹膜移动。旧的模型文件在这两维上会
+显示 WEAK；请使用修复后的 `DeepSeek-chan.vrm`。
+
+> 模型修复同时处理了领口宝石：原先顶部 8 个顶点绑定到 `head`，抬头/低头时会被拉成长条；
+> 现在改为刚性绑定到 `chest`。
 
 ## 模型许可
 
