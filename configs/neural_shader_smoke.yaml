@@ -1,0 +1,84 @@
+# Conditional neural shader — 300-step synthetic smoke (phase 1).
+#
+#   .venv/Scripts/python.exe -m nru.train_shader --config configs/neural_shader_smoke.yaml
+#
+# Purpose: prove the model/loss/gradient path on deterministic dummy buffers.
+# This is NOT an appearance-quality run; real buffers land after M1 gates.
+run_name: neural_shader_smoke
+seed: 20261113
+device: auto
+determinism: false
+
+data:
+  kind: dummy
+  resolution: 256
+  batch_size: 8
+  num_workers: 0
+  num_clips: 4
+  frames_per_clip: 32
+  limit: 128
+  val_limit: 32
+
+model:
+  resolution: 256
+  style_dim: 128
+  motion_dim: 18
+  landmark_dim: 478
+  parts: 32
+  part_embed_dim: 16
+  base_channels: 16
+  context_channels: 48
+  context_scale: 8
+  decoder_channels: 16
+  residual_layers: 4
+  residual_channels: 8
+  residual_scale: 4
+  residual_feature_dim: 4
+  cond_dim: 64
+  cond_hidden: 64
+  film_std: 0.02
+  adapter_latent: 32
+  adapter_film_std: 0.05
+  texture_channels: 16
+  texture_size: 64
+  part_alpha_scale: 1.0     # training always full part_alpha
+  return_layers: false
+  near: 0.1
+  far: 2.0
+  strict_resolution: true
+  init_from: null
+
+loss:
+  mse: 1.0
+  l1: 0.5
+  alpha_bce: 0.2
+  part_bce: 0.2
+  perceptual: 0.01
+  temporal: 0.01
+  body_weight: 1.0
+  face_weight: 2.0
+  eye_weight: 3.0
+  mouth_weight: 3.0
+  hair_weight: 1.5
+  accessory_weight: 1.2
+  perceptual_size: 128
+  perceptual_layer_weights: [1.0, 1.0, 1.0]
+  temporal_beta: 0.01
+
+train:
+  max_steps: 300
+  lr: 0.002
+  weight_decay: 0.0001
+  warmup_steps: 20
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  log_every: 10
+  eval_every: 100
+  save_every: 100
+  check_finite_grads: true
+  amp: none
+
+eval:
+  batch_size: 8
+  num_workers: 0
+  max_batches: 4

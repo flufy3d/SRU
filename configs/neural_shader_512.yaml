@@ -1,0 +1,84 @@
+# Conditional neural shader — production-shape 512 config (appearance only).
+#
+#   .venv/Scripts/python.exe -m nru.train_shader --config configs/neural_shader_512.yaml --max-steps 50
+#
+# This is the 512 L0 shape used for the parameter/MAC budget and ONNX export.
+# Real training is blocked until the M1 gate and agents A/B/D deliver buffers.
+run_name: neural_shader_512
+seed: 20261113
+device: auto
+determinism: false
+
+data:
+  kind: dummy
+  resolution: 512
+  batch_size: 2
+  num_workers: 0
+  num_clips: 2
+  frames_per_clip: 16
+  limit: 32
+  val_limit: 8
+
+model:
+  resolution: 512
+  style_dim: 128
+  motion_dim: 18
+  landmark_dim: 478
+  parts: 32
+  part_embed_dim: 16
+  base_channels: 16
+  context_channels: 48
+  context_scale: 8
+  decoder_channels: 16
+  residual_layers: 4
+  residual_channels: 8
+  residual_scale: 4
+  residual_feature_dim: 4
+  cond_dim: 64
+  cond_hidden: 64
+  film_std: 0.02
+  adapter_latent: 32
+  adapter_film_std: 0.05
+  texture_channels: 16
+  texture_size: 64
+  part_alpha_scale: 1.0
+  return_layers: false
+  near: 0.1
+  far: 2.0
+  strict_resolution: true
+  init_from: null
+
+loss:
+  mse: 1.0
+  l1: 0.5
+  alpha_bce: 0.2
+  part_bce: 0.2
+  perceptual: 0.01
+  temporal: 0.01
+  body_weight: 1.0
+  face_weight: 2.0
+  eye_weight: 3.0
+  mouth_weight: 3.0
+  hair_weight: 1.5
+  accessory_weight: 1.2
+  perceptual_size: 128
+  perceptual_layer_weights: [1.0, 1.0, 1.0]
+  temporal_beta: 0.01
+
+train:
+  max_steps: 500
+  lr: 0.001
+  weight_decay: 0.0001
+  warmup_steps: 20
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  log_every: 10
+  eval_every: 100
+  save_every: 100
+  check_finite_grads: true
+  amp: none
+
+eval:
+  batch_size: 2
+  num_workers: 0
+  max_batches: 2

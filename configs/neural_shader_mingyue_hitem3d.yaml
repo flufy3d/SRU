@@ -1,0 +1,106 @@
+# Conditional neural shader — M2 HiTem3D variant (config only; no training).
+#
+# HiTem3D provides a per-character base with a real 4096 UV texture.  The shader
+# must see that base RGB (control.npz key "rgb", (T,3,512,512) uint8/float16)
+# so it refines identity/hair/clothes detail instead of reconstructing it from
+# geometry.  Vita uses the same Base Family v2 base + v4 residual path.
+#
+# A/B have not produced data/b8/mingyue_hitem3d yet, so --check-data must fail
+# clearly (exit 2) until the dataset and control.npz["rgb"] exist.
+#
+# Data check (expected to fail while the HiTem3D dataset is absent):
+#   .venv/Scripts/python.exe -m nru.train_shader --config configs/neural_shader_mingyue_hitem3d.yaml --check-data
+#
+# No long run before M2 gate:
+#   .venv/Scripts/python.exe -m nru.train_shader --config configs/neural_shader_mingyue_hitem3d.yaml
+run_name: neural_shader_mingyue_hitem3d
+seed: 20261113
+device: auto
+determinism: false
+
+data:
+  kind: base_family
+  root: data/b8/mingyue_hitem3d
+  split: train
+  val_split: val
+  style_code: data/b8/mingyue_hitem3d/style_code.npy  # baked with the HiTem3D asset
+  resolution: 512
+  batch_size: 2
+  num_workers: 0
+  limit: null
+  val_limit: null
+
+model:
+  resolution: 512
+  style_dim: 128
+  motion_dim: 18
+  # A's v2 control maps store 26 named landmarks, not the 478-point
+  # MediaPipe-compatible array in base_family_v1.md §4.  The main agent is
+  # updating the contract to 26 for base-family-v1.
+  landmark_dim: 26
+  parts: 32
+  part_embed_dim: 16
+  base_channels: 16
+  # HiTem3D: feed the textured base RGB into the stem (3 extra channels).
+  base_rgb: true
+  context_channels: 48
+  context_scale: 8
+  decoder_channels: 16
+  residual_layers: 4
+  residual_channels: 8
+  residual_scale: 4
+  residual_feature_dim: 4
+  cond_dim: 64
+  cond_hidden: 64
+  film_std: 0.02
+  adapter_latent: 32
+  adapter_film_std: 0.05
+  texture_channels: 16
+  texture_size: 64
+  part_alpha_scale: 1.0     # training always full part_alpha
+  return_layers: false
+  # Camera far is 10 m, but visible depth is 0.9–2.26 m.  A 3 m shader
+  # normalization keeps depth contrast; this is not the camera far plane.
+  near: 0.1
+  far: 3.0
+  strict_resolution: true
+  init_from: null
+
+loss:
+  mse: 1.0
+  l1: 0.5
+  alpha_bce: 0.2
+  part_bce: 0.2
+  perceptual: 0.01
+  temporal: 0.02
+  body_weight: 1.0
+  face_weight: 2.0
+  eye_weight: 3.0
+  mouth_weight: 3.0
+  hair_weight: 1.5
+  accessory_weight: 1.2
+  perceptual_size: 128
+  perceptual_layer_weights: [1.0, 1.0, 1.0]
+  temporal_beta: 0.01
+
+train:
+  max_steps: 500
+  lr: 0.001
+  weight_decay: 0.0001
+  warmup_steps: 50
+  min_lr_ratio: 0.05
+  grad_clip: 1.0
+  log_every: 10
+  eval_every: 100
+  save_every: 100
+  check_finite_grads: true
+  amp: none
+  # Per-character fit only (freeze shared backbone):
+  # freeze_prefix: "adapter."
+  # Underfit fallback: freeze_prefix: ["adapter.", "decoder2."]
+  freeze_prefix: null
+
+eval:
+  batch_size: 2
+  num_workers: 0
+  max_batches: 8
