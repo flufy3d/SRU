@@ -26,7 +26,7 @@ SRU 的软件金模型和板卡输出都与它比较。
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 文档、框架、种子实现 | ✅ 2026-11-14 |
-| M1 | 切分器与定点金模型（犹他茶壶） | 待做 |
+| M1 | 切分器与定点金模型（犹他茶壶） | 进行中（M1.1 完成） |
 | M2 | 资产编译器（溟月 VRM → 面片资产） | 待做 |
 | M3 | 动画与驱动（18 维、iPad、身体） | 待做 |
 | M4 | 材质、光照、Deep Shadow Maps | 待做 |
@@ -48,6 +48,7 @@ uv pip install -r requirements.txt
 
 # 用软件金模型渲染测试场景
 .venv/Scripts/python.exe -m sru.render --scene torus --out tmp/torus.png
+.venv/Scripts/python.exe -m sru.render --scene teapot --out tmp/teapot.png
 
 # 参考渲染器（溟月 + 18 维滑条）
 cp ../deepseek-chan-vrm/DeepSeek-chan.vrm vrm-viewer/public/

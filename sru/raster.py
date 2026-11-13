@@ -112,7 +112,7 @@ def render(
     ctrl_max = int(np.abs(q_tbl).max())
     for a, b in sorted({(int(x), int(y)) for x, y in zip(ku[visible], kv[visible])}):
         sel = visible & (ku == a) & (kv == b)
-        pts_i = patch.dice(q_ctrl[sel], a, b)  # 精确整数
+        pts_i = patch.dice(q_ctrl[sel], a, b, basis=scene.basis)  # 精确整数
         max_bits = max(max_bits, patch.required_bits(ctrl_max, a, b))
         # ---- 以下为浮点占位（M1：定点倒数、定点法线）----
         pts = pts_i.astype(np.float64) / (patch.fd_scale(a, b) * (1 << CTRL_FRAC_BITS))

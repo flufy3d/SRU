@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -13,6 +14,7 @@ class PatchScene:
 
     ctrl: np.ndarray
     index: np.ndarray
+    basis: str = "bspline"
 
     @property
     def num_patches(self) -> int:
@@ -39,4 +41,34 @@ def torus(nu: int = 48, nv: int = 24, major: float = 1.0, minor: float = 0.4) ->
     return PatchScene(ctrl=ctrl, index=index)
 
 
-SCENES = {"torus": torus}
+def _load_teapot_raw() -> tuple[np.ndarray, np.ndarray]:
+    path = Path(__file__).resolve().parent / "data" / "teapot.data"
+    verts: dict[int, tuple[float, float, float]] = {}
+    patches: list[list[int]] = []
+    for line in path.read_text(encoding="ascii", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[0].isdigit():
+            try:
+                x, y, z = (float(parts[1]), float(parts[2]), float(parts[3]))
+            except ValueError:
+                continue
+            verts[int(parts[0])] = (x, y, z)
+        elif len(parts) == 17 and parts[0].isdigit() and all(p.lstrip("-").isdigit() for p in parts[1:]):
+            patches.append([int(p) for p in parts[1:]])
+    if not verts or not patches:
+        raise RuntimeError("茶壶数据解析失败")
+    n = max(verts)
+    ctrl = np.zeros((n, 3), dtype=np.float64)
+    for idx, (x, y, z) in verts.items():
+        ctrl[idx - 1] = (x, y, z)
+    patch_arr = (np.asarray(patches, dtype=np.int64) - 1).reshape(-1, 4, 4)
+    return ctrl, patch_arr
+
+
+def teapot() -> PatchScene:
+    ctrl, index = _load_teapot_raw()
+    ctrl = (ctrl - ctrl.mean(axis=0)) * 0.5
+    return PatchScene(ctrl=ctrl, index=index, basis="bezier")
+
+
+SCENES = {"torus": torus, "teapot": teapot}

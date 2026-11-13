@@ -25,6 +25,25 @@ BSPLINE_M6 = np.array(
     dtype=np.int64,
 )
 
+# 6 * (Bézier 基 -> 幂基)。Bézier 基本身分母为 1，这里统一乘 6 以与 B 样条共用 36 的放大因子
+# （fd_scale = 36 * 2^(3ku+3kv)），便于下游不区分基类型。第 i 行是 t^i 的系数，列是 4 个控制点。
+BEZIER_M6 = 6 * np.array(
+    [
+        [1, 0, 0, 0],
+        [-3, 3, 0, 0],
+        [3, -6, 3, 0],
+        [-1, 3, -3, 1],
+    ],
+    dtype=np.int64,
+)
+
+BASIS_MATRICES = {"bspline": BSPLINE_M6, "bezier": BEZIER_M6}
+
+
+def _basis_matrix(basis: str) -> np.ndarray:
+    if basis not in BASIS_MATRICES:
+        raise ValueError(f"未知基类型 {basis!r}，可选 {sorted(BASIS_MATRICES)}")
+    return BASIS_MATRICES[basis]
 
 def fd_scale(ku: int, kv: int) -> int:
     """整数切分输出相对真实坐标的放大倍数。"""
@@ -45,9 +64,9 @@ def fd_init_matrix(k: int) -> np.ndarray:
     )
 
 
-def eval_float(ctrl: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+def eval_float(ctrl: np.ndarray, u: np.ndarray, v: np.ndarray, basis: str = "bspline") -> np.ndarray:
     """浮点参考：ctrl (..., 4, 4, C)，u/v 可广播，返回 (..., *u.shape, C)。"""
-    m = BSPLINE_M6.astype(np.float64) / 6.0
+    m = _basis_matrix(basis).astype(np.float64) / 6.0
     u = np.asarray(u, dtype=np.float64)
     v = np.asarray(v, dtype=np.float64)
     bu = np.stack([u**i for i in range(4)], axis=-1) @ m  # (..., 4)
@@ -65,7 +84,7 @@ def required_bits(ctrl_max_abs: int, ku: int, kv: int) -> int:
     return bound.bit_length() + 1
 
 
-def dice(ctrl: np.ndarray, ku: int, kv: int) -> np.ndarray:
+def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline") -> np.ndarray:
     """位精确前向差分切分。
 
     ctrl: 整数数组 (N, 4, 4, C)。返回 (N, 2^kv + 1, 2^ku + 1, C)，
@@ -81,7 +100,7 @@ def dice(ctrl: np.ndarray, ku: int, kv: int) -> np.ndarray:
     max_abs = int(max(abs(int(ctrl.max())), abs(int(ctrl.min())))) if ctrl.size else 0
     dtype = np.int64 if required_bits(max_abs, ku, kv) <= 63 else object
 
-    m = BSPLINE_M6.astype(object)
+    m = _basis_matrix(basis).astype(object)
     eu = fd_init_matrix(ku)
     ev = fd_init_matrix(kv)
     # d[n, i, j, c]：u 方向第 i 阶差分的 v 方向第 j 阶差分。
@@ -112,3 +131,50 @@ def max_ctrl_step(ctrl: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     du = np.linalg.norm(ctrl[:, 1:] - ctrl[:, :-1], axis=-1).max(axis=(1, 2))
     dv = np.linalg.norm(ctrl[:, :, 1:] - ctrl[:, :, :-1], axis=-1).max(axis=(1, 2))
     return du, dv
+
+
+
+BS2BZ_INT = np.array(
+    [[1, 4, 1, 0],
+     [0, 4, 2, 0],
+     [0, 2, 4, 0],
+     [0, 1, 4, 1]],
+    dtype=object,
+)
+
+BZ2BS_INT = np.array(
+    [[6, -7, 2, 0],
+     [0, 2, -1, 0],
+     [0, -1, 2, 0],
+     [0, 2, -7, 6]],
+    dtype=object,
+)
+
+
+def _transform_ctrl(ctrl: np.ndarray, M: np.ndarray) -> np.ndarray:
+    ctrl = np.asarray(ctrl)
+    if ctrl.shape[-2:] == (4, 4):
+        tmp = np.einsum("ui,...ij->...uj", M, ctrl.astype(object))
+        return np.einsum("vj,...uj->...uv", M, tmp)
+    if len(ctrl.shape) >= 3 and ctrl.shape[-3:-1] == (4, 4):
+        tmp = np.einsum("ui,...ijc->...ujc", M, ctrl.astype(object))
+        return np.einsum("vj,...ujc->...uvc", M, tmp)
+    raise ValueError("ctrl 的最后两维必须是 (4, 4)")
+
+
+def bspline_to_bezier(ctrl: np.ndarray) -> np.ndarray:
+    """把均匀三次 B 样条控制点转为等价的 Bézier 控制点（浮点，分母 6）。
+
+    B 样条控制点为整数时，结果一般有分母 6；如需整数控制点，
+    请先将 B 样条控制点整体放大 6 倍再调用本函数。
+    """
+    out = _transform_ctrl(ctrl, BS2BZ_INT)
+    return out.astype(np.float64) / 36.0
+
+
+def bezier_to_bspline(ctrl: np.ndarray) -> np.ndarray:
+    """把 Bézier 控制点转为等价的均匀三次 B 样条控制点（整数矩阵，整数输入保持整数）。"""
+    out = _transform_ctrl(ctrl, BZ2BS_INT)
+    if np.issubdtype(np.asarray(ctrl).dtype, np.integer):
+        return out.astype(np.int64)
+    return out.astype(np.float64)
