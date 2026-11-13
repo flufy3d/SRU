@@ -83,8 +83,8 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 `Head` 的虹膜形态键，`eye_gaze_x/y` 通过 VRM lookAt 驱动虹膜移动。旧的模型文件在这两维上会
 显示 WEAK；请使用修复后的 `DeepSeek-chan.vrm`。
 
-> 模型修复同时处理了领口宝石：原先顶部 8 个顶点绑定到 `head`，抬头/低头时会被拉成长条；
-> 现在改为刚性绑定到 `chest`。
+> 模型修复同时处理了领口宝石和头发穿胸：宝石顶部 8 个顶点从 `head` 改绑 `chest`；
+> 胸部 collider 半径加大（chest 0.15 / 两侧 sphere 0.13），转头时长发不再插进胸前布料。
 
 ## 模型许可
 

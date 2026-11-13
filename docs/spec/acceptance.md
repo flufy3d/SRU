@@ -88,4 +88,5 @@ B 阶段 H3 停止后的第一阶段验收。详细记录见 `docs/results/vrm_v
 - [x] 自然垂手 / T-pose 查看姿态（仅查看器，不属于 18 维）
 - [x] 视线修复（模型侧：虹膜形态键 + lookLeft/Right/Up/Down 绑定）
 - [x] 领口宝石随头部拉伸修复（模型侧：顶部顶点改绑 chest）
+- [x] 转头时头发穿胸修复（模型侧：加大 chest / 胸部 collider）
 - [ ] iPad UDP → WebSocket → 查看器

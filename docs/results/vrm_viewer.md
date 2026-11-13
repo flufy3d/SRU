@@ -95,6 +95,9 @@ npm run preview
 - **视线**：`Head` 上新增 4 个虹膜形态键（`EA_look_left/right/up/down`），只平移两块虹膜网格
   （约 ±1.2cm / ±0.7cm）；VRM 的 `lookLeft/Right/Up/Down` preset 绑定到这些形态键，
   `lookAt.type` 保持 `expression`。`eye_gaze_x/y` 通过 `vrm.lookAt` 驱动，眼白和眼睑不动。
+- **头发穿胸**：转头时长发会插进胸前布料。把 `chest` 胶囊 collider 半径从 0.12 提到 **0.15**，
+  两侧胸部 sphere collider 从 0.08 提到 **0.13**；动态转头时头发被推到胸前表面之外，
+  不再穿进 blouse。
 - 修复后的 `.vrm` 与 `.blend` 已提交到
   [flufy3d/deepseek-chan-vrm](https://github.com/flufy3d/deepseek-chan-vrm)。
   旧的 `.vrm` 仍然会在这两维显示 `WEAK`。
