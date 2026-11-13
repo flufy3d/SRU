@@ -1,0 +1,187 @@
+/**
+ * Motion State v0 -> VRM 1.0.
+ *
+ * The DeepSeek-chan VRM exposes the standard VRM preset expressions plus
+ * "detail_*" custom expressions that isolate the mouth / brow components.
+ * Using the detail expressions avoids the eye+mouth coupling of presets such
+ * as "happy" and "angry", which would make single-dimension sweeps ambiguous.
+ */
+
+import * as THREE from 'three';
+import { clamp, DIM_INDEX } from './motion.js';
+
+export const EXPRESSION_BINDINGS = {
+  eye_blink_l: [{ name: 'detail_blink_L', gain: 1 }],
+  eye_blink_r: [{ name: 'detail_blink_R', gain: 1 }],
+  brow_raise: [{ name: 'detail_brow_surprised', gain: 1 }],
+  brow_furrow: [{ name: 'detail_brow_angry', gain: 1 }],
+  mouth_open: [{ name: 'detail_aa', gain: 1 }],
+  mouth_smile: [{ name: 'detail_happy_mouth', gain: 1 }],
+  mouth_frown: [{ name: 'detail_sad_mouth', gain: 1 }],
+  mouth_o: [{ name: 'detail_oh', gain: 1 }],
+  mouth_u: [{ name: 'detail_ou', gain: 1 }],
+  // VRM 1.0 has no mouthClose morph target. "ih" is the closest
+  // closed-mouth shape in this model; keep the approximation explicit.
+  mouth_close: [{ name: 'detail_ih', gain: 0.65 }],
+};
+
+export const HEAD_LIMITS = {
+  yaw_deg: 30,
+  pitch_deg: 20,
+  roll_deg: 20,
+};
+
+export const EYE_LIMITS = {
+  x_deg: 25,
+  y_deg: 20,
+};
+
+const DEG = Math.PI / 180;
+const AXIS_X = new THREE.Vector3(1, 0, 0);
+const AXIS_Y = new THREE.Vector3(0, 1, 0);
+const AXIS_Z = new THREE.Vector3(0, 0, 1);
+
+const _qYaw = new THREE.Quaternion();
+const _qPitch = new THREE.Quaternion();
+const _qRoll = new THREE.Quaternion();
+const _q = new THREE.Quaternion();
+
+function setWorldAxisRotation(node, restQuat, yaw, pitch, roll) {
+  if (!node) return;
+  _qYaw.setFromAxisAngle(AXIS_Y, yaw);
+  _qPitch.setFromAxisAngle(AXIS_X, pitch);
+  _qRoll.setFromAxisAngle(AXIS_Z, roll);
+  _q.copy(restQuat).multiply(_qYaw).multiply(_qPitch).multiply(_qRoll);
+  node.quaternion.copy(_q);
+}
+
+export class VrmMotionBridge {
+  constructor(vrm) {
+    this.vrm = vrm;
+    this.expressionManager = vrm.expressionManager ?? null;
+    this.expressionNames = new Set();
+    this.missingExpressions = new Set();
+
+    for (const expression of this.expressionManager?.expressions ?? []) {
+      this.expressionNames.add(expression.expressionName);
+    }
+
+    const humanoid = vrm.humanoid;
+    const bone = (name) => humanoid?.getNormalizedBoneNode(name) ?? null;
+    this.head = bone('head');
+    this.eyeL = bone('leftEye');
+    this.eyeR = bone('rightEye');
+    this.leftUpperArm = bone('leftUpperArm');
+    this.rightUpperArm = bone('rightUpperArm');
+    this.leftLowerArm = bone('leftLowerArm');
+    this.rightLowerArm = bone('rightLowerArm');
+
+    this.restQuaternions = new Map();
+    for (const node of [
+      this.head,
+      this.eyeL,
+      this.eyeR,
+      this.leftUpperArm,
+      this.rightUpperArm,
+      this.leftLowerArm,
+      this.rightLowerArm,
+    ]) {
+      if (node) this.restQuaternions.set(node, node.quaternion.clone());
+    }
+
+    this.pose = 'relaxed';
+    this.setPose('relaxed');
+
+    // This model does not bind the lookAt expressions; drive the eye bones
+    // directly instead and keep three-vrm from overwriting the weights.
+    if (vrm.lookAt) {
+      vrm.lookAt.autoUpdate = false;
+    }
+  }
+
+  /**
+   * Viewer-only presentation pose. Motion State v0 has no body channels, so
+   * the raw VRM T-pose is not useful for inspecting the face. "relaxed" puts
+   * the arms down; "tpose" restores the asset's rest pose.
+   */
+  setPose(pose) {
+    this.pose = pose === 'tpose' ? 'tpose' : 'relaxed';
+    const relaxed = this.pose === 'relaxed';
+    const rotateZ = (node, angle) => {
+      if (!node) return;
+      const rest = this.restQuaternions.get(node);
+      if (!rest) return;
+      _qRoll.setFromAxisAngle(AXIS_Z, angle);
+      node.quaternion.copy(rest).multiply(_qRoll);
+    };
+    rotateZ(this.leftUpperArm, relaxed ? -1.08 : 0);
+    rotateZ(this.rightUpperArm, relaxed ? 1.08 : 0);
+    rotateZ(this.leftLowerArm, relaxed ? -0.12 : 0);
+    rotateZ(this.rightLowerArm, relaxed ? 0.12 : 0);
+  }
+
+  get available() {
+    return Boolean(this.vrm);
+  }
+
+  /**
+   * Apply all 18 dimensions. `motion` must already be clamped.
+   * Expressions are applied with max() so overlapping dimensions never
+   * exceed 1.0, matching the old Blender bridge contract.
+   */
+  apply(motion) {
+    if (!this.vrm) return;
+
+    const m = (name) => motion[DIM_INDEX[name]] ?? 0;
+    const em = this.expressionManager;
+
+    if (em) {
+      em.resetValues();
+      for (const [dim, binds] of Object.entries(EXPRESSION_BINDINGS)) {
+        const value = clamp(m(dim), 0, 1);
+        for (const bind of binds) {
+          if (!this.expressionNames.has(bind.name)) {
+            this.missingExpressions.add(bind.name);
+            continue;
+          }
+          const weight = clamp(value * bind.gain, 0, 1);
+          const previous = em.getValue(bind.name) ?? 0;
+          if (weight > previous) em.setValue(bind.name, weight);
+        }
+      }
+    }
+
+    const restHead = this.head ? this.restQuaternions.get(this.head) : null;
+    if (this.head && restHead) {
+      // Spec semantics: +yaw = character's right, +pitch = up, +roll = right.
+      // Normalized VRM bones face +Z with +Y up, so yaw/pitch need a sign flip.
+      setWorldAxisRotation(
+        this.head,
+        restHead,
+        -m('head_yaw') * HEAD_LIMITS.yaw_deg * DEG,
+        -m('head_pitch') * HEAD_LIMITS.pitch_deg * DEG,
+        m('head_roll') * HEAD_LIMITS.roll_deg * DEG,
+      );
+    }
+
+    const gazeYaw = -m('eye_gaze_x') * EYE_LIMITS.x_deg * DEG;
+    const gazePitch = -m('eye_gaze_y') * EYE_LIMITS.y_deg * DEG;
+    for (const eye of [this.eyeL, this.eyeR]) {
+      const rest = eye ? this.restQuaternions.get(eye) : null;
+      if (eye && rest) {
+        setWorldAxisRotation(eye, rest, gazeYaw, gazePitch, 0);
+      }
+    }
+
+    // three-vrm does not call expressionManager.update() until vrm.update().
+  }
+
+  getStatus() {
+    return {
+      head: Boolean(this.head),
+      eyes: Boolean(this.eyeL && this.eyeR),
+      expressions: this.expressionNames.size,
+      missing: [...this.missingExpressions],
+    };
+  }
+}

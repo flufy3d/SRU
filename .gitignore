@@ -23,3 +23,9 @@ Thumbs.db
 tmp/
 .pytest_cache/
 assets/*.blend1
+
+# VRM viewer
+vrm-viewer/node_modules/
+vrm-viewer/dist/
+vrm-viewer/public/*.vrm
+vrm-viewer/public/*.glb

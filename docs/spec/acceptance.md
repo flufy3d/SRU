@@ -76,3 +76,15 @@
 - [x] GPU 上训练高斯版灰模
 - [x] 接到 A2 的像素解码
 - [x] 给出高斯数量与每帧算力实测数字
+
+## VRM 直驱查看器（2026-11-13）
+
+B 阶段 H3 停止后的第一阶段验收。详细记录见 `docs/results/vrm_viewer.md`。
+
+- [x] DeepSeek-chan VRM 1.0 载入（41 个表情、humanoid、40 条 spring 链）
+- [x] Motion State v0 18 维滑条 / JSON 导入导出 / 鼠标镜头
+- [x] `params.npz` → JSON 片段 → 浏览器逐帧回放（示例 `combo_000037`）
+- [x] 18 维响应验证：16/18 PASS，`eye_gaze_x/y` 因资产无眼骨权重为 WEAK
+- [x] 自然垂手 / T-pose 查看姿态（仅查看器，不属于 18 维）
+- [ ] 眼球绑定修复（模型侧；修复后应 18/18）
+- [ ] iPad UDP → WebSocket → 查看器

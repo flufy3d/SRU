@@ -135,3 +135,9 @@ velocity[t] = (motion[t] - motion[t-1]) * (24 / fps)
 - 训练数据 / 学生模型 / 运行时看到的 `+head_yaw` 等语义是 spec 定义的“角色向右转”等，方向正确。
 - 如果新的后端直接调用 `motion_to_blender()`，必须同样应用 `BONE_SIGN`，或使用 `nru.motion` 中未来新增的 `motion_to_backend()` 语义接口。
 - 本节只是澄清，不改变 18 维字段、顺序或范围，版本仍为 `0.1.0`。
+
+## 7. VRM 后端（2026-11-13 新增）
+
+18 维到 VRM 1.0 的表情/骨骼/相机映射见
+[`vrm-motion-bridge-v0.md`](vrm-motion-bridge-v0.md)。该后端不改变本节字段和范围；
+查看器实现位于 `vrm-viewer/`，`params.npz` 可用 `scripts/export_motion_clip.py` 转成回放 JSON。

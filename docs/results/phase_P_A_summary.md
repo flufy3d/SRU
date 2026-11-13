@@ -3,6 +3,11 @@
 日期：2026-11-11  
 范围：P1、P2（P3 按用户要求跳过）、A0–A6
 
+> **2026-11-13 注**：B 阶段 H3 路线已停止，实验备份在 `backup/b8-full-2026-11-13`。
+> 本文保留为 P/A 阶段历史记录；新的 VRM 直驱主线见
+> [`docs/results/vrm_viewer.md`](vrm_viewer.md) 和
+> [`docs/spec/vrm-motion-bridge-v0.md`](../spec/vrm-motion-bridge-v0.md)。
+
 ## 1. 一句话
 
 阶段 A 收官：真 512 学生组合测试 **40.60dB / face 36.50dB**、查看器 146fps；Blender 数据管线、INT8 整数参考、iPad 软件通路和 360° 高斯预研均已跑通。瓶颈转到 INT8 的 QAT 精度（PTQ -11.7dB）与 B 阶段教师质量。

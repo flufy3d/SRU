@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NRU · VRM Motion Viewer</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark"></span>
+          <div>
+            <h1>NRU <span>VRM Motion Viewer</span></h1>
+            <p>Motion State v0 → VRM 1.0 · no neural renderer</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <label class="button file-button" title="打开本地 .vrm 文件">
+            载入 VRM
+            <input id="vrm-input" type="file" accept=".vrm,.glb" hidden />
+          </label>
+          <label class="button file-button" title="打开 18 维参数动画 JSON">
+            载入片段
+            <input id="clip-input" type="file" accept=".json,application/json" hidden />
+          </label>
+          <button id="export-button" class="button" title="导出当前 18 维参数" disabled>导出参数</button>
+          <button id="pose-button" class="button" title="切换自然垂手 / T-pose（仅查看器姿态，不属于 18 维）" disabled>姿态：自然</button>
+          <button id="audit-button" class="button" title="逐维测量画面响应" disabled>验证 18 维</button>
+          <button id="reset-button" class="button primary" title="全部归零 (R)">重置</button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <section class="stage" id="stage">
+          <div class="stage-bg"></div>
+          <div class="stage-meta">
+            <span id="model-badge" class="badge">未载入模型</span>
+            <span id="fps-badge" class="badge ghost">-- fps</span>
+          </div>
+          <div class="hint">
+            <span><b>左键拖拽</b> 转头</span>
+            <span><b>右键拖拽</b> 镜头环绕</span>
+            <span><b>滚轮</b> 远近</span>
+            <span><b>空格</b> 播放/暂停</span>
+            <span><b>S</b> 截图</span>
+          </div>
+          <div id="drop-overlay" class="drop-overlay">
+            <div class="drop-card">
+              <div class="drop-icon">VRM</div>
+              <h2>拖入 DeepSeek-chan.vrm</h2>
+              <p>或点击右上角「载入 VRM」。</p>
+              <p class="muted">
+                也可以把 <code>DeepSeek-chan.vrm</code> 放到
+                <code>vrm-viewer/public/</code>，刷新后自动载入。
+              </p>
+            </div>
+          </div>
+          <div id="loading" class="loading hidden">
+            <div class="spinner"></div>
+            <div>
+              <strong id="loading-title">正在载入 VRM…</strong>
+              <p id="loading-detail" class="muted">0%</p>
+            </div>
+          </div>
+        </section>
+
+        <aside class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>控制参数</h2>
+              <p>Motion State v0 · <code id="version-badge">0.1.0</code></p>
+            </div>
+            <button id="json-button" class="icon-button" title="查看 / 复制 18 维 JSON">{ }</button>
+          </div>
+
+          <div id="presets" class="presets"></div>
+
+          <div id="controls" class="controls"></div>
+
+          <div id="clip-panel" class="clip-panel hidden">
+            <div class="clip-head">
+              <div>
+                <strong id="clip-name">片段</strong>
+                <span id="clip-meta" class="muted"></span>
+              </div>
+              <button id="play-button" class="icon-button" title="播放 / 暂停 (空格)">▶</button>
+            </div>
+            <input id="clip-scrub" class="scrub" type="range" min="0" max="0" step="1" value="0" />
+          </div>
+
+          <div class="panel-foot">
+            <div id="status" class="status">等待模型</div>
+            <div class="mapping-note">
+              映射：眨眼/嘴型/眉毛 → VRM 表情；视线/头部 → 标准化 humanoid 骨骼；相机 → 轨道参数。<br />
+              <span class="warn">已知：DeepSeek-chan 的眼球顶点没有绑到 eye.L/R，视线 X/Y 只完成接线，画面不动（需在 Blender 侧修模型）。</span>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <dialog id="json-dialog" class="dialog">
+      <div class="dialog-head">
+        <h2>Motion State JSON</h2>
+        <button class="icon-button" data-close="json-dialog">✕</button>
+      </div>
+      <p class="muted">当前帧的 18 维向量。可复制到脚本，或用「载入片段」导入同格式动画。</p>
+      <textarea id="json-text" spellcheck="false"></textarea>
+      <div class="dialog-actions">
+        <button id="copy-json" class="button primary">复制</button>
+      </div>
+    </dialog>
+
+    <dialog id="audit-dialog" class="dialog wide">
+      <div class="dialog-head">
+        <h2>18 维响应验证</h2>
+        <button class="icon-button" data-close="audit-dialog">✕</button>
+      </div>
+      <p class="muted">
+        逐维把参数推到极值，与中性帧比较。mean Δ 是 RGB 平均绝对差（0–255），changed 是变化像素比例。
+      </p>
+      <div id="audit-body" class="audit-body">
+        <p class="muted">点击「开始验证」。</p>
+      </div>
+      <div class="dialog-actions">
+        <button id="audit-run" class="button primary">开始验证</button>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

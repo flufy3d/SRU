@@ -113,3 +113,6 @@ sample = ds[i]
 - `frames_sha256` / `mask_sha256` 的聚合定义：按帧号升序，把每张 PNG 文件的 SHA256 **原始字节**（32 字节）依次拼接，再对整个拼接结果取 SHA256。`params_sha256` / `meta_sha256` 是单文件 SHA256。
 - Blender 默认会在 PNG 中写入 `Date` / `RenderTime` / `File` 等 tEXt 块。正式渲染关闭 stamp 元数据；批量快速渲染（`scripts/render_clip_fast.py`）跳过逐文件重编码，因此 PNG 元数据可能不同，但**解码后的像素一致**。审计/对齐比较以解码像素为准。
 - mask 是 1 sample 的角色轮廓，边缘为硬边 0/255；这是有意为之，训练时按弱提示使用。
+- 2026-11-13 起，VRM 查看器可直接回放 `params.npz` 的 `motion`：
+  `python scripts/export_motion_clip.py <clip> --out <clip>.motion.json`。导出文件只含
+  `motion`，不改变本文件的 `params.npz` / `meta.json` 契约。
