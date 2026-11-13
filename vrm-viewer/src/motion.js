@@ -1,7 +1,7 @@
 /**
- * Motion State v0 — the frozen NRU control schema.
+ * Motion State v0 — the frozen SRU control schema.
  *
- * Keep this file in sync with nru/motion.py and
+ * Keep this file in sync with sru/motion.py and
  * docs/spec/motion-state-v0.md. Field order and ranges are part of the
  * contract; changing them requires a version bump.
  */

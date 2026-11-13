@@ -364,7 +364,7 @@ async function loadVrm(url, label = 'DeepSeek-chan.vrm') {
     setLoading(false);
     showToast(`${state.modelName} 已载入`);
 
-    window.__NRU_READY__ = true;
+    window.__SRU_READY__ = true;
     if (new URLSearchParams(location.search).has('audit')) {
       window.setTimeout(() => runAudit({ show: true }).catch(console.error), 600);
     }
@@ -376,7 +376,7 @@ async function loadVrm(url, label = 'DeepSeek-chan.vrm') {
     modelBadge.textContent = '载入失败';
     setStatus(`载入失败：${error.message || error}`);
     showToast('VRM 载入失败，请检查文件或网络');
-    window.__NRU_READY__ = false;
+    window.__SRU_READY__ = false;
     throw error;
   }
 }
@@ -597,7 +597,7 @@ async function runAudit({ show = true } = {}) {
 
     const passed = results.filter((r) => r.pass).length;
     state.lastAudit = { at: new Date().toISOString(), results, passed, total: results.length };
-    window.__NRU_AUDIT__ = state.lastAudit;
+    window.__SRU_AUDIT__ = state.lastAudit;
     renderAudit(state.lastAudit);
     renderer.setRenderTarget(null);
     applyNeutral();
@@ -814,11 +814,11 @@ fetch(DEFAULT_VRM_URL, { method: 'HEAD' })
     dropOverlay.classList.remove('hidden');
     modelBadge.textContent = '未载入模型';
     setStatus('把 DeepSeek-chan.vrm 放到 vrm-viewer/public/，或点击「载入 VRM」。');
-    window.__NRU_READY__ = false;
+    window.__SRU_READY__ = false;
   });
 
 // Debug / automation hook. Kept intentionally small and stable.
-window.__NRU_VIEWER__ = {
+window.__SRU_VIEWER__ = {
   state,
   get ready() {
     return Boolean(state.vrm);

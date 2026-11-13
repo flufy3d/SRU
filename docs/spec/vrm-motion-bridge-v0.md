@@ -2,12 +2,12 @@
 
 版本：`0.1.0`  
 日期：2026-11-13  
-状态：查看器里程碑。18 维契约不变，只新增一条 VRM 后端。
+状态：有效。18 维契约不变。SRU 的控制点更新（计划书 M3.1）沿用本文的映射。
 
 ## 1. 范围
 
 本文定义冻结的 Motion State v0（`docs/spec/motion-state-v0.md`）如何驱动一个 VRM 1.0 角色。
-这是 B 阶段 H3 路线停止后的第一条直驱链路：
+查看器是 SRU 的参考渲染器，下面这条链路给出每一维的标准答案：
 
 ```text
 18 维参数 / ARKit / 片段 JSON
@@ -17,12 +17,11 @@ vrm-viewer（three.js + @pixiv/three-vrm）
 VRM 表情 + humanoid 骨骼 + 相机
 ```
 
-不包含：学生模型、中间教师、H3、训练、量化、FPGA。目标只是先确认「导入模型 → 参数接线 →
-画面可检查」这一段成立。
+本文只定义参数到角色的映射，不涉及面片资产和硬件。
 
 ## 2. 契约
 
-- 18 维字段名、顺序、范围与 `nru/motion.py`、`docs/spec/motion-state-v0.md` **完全一致**。
+- 18 维字段名、顺序、范围与 `sru/motion.py`、`docs/spec/motion-state-v0.md` **完全一致**。
 - `MOTION_VERSION` 仍为 `0.1.0`；本桥接不新增、不删除维度。
 - 表情类维度在驱动层 clamp 到 `[0, 1]`；负值按 0。
 - 相机三维仍由运行时提供，不从 ARKit 来。
@@ -135,4 +134,4 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 - 18 维响应验证：逐维推到极值，与中性帧比较 256×256 渲染的 RGB 差。
 - DeepSeek-chan 上 **18/18** 维有可测响应（2026-11-13 修复视线与领口宝石之后）。
 - 详细数字、截图和运行方式见 `docs/results/vrm_viewer.md`。
-- 模型许可：CC BY-NC-SA 4.0；模型文件不进入 NRU 仓库。
+- 模型许可：CC BY-NC-SA 4.0；模型文件不进入本仓库。

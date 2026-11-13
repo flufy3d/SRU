@@ -1,7 +1,7 @@
-# NRU VRM Motion Viewer
+# SRU VRM Motion Viewer
 
 把冻结的 **Motion State v0（18 维）** 直接接到 VRM 1.0 角色上的浏览器查看器。
-它不加载学生模型、不做神经渲染、也不训练；只验证「参数 → 角色 → 画面」这一段接口。
+它是 SRU 的参考渲染器：同一组参数下 three-vrm 画出的溟月是标准答案，软件金模型和板卡输出都与它比较。
 
 ![viewer](../docs/images/vrm_viewer.png)
 
@@ -29,7 +29,7 @@ Copy-Item ..\deepseek-chan-vrm\DeepSeek-chan.vrm vrm-viewer\public\
 ```
 
 也可以不复制：打开页面后把 `.vrm` 拖进去，或点右上角「载入 VRM」。
-`public/*.vrm` 已被 git 忽略，模型不会进入 NRU 仓库（33 MB，且是 CC BY-NC-SA 4.0）。
+`public/*.vrm` 已被 git 忽略，模型不会进入本仓库（33 MB，且是 CC BY-NC-SA 4.0）。
 
 生产构建：
 

@@ -4,14 +4,27 @@ __pycache__/
 .venv/
 venv/
 *.egg-info/
+.pytest_cache/
 
-# Training artifacts
-runs/
-checkpoints/
+# Local data, outputs, scratch
 /data/
+/runs/
+/assets/
 outputs/
-*.pth
-*.onnx
+tmp/
+
+# Model files and compiled assets never enter the repo
+*.vrm
+*.glb
+*.blend
+*.blend1
+*.sru
+
+# RTL
+rtl/vec/
+rtl/syn/output_files/
+rtl/syn/db/
+rtl/syn/incremental_db/
 
 # Editor / OS
 .vscode/
@@ -19,13 +32,6 @@ outputs/
 .DS_Store
 Thumbs.db
 
-# Local scratch / derived
-tmp/
-.pytest_cache/
-assets/*.blend1
-
 # VRM viewer
 vrm-viewer/node_modules/
 vrm-viewer/dist/
-vrm-viewer/public/*.vrm
-vrm-viewer/public/*.glb

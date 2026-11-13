@@ -1,9 +1,9 @@
 {
-  "name": "nru-vrm-viewer",
+  "name": "sru-vrm-viewer",
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Motion State v0 -> VRM 1.0 viewer for NRU",
+  "description": "Motion State v0 -> VRM 1.0 reference viewer for SRU",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",

@@ -1,4 +1,7 @@
-# VRM 直驱查看器（2026-11-13）
+# VRM 查看器（2026-11-13）
+
+> 2026-11-14：项目转为 SRU 后，这个查看器是参考渲染器和驱动链路的验收工具。
+> 下文是 11-13 的原始记录，文中「不训练、不蒸馏」等说法对应当时的神经网络路线。
 
 ## 1. 一句话
 
@@ -20,7 +23,7 @@ B 阶段 H3 路线停止后，第一条可检查的替代链路已经打通：**
 | `vrm-viewer/public/samples/combo_000034.motion.json` | 另一个 9 维示例，含 `eye_gaze_x`，可直接看修复后的视线 |
 | `docs/spec/vrm-motion-bridge-v0.md` | 映射、轴向、限制、片段格式 |
 
-DeepSeek-chan 的 VRM（33 MB，CC BY-NC-SA 4.0）不进入 NRU 仓库；本地复制到
+DeepSeek-chan 的 VRM（33 MB，CC BY-NC-SA 4.0）不进入本仓库；本地复制到
 `vrm-viewer/public/DeepSeek-chan.vrm` 即可，`public/*.vrm` 已加入 `.gitignore`。
 
 ## 3. 运行
@@ -124,15 +127,15 @@ npm run preview
 
 - 没有训练、蒸馏、H3、中间教师、学生模型、INT8/FPGA。
 - 没有身体动作、手指、下半身；只有自然垂手/ T-pose 两种查看姿态。
-- 没有 iPad UDP 输入（现有 `nru/ipad.py` 仍可用于旧链路；接到 viewer 需要 WebSocket 桥）。
+- 没有 iPad UDP 输入（现有 `sru/ipad.py` 仍可用于旧链路；接到 viewer 需要 WebSocket 桥）。
 - 没有表情混合/口型同步策略；滑条直接写权重。
 - 没有做身体动作/手指/下半身；VRM 的 T-pose 和自然垂手是仅查看器姿态。
 
 ## 9. 下一步（如果要继续）
 
-1. 把 `nru/ipad.py` 的 UDP 数据经一个本地 WebSocket 桥接到 viewer，验证 iPad 实时驱动。
+1. 把 `sru/ipad.py` 的 UDP 数据经一个本地 WebSocket 桥接到 viewer，验证 iPad 实时驱动。
 2. 给 viewer 加片段录制/导出（当前只导出单帧），以及表情预设的命名/保存。
-3. 再决定是否回到神经渲染/训练；当前链路已经可以独立作为「参数 → 角色」的验收工具。
+3. 后续工作见 `docs/SRU-总体计划书.md` 的 M3。
 
 ## 10. 许可与署名
 
@@ -143,4 +146,4 @@ CC BY-NC-SA 4.0。
 - 女仆版设计：ZipZipPipe（CC BY-NC-SA 4.0）
 - 3D 模型：ニケ
 
-模型文件不随 NRU 仓库分发；查看器只读取本地文件。
+模型文件不随本仓库分发；查看器只读取本地文件。

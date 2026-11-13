@@ -2,7 +2,11 @@
 
 版本：`0.1.0`  
 冻结日期：2026-11-11  
-状态：A0 冻结。任何字段增删、顺序变化、范围变化都必须升版本号。
+状态：冻结。任何字段增删、顺序变化、范围变化都必须升版本号。
+
+> 2026-11-14：项目转为 SRU 后本规范继续有效，实现位于 `sru/motion.py`。表中「Blender 驱动」一栏、
+> 「速度」一节和第 4–6 节描述的是已归档的灰模与神经网络后端（标签 `neural-a-stage-final`），
+> 只作为各维语义的参考；当前后端是第 7 节的 VRM 映射。
 
 ## 1. 18 维定义
 
@@ -70,7 +74,7 @@ velocity[t] = (motion[t] - motion[t-1]) * (24 / fps)
 
 ## 3. ARKit 52 → 18 映射
 
-`nru/motion.py` 中的 `arkit_to_motion()` 实现下表。输入同时包含 52 个 blendshape 和可选的头部角度（度）。
+`sru/motion.py` 中的 `arkit_to_motion()` 实现下表。输入同时包含 52 个 blendshape 和可选的头部角度（度）。
 
 | 目标维 | 来源 |
 |---|---|
@@ -120,20 +124,18 @@ velocity[t] = (motion[t] - motion[t-1]) * (24 / fps)
 
 ## 5. 验收脚本
 
-- `python -m nru.motion --selftest`：检查维度顺序、范围、ARKit 映射、速度计算。
-- `blender -b -P blender/render_frame.py -- --motion-json '{...}' --out x.png`：P1 ①。
-- `blender -b -P blender/render_clip.py -- --motion data/.../params.npz --out ...`：P1 ②。
-- `python -m nru.motion --arkit-csv <csv> --out <npz>`：P1 ③。
+- `python -m sru.motion --selftest`：检查维度顺序、范围、ARKit 映射、速度计算。
+- `python -m sru.motion --arkit-csv <csv> --out <npz>`：ARKit 录制文件转 18 维序列。
 
 
 ## 6. 实现补充：Blender 世界轴手性
 
-`motion_to_blender()` 返回的是“世界轴欧拉角”，不是骨骼局部欧拉角。Blender 场景约定为角色面向 -Y、角色右手边为 -X；在这个约定下，`head_yaw` / `head_pitch` / `head_roll` / `eye_gaze_x` / `eye_gaze_y` 的原始世界轴旋转需要取反才能得到 spec 中的语义方向。渲染器在 `blender/nru_blender.py` 的 `BONE_SIGN` 中统一取反，并在 P1 参数扫描中逐维验证。
+`motion_to_blender()` 返回的是“世界轴欧拉角”，不是骨骼局部欧拉角。Blender 场景约定为角色面向 -Y、角色右手边为 -X；在这个约定下，`head_yaw` / `head_pitch` / `head_roll` / `eye_gaze_x` / `eye_gaze_y` 的原始世界轴旋转需要取反才能得到 spec 中的语义方向。已归档的 Blender 渲染器在 `BONE_SIGN` 中统一取反。
 
 因此：
 
 - 训练数据 / 学生模型 / 运行时看到的 `+head_yaw` 等语义是 spec 定义的“角色向右转”等，方向正确。
-- 如果新的后端直接调用 `motion_to_blender()`，必须同样应用 `BONE_SIGN`，或使用 `nru.motion` 中未来新增的 `motion_to_backend()` 语义接口。
+- 如果新的后端直接调用 `motion_to_blender()`，必须同样应用 `BONE_SIGN`，或使用 `sru.motion` 中未来新增的 `motion_to_backend()` 语义接口。
 - 本节只是澄清，不改变 18 维字段、顺序或范围，版本仍为 `0.1.0`。
 
 ## 7. VRM 后端（2026-11-13 新增）
