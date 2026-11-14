@@ -507,3 +507,276 @@ def normal_from_patch(ctrl, u, v, basis="bspline", uscale=65536, vscale=None):
     mag = np.where(mag == 0, 1.0, mag)
     n = n / mag
     return np.rint(n * (1 << 14)).astype(np.int64)
+
+
+# ---------------------------------------------------------------- 像素中心口径的参考（M1.7 第三轮）
+#
+# `render_reference_patches` 是点采样参考：一个采样点落入哪个像素，那个像素就算覆盖。
+# 这等价于「像素与投影的交集非空」，比「像素中心在投影内」多算了一圈半像素（轮廓膨胀）。
+# 下面这套参考换成后者：把每片的参数域切成足够密的网格（屏幕间距 spacing 像素），
+# 投影后在屏幕空间做逐像素中心的精确三角形判定。多边形逼近的残余偏差只有弦高
+# O(spacing^2 * 曲率)，0.4 像素间距下约为 1e-2 像素量级（见第 10 节的自检）。
+# 允许浮点：这里属于参考实现。
+
+
+def tri_center_hits(tris, width, height):
+    """三角形 vs 像素中心：返回命中的 (三角形号, px, py, 重心权重 w0,w1,w2)。
+
+    tris: (T,3,3) 屏幕 x、y（像素单位，像素 x 覆盖 [x, x+1)）与视图深度。
+    像素中心是 (px+0.5, py+0.5)。重心权重对三个顶点：w0 对 tris[:,0]，
+    由另两点的边函数除以有符号面积得到，三点共线时该三角形跳过。
+    边界（像素中心正好落在边上）两侧都算命中；概率为零，不影响统计。
+    """
+    tris = np.asarray(tris, dtype=np.float64)
+    W = int(width)
+    H = int(height)
+    empty_i = np.zeros(0, dtype=np.int64)
+    empty_f = np.zeros(0, dtype=np.float64)
+    if tris.size == 0:
+        return empty_i, empty_i, empty_i, empty_f, empty_f, empty_f
+    x = tris[:, :, 0]
+    y = tris[:, :, 1]
+    # 候选像素：中心落在三角形包围盒内
+    px0 = np.maximum(np.floor(x.min(axis=1) - 0.5).astype(np.int64), 0)
+    px1 = np.minimum(np.floor(x.max(axis=1) - 0.5).astype(np.int64), W - 1)
+    py0 = np.maximum(np.floor(y.min(axis=1) - 0.5).astype(np.int64), 0)
+    py1 = np.minimum(np.floor(y.max(axis=1) - 0.5).astype(np.int64), H - 1)
+    bw = px1 - px0 + 1
+    bh = py1 - py0 + 1
+    keep = (bw > 0) & (bh > 0)
+    if not bool(keep.any()):
+        return empty_i, empty_i, empty_i, empty_f, empty_f, empty_f
+    tris = tris[keep]
+    px0 = px0[keep]
+    py0 = py0[keep]
+    bw = bw[keep]
+    bh = bh[keep]
+    cnt = bw * bh
+    # 防御：单个三角形的候选像素数不应超过几千（正常是 (spacing+2)^2）
+    big = cnt > 8192
+    if bool(big.any()):
+        cnt = np.minimum(cnt, 8192)
+    tot = int(cnt.sum())
+    rep = np.repeat(np.arange(cnt.size), cnt)
+    start = np.concatenate(([0], np.cumsum(cnt)[:-1]))
+    local = np.arange(tot) - start[rep]
+    pxc = px0[rep] + local % bw[rep]
+    pyc = py0[rep] + local // bw[rep]
+    cx = pxc.astype(np.float64) + 0.5
+    cy = pyc.astype(np.float64) + 0.5
+    a = tris[rep]
+    ax, ay = a[:, 0, 0], a[:, 0, 1]
+    bx, by = a[:, 1, 0], a[:, 1, 1]
+    cx3, cy3 = a[:, 2, 0], a[:, 2, 1]
+    e0 = (cx3 - bx) * (cy - by) - (cy3 - by) * (cx - bx)
+    e1 = (ax - cx3) * (cy - cy3) - (ay - cy3) * (cx - cx3)
+    e2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    inside = ((e0 >= 0) & (e1 >= 0) & (e2 >= 0)) | (
+        (e0 <= 0) & (e1 <= 0) & (e2 <= 0))
+    area = e0 + e1 + e2
+    inside &= np.abs(area) > 1e-12
+    if not bool(inside.any()):
+        return empty_i, empty_i, empty_i, empty_f, empty_f, empty_f
+    sl = np.nonzero(inside)[0]
+    ar = area[sl]
+    return (rep[sl], pxc[sl], pyc[sl],
+            e0[sl] / ar, e1[sl] / ar, e2[sl] / ar)
+
+
+def rasterize_center(tris_xy, width, height):
+    """只做覆盖：像素中心在任一三角形内即为 True。tris_xy (T,3,2)。"""
+    tris_xy = np.asarray(tris_xy, dtype=np.float64)
+    z = np.zeros(tris_xy.shape[:2], dtype=np.float64)
+    tris = np.concatenate([tris_xy, z[..., None]], axis=2)
+    ti, px, py, _w0, _w1, _w2 = tri_center_hits(tris, width, height)
+    mask = np.zeros((int(height), int(width)), dtype=bool)
+    if ti.size:
+        mask.reshape(-1)[py * int(width) + px] = True
+    return mask
+
+
+def render_reference_centers(view_ctrl, basis, cam, spacing: float = 0.4,
+                             max_steps: int = 512, want_attributes: bool = True,
+                             cull: bool = True):
+    """像素中心口径的浮点参考（M1.7 第三轮）。
+
+    与 `render_reference_patches` 的区别只有一处定义：**像素被覆盖，当且仅当它的
+    中心落在真实曲面的投影内**。实现是把每片按屏幕尺寸自适应地切成 (nu,nv) 的
+    参数网格（相邻采样点的屏幕间距 ≤ spacing 像素），投影后逐三角形做像素中心的
+    精确判定（`tri_center_hits`），属性在三角形内用重心权重插值。
+    u/v 因此就是像素中心处的原始面片参数（不需要牛顿迭代），法线由解析切向量给出。
+
+    返回的 dict 与 `render_reference_patches` 兼容（coverage/depth/patch/u/v/
+    normal/normal_ok），可直接喂给 `compare_render`；另有 triangles/samples/
+    max_spacing_px 等诊断字段。
+    """
+    h = int(cam.height)
+    w = int(cam.width)
+    focal = float(cam.focal)
+    near = float(cam.near)
+    vc = np.asarray(view_ctrl, dtype=np.float64)
+    N = vc.shape[0]
+    spacing = float(spacing)
+    max_steps = int(max_steps)
+
+    depth_map = np.full((h, w), np.inf, dtype=np.float64)
+    patch_map = np.full((h, w), -1, dtype=np.int64)
+    u_map = np.zeros((h, w), dtype=np.float64)
+    v_map = np.zeros((h, w), dtype=np.float64)
+    depth_flat = depth_map.reshape(-1)
+    patch_flat = patch_map.reshape(-1)
+    u_flat = u_map.reshape(-1)
+    v_flat = v_map.reshape(-1)
+
+    n_tris = 0
+    n_samples = 0
+    n_capped = 0
+    max_sp = 0.0
+    edge_max = []
+    for n in range(N):
+        ctrl = vc[n]
+        if cull and not _patch_may_be_visible(ctrl, cam):
+            continue
+        cp = ctrl.reshape(-1, 3)
+        zc = -cp[:, 2]
+        if bool((zc > near).all()):
+            sxc = w * 0.5 + focal * cp[:, 0] / zc
+            syc = h * 0.5 - focal * cp[:, 1] / zc
+            ew = float(sxc.max() - sxc.min())
+            eh = float(syc.max() - syc.min())
+            nu = int(np.clip(np.ceil(ew / spacing), 2, max_steps))
+            nv = int(np.clip(np.ceil(eh / spacing), 2, max_steps))
+            if nu >= max_steps or nv >= max_steps:
+                n_capped += 1
+            if nu > 2:
+                max_sp = max(max_sp, ew / nu)
+            if nv > 2:
+                max_sp = max(max_sp, eh / nv)
+        else:
+            nu = nv = max_steps
+            n_capped += 1
+        pts = None
+        xs = ys = zs = valid = None
+        for attempt in range(2):
+            us = np.linspace(0.0, 1.0, nu + 1)
+            vs = np.linspace(0.0, 1.0, nv + 1)
+            pts = patch.eval_float(ctrl, us[None, :], vs[:, None], basis=basis)
+            zs = -pts[..., 2]
+            valid = zs > near
+            if not bool(valid.any()):
+                break
+            safe = np.where(valid, zs, 1.0)
+            xs = w * 0.5 + focal * (pts[..., 0] / safe)
+            ys = h * 0.5 - focal * (pts[..., 1] / safe)
+            if attempt or not bool(valid.all()) or nu <= 1 or nv <= 1:
+                break
+            n_samples += int(xs.size)
+            eh_ = np.hypot(np.diff(xs, axis=1), np.diff(ys, axis=1))
+            ev_ = np.hypot(np.diff(xs, axis=0), np.diff(ys, axis=0))
+            worst = float(max(eh_.max(), ev_.max()))
+            # 参数域上的屏幕雅可比不均匀时，包围盒估的步数会偏少：按实测边长再分一次
+            if worst <= 1.6 * spacing or (nu >= max_steps and nv >= max_steps):
+                break
+            fu = max(float(eh_.max()) / spacing, 1.0)
+            fv = max(float(ev_.max()) / spacing, 1.0)
+            nu = int(min(max_steps, np.ceil(nu * fu)))
+            nv = int(min(max_steps, np.ceil(nv * fv)))
+        if pts is None or xs is None or not bool(valid.any()):
+            continue
+        n_samples += int(xs.size)
+        if bool(valid.all()) and nu > 1 and nv > 1:
+            eh_ = np.hypot(np.diff(xs, axis=1), np.diff(ys, axis=1))
+            ev_ = np.hypot(np.diff(xs, axis=0), np.diff(ys, axis=0))
+            edge_max.append(float(max(eh_.max(), ev_.max())))
+        # 整片都在屏幕外就跳过
+        if (float(xs[valid].max()) < 0.0 or float(xs[valid].min()) > w or
+                float(ys[valid].max()) < 0.0 or float(ys[valid].min()) > h):
+            continue
+        A = np.stack([xs[:-1, :-1], ys[:-1, :-1], zs[:-1, :-1]], axis=-1)
+        B = np.stack([xs[:-1, 1:], ys[:-1, 1:], zs[:-1, 1:]], axis=-1)
+        C = np.stack([xs[1:, :-1], ys[1:, :-1], zs[1:, :-1]], axis=-1)
+        D = np.stack([xs[1:, 1:], ys[1:, 1:], zs[1:, 1:]], axis=-1)
+        okA = valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, :-1]
+        okB = valid[:-1, 1:] & valid[1:, 1:] & valid[1:, :-1]
+        U = np.broadcast_to(us[None, :], zs.shape)
+        V = np.broadcast_to(vs[:, None], zs.shape)
+        uA = np.stack([U[:-1, :-1], U[:-1, 1:], U[1:, :-1]], axis=-1)[okA]
+        vA = np.stack([V[:-1, :-1], V[:-1, 1:], V[1:, :-1]], axis=-1)[okA]
+        uB = np.stack([U[:-1, 1:], U[1:, 1:], U[1:, :-1]], axis=-1)[okB]
+        vB = np.stack([V[:-1, 1:], V[1:, 1:], V[1:, :-1]], axis=-1)[okB]
+        tris = np.concatenate([np.stack([A, B, C], axis=-2)[okA],
+                               np.stack([B, D, C], axis=-2)[okB]], axis=0)
+        if tris.shape[0] == 0:
+            continue
+        n_tris += int(tris.shape[0])
+        us_t = np.concatenate([uA, uB], axis=0)
+        vs_t = np.concatenate([vA, vB], axis=0)
+        ti, px, py, w0, w1, w2 = tri_center_hits(tris, w, h)
+        if ti.size == 0:
+            continue
+        dep = (w0 * tris[ti, 0, 2] + w1 * tris[ti, 1, 2] + w2 * tris[ti, 2, 2])
+        uu = w0 * us_t[ti, 0] + w1 * us_t[ti, 1] + w2 * us_t[ti, 2]
+        vv = w0 * vs_t[ti, 0] + w1 * vs_t[ti, 1] + w2 * vs_t[ti, 2]
+        idx = py * w + px
+        order = np.lexsort((uu, dep, idx))
+        idx_s = idx[order]
+        first = np.concatenate(([True], idx_s[1:] != idx_s[:-1]))
+        sel = order[first]
+        sel_i = idx[sel]
+        better = dep[sel] < depth_flat[sel_i]
+        if bool(better.any()):
+            j = sel[better]
+            t = idx[j]
+            depth_flat[t] = dep[j]
+            patch_flat[t] = n
+            u_flat[t] = uu[j]
+            v_flat[t] = vv[j]
+
+    coverage = np.isfinite(depth_map)
+    out = {
+        "coverage": coverage,
+        "depth": depth_map,
+        "covered_count": int(coverage.sum()),
+        "spacing": spacing,
+        "triangles": int(n_tris),
+        "samples": int(n_samples),
+        "max_spacing_px": float(max_sp),
+        "capped_patches": int(n_capped),
+    }
+    if edge_max:
+        em = np.asarray(edge_max, dtype=np.float64)
+        out["edge_px_max"] = float(em.max())
+        out["edge_px_p999"] = float(np.percentile(em, 99.9))
+        out["edge_px_median"] = float(np.median(em))
+    else:
+        out["edge_px_max"] = 0.0
+        out["edge_px_p999"] = 0.0
+        out["edge_px_median"] = 0.0
+    if want_attributes:
+        normal_img = np.zeros((h, w, 3), dtype=np.float64)
+        normal_ok = np.zeros((h, w), dtype=bool)
+        cys, cxs = np.nonzero(coverage)
+        if cys.size:
+            pat = patch_map[cys, cxs]
+            uu = u_map[cys, cxs]
+            vv = v_map[cys, cxs]
+            order = np.argsort(pat, kind="stable")
+            ps = pat[order]
+            bounds = np.flatnonzero(np.diff(ps) != 0) + 1
+            starts = np.concatenate(([0], bounds))
+            ends = np.concatenate((bounds, [ps.size]))
+            for a, b in zip(starts, ends):
+                p = int(ps[a])
+                idxs = order[a:b]
+                nrm = analytic_normal(vc[p], uu[idxs], vv[idxs], basis=basis)
+                py = cys[idxs]
+                px = cxs[idxs]
+                normal_img[py, px, :] = nrm
+                mag = np.linalg.norm(nrm, axis=1)
+                normal_ok[py, px] = mag > 0.5
+        out["normal"] = normal_img
+        out["normal_ok"] = normal_ok
+        out["patch"] = patch_map
+        out["u"] = u_map
+        out["v"] = v_map
+    return out

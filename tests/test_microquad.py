@@ -336,3 +336,84 @@ def test_stitch_no_float_and_allowed_imports():
                 assert alias.name.split(".")[0] == "numpy", alias.name
         if isinstance(node, ast.ImportFrom):
             assert (node.module or "").split(".")[0] in ("__future__", "numpy"), node.module
+
+
+# ---------------------------------------------------------------- 第三轮：像素中心口径的参考帧自检
+
+def _disk_tris(cx, cy, r, n, phase=0.0):
+    th = phase + np.arange(n + 1) * (2 * np.pi / n)
+    rim = np.stack([cx + r * np.cos(th), cy + r * np.sin(th)], axis=1)
+    return np.stack([np.broadcast_to(np.array([[cx, cy]]), (n, 2)),
+                     rim[:-1], rim[1:]], axis=1)
+
+
+def test_center_rule_matches_analytic_disk():
+    """像素中心规则 vs 解析圆盘：720 边形的覆盖像素数完全相等（差 0）。
+
+    同一条曲线用「点采样：采样点落入哪个像素就算覆盖」会多算约 1%——这就是第二轮
+    9.2 里「参考轮廓被向外膨胀约半像素」的来源。
+    """
+    W, H = 400, 300
+    cx, cy, r = 150.71, 149.37, 120.0
+    yy, xx = np.mgrid[0:H, 0:W]
+    ana = np.hypot(xx + 0.5 - cx, yy + 0.5 - cy) <= r
+    # 720 边形（弦高 1.1e-3 px）已经在解析值的 ±几个像素内
+    m720 = reference.rasterize_center(_disk_tris(cx, cy, r, 720), W, H)
+    assert abs(int(m720.sum()) - int(ana.sum())) <= 6
+    # 2880 边形（弦高 7e-5 px）逐像素相等
+    m = reference.rasterize_center(_disk_tris(cx, cy, r, 2880), W, H)
+    assert int(m.sum()) == int(ana.sum())
+    assert int((m & ~ana).sum()) == 0
+    assert int((ana & ~m).sum()) == 0
+    # 点采样（间距 0.1 px）是「像素与投影相交」，会多算一圈
+    sp = 0.1
+    g = np.arange(-r, r + 1e-9, sp)
+    gx, gy = np.meshgrid(g, g)
+    ins = gx * gx + gy * gy <= r * r
+    px = np.floor(cx + gx[ins]).astype(np.int64)
+    py = np.floor(cy + gy[ins]).astype(np.int64)
+    ok = (px >= 0) & (px < W) & (py >= 0) & (py < H)
+    pm = np.zeros((H, W), dtype=bool)
+    pm[py[ok], px[ok]] = True
+    extra = int((pm & ~ana).sum())
+    assert int((ana & ~pm).sum()) == 0
+    assert extra > 300                      # 约 2*pi*r*0.6
+    assert 0.005 < extra / ana.sum() < 0.02
+
+
+def test_center_reference_patch_converges():
+    """单片面片：细分间距 0.6 -> 0.25 像素，覆盖只差几个像素（弦高的量级）。"""
+    ctrl = np.zeros((4, 4, 3), dtype=np.float64)
+    for j in range(4):
+        for i in range(4):
+            ctrl[j, i] = ((i - 1.5) * 0.5, (j - 1.5) * 0.5, -4.0)
+    ctrl[1:3, 1:3, 2] += 0.6
+    view_ctrl = ctrl.reshape(1, 4, 4, 3)
+    cam = Camera(width=200, height=150, view=np.eye(4))
+    r1 = reference.render_reference_centers(view_ctrl, "bezier", cam,
+                                            spacing=0.6, want_attributes=False)
+    r2 = reference.render_reference_centers(view_ctrl, "bezier", cam,
+                                            spacing=0.25, want_attributes=False)
+    c1 = np.asarray(r1["coverage"], dtype=bool)
+    c2 = np.asarray(r2["coverage"], dtype=bool)
+    assert int(c1.sum()) > 5000
+    assert int((c1 ^ c2).sum()) <= 8
+    assert int((c1 & ~c2).sum()) <= 8
+    # 深度：凸起在中间，最近深度应小于平面距离 4
+    d = np.asarray(r2["depth"])[c2]
+    assert float(d.min()) < 3.8 and float(d.max()) < 4.01
+
+
+def test_center_reference_is_subset_of_point_reference(teapot_small, teapot_ref):
+    """中心覆盖 ⊂ 点采样覆盖（点采样是「像素与投影相交」），且少掉的是轮廓一圈。"""
+    _scene, cam, ctrl_q, index, basis, cam_q = teapot_small
+    view_ctrl = (golden.view_transform(ctrl_q, cam_q.view).astype(np.float64)
+                 / (1 << 12))[index]
+    ref = reference.render_reference_centers(view_ctrl, basis, cam, spacing=0.5,
+                                             want_attributes=False)
+    cn = np.asarray(ref["coverage"], dtype=bool)
+    co = np.asarray(teapot_ref["coverage"], dtype=bool)
+    assert int((cn & ~co).sum()) <= 3        # 点采样在掠射区的漏采
+    only_old = int((co & ~cn).sum())
+    assert 0 < only_old < 0.05 * co.sum()
+    assert cn.sum() > 0.95 * co.sum()
