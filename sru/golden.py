@@ -262,8 +262,14 @@ def project(x_q, y_q, d_q, cam):
     return px_sub, py_sub, valid
 
 
-def _project_ctrl_points(pc, scale, cam):
-    """投影 16 个 Bézier 控制点到屏幕，返回 (px_grid, py_grid, valid_grid) 形状 (M,4,4)。"""
+def _project_ctrl_points(pc, scale, cam, return_depth_valid=False):
+    """投影 16 个 Bézier 控制点到屏幕，返回 (px_grid, py_grid, valid_grid) 形状 (M,4,4)。
+
+    valid_grid 同时含「深度可投影」与「落在画面内」两个条件，用于取样与密度估计。
+    return_depth_valid=True 时额外返回 depth_valid（只有深度条件），面片是否可
+    继续处理的判据（`crossing`）应该用它：控制点落在画面外不应整片丢弃，
+    逐采样点剔除即可（见 `_estimate_k_batch`）。
+    """
     pc = np.asarray(pc)
     if pc.ndim == 3:
         pc = pc[None, ...]
@@ -279,7 +285,11 @@ def _project_ctrl_points(pc, scale, cam):
     pxg = (np.asarray(px_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
     pyg = (np.asarray(py_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
     validg = np.asarray(valid).reshape(M, 4, 4).astype(bool)
-    return pxg, pyg, validg
+    if not return_depth_valid:
+        return pxg, pyg, validg
+    depth_valid = ((ds > 0) & (ds < (1 << RECIP_INPUT_MAX_BITS))
+                   & (ds > (int(cam_p.near) << 4))).reshape(M, 4, 4)
+    return pxg, pyg, validg, depth_valid
 
 
 def _polyline_lengths(pxg, pyg, validg):
@@ -312,20 +322,27 @@ def _estimate_k_single(pc, scale, cam, max_k=None, mode=None, safety=None):
         mode = DENSITY_MODE_DEFAULT
     if safety is None:
         safety = DENSITY_SAFETY_DEFAULT
-    pxg, pyg, validg = _project_ctrl_points(np.asarray(pc)[None, ...], scale, cam)
+    pxg, pyg, validg, depth_validg = _project_ctrl_points(
+        np.asarray(pc)[None, ...], scale, cam, return_depth_valid=True)
     pxg = pxg[0]; pyg = pyg[0]; validg = validg[0]
+    depth_validg = depth_validg[0]
 
-    if not bool(validg.any()):
+    # 可见性/包围盒用可投影控制点（可能在画面外两侧）；密度估计仍只用画面内的点。
+    dpx = np.clip(pxg[depth_validg], -65536, 65536)
+    dpy = np.clip(pyg[depth_validg], -65536, 65536)
+    if dpx.size == 0:
         return 0, 0, False, True, 0, 0
+    if int(dpx.max()) < 0 or int(dpx.min()) >= int(cam.width) or int(dpy.max()) < 0 or int(dpy.min()) >= int(cam.height):
+        return 0, 0, False, False, 0, 0
 
+    # 只有「控制点无法投影」才算 crossing（越过近/远平面）；落在画面外的控制点
+    # 不丢弃整片，逐采样点的 valid 掩码会剔除。
+    crossing = bool((~depth_validg).any())
     vpx = pxg[validg]
     vpy = pyg[validg]
     if vpx.size == 0:
-        return 0, 0, False, True, 0, 0
-    if int(vpx.max()) < 0 or int(vpx.min()) >= int(cam.width) or int(vpy.max()) < 0 or int(vpy.min()) >= int(cam.height):
-        return 0, 0, False, False, 0, 0
-
-    crossing = bool((~validg).any())
+        # 控制点全在画面外但包围盒跨过画面：巨片覆盖整个画面，按最粗细分画。
+        return 0, 0, True, crossing, 0, 0
 
     def max_adj(axis):
         best = 0
@@ -422,10 +439,28 @@ def _estimate_k_batch(pc, scale, cam, max_k=None, mode=None, safety=None):
         return (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
                 np.zeros(0, dtype=bool), np.zeros(0, dtype=bool),
                 np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
-    pxg, pyg, validg = _project_ctrl_points(pc, scale, cam)  # (M,4,4)
+    pxg, pyg, validg, depth_validg = _project_ctrl_points(
+        pc, scale, cam, return_depth_valid=True)  # (M,4,4)
     valid_flat = validg.reshape(M, -1)
-    visible = valid_flat.any(axis=1)
-    crossing = (~valid_flat).any(axis=1)
+    dvalid_flat = depth_validg.reshape(M, -1)
+    visible = dvalid_flat.any(axis=1)
+    # crossing 只表示「有控制点无法投影」（越过近平面/远平面），这种片确实要整片丢弃：
+    # 它的参数域里有一部分在眼睛后面。控制点落在画面外不算 crossing —— 那只是
+    # 被画面边裁掉，逐采样点的 valid 掩码会处理（旧实现在这里整片丢弃，导致紧取景
+    # 下贴边的刘海/嘴唇整块消失）。
+    crossing = (~dvalid_flat).any(axis=1)
+
+    # 可见性用「可投影控制点」的屏幕包围盒判断，不用「落在画面内」的点：
+    # 覆盖整个画面的巨片（控制点全在画面外两侧）也必须算可见。
+    px_all = np.clip(pxg.reshape(M, -1), -65536, 65536)
+    py_all = np.clip(pyg.reshape(M, -1), -65536, 65536)
+    vis_px_min = np.where(dvalid_flat, px_all, np.inf).min(axis=1)
+    vis_px_max = np.where(dvalid_flat, px_all, -np.inf).max(axis=1)
+    vis_py_min = np.where(dvalid_flat, py_all, np.inf).min(axis=1)
+    vis_py_max = np.where(dvalid_flat, py_all, -np.inf).max(axis=1)
+    out_of_screen = ((vis_px_max < 0) | (vis_px_min >= int(cam.width))
+                     | (vis_py_max < 0) | (vis_py_min >= int(cam.height)))
+    visible = visible & (~out_of_screen)
 
     px_flat = pxg.reshape(M, -1)
     py_flat = pyg.reshape(M, -1)
@@ -433,8 +468,6 @@ def _estimate_k_batch(pc, scale, cam, max_k=None, mode=None, safety=None):
     px_max = np.where(valid_flat, px_flat, -np.inf).max(axis=1)
     py_min = np.where(valid_flat, py_flat, np.inf).min(axis=1)
     py_max = np.where(valid_flat, py_flat, -np.inf).max(axis=1)
-    out_of_screen = (px_max < 0) | (px_min >= int(cam.width)) | (py_max < 0) | (py_min >= int(cam.height))
-    visible = visible & (~out_of_screen)
 
     # max adjacent (u)
     valid_u = validg[:, 1:, :] & validg[:, :-1, :]  # (M,3,4)
