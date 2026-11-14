@@ -11,6 +11,10 @@ v0.2.1（M2.6）：
   - EXPR JSON 增加 expr_frac_bits（默认 Q16），增量支持紧凑数组形式
     {"cps": [...], "dx": [...], "dy": [...], "dz": [...]}；
     旧 per-entry 形式 {"cp":..,"dx":..} 继续读取。
+
+v0.2.3（M2.4e）：
+  - 新增 TRIM chunk：每片面片的 8 位 N×N 裁剪距离场（只存需要裁剪的片，
+    其余由 all_keep 标记），格式 `<BBfII>` + tau + 标记 + 数据。
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00020002
+FORMAT_VERSION = 0x00020003
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -43,6 +47,7 @@ CHUNK_MATERIAL = 6
 CHUNK_SPRING = 7
 CHUNK_META = 8
 CHUNK_STENCIL = 9
+CHUNK_TRIM = 10
 
 
 class SruFormatError(Exception):
@@ -93,6 +98,13 @@ class SruAsset:
     # M2.4b：行模板的规范角色 slot 序列（与 stencil_weights 一一对应）。
     # 有它时 PATCH 用 mode=2，不再逐片存行局部索引。
     stencil_slots: List[np.ndarray] = field(default_factory=list)
+    # M2.4e：每片面片的裁剪距离场（8 位，N×N，单位 mm，q=128 为 trim=0）。
+    # trim_all_keep[p]=1 时该片不存数据。0 表示资产没有裁剪块。
+    trim_N: int = 0
+    trim_range_mm: float = 0.0
+    trim_tau_mm: float = 0.0
+    trim_all_keep: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    trim_data: np.ndarray = field(default_factory=lambda: np.zeros((0, 0, 0), dtype=np.uint8))
 
     @property
     def num_control_points(self) -> int:
@@ -318,6 +330,20 @@ def write_sru(path, asset: SruAsset) -> None:
         if asset.texture_chunk is not None:
             _write_chunk(f, CHUNK_TEXTURE, bytes(asset.texture_chunk))
 
+        # TRIM chunk (M2.4e)：只存需要裁剪的片
+        if int(asset.trim_N) > 0 and np.asarray(asset.trim_data).size:
+            N = int(asset.trim_N)
+            P = int(asset.num_patches)
+            keep = np.asarray(asset.trim_all_keep, dtype=np.uint8).reshape(P)
+            data = np.asarray(asset.trim_data, dtype=np.uint8).reshape(P, N, N)
+            need = keep == 0
+            payload = [struct.pack("<BBfII", N, 0, float(asset.trim_range_mm), P,
+                                   int(need.sum())),
+                       struct.pack("<f", float(asset.trim_tau_mm)),
+                       keep.tobytes(),
+                       data[need].tobytes()]
+            _write_chunk(f, CHUNK_TRIM, b"".join(payload))
+
 
 def _write_chunk(f, ctype, payload):
     f.write(struct.pack("<II", ctype, len(payload)))
@@ -373,6 +399,8 @@ def read_sru(path) -> SruAsset:
             chunks[CHUNK_META] = payload
         elif ctype == CHUNK_STENCIL:
             chunks[CHUNK_STENCIL] = payload
+        elif ctype == CHUNK_TRIM:
+            chunks[CHUNK_TRIM] = payload
         elif ctype == CHUNK_TEXTURE:
             texture_raw = payload
         else:
@@ -560,6 +588,34 @@ def read_sru(path) -> SruAsset:
         if not isinstance(metadata, dict):
             metadata = {}
 
+    # TRIM（M2.4e）
+    trim_N = 0
+    trim_range = 0.0
+    trim_tau = 0.0
+    trim_keep = np.zeros(0, dtype=np.uint8)
+    trim_data = np.zeros((0, 0, 0), dtype=np.uint8)
+    if CHUNK_TRIM in chunks:
+        t = chunks[CHUNK_TRIM]
+        if len(t) < 22:
+            raise SruFormatError("TRIM chunk 过短")
+        N, _reserved, rng, P, nneed = struct.unpack("<BBfII", t[:14])
+        tau = struct.unpack("<f", t[14:18])[0]
+        trim_N = int(N)
+        trim_range = float(rng)
+        trim_tau = float(tau)
+        if N <= 0 or N > 128:
+            raise SruFormatError("TRIM N 非法")
+        need_bytes = int(nneed) * N * N
+        if len(t) < 18 + P + need_bytes:
+            raise SruFormatError("TRIM chunk 数据不足")
+        trim_keep = np.frombuffer(t[18:18 + P], dtype=np.uint8).copy()
+        raw = np.frombuffer(t[18 + P:18 + P + need_bytes], dtype=np.uint8)
+        trim_data = np.zeros((P, N, N), dtype=np.uint8)
+        need = trim_keep == 0
+        if int(need.sum()) != int(nneed):
+            raise SruFormatError("TRIM 片数与标记不一致")
+        trim_data[need] = raw.reshape(-1, N, N)
+
     asset = SruAsset(
         ctrl_frac_bits=int(ctrl_frac_bits),
         ctrl_coord_bits=int(ctrl_coord_bits),
@@ -594,6 +650,11 @@ def read_sru(path) -> SruAsset:
         patch_row_local=patch_row_local,
         stencil_weights=stencil_weights,
         stencil_frac_bits=stencil_frac_bits,
+        trim_N=trim_N,
+        trim_range_mm=trim_range,
+        trim_tau_mm=trim_tau,
+        trim_all_keep=trim_keep,
+        trim_data=trim_data,
     )
     return asset
 

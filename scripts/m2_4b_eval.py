@@ -25,8 +25,9 @@ sys.path.insert(0, str(REPO))
 
 from sru import golden, quantize  # noqa: E402
 from sru.asset.cage import load_units  # noqa: E402
-from sru.asset.compile import CATEGORY_COLOR  # noqa: E402
+from sru.asset.compile import CATEGORY_COLOR, load_fitted_units  # noqa: E402
 from sru.asset.format import read_sru  # noqa: E402
+from sru.asset import trim as trimmod  # noqa: E402
 from sru.asset.parts import build_unit_set, load_model  # noqa: E402
 from sru.raster import Camera, look_at  # noqa: E402
 
@@ -165,6 +166,64 @@ def golden_cat(frame, asset, cats):
     return out
 
 
+def clip_cat(pid, asset, cats):
+    """裁剪参考光栅的每像素类别（与 golden_cat 同一张材质表）。"""
+    pid = np.asarray(pid, dtype=np.int64)
+    cat_of_mat = {i: m.get("category", "其它") for i, m in enumerate(asset.materials)}
+    cat_id = {c: i for i, c in enumerate(cats)}
+    out = np.full(pid.shape, -1, dtype=np.int32)
+    cov = pid >= 0
+    pmat = np.asarray(asset.patch_material, dtype=np.int64)
+    names = np.array([cat_id.get(cat_of_mat.get(int(i), "其它"), len(cats) - 1)
+                      for i in range(len(asset.materials))], dtype=np.int32)
+    out[cov] = names[pmat[pid[cov]]]
+    return out
+
+
+def shot_metrics(gold_mask, gcat, gold_depth, ref_mask, ref_cat, ref_depth, cats):
+    inter = int((gold_mask & ref_mask).sum())
+    union = int((gold_mask | ref_mask).sum())
+    iou = inter / max(union, 1)
+    both = gold_mask & ref_mask
+    agree = int((gcat[both] == ref_cat[both]).sum())
+    cat_agree = agree / max(int(both.sum()), 1)
+    same = both & (gcat == ref_cat) & (np.abs(ref_depth) > 0)
+    dd = np.abs(gold_depth[same] - ref_depth[same]) * 1000.0
+    ncat = len(cats)
+    ref_px = np.bincount(ref_cat[ref_mask].astype(np.int64), minlength=ncat)
+    gold_px = np.bincount(gcat[gold_mask].astype(np.int64), minlength=ncat)
+    inter_px = np.bincount(ref_cat[both & (gcat == ref_cat)].astype(np.int64),
+                           minlength=ncat)
+    split = {}
+    for i, c in enumerate(cats):
+        r, g, k = int(ref_px[i]), int(gold_px[i]), int(inter_px[i])
+        if r + g < 50:
+            continue
+        split[c] = {"ref_px": r, "gold_px": g, "inter_px": k,
+                    "iou": k / max(r + g - k, 1),
+                    "recall": k / max(r, 1), "precision": k / max(g, 1),
+                    "lost_px": r - k}
+    pair = ref_cat[ref_mask].astype(np.int64) * (ncat + 1) + (gcat[ref_mask] + 1)
+    cnt = np.bincount(pair, minlength=ncat * (ncat + 1))
+    pairs = []
+    for i in range(ncat):
+        for j in range(-1, ncat):
+            if i == j:
+                continue
+            v = int(cnt[i * (ncat + 1) + (j + 1)])
+            if v >= 50:
+                pairs.append({"ref": cats[i],
+                              "gold": "未覆盖" if j < 0 else cats[j],
+                              "pixels": v})
+    pairs.sort(key=lambda d: -d["pixels"])
+    return {"iou": float(iou), "category_agreement": float(cat_agree),
+            "both_pixels": int(both.sum()), "reference_pixels": int(ref_mask.sum()),
+            "golden_pixels": int(gold_mask.sum()),
+            "depth_median_mm": float(np.median(dd)) if dd.size else 0.0,
+            "depth_p95_mm": float(np.percentile(dd, 95)) if dd.size else 0.0,
+            "category_split": split, "confusion_top5": pairs[:5]}
+
+
 def colorize_cat(cat, cats, colors=None):
     cats_list, cols = category_table()
     h, w = cat.shape
@@ -212,6 +271,10 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     res = {"budget": int(budget), "control_points": int(asset.num_control_points),
            "patches": int(asset.num_patches), "shots": {}}
+    # 裁剪参考光栅需要拟合后的面片控制点（离线参考，用浮点拟合结果）
+    ctrl_world = None
+    if int(getattr(asset, "trim_N", 0)) > 0 and np.asarray(asset.trim_data).size:
+        ctrl_world = trimmod.control_points_from_units(load_fitted_units(budget))
     for preset in ("upper", "face", "full"):
         cam = make_camera(preset)
         t0 = time.time()
@@ -232,6 +295,18 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
         dd = np.abs(gold_depth[same] - ref_depth[same]) * 1000.0
         depth_med = float(np.median(dd)) if dd.size else 0.0
         depth_p95 = float(np.percentile(dd, 95)) if dd.size else 0.0
+        # ---- 带裁剪的离线参考（不经过金模型）----
+        clipped = None
+        if ctrl_world is not None:
+            view_ctrl = trimmod.to_view(ctrl_world, cam)
+            cr = trimmod.render_clipped(view_ctrl, cam, np.asarray(asset.trim_data),
+                                        np.asarray(asset.trim_all_keep),
+                                        float(asset.trim_range_mm), steps=40)
+            cmask = np.isfinite(cr["depth"])
+            ccat = clip_cat(cr["patch"], asset, cats)
+            cdepth = np.where(cmask, cr["depth"], 0.0)
+            clipped = shot_metrics(cmask, ccat, cdepth,
+                                   ref_mask, ref_cat, ref_depth, cats)
         st = dict(frame.stats)
         for k in ("k_histogram", "ku_histogram", "kv_histogram"):
             st.pop(k, None)
@@ -290,6 +365,12 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
             "per_category": per_cat, "category_split": split,
             "confusion_top5": pairs[:5], **stats,
         }
+        if clipped is not None:
+            res["shots"][preset]["clipped"] = clipped
+            print(f"[{budget}] {preset}: clipped IoU {clipped['iou']:.3f} "
+                  f"cat {clipped['category_agreement']:.3f} "
+                  f"depth med {clipped['depth_median_mm']:.2f} "
+                  f"p95 {clipped['depth_p95_mm']:.2f} mm")
         print(f"  [{preset}] category split (ref_px / gold_px / inter / IoU / lost):")
         for c, d in sorted(split.items(), key=lambda kv: -kv[1]["lost_px"]):
             print(f"    {c:14s} {d['ref_px']:7d} {d['gold_px']:7d} {d['inter_px']:7d} "
@@ -302,26 +383,48 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
         ref_rgb = colorize_cat(ref_cat, cats)
         ref_img[ref_mask] = ref_rgb[ref_mask]
         gap = 8
-        canvas = Image.new("RGB", (int(cam.width) * 2 + gap, int(cam.height)), (255, 255, 255))
+        ncol = 3 if clipped is not None else 2
+        canvas = Image.new("RGB", (int(cam.width) * ncol + gap * (ncol - 1),
+                                   int(cam.height)), (255, 255, 255))
         canvas.paste(Image.fromarray(ref_img), (0, 0))
         canvas.paste(Image.fromarray(color), (int(cam.width) + gap, 0))
+        if clipped is not None:
+            cimg = colorize_cat(np.where(cmask, ccat, -1), cats)
+            cimg[~cmask] = (235, 235, 235)
+            canvas.paste(Image.fromarray(cimg),
+                         (2 * (int(cam.width) + gap), 0))
         draw = ImageDraw.Draw(canvas)
         draw.text((6, 6), "original mesh (reference)", fill=(20, 20, 20))
         draw.text((int(cam.width) + gap + 6, 6),
                   f"SRU patches, {asset.num_control_points} control points", fill=(20, 20, 20))
+        if clipped is not None:
+            draw.text((2 * (int(cam.width) + gap) + 6, 6),
+                      "clipped patches (reference raster)", fill=(20, 20, 20))
         canvas.save(out_dir / f"m2_4b_{preset}.png")
         # 类别图并排
         gimg = colorize_cat(np.where(gold_mask, gcat, -1), cats)
-        canvas2 = Image.new("RGB", (int(cam.width) * 2 + gap, int(cam.height)), (0, 0, 0))
+        canvas2 = Image.new("RGB", (int(cam.width) * ncol + gap * (ncol - 1),
+                                    int(cam.height)), (0, 0, 0))
         canvas2.paste(Image.fromarray(ref_rgb), (0, 0))
         canvas2.paste(Image.fromarray(gimg), (int(cam.width) + gap, 0))
+        if clipped is not None:
+            cimg2 = colorize_cat(np.where(cmask, ccat, -1), cats)
+            canvas2.paste(Image.fromarray(cimg2),
+                          (2 * (int(cam.width) + gap), 0))
         d2 = ImageDraw.Draw(canvas2)
         d2.text((6, 6), "reference category map", fill=(255, 255, 255))
         d2.text((int(cam.width) + gap + 6, 6),
                 f"golden category map, IoU {iou:.3f}, cat {cat_agree:.3f}", fill=(255, 255, 255))
+        if clipped is not None:
+            d2.text((2 * (int(cam.width) + gap) + 6, 6),
+                    f"clipped category map, IoU {clipped['iou']:.3f}, "
+                    f"cat {clipped['category_agreement']:.3f}", fill=(255, 255, 255))
         canvas2.save(out_dir / f"m2_4b_{preset}_cat.png")
+        tail = ""
+        if clipped is not None:
+            tail = f" | clipped IoU {clipped['iou']:.3f} cat {clipped['category_agreement']:.3f}"
         print(f"[{budget}] {preset}: IoU {iou:.3f} cat {cat_agree:.3f} "
-              f"depth med {depth_med:.2f} p95 {depth_p95:.2f} mm")
+              f"depth med {depth_med:.2f} p95 {depth_p95:.2f} mm{tail}")
     res["part_error"] = part_error(budget, fit_root)
     if not images_only:
         (REPO / "tmp" / f"m2_4b_eval_{budget}.json").write_text(

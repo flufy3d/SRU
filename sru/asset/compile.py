@@ -109,6 +109,31 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         r, g, b = CATEGORY_COLOR.get(c, (128, 128, 128))
         materials.append({"category": c, "color": [int(r), int(g), int(b)]})
 
+    # M2.4e：裁剪距离场（离线烘焙；不增加控制点）
+    from .trim import TRIM_N_DEFAULT, TRIM_RANGE_MM, TRIM_TAU_MM, bake_unit
+
+    trim_blocks = []
+    trim_keep = []
+    trim_used = 0
+    trim_total = 0
+    trim_crop = 0.0
+    for u in units:
+        tb = bake_unit(u.vertices, u.quads, u.orig_vertices, u.orig_tris,
+                       u.orig_comp, u.cage_comp, N=TRIM_N_DEFAULT,
+                       tau_mm=TRIM_TAU_MM, range_mm=TRIM_RANGE_MM)
+        trim_blocks.append(tb.data)
+        trim_keep.append(tb.all_keep)
+        trim_used += int(tb.stats.get("trim_patches", 0))
+        trim_total += int(tb.stats.get("patches", 0))
+        trim_crop += tb.cropped_fraction * tb.stats.get("patches", 0)
+    trim_data = (np.concatenate(trim_blocks, axis=0) if trim_blocks
+                 else np.zeros((0, TRIM_N_DEFAULT, TRIM_N_DEFAULT), dtype=np.uint8))
+    trim_all_keep = (np.concatenate(trim_keep, axis=0) if trim_keep
+                     else np.zeros(0, dtype=np.uint8))
+    trim_crop = float(trim_crop / max(trim_total, 1))
+    print(f"[compile] trim: {trim_used}/{trim_total} 片需要裁剪，"
+          f"全保留 {trim_total - trim_used} 片，平均裁掉面积 {trim_crop:.3f}")
+
     # M2.6：蒙皮 + 表情增量 + 骨骼表 + 摇摆骨骼
     rig_obj = None
     rig_meta = {}
@@ -155,6 +180,14 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                 "inflated": int(report["inflated_count"]),
                 "nonmanifold": 0,
             },
+            "trim": {
+                "N": int(TRIM_N_DEFAULT),
+                "range_mm": float(TRIM_RANGE_MM),
+                "tau_mm": float(TRIM_TAU_MM),
+                "patches_present": int(trim_used),
+                "patches_all_keep": int(trim_total - trim_used),
+                "cropped_fraction_mean": round(trim_crop, 4),
+            },
             "rig": rig_meta,
         },
         stencil_mode=True,
@@ -164,6 +197,11 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         stencil_weights=[np.asarray(w, dtype=np.int64) for w in st.row_template_weights],
         stencil_slots=[np.asarray(x, dtype=np.int64) for x in (st.row_template_slots or [])],
         stencil_frac_bits=14,
+        trim_N=TRIM_N_DEFAULT,
+        trim_range_mm=TRIM_RANGE_MM,
+        trim_tau_mm=TRIM_TAU_MM,
+        trim_all_keep=trim_all_keep,
+        trim_data=trim_data,
     )
     if rig_obj is not None:
         asset.bone_names = list(rig_obj.bone_names)
