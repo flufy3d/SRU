@@ -146,7 +146,7 @@ def render_golden(asset, cam, rate=1.0):
         asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
         asset.stencil_weights, cam_q, stencil_frac_bits=int(asset.stencil_frac_bits),
         double_sided=np.asarray(asset.patch_double_sided),
-        flip=np.asarray(asset.patch_flip),
+        flip=np.asarray(asset.patch_flip), visibility="microquad",
     )
 
 
@@ -270,7 +270,7 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
     out_dir = Path(out_dir) if out_dir else (REPO / "docs" / "images")
     out_dir.mkdir(parents=True, exist_ok=True)
     res = {"budget": int(budget), "control_points": int(asset.num_control_points),
-           "patches": int(asset.num_patches), "shots": {}}
+           "patches": int(asset.num_patches), "visibility": "microquad", "shots": {}}
     # 裁剪参考光栅需要拟合后的面片控制点（离线参考，用浮点拟合结果）
     ctrl_world = None
     if int(getattr(asset, "trim_N", 0)) > 0 and np.asarray(asset.trim_data).size:
