@@ -58,3 +58,38 @@ def test_wide_registers_fall_back_to_bigint():
 def test_rejects_float_control_points():
     with pytest.raises(TypeError):
         patch.dice(np.zeros((1, 4, 4, 3)), 1, 1)
+
+
+def _replay_max_reg(ctrl, ku, kv, basis):
+    ctrl = np.asarray(ctrl)
+    m = patch._basis_matrix(basis).astype(object)
+    eu = patch.fd_init_matrix(ku)
+    ev = patch.fd_init_matrix(kv)
+    d = np.einsum("ia,nabc,jb->nijc", eu @ m, ctrl.astype(object), ev @ m).astype(object)
+    nu, nv = 1 << ku, 1 << kv
+    maxreg = 0
+    for j in range(nv + 1):
+        row = d[:, :, 0, :].copy()
+        maxreg = max(maxreg, int(np.max(np.abs(row))) if row.size else 0)
+        for i in range(nu + 1):
+            maxreg = max(maxreg, int(np.max(np.abs(row[:, 0:1]))) if row.size else 0)
+            row[:, 0] = row[:, 0] + row[:, 1]
+            row[:, 1] = row[:, 1] + row[:, 2]
+            row[:, 2] = row[:, 2] + row[:, 3]
+            maxreg = max(maxreg, int(np.max(np.abs(row))) if row.size else 0)
+        d[:, :, 0] = d[:, :, 0] + d[:, :, 1]
+        d[:, :, 1] = d[:, :, 1] + d[:, :, 2]
+        d[:, :, 2] = d[:, :, 2] + d[:, :, 3]
+        maxreg = max(maxreg, int(np.max(np.abs(d))) if d.size else 0)
+    return maxreg
+
+
+@pytest.mark.parametrize("basis", ["bspline", "bezier"])
+@pytest.mark.parametrize("ku,kv", [(2, 3), (4, 2), (3, 3)])
+def test_required_bits_is_strict_upper_bound(basis, ku, kv):
+    rng = np.random.default_rng(ku * 100 + kv + (0 if basis == "bspline" else 1))
+    ctrl = rng.integers(-8, 8, size=(2, 4, 4, 2))
+    ctrl_max = int(max(abs(int(ctrl.max())), abs(int(ctrl.min()))))
+    bound = patch.required_bits(ctrl_max, ku, kv, basis)
+    maxreg = _replay_max_reg(ctrl, ku, kv, basis)
+    assert maxreg.bit_length() + 1 <= bound, (basis, ku, kv, maxreg, bound)

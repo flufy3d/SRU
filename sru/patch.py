@@ -74,13 +74,45 @@ def eval_float(ctrl: np.ndarray, u: np.ndarray, v: np.ndarray, basis: str = "bsp
     return np.einsum("...a,...b,...abc->...c", bu, bv, np.asarray(ctrl, dtype=np.float64))
 
 
-def required_bits(ctrl_max_abs: int, ku: int, kv: int) -> int:
-    """切分器寄存器位宽的保守上界（含符号位）。
+def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -> int:
+    """切分器寄存器位宽的严格上界（含符号位）。
 
-    外层状态要同时带两个方向的保护位，这是位宽的主要来源；
-    内层（沿 u）理论上只需 3ku 位保护位，能否截短由 M1 的位精确实验决定。
+    对给定 (ku, kv, basis)，用 |fd_init_matrix(k) @ M| 的行绝对值和
+    作为每个差分寄存器（f, d1, d2, d3 × 两个方向）的严格上界：
+    每个方向的 4 个寄存器上界 L[a] = sum_j |(fd_init_matrix(k) @ M)[a, j]|；
+    二维寄存器 (a, b) 的上界 = ctrl_max_abs * L_u[a] * L_v[b]。
+    fd_init_matrix 已含 2^(3k) 的保护位，行绝对值和保守地覆盖递推过程中
+    的二项式增长（C(2^k, r) <= 2^(kr)）。
     """
-    bound = int(ctrl_max_abs) * 576 << (3 * ku + 3 * kv)
+    m = _basis_matrix(basis).astype(object)
+    au = fd_init_matrix(ku) @ m  # (4, 4)
+    av = fd_init_matrix(kv) @ m  # (4, 4)
+    lu = [int(sum(abs(int(x)) for x in row)) for row in au]
+    lv = [int(sum(abs(int(x)) for x in row)) for row in av]
+
+    # 递推过程中寄存器会累积更高阶差分：d_r(t) = sum_{q>=r} C(2^k, q-r) * d_q(0)。
+    # 用二项式系数把行绝对值和严格放大，得到每个寄存器在整段递推中的上界。
+    def growth(L, k):
+        n = 1 << k
+        c = [1, n, n * (n - 1) // 2, n * (n - 1) * (n - 2) // 6]
+        out = [0, 0, 0, 0]
+        for r in range(4):
+            for q in range(r, 4):
+                out[r] += c[q - r] * L[q]
+        return out
+
+    lu_g = growth(lu, ku)
+    lv_g = growth(lv, kv)
+
+    bound = 0
+    ca = int(ctrl_max_abs)
+    for a in range(4):
+        for b in range(4):
+            cand = ca * lu_g[a] * lv_g[b]
+            if cand > bound:
+                bound = cand
+    if bound < 1:
+        bound = 1
     return bound.bit_length() + 1
 
 
@@ -98,7 +130,7 @@ def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline") -> np.ndarr
         raise ValueError("ctrl 形状必须是 (N, 4, 4, C)")
     n, _, _, c = ctrl.shape
     max_abs = int(max(abs(int(ctrl.max())), abs(int(ctrl.min())))) if ctrl.size else 0
-    dtype = np.int64 if required_bits(max_abs, ku, kv) <= 63 else object
+    dtype = np.int64 if required_bits(max_abs, ku, kv, basis) <= 63 else object
 
     m = _basis_matrix(basis).astype(object)
     eu = fd_init_matrix(ku)

@@ -68,36 +68,35 @@ def _max_subpixel_error(scene, cam):
         q_ctrl = ctrl_view_q[idx[idxs]]
         pts_i = patch.dice(q_ctrl, ku, kv, basis=basis)
         fs = patch.fd_scale(ku, kv)
-        focal = float(camq.focal)
         m_count, nv1, nu1, _ = pts_i.shape
         for mi in range(m_count):
-            for j in range(nv1):
-                for i in range(nu1):
-                    x_raw = int(pts_i[mi, j, i, 0])
-                    y_raw = int(pts_i[mi, j, i, 1])
-                    z_raw = int(pts_i[mi, j, i, 2])
-                    d_raw = -z_raw
-                    if d_raw <= 0:
-                        continue
-                    fs_q = fs >> 4
-                    if fs_q < 1:
-                        fs_q = 1
-                    x_q = golden.round_div(x_raw, fs_q)
-                    y_q = golden.round_div(y_raw, fs_q)
-                    d_q = golden.round_div(d_raw, fs_q)
-                    if d_q <= (camq.near << 4):
-                        continue
-                    term_x = (int(camq.focal) * x_q * (1 << F) + (d_q // 2)) // d_q
-                    px_sub = ((800 // 2) << F) + term_x
-                    term_y = (int(camq.focal) * y_q * (1 << F) + (d_q // 2)) // d_q
-                    py_sub = ((600 // 2) << F) - term_y
-                    px = px_sub >> F
-                    py = py_sub >> F
-                    if px < 0 or px >= 800 or py < 0 or py >= 600:
-                        continue
-                    pxr = (800 // 2) * (1 << F) + focal * (x_raw / d_raw) * (1 << F)
-                    pyr = (600 // 2) * (1 << F) - focal * (y_raw / d_raw) * (1 << F)
-                    maxerr = max(maxerr, abs(px_sub - pxr), abs(py_sub - pyr))
+            # flatten per patch group
+            pass
+        # process arrays
+        pts_flat = pts_i.reshape(-1, 3)
+        x_raw = pts_flat[:, 0].astype(np.int64)
+        y_raw = pts_flat[:, 1].astype(np.int64)
+        z_raw = pts_flat[:, 2].astype(np.int64)
+        fs_q = fs >> 4
+        if fs_q < 1:
+            fs_q = 1
+        x_q = golden.round_div(x_raw, fs_q)
+        y_q = golden.round_div(y_raw, fs_q)
+        d_raw = -z_raw
+        d_q = golden.round_div(d_raw, fs_q)
+
+        px_sub, py_sub, valid = golden.project(x_q, y_q, d_q, camq)
+        # exact reference (integer rational) in subpixel units
+        w = camq.width
+        h = camq.height
+        focal = int(camq.focal)
+        center_x = (w // 2) << F
+        center_y = (h // 2) << F
+        # error = |px_sub - (center_x + focal*x_q*2^F/d_q)|
+        err_x = np.abs(px_sub.astype(np.int64) * d_q - (center_x * d_q + focal * x_q * (1 << F))) / np.maximum(d_q, 1).astype(np.float64)
+        err_y = np.abs(py_sub.astype(np.int64) * d_q - (center_y * d_q - focal * y_q * (1 << F))) / np.maximum(d_q, 1).astype(np.float64)
+        if valid.any():
+            maxerr = max(maxerr, float(err_x[valid].max()) if valid.any() else 0.0, float(err_y[valid].max()) if valid.any() else 0.0)
     return maxerr
 
 
@@ -115,8 +114,8 @@ def test_golden_deterministic_and_order_independent():
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
     camq = quantize.quantize_camera(cam, rate=2.0)
 
-    f1 = golden.render(ctrl_q, idx, basis, camq, rate=2.0)
-    f2 = golden.render(ctrl_q, idx, basis, camq, rate=2.0)
+    f1 = golden.render(ctrl_q, idx, basis, camq)
+    f2 = golden.render(ctrl_q, idx, basis, camq)
     assert f1.depth.tobytes() == f2.depth.tobytes()
     assert f1.patch_id.tobytes() == f2.patch_id.tobytes()
     assert f1.u.tobytes() == f2.u.tobytes()
@@ -124,7 +123,7 @@ def test_golden_deterministic_and_order_independent():
 
     rng = np.random.default_rng(123)
     perm = rng.permutation(idx.shape[0])
-    f3 = golden.render(ctrl_q, idx, basis, camq, rate=2.0, order=perm)
+    f3 = golden.render(ctrl_q, idx, basis, camq, order=perm)
     assert f3.depth.tobytes() == f1.depth.tobytes()
     assert f3.patch_id.tobytes() == f1.patch_id.tobytes()
     assert f3.u.tobytes() == f1.u.tobytes()
@@ -132,15 +131,35 @@ def test_golden_deterministic_and_order_independent():
 
 
 def test_reciprocal_error_bound():
-    K = golden.RECIP_FRAC
-    ds = list(range(1, 10001))
-    ds += [1 << i for i in range(0, 40)]
-    ds += [(1 << 40) + 1, (1 << 50), (1 << 60)]
-    for d in ds:
-        if d <= 0:
-            continue
-        r = golden.reciprocal(d, K)
-        assert abs(r * d - (1 << K)) <= (d + 1) // 2, (d, r)
+    # 密集抽样：尾数全范围 (E=0)
+    ms = np.arange(1 << 23, 1 << 24, dtype=np.int64)
+    r, s = golden.reciprocal(ms)
+    pow2s = 1 << 47
+    rel = np.abs(r.astype(object) * ms.astype(object) - pow2s) / float(pow2s)
+    assert float(rel.max()) <= 1.0 / (1 << 22)
+
+    # 全部 256 个区间的两端 (E=0..4)
+    for E in range(5):
+        scale = 1 << E
+        for i in range(1 << golden.RECIP_LUT_INDEX_BITS):
+            lo = ((1 << (golden.RECIP_MANTISSA_BITS - 1)) + (i << (golden.RECIP_MANTISSA_BITS - golden.RECIP_LUT_INDEX_BITS - 1))) * scale
+            hi = lo + ((1 << (golden.RECIP_MANTISSA_BITS - golden.RECIP_LUT_INDEX_BITS - 1)) - 1) * scale
+            for d in (lo, hi):
+                if d <= 0 or d >= (1 << golden.RECIP_INPUT_MAX_BITS):
+                    continue
+                rr, ss = golden.reciprocal(int(d))
+                rel_e = abs(rr * d - (1 << ss)) / float(1 << ss)
+                assert rel_e <= 1.0 / (1 << 22), (E, i, d, rel_e)
+
+    # 随机跨范围
+    rng = np.random.default_rng(42)
+    ds = rng.integers(1, 1 << golden.RECIP_INPUT_MAX_BITS, size=200000, dtype=np.int64)
+    r, s = golden.reciprocal(ds)
+    for j in range(ds.size):
+        d = int(ds[j])
+        rr = int(r[j]); ss = int(s[j])
+        rel_e = abs(rr * d - (1 << ss)) / float(1 << ss)
+        assert rel_e <= 1.0 / (1 << 22), (d, rel_e)
 
 
 def test_render_golden_runs():

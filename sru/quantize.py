@@ -36,4 +36,4 @@ def render_scene(scene, cam, rate: float = 2.0, max_k: int = None):
         max_k = golden.MAX_K
     ctrl_q, index, basis = quantize_scene(scene)
     cam_q = quantize_camera(cam, rate=rate)
-    return golden.render(ctrl_q, index, basis, cam_q, rate=int(round(rate)), max_k=max_k)
+    return golden.render(ctrl_q, index, basis, cam_q, max_k=max_k)
