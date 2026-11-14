@@ -14,6 +14,7 @@ from sru.raster import Camera, look_at
 from sru.scenes import PatchScene, teapot
 
 MICRO_PATH = Path(__file__).resolve().parents[1] / "sru" / "experimental" / "microquad.py"
+STITCH_PATH = Path(__file__).resolve().parents[1] / "sru" / "experimental" / "stitch.py"
 
 
 def _plane_scene(nx: int = 9, ny: int = 9, half: float = 1.0):
@@ -179,3 +180,159 @@ def test_microquad_no_float_and_allowed_imports():
                 assert mod in ("", "golden", "patch", "normal"), node.module
             else:
                 assert (node.module or "").split(".")[0] == "__future__", node.module
+
+
+# ---------------------------------------------------------------- 第二轮：缝合
+
+def _two_patch(h: float = 0.40):
+    """两片共享一条弯曲边的 Bézier 条带；共享边的控制点逐位相同。"""
+    ycols = np.array([-1.0, -1.0 / 3.0, 1.0 / 3.0, 1.0])
+    zcols = np.array([0.0, 4.0 * h / 3.0, 4.0 * h / 3.0, 0.0])
+    xs = list(np.array([-1.0, -2.0 / 3.0, -1.0 / 3.0, 0.0])) + \
+        list(np.array([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])[1:])
+    ctrl = np.array([[x, y, z] for x in xs for y, z in zip(ycols, zcols)],
+                    dtype=np.float64)
+    idx_a = np.array([[a * 4 + b for b in range(4)] for a in range(4)])
+    idx_b = np.array([[(a + 3) * 4 + b for b in range(4)] for a in range(4)])
+    return PatchScene(ctrl=ctrl, index=np.array([idx_a, idx_b]), basis="bezier")
+
+
+@pytest.fixture(scope="module")
+def two_patch_case():
+    scene = _two_patch()
+    cam = Camera(width=200, height=150, view=look_at((-0.9, 0.35, 4.2), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    view_ctrl = (golden.view_transform(ctrl_q, cam_q.view).astype(np.float64)
+                 / (1 << 12))[index]
+    ref = reference.render_reference_patches(view_ctrl, basis, cam, steps=192)
+    return ctrl_q, index, basis, cam_q, ref
+
+
+def _fan_zone(prep, dil=2):
+    zone = np.zeros((prep.height, prep.width), dtype=bool)
+    for k in np.nonzero(prep.qseam)[0]:
+        ids = [prep.q0[k], prep.q1[k], prep.q2[k]]
+        xs = prep.vx[ids] // 16
+        ys = prep.vy[ids] // 16
+        zone[max(0, ys.min()):ys.max() + 1, max(0, xs.min()):xs.max() + 1] = True
+    for _ in range(dil):
+        z = zone.copy()
+        z[1:, :] |= zone[:-1, :]
+        z[:-1, :] |= zone[1:, :]
+        z[:, 1:] |= zone[:, :-1]
+        z[:, :-1] |= zone[:, 1:]
+        zone = z
+    return zone
+
+
+def test_two_patch_powers_stitch_closes_seam(two_patch_case):
+    """相邻面片强制不同幂次：缝合把公共边的缝补上，且不新增孔。"""
+    ctrl_q, index, basis, cam_q, ref = two_patch_case
+    fk = {0: (2, 1), 1: (2, 3)}
+    p0 = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(64), force_ks=fk)
+    f0 = mq.render_prepared(p0, rule="exact_interp")
+    p1 = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(64), force_ks=fk)
+    st = mq.stitch_prepared(p1)
+    f1 = mq.render_prepared(p1, rule="exact_interp")
+    cov = np.asarray(ref["coverage"], dtype=bool)
+    h0 = cov & (f0.depth == -1)
+    h1 = cov & (f1.depth == -1)
+    zone = _fan_zone(p1, 2)
+    # 同拆分深度（都是 su=sv=0），公共参数上的位置逐位相同
+    assert st["interfaces"] >= 1
+    assert st["triangles"] >= 4
+    assert st["common_dev_max_q4"] == 0
+    assert st["endpoint_mismatch"] == 0
+    # 未缝合时有一条明显的缝，缝合后剩下的是「细侧折线到真实曲面」的残余
+    assert int((h0 & zone).sum()) >= 100
+    assert int((h1 & zone).sum()) <= 10
+    assert int((h1 & zone).sum()) <= int((h0 & zone).sum())
+    assert int((~h0 & h1).sum()) == 0
+    assert int(f1.covered.sum()) >= int(f0.covered.sum())
+
+
+def test_two_patch_split_levels_bitwise(two_patch_case):
+    """不同拆分层级：端点偏差 ≤2 个 Q4 单位（de Casteljau 舍入），缝合不添孔。"""
+    ctrl_q, index, basis, cam_q, ref = two_patch_case
+    fk = {0: (2, 6), 1: (2, 3)}
+    p0 = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(64), force_ks=fk)
+    f0 = mq.render_prepared(p0, rule="exact_interp")
+    p1 = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(64), force_ks=fk)
+    st = mq.stitch_prepared(p1)
+    f1 = mq.render_prepared(p1, rule="exact_interp")
+    assert p1.subpatches > p0.subpatches or p1.subpatches >= 4
+    assert st["interfaces"] >= 4          # 大边被拆成多段，逐段配对
+    assert st["triangles"] >= 40
+    # 拆分在不同层级上舍入：公共参数处最多差 2 个 Q4 单位 = 1/8 像素
+    assert st["common_dev_max_q4"] <= 2
+    assert st["endpoint_dev_max_q4"] <= 2
+    cov = np.asarray(ref["coverage"], dtype=bool)
+    h0 = cov & (f0.depth == -1)
+    h1 = cov & (f1.depth == -1)
+    assert int((~h0 & h1).sum()) == 0
+    assert int(h1.sum()) <= int(h0.sum())
+
+
+def test_stitch_flat_grid_writes_each_pixel_once():
+    """规则平面 + 不同幂次：缝合三角形全退化，每个内部像素仍然只写一次。"""
+    scene = _plane_scene()
+    cam = Camera(width=200, height=150, view=look_at((0.0, 0.0, 4.0), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    fk = {n: ((4, 4) if (n % 3) else (2, 2)) for n in range(scene.num_patches)}
+    prep = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(32), force_ks=fk)
+    st = mq.stitch_prepared(prep)
+    assert st["interfaces"] > 0
+    assert st["triangles"] == 0            # 平面的两条折线重合，扇形退化
+    writes = mq._fill_quads(prep, "exact_flat", 0, "flat")
+    pix = np.concatenate(writes["pixel"])
+    uniq, cnt = np.unique(pix, return_counts=True)
+    assert pix.size == uniq.size
+    assert int(cnt.max()) == 1
+    frame = mq.render_prepared(prep, rule="exact_flat")
+    ys, xs = np.nonzero(frame.covered)
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+    inner = frame.covered[y0 + 4:y1 - 3, x0 + 4:x1 - 3]
+    assert bool(inner.all())
+
+
+def test_stitch_determinism(teapot_small):
+    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_small
+    out = []
+    for _ in range(2):
+        prep = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(32))
+        st = mq.stitch_prepared(prep)
+        fr = mq.render_prepared(prep, rule="exact_interp")
+        out.append((st, fr))
+    (s0, f0), (s1, f1) = out
+    assert s0 == s1
+    assert np.array_equal(f0.depth, f1.depth)
+    assert np.array_equal(f0.normal, f1.normal)
+    assert np.array_equal(f0.seam_mask, f1.seam_mask)
+    assert f0.stats["writes"] == f1.stats["writes"]
+
+
+def test_stitch_no_float_and_allowed_imports():
+    src = STITCH_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, float):
+            raise AssertionError("stitch 里有浮点字面量: line %s" % node.lineno)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            raise AssertionError("stitch 里有真除法: line %s" % node.lineno)
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id == "float":
+                raise AssertionError("stitch 里调用了 float()")
+            if isinstance(func, ast.Attribute) and func.attr == "astype" and node.args:
+                arg = node.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "float" in arg.value:
+                    raise AssertionError("stitch 里有 astype(float): line %s" % node.lineno)
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] == "numpy", alias.name
+        if isinstance(node, ast.ImportFrom):
+            assert (node.module or "").split(".")[0] in ("__future__", "numpy"), node.module

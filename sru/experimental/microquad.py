@@ -136,13 +136,18 @@ class Prepared:
                  "vx", "vy", "vd", "vu", "vv", "vnx", "vny", "vnz",
                  "vpatch", "vsub", "vulocal", "vvlocal", "vvalid",
                  "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal",
-                 "subpatches", "stats", "n_vertices", "n_quads", "accepted")
+                 "subpatches", "stats", "n_vertices", "n_quads", "accepted",
+                 "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs")
 
 
 def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             k_cap: int = golden.K_CAP, split_max_depth: int = golden.SPLIT_MAX_DEPTH,
-            max_k: int = None, order=None) -> Prepared:
-    """面片设置 + 自适应拆分 + 切分 + 投影 + 法线，返回全部顶点与四边形。"""
+            max_k: int = None, order=None, force_ks=None) -> Prepared:
+    """面片设置 + 自适应拆分 + 切分 + 投影 + 法线，返回全部顶点与四边形。
+
+    force_ks: 仅实验/测试用，{原始面片号: (ku,kv)} 强制该片的目标幂次（子片继承
+    `ku - su`）。用来构造幂次不同、拆分层级不同的接缝；正常运行传 None。
+    """
     ctrl_table = np.asarray(ctrl_table, dtype=np.int64)
     patch_index = np.asarray(patch_index)
     cam = camera
@@ -200,6 +205,11 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
                     continue
                 ku_i = int(ku_need[i])
                 kv_i = int(kv_need[i])
+                if force_ks is not None:
+                    fk = force_ks.get(int(n))
+                    if fk is not None:
+                        ku_i = max(int(fk[0]) - int(su_i), 0)
+                        kv_i = max(int(fk[1]) - int(sv_i), 0)
                 cmin = pc_i.reshape(-1, 3).min(axis=0)
                 cmax = pc_i.reshape(-1, 3).max(axis=0)
                 origin = ((cmin + cmax) // 2).astype(np.int64)
@@ -385,6 +395,10 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         vvlocal_l.append(np.tile(vs_grid, M))
 
         offs = v_offset + np.arange(M, dtype=np.int64) * spp
+        for k_i, inf in enumerate(infos):
+            inf["vbase"] = int(offs[k_i])
+            inf["nu1"] = int(nu1)
+            inf["nv1"] = int(nv1)
         jj = np.arange(nv, dtype=np.int64)[:, None]
         ii = np.arange(nu, dtype=np.int64)[None, :]
         q0g = (offs[:, None, None] + jj * nu1 + ii).reshape(-1)
@@ -424,8 +438,23 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     prep.qlocal = np.concatenate(qlocal_l) if qlocal_l else np.zeros(0, dtype=np.int64)
     prep.subpatches = len(ready)
     prep.accepted = accepted
+    prep.patch_index = patch_index
+    prep.pc_all = pc_all
     prep.n_vertices = int(prep.vx.shape[0])
     prep.n_quads = int(prep.q0.shape[0])
+    prep.subs = [{
+        "rank": int(inf["rank"]),
+        "orig": int(inf["orig_id"]),
+        "sub": int(inf["sub_id"]),
+        "iu": int(inf["iu"]), "iv": int(inf["iv"]),
+        "su": int(inf["su"]), "sv": int(inf["sv"]),
+        "ku": int(inf["ku"]), "kv": int(inf["kv"]),
+        "vbase": int(inf["vbase"]),
+        "nu1": int(inf["nu1"]), "nv1": int(inf["nv1"]),
+    } for inf in ready]
+    prep.qseam = np.zeros(prep.n_quads, dtype=bool)
+    prep.qpad = np.zeros(prep.n_quads, dtype=np.int64)
+    prep.stitch = {}
     prep.stats = {
         "patches": int(N),
         "patches_visible": int((vis_arr & (~cross_arr)).sum()) if vis_arr.size else 0,
@@ -455,7 +484,7 @@ def _k_histogram(ready):
 
 class MicroQuadFrame:
     def __init__(self, depth, patch_id, u_q16, v_q16, normal, sub_id,
-                 width, height, stats, gbuffer=None, color=None):
+                 width, height, stats, gbuffer=None, color=None, seam_mask=None):
         self.depth = depth
         self.patch_id = patch_id
         self.u_q16 = u_q16
@@ -467,6 +496,7 @@ class MicroQuadFrame:
         self.stats = stats
         self.gbuffer = gbuffer
         self.color = color
+        self.seam_mask = seam_mask
 
     @property
     def covered(self):
@@ -542,14 +572,18 @@ def _inside(E, s, ax, ay, bx, by, dilate_q4):
     dilate_q4 > 0 时把三角形沿每条边向外扩 dilate_q4 个 Q4 单位（保守判定）：
     条件 E >= -dilate*|edge|，长度用 L1 界 |dx|+|dy| >= |edge|，实际外扩量
     在 dilate 到 dilate*sqrt(2) 之间。外扩后相邻四边形会重叠，写入不再唯一。
+    dilate_q4 可以是标量或逐像素数组（缝合三角形用它做 1 个 Q4 单位的保险外扩）。
     """
     v = s * E
     dx = bx - ax
     dy = by - ay
-    if dilate_q4:
-        return v >= -(int(dilate_q4) * (np.abs(dx) + np.abs(dy)))
     inc = (dy > 0) | ((dy == 0) & (dx < 0))
-    return (v > 0) | ((v == 0) & inc)
+    inside = (v > 0) | ((v == 0) & inc)
+    d = np.asarray(dilate_q4)
+    if bool(np.any(d > 0)):
+        pad = d * (np.abs(dx) + np.abs(dy))
+        inside = inside | ((d > 0) & (v >= -pad))
+    return inside
 
 
 def _expand_pixels(x0, y0, x1, y1, x2, y2, x3, y3, W, H, pad):
@@ -572,8 +606,19 @@ def _expand_pixels(x0, y0, x1, y1, x2, y2, x3, y3, W, H, pad):
     return pxlo, pylo, wq, hq, keep
 
 
-def _fill_quads(prep, rule, dilate_q4, normal_mode):
-    """微四边形填充，返回写入列表（未裁决）。"""
+def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
+                grazing_ratio_q8=0, silhouette_q4=0, band_cos_q8=0):
+    """微四边形填充，返回写入列表（未裁决）。
+
+    grazing_q4/grazing_ratio_q8：只对「投影后很扁」的四边形做保守外扩。
+    判据 ratio8 = 2*面积*256 / 最长边²（正面正方形 = 512，掠射条 → 0）；
+    小于阈值时该四边形额外外扩 grazing_q4 个 Q4 单位。用于只补轮廓，
+    不动内部（整体外扩会把内部四边形全部变成重叠写入）。
+
+    silhouette_q4：只对「四个角点的法线朝向不一致」的四边形（即屏幕上跨过
+    轮廓线的那些四边形）额外外扩。朝向用 n·V 的符号判定，V 是视图空间
+    从相机到顶点的向量，全整数。
+    """
     W, H = prep.width, prep.height
     x0a, y0a = prep.vx, prep.vy
     nq = prep.n_quads
@@ -583,14 +628,22 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode):
     out = {
         "pixel": [], "depth": [], "patch": [], "u": [], "v": [],
         "nx": [], "ny": [], "nz": [], "sub": [], "py": [], "px": [],
-        "local": [], "others": [],
+        "local": [], "others": [], "seam": [],
     }
     n_degenerate = 0
     n_depth_bad = 0
     n_empty = 0
+    n_graze = 0
+    n_sil = 0
+    n_seam_writes = 0
 
     chunk = 8192
     dilate_q4 = int(dilate_q4)
+    grazing_q4 = int(grazing_q4)
+    grazing_ratio_q8 = int(grazing_ratio_q8)
+    band_cos_q8 = int(band_cos_q8)
+    qpad_all = getattr(prep, "qpad", None)
+    qseam_all = getattr(prep, "qseam", None)
     pad = 0
     if dilate_q4 > 0:
         pad = (dilate_q4 + _HALF_PIXEL) // _Q4 + 1
@@ -630,7 +683,55 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode):
         qsub = prep.qsub[start:stop][sel]
         qlocal = prep.qlocal[start:stop][sel]
         qpatch = prep.qpatch[start:stop][sel]
+        if qseam_all is None:
+            qseam = np.zeros(x0.shape[0], dtype=bool)
+        else:
+            qseam = qseam_all[start:stop][sel]
+        if qpad_all is None:
+            pad_q = np.zeros(x0.shape[0], dtype=np.int64)
+        else:
+            pad_q = qpad_all[start:stop][sel]
         vix = (i0[sel], i1[sel], i2[sel], i3[sel])
+        if grazing_q4 > 0 and grazing_ratio_q8 > 0:
+            d1x, d1y = x2 - x0, y2 - y0
+            d2x, d2y = x3 - x1, y3 - y1
+            area2 = np.abs(d1x * d2y - d1y * d2x)
+            e0 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
+            e1 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)
+            e2 = (x3 - x2) * (x3 - x2) + (y3 - y2) * (y3 - y2)
+            e3 = (x0 - x3) * (x0 - x3) + (y0 - y3) * (y0 - y3)
+            emax = np.maximum(np.maximum(e0, e1), np.maximum(e2, e3))
+            ratio8 = (area2 << 8) // np.maximum(emax, 1)
+            graze = ratio8 < grazing_ratio_q8
+            pad_q = np.where(graze, np.maximum(pad_q, grazing_q4), pad_q)
+            n_graze += int(graze.sum())
+        if silhouette_q4 > 0:
+            fx = int(prep.cam.focal) * _Q4
+            ax0 = x0 - (W // 2) * _Q4
+            ay0 = y0 - (H // 2) * _Q4
+            ax1 = x1 - (W // 2) * _Q4
+            ay1 = y1 - (H // 2) * _Q4
+            ax2 = x2 - (W // 2) * _Q4
+            ay2 = y2 - (H // 2) * _Q4
+            ax3 = x3 - (W // 2) * _Q4
+            ay3 = y3 - (H // 2) * _Q4
+            t0 = (prep.vnx[vix[0]] * ax0 - prep.vny[vix[0]] * ay0
+                  - prep.vnz[vix[0]] * fx)
+            t1_ = (prep.vnx[vix[1]] * ax1 - prep.vny[vix[1]] * ay1
+                   - prep.vnz[vix[1]] * fx)
+            t2_ = (prep.vnx[vix[2]] * ax2 - prep.vny[vix[2]] * ay2
+                   - prep.vnz[vix[2]] * fx)
+            t3_ = (prep.vnx[vix[3]] * ax3 - prep.vny[vix[3]] * ay3
+                   - prep.vnz[vix[3]] * fx)
+            neg = ((t0 < 0).astype(np.int64) + (t1_ < 0).astype(np.int64) +
+                   (t2_ < 0).astype(np.int64) + (t3_ < 0).astype(np.int64))
+            sil = (neg > 0) & (neg < 4)
+            if band_cos_q8 > 0:
+                tmin = np.minimum(np.minimum(np.abs(t0), np.abs(t1_)),
+                                  np.minimum(np.abs(t2_), np.abs(t3_)))
+                sil = sil | (tmin < (band_cos_q8 * fx * 16384) // 256)
+            pad_q = np.where(sil, np.maximum(pad_q, silhouette_q4), pad_q)
+            n_sil += int(sil.sum())
         loc = {
             "x0": x0, "y0": y0, "x1": x1, "y1": y1,
             "x2": x2, "y2": y2, "x3": x3, "y3": y3,
@@ -647,10 +748,12 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode):
             "n0z": prep.vnz[vix[0]], "n1z": prep.vnz[vix[1]],
             "n2z": prep.vnz[vix[2]], "n3z": prep.vnz[vix[3]],
             "qsub": qsub, "qlocal": qlocal, "qpatch": qpatch,
+            "qseam": qseam, "qpad": pad_q,
         }
 
+        pad_arr = np.where(pad_q > 0, (pad_q + _HALF_PIXEL) // _Q4 + 1, pad)
         pxlo, pylo, wq, hq, keep = _expand_pixels(
-            x0, y0, x1, y1, x2, y2, x3, y3, W, H, pad)
+            x0, y0, x1, y1, x2, y2, x3, y3, W, H, pad_arr)
         n_empty += int((~keep).sum())
         if not bool(keep.any()):
             continue
@@ -672,6 +775,7 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode):
         pyc = pylo[qid] + oy
         xc = pxc * _Q4 + _HALF_PIXEL
         yc = pyc * _Q4 + _HALF_PIXEL
+        dil = np.maximum(np.int64(dilate_q4), loc["qpad"][qid])
 
         def g(name):
             # 闭包读取当前的 qid：筛选后重新绑定 qid 即生效
@@ -690,17 +794,18 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode):
             e23 = _edge(X2, Y2, X3, Y3, xc, yc)
             e30 = _edge(X3, Y3, X0, Y0, xc, yc)
             ed = _edge(X0, Y0, X2, Y2, xc, yc)
-            t1 = (_inside(e01, g("s1"), X0, Y0, X1, Y1, dilate_q4) &
-                  _inside(e12, g("s1"), X1, Y1, X2, Y2, dilate_q4) &
-                  _inside(-ed, g("s1"), X2, Y2, X0, Y0, dilate_q4) & (g("s1") != 0))
-            t2 = (_inside(ed, g("s2"), X0, Y0, X2, Y2, dilate_q4) &
-                  _inside(e23, g("s2"), X2, Y2, X3, Y3, dilate_q4) &
-                  _inside(e30, g("s2"), X3, Y3, X0, Y0, dilate_q4) & (g("s2") != 0))
+            t1 = (_inside(e01, g("s1"), X0, Y0, X1, Y1, dil) &
+                  _inside(e12, g("s1"), X1, Y1, X2, Y2, dil) &
+                  _inside(-ed, g("s1"), X2, Y2, X0, Y0, dil) & (g("s1") != 0))
+            t2 = (_inside(ed, g("s2"), X0, Y0, X2, Y2, dil) &
+                  _inside(e23, g("s2"), X2, Y2, X3, Y3, dil) &
+                  _inside(e30, g("s2"), X3, Y3, X0, Y0, dil) & (g("s2") != 0))
             keep2 = t1 | t2
         if not bool(keep2.any()):
             continue
 
         sel2 = np.nonzero(keep2)[0]
+        n_seam_writes += int(g("qseam")[sel2].sum())
         qid = qid[sel2]
         xc, yc = xc[sel2], yc[sel2]
         pxc, pyc = pxc[sel2], pyc[sel2]
@@ -770,11 +875,15 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode):
         out["local"].append(g("qlocal"))
         out["py"].append(pyc)
         out["px"].append(pxc)
+        out["seam"].append(g("qseam"))
 
     out["others"] = {
         "degenerate_quads": int(n_degenerate),
         "quads_depth_rejected": int(n_depth_bad),
         "quads_offscreen": int(n_empty),
+        "grazing_quads": int(n_graze),
+        "silhouette_quads": int(n_sil),
+        "seam_writes": int(n_seam_writes),
     }
     return out
 
@@ -797,6 +906,7 @@ def _fill_points(prep):
         "local": prep.vvlocal[valid] * (1 << 20) + prep.vulocal[valid],
         "py": py,
         "px": px,
+        "seam": np.zeros(int(valid.sum()), dtype=bool),
         "others": {"degenerate_quads": 0, "quads_depth_rejected": 0, "quads_offscreen": 0},
     }
     return out
@@ -818,6 +928,8 @@ def _resolve(writes, W, H, rule):
         py_a = np.concatenate(writes["py"]) if writes["py"] else np.zeros(0, dtype=np.int64)
         px_a = np.concatenate(writes["px"]) if writes["px"] else np.zeros(0, dtype=np.int64)
         loc_a = np.concatenate(writes["local"]) if writes["local"] else np.zeros(0, dtype=np.int64)
+        seam_w = writes.get("seam") or []
+        seam_a = np.concatenate(seam_w) if seam_w else np.zeros(0, dtype=bool)
     else:
         pixel = np.asarray(pixel, dtype=np.int64)
         depth = np.asarray(writes["depth"], dtype=np.int64)
@@ -831,13 +943,15 @@ def _resolve(writes, W, H, rule):
         py_a = np.asarray(writes["py"], dtype=np.int64)
         px_a = np.asarray(writes["px"], dtype=np.int64)
         loc_a = np.asarray(writes["local"], dtype=np.int64)
+        seam_a = np.asarray(writes.get("seam", np.zeros(pixel.shape[0], dtype=bool)),
+                            dtype=bool)
 
     n = int(pixel.shape[0])
     if n == 0:
         return (np.full((H, W), -1, dtype=np.int64), np.full((H, W), -1, dtype=np.int64),
                 np.zeros((H, W), dtype=np.int64), np.zeros((H, W), dtype=np.int64),
                 np.zeros((H, W, 3), dtype=np.int64), np.full((H, W), -1, dtype=np.int64),
-                np.zeros(n, dtype=np.int64), 0)
+                np.zeros(n, dtype=np.int64), 0, np.zeros((H, W), dtype=bool))
 
     if rule == "point":
         seq_order = np.lexsort((loc_a, sub_a))
@@ -868,15 +982,19 @@ def _resolve(writes, W, H, rule):
 
     # 发射顺序（不是裁决后的顺序）：给 z-buffer 命中统计用
     emit = pixel[seq_order]
+    seam_flat = np.zeros(H * W, dtype=bool)
+    seam_flat[uniq] = seam_a[win]
     return (depth_flat.reshape(H, W), patch_flat.reshape(H, W),
             u_flat.reshape(H, W), v_flat.reshape(H, W),
             normal_flat.reshape(H, W, 3), sub_flat.reshape(H, W),
-            emit, int(n))
+            emit, int(n), seam_flat.reshape(H, W))
 
 
 def render_prepared(prep: Prepared, rule: str = "exact_interp",
                     normal_mode: str = "interp",
-                    dilate_q4: int = 0) -> MicroQuadFrame:
+                    dilate_q4: int = 0, grazing_q4: int = 0,
+                    grazing_ratio_q8: int = 0,
+                    silhouette_q4: int = 0, band_cos_q8: int = 0) -> MicroQuadFrame:
     """在 prepare() 的结果上运行一种填充规则。"""
     if rule not in RULES:
         raise ValueError("未知填充规则 %r" % (rule,))
@@ -885,17 +1003,22 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
     if rule == "point":
         writes = _fill_points(prep)
     else:
-        writes = _fill_quads(prep, rule, int(dilate_q4), normal_mode)
+        writes = _fill_quads(prep, rule, int(dilate_q4), normal_mode,
+                             grazing_q4=int(grazing_q4),
+                             grazing_ratio_q8=int(grazing_ratio_q8),
+                             silhouette_q4=int(silhouette_q4),
+                             band_cos_q8=int(band_cos_q8))
 
     if writes is None:
         depth = np.full((H, W), -1, dtype=np.int64)
         empty = depth.reshape(-1)
         frame = MicroQuadFrame(depth, empty.reshape(H, W), empty.reshape(H, W),
                               empty.reshape(H, W), np.zeros((H, W, 3), dtype=np.int64),
-                              empty.reshape(H, W), W, H, {}, None, None)
+                              empty.reshape(H, W), W, H, {}, None, None,
+                              np.zeros((H, W), dtype=bool))
         frame.emit_pixels = np.zeros(0, dtype=np.int64)
     else:
-        depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites = _resolve(
+        depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites, seam_mask = _resolve(
             writes, W, H, rule)
         stats_extra = writes.get("others", {})
         covered = depth != -1
@@ -909,6 +1032,8 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
         stats["covered_pixels"] = n_cov
         stats["fills_per_covered_pixel_x100"] = (nwrites * 100) // n_cov if n_cov else 0
         stats["vertices_per_covered_pixel_x100"] = ((prep.n_vertices * 100) // n_cov) if n_cov else 0
+        stats["seam_pixels"] = int((covered & seam_mask).sum())
+        stats["seam_quads"] = int(prep.qseam.sum()) if getattr(prep, "qseam", None) is not None else 0
         stats.update(stats_extra)
 
         # G-buffer 与延迟着色（复用 golden 的打包/着色）
@@ -920,7 +1045,8 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
         color = golden._shade_flat(nrm.reshape(-1, 3), H, W, covered.reshape(-1))
         frame = MicroQuadFrame(depth, patch_id, u_q16, v_q16, nrm, sub_id,
                               W, H, stats, gbuf.reshape(H, W),
-                              color.reshape(H, W, 3).astype(np.uint8))
+                              color.reshape(H, W, 3).astype(np.uint8),
+                              seam_mask)
         frame.emit_pixels = emit
 
     return frame
@@ -968,6 +1094,16 @@ def seam_stats(frame, ref_coverage):
         seam |= cov & cov[yy, xx] & (sub[yy, xx] != sub)
     out["seam_pixels"] = int(seam.sum())
     return out
+
+
+def stitch_prepared(prep: Prepared) -> dict:
+    """在 prepare() 的结果上追加接缝缝合三角形（M1.7 第二轮）。
+
+    只追加退化四边形（q3=q0 的三角形）与 `qseam`/`qpad` 标记，不改已有顶点，
+    所以「不缝合」的数字与第一轮逐位相同。
+    """
+    from . import stitch as _stitch
+    return _stitch.build(prep)
 
 
 def render(ctrl_table, patch_index, basis, camera, density: dict,
