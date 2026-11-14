@@ -774,6 +774,50 @@ window.addEventListener('keydown', (event) => {
   }
 });
 
+
+// ------------------------------------------------ external Motion State (M3.3)
+// 只加输入通道：?ws=8765 或 ?ws=ws://host:port 时连接本地 WebSocket 桥，
+// 每条消息 {"motion":[18 个数]} 直接写入滑条状态；不改渲染/映射。
+let externalSocket = null;
+let externalFrame = 0;
+
+function externalStatus(text) {
+  if (statusEl) statusEl.textContent = text;
+}
+
+function connectExternalMotion(url) {
+  externalSocket = new WebSocket(url);
+  externalSocket.addEventListener('open', () => {
+    externalStatus(`外部 Motion State：已连接 ${url}`);
+  });
+  externalSocket.addEventListener('message', (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      const values = Array.isArray(payload) ? payload : payload.motion;
+      if (!Array.isArray(values) || values.length !== 18) return;
+      pauseClip();
+      applyMotion(values);
+      externalFrame += 1;
+      if (externalFrame % 24 === 0) {
+        externalStatus(`外部 Motion State：${url} · ${externalFrame} 帧`);
+      }
+    } catch (error) {
+      console.warn('external motion parse failed', error);
+    }
+  });
+  externalSocket.addEventListener('close', () => {
+    externalStatus(`外部 Motion State：${url} 断开，2 s 后重连`);
+    window.setTimeout(() => connectExternalMotion(url), 2000);
+  });
+  externalSocket.addEventListener('error', () => externalSocket.close());
+}
+
+const wsParam = new URLSearchParams(location.search).get('ws');
+if (wsParam) {
+  const wsUrl = /^wss?:\/\//.test(wsParam) ? wsParam : `ws://127.0.0.1:${wsParam}`;
+  connectExternalMotion(wsUrl);
+}
+
 // ---------------------------------------------------------------- main loop
 
 function frame() {

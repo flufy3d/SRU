@@ -428,12 +428,20 @@ class PoseRig:
             rel[b] = self.rest[b] if p < 0 else np.linalg.inv(self.rest[p]) @ self.rest[b]
         return rel
 
-    def skin_matrices_float(self, motion: Sequence[float]) -> np.ndarray:
+    def skin_matrices_float(self, motion: Sequence[float],
+                            spring_simulator=None,
+                            dt: float = 1.0 / 60.0) -> np.ndarray:
         """返回 (B,4,4) 蒙皮矩阵 S_j = pose_world_j · IBM_j。
 
         Motion State v0 只旋转 head；head 的世界轴旋转绕它的静止世界位置，
         并按骨骼层级带动所有后代（头发、眼睛、下巴等）。
+
+        M3.2：传入 `SpringSimulator` 时，先按固定 1/60 s 子步推进摇摆骨骼，
+        再由它返回包含发/裙/丝带关节的完整蒙皮矩阵。不传时是单帧无历史渲染
+        的静止姿态（与 M3.1 行为逐位相同）。
         """
+        if spring_simulator is not None:
+            return spring_simulator.advance(np.asarray(motion, dtype=np.float64), dt)
         node = self.rest
         num = int(node.shape[0])
         rel = self.rest_relative()
