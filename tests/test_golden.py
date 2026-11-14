@@ -12,36 +12,50 @@ from sru.scenes import teapot, torus
 GOLDEN_PATH = Path(__file__).resolve().parents[1] / "sru" / "golden.py"
 
 
-def test_golden_has_no_float_ops():
-    src = GOLDEN_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, float):
-            raise AssertionError(f"float literal at line {node.lineno}")
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            raise AssertionError(f"true division at line {node.lineno}")
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
-            exp = node.right
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHECKED_FILES = [
+    REPO_ROOT / "sru" / "golden.py",
+    REPO_ROOT / "sru" / "normal.py",
+    REPO_ROOT / "sru" / "zbuffer.py",
+]
+PATCH_PATH = REPO_ROOT / "sru" / "patch.py"
+PATCH_FLOAT_WHITELIST = {"eval_float", "max_ctrl_step", "bspline_to_bezier"}
+
+
+def _assert_no_float(node):
+    for n in ast.walk(node):
+        if isinstance(n, ast.Constant) and isinstance(n.value, float):
+            raise AssertionError(f"float literal at line {getattr(n, 'lineno', '?')}")
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            raise AssertionError(f"true division at line {getattr(n, 'lineno', '?')}")
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow):
+            exp = n.right
             neg = False
             if isinstance(exp, ast.UnaryOp) and isinstance(exp.op, ast.USub):
                 neg = True
             elif isinstance(exp, ast.Constant) and isinstance(exp.value, (int, float)) and exp.value < 0:
                 neg = True
             if neg:
-                raise AssertionError(f"negative exponent power at line {node.lineno}")
-        if isinstance(node, ast.Call):
-            func = node.func
+                raise AssertionError(f"negative exponent power at line {getattr(n, 'lineno', '?')}")
+        if isinstance(n, ast.Call):
+            func = n.func
             if isinstance(func, ast.Name) and func.id == "float":
-                raise AssertionError(f"float() call at line {node.lineno}")
+                raise AssertionError(f"float() call at line {getattr(n, 'lineno', '?')}")
             if isinstance(func, ast.Attribute):
                 if func.attr == "float" or func.attr.startswith("float"):
-                    raise AssertionError(f"float attribute at line {node.lineno}")
-                if func.attr == "astype" and node.args:
-                    arg = node.args[0]
+                    raise AssertionError(f"float attribute at line {getattr(n, 'lineno', '?')}")
+                if func.attr == "astype" and n.args:
+                    arg = n.args[0]
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "float" in arg.value:
-                        raise AssertionError(f"astype(float) at line {node.lineno}")
+                        raise AssertionError(f"astype(float) at line {getattr(n, 'lineno', '?')}")
                     if isinstance(arg, ast.Name) and "float" in arg.id:
-                        raise AssertionError(f"astype(float) at line {node.lineno}")
+                        raise AssertionError(f"astype(float) at line {getattr(n, 'lineno', '?')}")
+
+
+def test_golden_has_no_float_ops():
+    src = GOLDEN_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    _assert_no_float(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -49,6 +63,42 @@ def test_golden_has_no_float_ops():
                     raise AssertionError("import math is not allowed in golden.py")
         if isinstance(node, ast.ImportFrom) and node.module == "math":
             raise AssertionError("from math import ... is not allowed in golden.py")
+
+
+def test_checked_modules_have_no_float_ops():
+    for path in CHECKED_FILES:
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        _assert_no_float(tree)
+
+
+def test_patch_dicing_functions_no_float():
+    src = PATCH_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in PATCH_FLOAT_WHITELIST:
+                continue
+            _assert_no_float(node)
+
+
+def test_golden_imports_restricted():
+    src = GOLDEN_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                assert root in ("numpy",), f"disallowed import {alias.name}"
+        if isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                mod = node.module or ""
+                root = mod.split(".")[0] if mod else ""
+                assert root in ("", "patch", "normal", "zbuffer"), f"disallowed relative import {node.module}"
+            else:
+                mod = node.module or ""
+                root = mod.split(".")[0]
+                assert root in ("__future__", "numpy"), f"disallowed import from {node.module}"
 
 
 def _max_subpixel_error(scene, cam):
@@ -162,25 +212,21 @@ def test_reciprocal_error_bound():
         assert rel_e <= 1.0 / (1 << 22), (d, rel_e)
 
 
+def test_golden_perf_smoke():
+    import subprocess, sys
+    repo = str(Path(__file__).resolve().parents[1])
+    proc = subprocess.run(
+        [sys.executable, "scripts/perf_smoke.py"],
+        capture_output=True, text=True, timeout=300, cwd=repo,
+    )
+    print(proc.stdout)
+    print(proc.stderr)
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_render_golden_runs():
     cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = torus()
     frame = quantize.render_scene(scene, cam, rate=1.0)
     assert frame.depth.shape == (150, 200)
     assert frame.color.dtype == np.uint8
-
-
-def test_golden_perf_smoke():
-    cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
-    # teapot
-    scene = teapot()
-    t0 = time.time()
-    frame = quantize.render_scene(scene, cam, rate=1.0)
-    dt = time.time() - t0
-    assert dt < 8.0, dt
-    # torus
-    scene = torus()
-    t0 = time.time()
-    frame = quantize.render_scene(scene, cam, rate=1.0)
-    dt = time.time() - t0
-    assert dt < 8.0, dt

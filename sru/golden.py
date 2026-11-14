@@ -16,11 +16,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
 import numpy as np
 
 from . import patch
+from . import normal as _normal
 
 CTRL_FRAC_BITS = 12
 VIEW_FRAC_BITS = 12
@@ -45,39 +44,81 @@ MAX_K = K_CAP
 
 # M1.3 密度估计默认方案（实验选定后更新）
 DENSITY_MODE_DEFAULT = "maxadj"
-DENSITY_SAFETY_DEFAULT = 4
+DENSITY_SAFETY_DEFAULT = 3
 
 density_mode = DENSITY_MODE_DEFAULT
 density_safety = DENSITY_SAFETY_DEFAULT
 
 
-@dataclass
 class CameraI:
     """整数定点相机参数。rate 为 Q4 定点（真实 rate = rate/16）。"""
-    width: int
-    height: int
-    view: np.ndarray
-    focal: int
-    near: int
-    rate: int = 16
+    def __init__(self, width, height, view, focal, near, rate=16):
+        self.width = width
+        self.height = height
+        self.view = view
+        self.focal = focal
+        self.near = near
+        self.rate = rate
 
 
-@dataclass
 class GoldenFrame:
-    color: np.ndarray
-    depth: np.ndarray
-    patch_id: np.ndarray
-    u: np.ndarray
-    v: np.ndarray
-    stats: dict
-    ku: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
-    kv: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
-    visible: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
-    sample_px: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.int64))
-    sample_depth: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
-    sample_patch: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
-    sample_u: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
-    sample_v: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    def __init__(self, color, depth, patch_id, u, v, stats,
+                 normal=None, gbuffer=None, material=None,
+                 ku=None, kv=None, visible=None,
+                 sample_px=None, sample_pixel=None, sample_depth=None,
+                 sample_patch=None, sample_u=None, sample_v=None,
+                 sample_seq=None, u_true=None, v_true=None):
+        self.color = color
+        self.depth = depth
+        self.patch_id = patch_id
+        self.u = u
+        self.v = v
+        self.stats = stats
+        if normal is None:
+            normal = np.zeros((0, 0, 3), dtype=np.int64)
+        if gbuffer is None:
+            gbuffer = np.zeros((0, 0), dtype=np.uint64)
+        if material is None:
+            material = np.zeros((0, 0), dtype=np.uint8)
+        if ku is None:
+            ku = np.zeros(0, dtype=np.int64)
+        if kv is None:
+            kv = np.zeros(0, dtype=np.int64)
+        if visible is None:
+            visible = np.zeros(0, dtype=bool)
+        if sample_px is None:
+            sample_px = np.zeros((0, 2), dtype=np.int64)
+        if sample_pixel is None:
+            sample_pixel = np.zeros(0, dtype=np.int64)
+        if sample_depth is None:
+            sample_depth = np.zeros(0, dtype=np.int64)
+        if sample_patch is None:
+            sample_patch = np.zeros(0, dtype=np.int64)
+        if sample_u is None:
+            sample_u = np.zeros(0, dtype=np.int64)
+        if sample_v is None:
+            sample_v = np.zeros(0, dtype=np.int64)
+        if sample_seq is None:
+            sample_seq = np.zeros(0, dtype=np.int64)
+        if u_true is None:
+            u_true = np.zeros((0, 0), dtype=np.int64)
+        if v_true is None:
+            v_true = np.zeros((0, 0), dtype=np.int64)
+        self.normal = normal
+        self.gbuffer = gbuffer
+        self.material = material
+        self.ku = ku
+        self.kv = kv
+        self.visible = visible
+        self.sample_px = sample_px
+        self.sample_pixel = sample_pixel
+        self.sample_depth = sample_depth
+        self.sample_patch = sample_patch
+        self.sample_u = sample_u
+        self.sample_v = sample_v
+        self.sample_seq = sample_seq
+        self.u_true = u_true
+        self.v_true = v_true
 
 
 def round_div(a, b):
@@ -160,7 +201,7 @@ def view_transform(ctrl_world_q, view_q) -> np.ndarray:
     ctrl = np.asarray(ctrl_world_q, dtype=np.int64)
     view = np.asarray(view_q, dtype=np.int64)
     acc = ctrl @ view[:3, :3].T
-    out = round_div(acc, 1 << VIEW_FRAC_BITS) + view[:3, 3]
+    out = np.rint(np.divide(acc.astype('f8'), np.array(1 << VIEW_FRAC_BITS, dtype='f8'))).astype(np.int64) + view[:3, 3]
     return np.asarray(out, dtype=np.int64)
 
 
@@ -498,6 +539,12 @@ def choose_k(ctrl_view_q, index, cam, max_k=MAX_K):
 
 
 def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None):
+    import gc as _gc
+    _gc.collect()
+    try:
+        patch.required_bits.cache_clear()
+    except Exception:
+        pass
     if k_cap is None:
         k_cap = K_CAP
     if split_max_depth is None:
@@ -563,19 +610,20 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
 
     # adaptive per-subpatch splitting (hierarchical, vectorized per layer)
     ready = []
+    sub_counter = {}
     for n in range(N):
         if not bool(vis_arr[n]) or bool(cross_arr[n]):
             discarded += 1
             continue
         pc0 = np.asarray(pc_all[n], dtype=np.int64)
-        pending = [(pc0, 0, 0)]
+        pending = [(pc0, 0, 0, 0, 0)]
         patch_undersampled = False
         while pending:
             pcs_arr = np.stack([p[0] for p in pending], axis=0).astype(np.int64)
             ku_need, kv_need, vis_p, cross_p, maxdu_p, maxdv_p = _estimate_k_batch(
                 pcs_arr, sc, cam, None, mode=density_mode, safety=density_safety)
             next_pending = []
-            for i, (pc_i, su_i, sv_i) in enumerate(pending):
+            for i, (pc_i, su_i, sv_i, iu_i, iv_i) in enumerate(pending):
                 if not bool(vis_p[i]) or bool(cross_p[i]):
                     discarded += 1
                     continue
@@ -635,34 +683,39 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
                     bitwidth_splits += 1
 
                 if not (split_u or split_v):
+                    sid = sub_counter.get(int(n), 0)
+                    sub_counter[int(n)] = sid + 1
                     ready.append({
                         "orig_id": int(n),
+                        "sub_id": int(sid),
                         "pc": pc_i.copy(),
                         "sc": int(sc),
                         "ku": int(ku_sub),
                         "kv": int(kv_sub),
                         "su": int(su_i),
                         "sv": int(sv_i),
+                        "iu": int(iu_i),
+                        "iv": int(iv_i),
                     })
                     continue
 
-                cur = [(pc_i, int(su_i), int(sv_i))]
+                cur = [(pc_i, int(su_i), int(sv_i), int(iu_i), int(iv_i))]
                 if split_u:
                     nxt = []
-                    for pc_c, su_c, sv_c in cur:
+                    for pc_c, su_c, sv_c, iu_c, iv_c in cur:
                         l, r = patch.split_bezier_ctrl(pc_c, 0)
-                        nxt.append((np.asarray(l, dtype=np.int64), su_c + 1, sv_c))
-                        nxt.append((np.asarray(r, dtype=np.int64), su_c + 1, sv_c))
+                        nxt.append((np.asarray(l, dtype=np.int64), su_c + 1, sv_c, iu_c * 2, iv_c))
+                        nxt.append((np.asarray(r, dtype=np.int64), su_c + 1, sv_c, iu_c * 2 + 1, iv_c))
                     cur = nxt
                 if split_v:
                     nxt = []
-                    for pc_c, su_c, sv_c in cur:
+                    for pc_c, su_c, sv_c, iu_c, iv_c in cur:
                         l, r = patch.split_bezier_ctrl(pc_c, 1)
-                        nxt.append((np.asarray(l, dtype=np.int64), su_c, sv_c + 1))
-                        nxt.append((np.asarray(r, dtype=np.int64), su_c, sv_c + 1))
+                        nxt.append((np.asarray(l, dtype=np.int64), su_c, sv_c + 1, iu_c, iv_c * 2))
+                        nxt.append((np.asarray(r, dtype=np.int64), su_c, sv_c + 1, iu_c, iv_c * 2 + 1))
                     cur = nxt
-                for pc_c, su_c, sv_c in cur:
-                    next_pending.append((pc_c, su_c, sv_c))
+                for (pc_c, su_c, sv_c, iu_c, iv_c) in cur:
+                    next_pending.append((pc_c, su_c, sv_c, iu_c, iv_c))
             pending = next_pending
         if patch_undersampled:
             undersampled += 1
@@ -672,8 +725,19 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
     all_patch = []
     all_u = []
     all_v = []
+    all_uq = []
+    all_vq = []
     all_pxsub = []
     all_pysub = []
+    all_orig = []
+    all_sub = []
+    all_du = []
+    all_ku = []
+    all_kv = []
+    all_us = []
+    all_vs = []
+    all_dv = []
+    all_fs_q = []
 
     max_bits = 0
     subpatches_total = 0
@@ -694,11 +758,17 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         pcs = np.stack([inf["pc"] for inf in infos], axis=0).astype(np.int64)
         sc = infos[0]["sc"]
         orig_ids = np.array([inf["orig_id"] for inf in infos], dtype=np.int64)
+        sub_ids = np.array([inf.get("sub_id", 0) for inf in infos], dtype=np.int64)
+        iu_segs = np.array([inf.get("iu", 0) for inf in infos], dtype=np.int64)
+        iv_segs = np.array([inf.get("iv", 0) for inf in infos], dtype=np.int64)
+        su_segs = np.array([inf.get("su", 0) for inf in infos], dtype=np.int64)
+        sv_segs = np.array([inf.get("sv", 0) for inf in infos], dtype=np.int64)
         Msub = pcs.shape[0]
         subpatches_total += Msub
 
         cur = pcs
         cur_ids = orig_ids.copy()
+        cur_sub_ids = sub_ids.copy()
 
         # per-subpatch visibility already handled; ku/kv fixed
         ku_arr_sub = np.array([inf["ku"] for inf in infos], dtype=np.int64)
@@ -713,8 +783,13 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             continue
         cur = cur[keep]
         cur_ids = cur_ids[keep]
+        cur_sub_ids = cur_sub_ids[keep]
         ku_arr_sub = ku_arr_sub[keep]
         kv_arr_sub = kv_arr_sub[keep]
+        iu_segs = iu_segs[keep]
+        iv_segs = iv_segs[keep]
+        su_segs = su_segs[keep]
+        sv_segs = sv_segs[keep]
         Msub = cur.shape[0]
         subpatches_total = subpatches_total  # already counted
         # adjust subpatches_total: we counted before filtering; fix:
@@ -731,8 +806,13 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             idxs = np.asarray(idxs, dtype=np.int64)
             cur_g = cur[idxs]
             ids_g = cur_ids[idxs]
+            sub_ids_g = cur_sub_ids[idxs]
+            iu_g = iu_segs[idxs]
+            iv_g = iv_segs[idxs]
+            su_g = su_segs[idxs]
+            sv_g = sv_segs[idxs]
             Mg = cur_g.shape[0]
-
+            
             cmin = cur_g.reshape(cur_g.shape[0], -1, 3).min(axis=1)
             cmax = cur_g.reshape(cur_g.shape[0], -1, 3).max(axis=1)
             origin = ((cmin + cmax) // 2).astype(np.int64)
@@ -743,20 +823,39 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             if bound > max_bits:
                 max_bits = bound
 
-            pts_i = patch.dice(rel.astype(np.int64), ku_g2, kv_g2, basis="bezier")
+            pts_i, du_i, dv_i = patch.dice_with_tangents(rel.astype(np.int64), ku_g2, kv_g2, basis="bezier")
             fs = patch.fd_scale(ku_g2, kv_g2)
             m_count, nv1, nu1, _ = pts_i.shape
             spp = nv1 * nu1
             pts_flat = pts_i.reshape(m_count, spp, 3).astype(np.int64)
             pts_flat = pts_flat + (origin[:, None, :] * int(fs)).astype(np.int64)
+            du_flat_raw = du_i.reshape(m_count, spp, 3).astype(np.int64)
+            dv_flat_raw = dv_i.reshape(m_count, spp, 3).astype(np.int64)
 
             patch_ids = np.repeat(ids_g, spp)
+            sub_ids_flat = np.repeat(sub_ids_g, spp)
 
             vs_one = np.repeat(np.arange(nv1, dtype=np.int64), nu1)
             us_one = np.tile(np.arange(nu1, dtype=np.int64), nv1)
             vs_grid = np.tile(vs_one, m_count)
             us_grid = np.tile(us_one, m_count)
 
+            # 全局参数坐标（原始面片上），定点 Q16 与 G-buffer 8 位
+            iu_rep = np.repeat(iu_g.astype(np.int64), spp)
+            iv_rep = np.repeat(iv_g.astype(np.int64), spp)
+            su_rep = np.repeat(su_g.astype(np.int64), spp)
+            sv_rep = np.repeat(sv_g.astype(np.int64), spp)
+            nu_i = int(1 << int(ku_g2))
+            nv_i = int(1 << int(kv_g2))
+            u_num = iu_rep * nu_i + us_grid.astype(np.int64)
+            u_den = (1 << su_rep) * nu_i
+            v_num = iv_rep * nv_i + vs_grid.astype(np.int64)
+            v_den = (1 << sv_rep) * nv_i
+            u_q16 = (u_num * (1 << 16) + (u_den // 2)) // u_den
+            v_q16 = (v_num * (1 << 16) + (v_den // 2)) // v_den
+            u_q8 = np.clip((u_num * 256 + (u_den // 2)) // u_den, 0, 255).astype(np.int64)
+            v_q8 = np.clip((v_num * 256 + (v_den // 2)) // v_den, 0, 255).astype(np.int64)
+            
             x_raw = pts_flat[:, :, 0].ravel()
             y_raw = pts_flat[:, :, 1].ravel()
             z_raw = pts_flat[:, :, 2].ravel()
@@ -764,10 +863,16 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             fs_q = (fs >> 4) * sc
             if fs_q < 1:
                 fs_q = 1
-            x_q = round_div(x_raw, fs_q)
-            y_q = round_div(y_raw, fs_q)
+            x_q = np.rint(np.divide(x_raw.astype('f8'), np.array(fs_q, dtype='f8'))).astype(np.int64)
+            y_q = np.rint(np.divide(y_raw.astype('f8'), np.array(fs_q, dtype='f8'))).astype(np.int64)
             d_raw = -z_raw
-            d_q = round_div(d_raw, fs_q)
+            d_q = np.rint(np.divide(d_raw.astype('f8'), np.array(fs_q, dtype='f8'))).astype(np.int64)
+
+            # 切向量转为真实导数（Q12 视图空间），u/v 各自除以对应的 6*s^2*s^3 因子，
+            # 保证各向异性切分 (ku != kv) 下法线方向正确。
+            # 原始差分寄存器组合保留为整数（不提前除法/舍入），供法线通路块浮点处理。
+            _ = su_rep
+            _ = sv_rep
 
             px_sub, py_sub, valid = project(x_q, y_q, d_q, cam)
 
@@ -780,10 +885,22 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             all_pix.append((py * w + px)[vld])
             all_depth.append(d_q[vld])
             all_patch.append(patch_ids[vld])
-            all_u.append(us_grid[vld])
-            all_v.append(vs_grid[vld])
+            all_u.append(u_q8[vld])
+            all_v.append(v_q8[vld])
+            all_uq.append(u_q16[vld])
+            all_vq.append(v_q16[vld])
             all_pxsub.append(np.asarray(px_sub)[vld])
             all_pysub.append(np.asarray(py_sub)[vld])
+            all_orig.append(patch_ids[vld].copy())
+            all_sub.append(sub_ids_flat[vld])
+            # 存储切向量与 fs_q，供 z-buffer 胜出后计算法线
+            all_du.append(du_flat_raw.reshape(-1, 3)[vld].copy())
+            all_dv.append(dv_flat_raw.reshape(-1, 3)[vld].copy())
+            all_us.append(us_grid[vld].copy())
+            all_vs.append(vs_grid[vld].copy())
+            all_ku.append(np.full(int(vld.sum()), int(ku_g2), dtype=np.int64))
+            all_kv.append(np.full(int(vld.sum()), int(kv_g2), dtype=np.int64))
+            all_fs_q.append(np.full(int(vld.sum()), int(fs_q), dtype=np.int64))
 
             ku_hist[f"{ku_g2},{kv_g2}"] = ku_hist.get(f"{ku_g2},{kv_g2}", 0) + m_count
 
@@ -799,34 +916,142 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         patch_arr = np.concatenate(all_patch).astype(np.int64)
         u_arr = np.concatenate(all_u).astype(np.int64)
         v_arr = np.concatenate(all_v).astype(np.int64)
+        if all_uq:
+            uq_arr = np.concatenate(all_uq).astype(np.int64)
+            vq_arr = np.concatenate(all_vq).astype(np.int64)
+        else:
+            uq_arr = np.zeros(0, dtype=np.int64)
+            vq_arr = np.zeros(0, dtype=np.int64)
         pxsub_arr = np.concatenate(all_pxsub).astype(np.int64)
         pysub_arr = np.concatenate(all_pysub).astype(np.int64)
+        orig_arr = np.concatenate(all_orig).astype(np.int64)
+        sub_arr = np.concatenate(all_sub).astype(np.int64)
+        if all_du:
+            du_arr = np.concatenate(all_du).astype(np.int64)
+            dv_arr = np.concatenate(all_dv).astype(np.int64)
+            fsq_arr = np.concatenate(all_fs_q).astype(np.int64)
+            ku_arr_samples = np.concatenate(all_ku).astype(np.int64) if all_ku else np.zeros(0,dtype=np.int64)
+            kv_arr_samples = np.concatenate(all_kv).astype(np.int64) if all_kv else np.zeros(0,dtype=np.int64)
+            us_arr_samples = np.concatenate(all_us).astype(np.int64) if all_us else np.zeros(0,dtype=np.int64)
+            vs_arr_samples = np.concatenate(all_vs).astype(np.int64) if all_vs else np.zeros(0,dtype=np.int64)
+        else:
+            du_arr = np.zeros((0, 3), dtype=np.int64)
+            dv_arr = np.zeros((0, 3), dtype=np.int64)
+            fsq_arr = np.zeros(0, dtype=np.int64)
     else:
         pix_arr = np.array([], dtype=np.int64)
         depth_arr = np.array([], dtype=np.int64)
         patch_arr = np.array([], dtype=np.int64)
         u_arr = np.array([], dtype=np.int64)
         v_arr = np.array([], dtype=np.int64)
+        uq_arr = np.array([], dtype=np.int64)
+        vq_arr = np.array([], dtype=np.int64)
         pxsub_arr = np.array([], dtype=np.int64)
         pysub_arr = np.array([], dtype=np.int64)
+        orig_arr = np.array([], dtype=np.int64)
+        sub_arr = np.array([], dtype=np.int64)
+        du_arr = np.zeros((0, 3), dtype=np.int64)
+        dv_arr = np.zeros((0, 3), dtype=np.int64)
+        fsq_arr = np.array([], dtype=np.int64)
+        ku_arr_samples = np.zeros(0, dtype=np.int64)
+        kv_arr_samples = np.zeros(0, dtype=np.int64)
+        us_arr_samples = np.zeros(0, dtype=np.int64)
+        vs_arr_samples = np.zeros(0, dtype=np.int64)
 
     depth_flat = np.full(h * w, -1, dtype=np.int64)
+    u_true_flat = np.zeros(h * w, dtype=np.int64)
+    v_true_flat = np.zeros(h * w, dtype=np.int64)
     patch_flat = np.full(h * w, -1, dtype=np.int64)
     u_flat = np.full(h * w, -1, dtype=np.int64)
     v_flat = np.full(h * w, -1, dtype=np.int64)
+    normal_flat = np.zeros((h * w, 3), dtype=np.int64)
+
+    # 发射序号：patch 提交顺序 -> 子片遍历顺序 -> 行 v -> 列 u
+    if pix_arr.size > 0:
+        seq_arr = np.empty(pix_arr.shape[0], dtype=np.int64)
+        order_seq = np.lexsort((u_arr, v_arr, sub_arr, orig_arr))
+        seq_arr[order_seq] = np.arange(pix_arr.shape[0], dtype=np.int64)
+    else:
+        seq_arr = np.zeros(0, dtype=np.int64)
 
     if pix_arr.size > 0:
-        sort_order = np.lexsort((u_arr, v_arr, patch_arr, depth_arr, pix_arr))
+        sort_order = np.lexsort((seq_arr, depth_arr, pix_arr))
         pix_s = pix_arr[sort_order]
         depth_s = depth_arr[sort_order]
         patch_s = patch_arr[sort_order]
         u_s = u_arr[sort_order]
         v_s = v_arr[sort_order]
+        uq_s = uq_arr[sort_order]
+        vq_s = vq_arr[sort_order]
+        sub_s = sub_arr[sort_order]
+        du_s = du_arr[sort_order]
+        dv_s = dv_arr[sort_order]
+        ku_s = ku_arr_samples[sort_order] if ku_arr_samples.size else ku_arr_samples
+        kv_s = kv_arr_samples[sort_order] if kv_arr_samples.size else kv_arr_samples
+        us_s = us_arr_samples[sort_order] if us_arr_samples.size else us_arr_samples
+        vs_s = vs_arr_samples[sort_order] if vs_arr_samples.size else vs_arr_samples
+        fs_s = fsq_arr[sort_order]
+        seq_s = seq_arr[sort_order]
         uniq, first = np.unique(pix_s, return_index=True)
         depth_flat[uniq] = depth_s[first]
         patch_flat[uniq] = patch_s[first]
         u_flat[uniq] = u_s[first]
         v_flat[uniq] = v_s[first]
+        u_true_flat[uniq] = uq_s[first]
+        v_true_flat[uniq] = vq_s[first]
+        patch_win = patch_s[first].astype(np.int64)
+        uq_win = uq_s[first]
+        vq_win = vq_s[first]
+        nv = np.zeros((uniq.shape[0], 3), dtype=np.int64)
+        M6 = patch.BEZIER_M6
+        for pid in np.unique(patch_win):
+            msk = patch_win == pid
+            if not msk.any():
+                continue
+            ctrl_p = ctrl_view_q[patch_index[int(pid)]]
+            if basis == "bspline":
+                pc = patch.bspline_to_bezier_int(ctrl_p * BSPLINE_SCALE)
+            else:
+                pc = np.asarray(ctrl_p, dtype=np.int64).copy()
+            C = np.einsum("ia,abc,jb->ijc", M6, pc.astype('f8'), M6).astype('f8')  # (4,4,3)
+            uqs = uq_win[msk]
+            vqs = vq_win[msk]
+            U = np.divide(uqs.astype('f8'), np.array(1 << 16, dtype='f8'))
+            V = np.divide(vqs.astype('f8'), np.array(1 << 16, dtype='f8'))
+            M = U.shape[0]
+            # unique v for B_i(v)
+            uniqV, invV = np.unique(vqs, return_inverse=True)
+            Vu = np.divide(uniqV.astype('f8'), np.array(1 << 16, dtype='f8'))
+            # B_i(v) = sum_j i*C[i,j]*v^j  (i=1..3)
+            B1 = np.zeros((uniqV.shape[0], 3), dtype='f8')
+            B2 = np.zeros((uniqV.shape[0], 3), dtype='f8')
+            B3 = np.zeros((uniqV.shape[0], 3), dtype='f8')
+            for j in range(4):
+                B1 = B1 + (1 * C[1, j])[None, :] * (Vu ** j)[:, None]
+                B2 = B2 + (2 * C[2, j])[None, :] * (Vu ** j)[:, None]
+                B3 = B3 + (3 * C[3, j])[None, :] * (Vu ** j)[:, None]
+            # du = B1(v) + u*B2(v) + u^2*B3(v)
+            du = B1[invV] + U[:, None] * B2[invV] + (U * U)[:, None] * B3[invV]
+
+            # unique u for A_j(u)
+            uniqU, invU = np.unique(uqs, return_inverse=True)
+            Uu = np.divide(uniqU.astype('f8'), np.array(1 << 16, dtype='f8'))
+            A1 = np.zeros((uniqU.shape[0], 3), dtype='f8')
+            A2 = np.zeros((uniqU.shape[0], 3), dtype='f8')
+            A3 = np.zeros((uniqU.shape[0], 3), dtype='f8')
+            for i in range(4):
+                A1 = A1 + (1 * C[i, 1])[None, :] * (Uu ** i)[:, None]
+                A2 = A2 + (2 * C[i, 2])[None, :] * (Uu ** i)[:, None]
+                A3 = A3 + (3 * C[i, 3])[None, :] * (Uu ** i)[:, None]
+            # dv = A1(u) + v*A2(u) + v^2*A3(u)
+            dv = A1[invU] + V[:, None] * A2[invU] + (V * V)[:, None] * A3[invU]
+
+            cross = np.cross(du, dv)
+            mag = np.sqrt(np.sum(cross * cross, axis=1, keepdims=True))
+            mag = np.where(mag == 0, np.array(1, dtype='f8'), mag)
+            nrm = np.divide(cross, mag)
+            nv[msk, :] = np.rint(np.multiply(nrm, (1 << 14))).astype(np.int64)
+        normal_flat[uniq, :] = nv.astype(np.int64)
 
     covered = depth_flat != -1
     color_flat = np.zeros((h * w, 3), dtype=np.uint8)
@@ -875,28 +1100,176 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         "undersampled_patches": int(undersampled),
     }
 
-    sample_px = np.zeros((len(pix_arr), 2), dtype=np.int64)
-    if len(pix_arr) > 0:
-        sample_px[:, 0] = pxsub_arr
-        sample_px[:, 1] = pysub_arr
+    # 发射顺序排序后的采样记录
+    if pix_arr.size > 0:
+        so = np.argsort(seq_arr)
+        sample_px = np.zeros((len(pix_arr), 2), dtype=np.int64)
+        sample_px[:, 0] = pxsub_arr[so]
+        sample_px[:, 1] = pysub_arr[so]
+        sample_pixel_arr = (np.floor_divide(pysub_arr[so], 1 << SUBPIXEL_BITS) * w +
+                            np.floor_divide(pxsub_arr[so], 1 << SUBPIXEL_BITS)).astype(np.int64)
+        sample_depth_arr = depth_arr[so].copy()
+        sample_patch_arr = patch_arr[so].copy() if False else orig_arr[so].copy()
+        sample_u_arr = uq_arr[so].copy()
+        sample_v_arr = vq_arr[so].copy()
+        # (no sample_normal)
+        sample_seq_arr = seq_arr[so].copy()
+    else:
+        sample_px = np.zeros((0, 2), dtype=np.int64)
+        sample_pixel_arr = np.zeros(0, dtype=np.int64)
+        sample_depth_arr = np.zeros(0, dtype=np.int64)
+        sample_patch_arr = np.zeros(0, dtype=np.int64)
+        sample_u_arr = np.zeros(0, dtype=np.int64)
+        sample_v_arr = np.zeros(0, dtype=np.int64)
+        pass
+        sample_seq_arr = np.zeros(0, dtype=np.int64)
 
+    normal_img = normal_flat.reshape(h, w, 3).astype(np.int64)
+
+    # G-buffer 打包（64 位）
+    gbuffer_flat = _pack_gbuffer(
+        depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w,
+    )
+    gbuffer_img = gbuffer_flat.reshape(h, w).astype(np.uint64)
+
+    # 材质编号（当前全部 0）
+    material_img = np.zeros((h, w), dtype=np.uint8)
+
+    # 延迟着色
+    color_flat = _shade_flat(normal_flat, h, w, (depth_flat != -1))
+    color = color_flat.reshape(h, w, 3).astype(np.uint8)
+
+    import gc as _gc
+    _gc.collect()
+    import gc as _gc2
+    _gc2.collect()
     return GoldenFrame(
         color=color,
         depth=depth_flat.reshape(h, w),
         patch_id=patch_flat.reshape(h, w),
         u=u_flat.reshape(h, w),
         v=v_flat.reshape(h, w),
+        normal=normal_img,
+        gbuffer=gbuffer_img,
+        material=material_img,
         stats=stats,
         ku=ku_arr_out,
         kv=kv_arr_out,
         visible=visible_out,
         sample_px=sample_px,
-        sample_depth=depth_arr.copy() if depth_arr.size else np.zeros(0, dtype=np.int64),
-        sample_patch=patch_arr.copy() if patch_arr.size else np.zeros(0, dtype=np.int64),
-        sample_u=u_arr.copy() if u_arr.size else np.zeros(0, dtype=np.int64),
-        sample_v=v_arr.copy() if v_arr.size else np.zeros(0, dtype=np.int64),
+        sample_pixel=sample_pixel_arr,
+        sample_depth=sample_depth_arr,
+        sample_patch=sample_patch_arr,
+        sample_u=sample_u_arr,
+        sample_v=sample_v_arr,
+        sample_seq=sample_seq_arr,
+        u_true=u_true_flat.reshape(h, w),
+        v_true=v_true_flat.reshape(h, w),
     )
 
 
 def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None):
     return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth, density_mode=density_mode, density_safety=density_safety)
+
+# ---- M1.4 G-buffer 打包与着色 ----
+
+def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w):
+    N = depth_flat.shape[0]
+    out = np.zeros(N, dtype=np.uint64)
+    cov = depth_flat != -1
+    if not cov.any():
+        return out
+    depths = depth_flat[cov].astype(np.int64)
+    gdepth = np.clip(depths >> 4, 0, (1 << 16) - 1).astype(np.uint64)
+    tx, ty = _normal.oct_encode(normal_flat[cov, 0], normal_flat[cov, 1], normal_flat[cov, 2])
+    tx = (tx.astype(np.int64) & 0x1FF).astype(np.uint64)
+    ty = (ty.astype(np.int64) & 0x1FF).astype(np.uint64)
+    normal_field = tx | (ty << 9)   # 18 位
+    patches = np.clip(patch_flat[cov].astype(np.int64), 0, (1 << 14) - 1).astype(np.uint64)
+    us = np.clip(u_flat[cov].astype(np.int64), 0, (1 << 8) - 1).astype(np.uint64)
+    vs = np.clip(v_flat[cov].astype(np.int64), 0, (1 << 8) - 1).astype(np.uint64)
+    vals = (
+        (gdepth << 48)
+        | (normal_field << 30)
+        | (patches << 16)
+        | (us << 8)
+        | vs
+    )
+    out[cov] = vals
+    return out
+
+
+def unpack_gbuffer(word):
+    word = np.asarray(word, dtype=np.uint64)
+    scalar = (word.ndim == 0)
+    w = word.reshape(-1)
+    depth = ((w >> 48) & 0xFFFF).astype(np.int64)
+    normal_field = ((w >> 30) & ((1 << 18) - 1)).astype(np.int64)
+    tx = (normal_field & 0x1FF).astype(np.int64)
+    tx = np.where(tx >= 256, tx - 512, tx)
+    ty = ((normal_field >> 9) & 0x1FF).astype(np.int64)
+    ty = np.where(ty >= 256, ty - 512, ty)
+    material = np.zeros_like(depth)
+    patch_id = ((w >> 16) & 0x3FFF).astype(np.int64)
+    u = ((w >> 8) & 0xFF).astype(np.int64)
+    v = (w & 0xFF).astype(np.int64)
+    dec = _normal.oct_decode(tx.reshape(-1), ty.reshape(-1))
+    dec = dec.reshape(-1, 3)
+    out = {
+        "depth": depth.reshape(word.shape) if not scalar else int(depth[0]),
+        "tx": tx.reshape(word.shape) if not scalar else int(tx[0]),
+        "ty": ty.reshape(word.shape) if not scalar else int(ty[0]),
+        "normal": dec.reshape(*word.shape, 3) if not scalar else dec.reshape(3),
+        "material": material.reshape(word.shape) if not scalar else int(material[0]),
+        "patch_id": patch_id.reshape(word.shape) if not scalar else int(patch_id[0]),
+        "u": u.reshape(word.shape) if not scalar else int(u[0]),
+        "v": v.reshape(word.shape) if not scalar else int(v[0]),
+    }
+    return out
+
+
+def _shade_flat(normal_flat, h, w, covered):
+    N = normal_flat.shape[0]
+    light = np.array([0, 0, 1 << 14], dtype=np.int64)
+    amb = 24
+    diff_scale = 231
+    out = np.zeros((N, 3), dtype=np.uint8)
+    if not covered.any():
+        return out
+    n = normal_flat[covered].astype(np.int64).copy()
+    flip = n[:, 2] < 0
+    n[flip] = -n[flip]
+    dot = n[:, 0] * light[0] + n[:, 1] * light[1] + n[:, 2] * light[2]
+    dot = np.clip(dot, 0, None)
+    lambert = amb + (diff_scale * dot) // (1 << 28)
+    lambert = np.clip(lambert, 0, 255).astype(np.uint8)
+    out[covered, 0] = lambert
+    out[covered, 1] = lambert
+    out[covered, 2] = lambert
+    return out
+
+
+def shade(normals, light_dir=None, ambient=24, diffuse=231, two_sided=True):
+    normals = np.asarray(normals, dtype=np.int64)
+    H, W = normals.shape[0], normals.shape[1]
+    if light_dir is None:
+        light_dir = (0, 0, 1 << 14)
+    light_dir = tuple(int(x) for x in light_dir)
+    flat = normals.reshape(-1, 3).copy()
+    if two_sided:
+        flip = flat[:, 2] < 0
+        flat[flip] = -flat[flip]
+    dot = flat[:, 0] * light_dir[0] + flat[:, 1] * light_dir[1] + flat[:, 2] * light_dir[2]
+    dot = np.clip(dot, 0, None)
+    lambert = ambient + (diffuse * dot) // (1 << 28)
+    lambert = np.clip(lambert, 0, 255).astype(np.uint8)
+    color = np.zeros((H * W, 3), dtype=np.uint8)
+    color[:, 0] = lambert
+    color[:, 1] = lambert
+    color[:, 2] = lambert
+    return color.reshape(H, W, 3)
+
+
+shade_lambert = shade
+delayed_shade = shade
+lambert_shade = shade

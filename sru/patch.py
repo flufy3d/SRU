@@ -75,6 +75,9 @@ def eval_float(ctrl: np.ndarray, u: np.ndarray, v: np.ndarray, basis: str = "bsp
     return np.einsum("...a,...b,...abc->...c", bu, bv, np.asarray(ctrl, dtype=np.float64))
 
 
+from functools import lru_cache
+
+@lru_cache(maxsize=None)
 def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -> int:
     """切分器寄存器位宽的严格上界（含符号位）。
 
@@ -117,7 +120,9 @@ def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -
     return bound.bit_length() + 1
 
 
-def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline") -> np.ndarray:
+def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline", tangents: bool = False):
+    if tangents:
+        return dice_with_tangents(ctrl, ku, kv, basis=basis)
     """位精确前向差分切分。
 
     ctrl: 整数数组 (N, 4, 4, C)。返回 (N, 2^kv + 1, 2^ku + 1, C)，
@@ -348,3 +353,62 @@ def split_bezier_ctrl(ctrl, axis: int = 0):
         left = left.astype(ctrl.dtype)
         right = right.astype(ctrl.dtype)
     return left, right
+
+
+def dice_with_tangents(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline"):
+    ctrl = np.asarray(ctrl)
+    if not (np.issubdtype(ctrl.dtype, np.integer) or ctrl.dtype == object):
+        raise TypeError("dice_with_tangents() 只接受整数控制点")
+    if ctrl.ndim != 4 or ctrl.shape[1:3] != (4, 4):
+        raise ValueError("ctrl 形状必须是 (N, 4, 4, C)")
+    n, _, _, c = ctrl.shape
+    max_abs = int(max(abs(int(ctrl.max())), abs(int(ctrl.min())))) if ctrl.size else 0
+    dtype = np.int64 if required_bits(max_abs, ku, kv, basis) <= 63 else object
+
+    m = _basis_matrix(basis).astype(object)
+    eu = fd_init_matrix(ku)
+    ev = fd_init_matrix(kv)
+    mu = (eu @ m).astype(object)
+    mv = (ev @ m).astype(object)
+    ctrl_o = ctrl.astype(object)
+
+    if dtype != object:
+        N, _, _, C = ctrl.shape
+        ctrl_r = np.asarray(ctrl).astype(dtype).transpose(0, 3, 1, 2).reshape(N * C, 4, 4)
+        mu64 = np.asarray(mu).astype(dtype)
+        mv64 = np.asarray(mv).astype(dtype)
+        d_r = mu64 @ ctrl_r @ mv64.T
+        d = d_r.reshape(N, C, 4, 4).transpose(0, 2, 3, 1).astype(dtype)
+    else:
+        d = np.einsum("ia,nabc,jb->nijc", mu, ctrl_o, mv).astype(dtype)
+
+    nu, nv = 1 << ku, 1 << kv
+    pos = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
+    du = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
+    dv = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
+
+    for j in range(nv + 1):
+        row = d[:, :, 0, :].copy()
+        rv1 = d[:, :, 1, :].copy()
+        rv2 = d[:, :, 2, :].copy()
+        rv3 = d[:, :, 3, :].copy()
+        for i in range(nu + 1):
+            pos[:, j, i, :] = row[:, 0, :]
+            du[:, j, i, :] = 6 * row[:, 1, :] - 3 * row[:, 2, :] + 2 * row[:, 3, :]
+            dv[:, j, i, :] = 6 * rv1[:, 0, :] - 3 * rv2[:, 0, :] + 2 * rv3[:, 0, :]
+            row[:, 0, :] += row[:, 1, :]
+            row[:, 1, :] += row[:, 2, :]
+            row[:, 2, :] += row[:, 3, :]
+            rv1[:, 0, :] += rv1[:, 1, :]
+            rv1[:, 1, :] += rv1[:, 2, :]
+            rv1[:, 2, :] += rv1[:, 3, :]
+            rv2[:, 0, :] += rv2[:, 1, :]
+            rv2[:, 1, :] += rv2[:, 2, :]
+            rv2[:, 2, :] += rv2[:, 3, :]
+            rv3[:, 0, :] += rv3[:, 1, :]
+            rv3[:, 1, :] += rv3[:, 2, :]
+            rv3[:, 2, :] += rv3[:, 3, :]
+        d[:, :, 0, :] += d[:, :, 1, :]
+        d[:, :, 1, :] += d[:, :, 2, :]
+        d[:, :, 2, :] += d[:, :, 3, :]
+    return pos, du, dv
