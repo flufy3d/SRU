@@ -1,4 +1,11 @@
-"""SRU 资产格式 v0.1.0 读写（M2.2）。"""
+"""SRU 资产格式 v0.2.0 读写（M2.2 起，M2.4 增加模板面片）。
+
+v0.2.0 在 v0.1.0 的基础上增加：
+  - PATCH chunk mode=1：每片存「邻域笼顶点索引 + 16 个行模板编号 + 行局部索引」，
+    不再存 16 个独立 Bézier 控制点；
+  - STENCIL chunk：行模板表（Q14 整数权重）。
+旧 mode=0（16 索引 B 样条/Bézier 面片）继续支持，茶壶/圆环往返不变。
+"""
 
 from __future__ import annotations
 
@@ -12,7 +19,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00010000
+FORMAT_VERSION = 0x00020000
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -26,6 +33,7 @@ CHUNK_EXPR = 5
 CHUNK_MATERIAL = 6
 CHUNK_SPRING = 7
 CHUNK_META = 8
+CHUNK_STENCIL = 9
 
 
 class SruFormatError(Exception):
@@ -62,6 +70,13 @@ class SruAsset:
     metadata: dict = field(default_factory=dict)
     # textures raw chunk (optional)
     texture_chunk: Optional[bytes] = None
+    # M2.4 stencil patches
+    stencil_mode: bool = False
+    patch_neighbors: List[np.ndarray] = field(default_factory=list)
+    patch_row_template: np.ndarray = field(default_factory=lambda: np.zeros((0, 16), dtype=np.int64))
+    patch_row_local: List[List[np.ndarray]] = field(default_factory=list)
+    stencil_weights: List[np.ndarray] = field(default_factory=list)
+    stencil_frac_bits: int = 14
 
     @property
     def num_control_points(self) -> int:
@@ -69,6 +84,8 @@ class SruAsset:
 
     @property
     def num_patches(self) -> int:
+        if self.stencil_mode:
+            return int(self.patch_row_template.shape[0])
         return int(self.patch_indices.shape[0])
 
 
@@ -76,8 +93,21 @@ def _validate(asset: SruAsset) -> None:
     cp = np.asarray(asset.control_points)
     if cp.ndim != 2 or cp.shape[1] != 3:
         raise SruFormatError("control_points 必须是 (V,3)")
-    P = int(np.asarray(asset.patch_indices).shape[0])
-    if np.asarray(asset.patch_indices).shape != (P, 4, 4):
+    P = int(asset.num_patches)
+    if asset.stencil_mode:
+        if asset.patch_row_template.shape != (P, 16):
+            raise SruFormatError("patch_row_template 必须是 (P,16)")
+        if len(asset.patch_neighbors) != P or len(asset.patch_row_local) != P:
+            raise SruFormatError("patch_neighbors / patch_row_local 长度必须是 P")
+        if np.asarray(asset.patch_row_template).size:
+            tmax = int(np.max(asset.patch_row_template))
+            if tmax >= len(asset.stencil_weights):
+                raise SruFormatError("行模板编号越界")
+        one = 1 << int(asset.stencil_frac_bits)
+        for w in asset.stencil_weights:
+            if int(np.sum(w)) != one:
+                raise SruFormatError("行模板权重和必须等于 2^frac_bits")
+    elif np.asarray(asset.patch_indices).shape != (P, 4, 4):
         raise SruFormatError("patch_indices 必须是 (P,4,4)")
     for name, arr in (
         ("patch_basis", asset.patch_basis),
@@ -109,30 +139,68 @@ def write_sru(path, asset: SruAsset) -> None:
         f.write(struct.pack("<I", FORMAT_VERSION))
         f.write(struct.pack("<BBB", int(asset.ctrl_frac_bits), int(asset.ctrl_coord_bits), int(asset.skin_weight_frac)))
         f.write(b"\x00")  # reserved
-        f.write(struct.pack("<II", int(cp.shape[0]), int(np.asarray(asset.patch_indices).shape[0])))
+        f.write(struct.pack("<II", int(cp.shape[0]), int(asset.num_patches)))
 
         # CTRL chunk
         payload = cp.astype(np.int16).reshape(-1).tobytes()
         _write_chunk(f, CHUNK_CTRL, payload)
 
         # PATCH chunk
-        P = int(np.asarray(asset.patch_indices).shape[0])
-        idx_arr = np.asarray(asset.patch_indices, dtype=np.int64).reshape(P, 16).astype(np.uint16)
-        basis_arr = np.asarray(asset.patch_basis, dtype=np.uint8).reshape(P)
+        P = int(asset.num_patches)
         mat_arr = np.asarray(asset.patch_material, dtype=np.int64).reshape(P).astype(np.uint16)
         ds_arr = np.asarray(asset.patch_double_sided, dtype=np.uint8).reshape(P)
         flip_arr = np.asarray(asset.patch_flip, dtype=np.uint8).reshape(P)
         slot_arr = np.asarray(asset.patch_texture_slot, dtype=np.int64).reshape(P).astype(np.int16)
         disp_arr = np.asarray(asset.patch_max_displacement, dtype=np.int64).reshape(P).astype(np.int16)
-        parts = [struct.pack("<I", P)]
-        parts.append(idx_arr.tobytes())
-        parts.append(basis_arr.tobytes())
-        parts.append(mat_arr.tobytes())
-        parts.append(ds_arr.tobytes())
-        parts.append(flip_arr.tobytes())
-        parts.append(slot_arr.tobytes())
-        parts.append(disp_arr.tobytes())
-        _write_chunk(f, CHUNK_PATCH, b"".join(parts))
+
+        if asset.stencil_mode:
+            neigh = [np.asarray(x, dtype=np.int64).reshape(-1) for x in asset.patch_neighbors]
+            neigh_off = np.zeros(P + 1, dtype=np.uint64)
+            for i, a in enumerate(neigh):
+                neigh_off[i + 1] = neigh_off[i] + a.size
+            neigh_flat = np.concatenate(neigh).astype(np.uint16) if neigh else np.zeros(0, dtype=np.uint16)
+            rids = np.asarray(asset.patch_row_template, dtype=np.int64).reshape(P, 16).astype(np.uint16)
+            local = [[np.asarray(x, dtype=np.int64).reshape(-1) for x in rows]
+                     for rows in asset.patch_row_local]
+            local_off = np.zeros(P * 16 + 1, dtype=np.uint64)
+            k = 0
+            for rows in local:
+                for a in rows:
+                    local_off[k + 1] = local_off[k] + a.size
+                    k += 1
+            local_flat = (np.concatenate([a for rows in local for a in rows]).astype(np.uint8)
+                          if k and local_off[-1] else np.zeros(0, dtype=np.uint8))
+            parts = [struct.pack("<IB", P, 1)]
+            parts.append(neigh_off.astype("<u4").tobytes())
+            parts.append(neigh_flat.tobytes())
+            parts.append(rids.tobytes())
+            parts.append(local_off.astype("<u4").tobytes())
+            parts.append(local_flat.tobytes())
+            parts.append(mat_arr.tobytes())
+            parts.append(ds_arr.tobytes())
+            parts.append(flip_arr.tobytes())
+            parts.append(slot_arr.tobytes())
+            parts.append(disp_arr.tobytes())
+            _write_chunk(f, CHUNK_PATCH, b"".join(parts))
+            # STENCIL chunk
+            st_parts = [struct.pack("<IB", len(asset.stencil_weights), int(asset.stencil_frac_bits))]
+            for w in asset.stencil_weights:
+                a = np.asarray(w, dtype=np.int64).reshape(-1)
+                st_parts.append(struct.pack("<H", int(a.size)))
+                st_parts.append(a.astype(np.int16).tobytes())
+            _write_chunk(f, CHUNK_STENCIL, b"".join(st_parts))
+        else:
+            idx_arr = np.asarray(asset.patch_indices, dtype=np.int64).reshape(P, 16).astype(np.uint16)
+            basis_arr = np.asarray(asset.patch_basis, dtype=np.uint8).reshape(P)
+            parts = [struct.pack("<IB", P, 0)]
+            parts.append(idx_arr.tobytes())
+            parts.append(basis_arr.tobytes())
+            parts.append(mat_arr.tobytes())
+            parts.append(ds_arr.tobytes())
+            parts.append(flip_arr.tobytes())
+            parts.append(slot_arr.tobytes())
+            parts.append(disp_arr.tobytes())
+            _write_chunk(f, CHUNK_PATCH, b"".join(parts))
 
         # SKIN chunk (JSON)
         skin_obj = {
@@ -218,6 +286,8 @@ def read_sru(path) -> SruAsset:
             chunks[CHUNK_SPRING] = payload
         elif ctype == CHUNK_META:
             chunks[CHUNK_META] = payload
+        elif ctype == CHUNK_STENCIL:
+            chunks[CHUNK_STENCIL] = payload
         elif ctype == CHUNK_TEXTURE:
             texture_raw = payload
         else:
@@ -240,14 +310,13 @@ def read_sru(path) -> SruAsset:
     if CHUNK_PATCH not in chunks:
         raise SruFormatError("缺少 PATCH chunk")
     p = chunks[CHUNK_PATCH]
-    # read count
-    if len(p) < 4:
+    if len(p) < 5:
         raise SruFormatError("PATCH chunk 过短")
     P = struct.unpack("<I", p[:4])[0]
+    mode = p[4]
     if P != num_patches:
-        # trust chunk
         num_patches = P
-    o = 4
+    o = 5
     def read_arr(dtype, count):
         nonlocal o
         itemsize = np.dtype(dtype).itemsize
@@ -258,13 +327,57 @@ def read_sru(path) -> SruAsset:
         o += n
         return arr
 
-    idx_flat = read_arr(np.uint16, num_patches * 16).astype(np.int64).reshape(num_patches, 4, 4)
-    basis_arr = read_arr(np.uint8, num_patches).astype(np.int8).reshape(num_patches)
+    stencil_mode = (mode == 1)
+    patch_neighbors = []
+    patch_row_template = np.zeros((0, 16), dtype=np.int64)
+    patch_row_local = []
+    stencil_weights = []
+    stencil_frac_bits = 14
+    idx_flat = np.zeros((0, 4, 4), dtype=np.int64)
+    basis_arr = np.zeros(0, dtype=np.int8)
+    if mode == 0:
+        idx_flat = read_arr(np.uint16, num_patches * 16).astype(np.int64).reshape(num_patches, 4, 4)
+        basis_arr = read_arr(np.uint8, num_patches).astype(np.int8).reshape(num_patches)
+    elif mode == 1:
+        n_off = read_arr(np.uint32, num_patches + 1).astype(np.int64)
+        n_flat = read_arr(np.uint16, int(n_off[-1]) if n_off.size else 0).astype(np.int64)
+        patch_neighbors = [n_flat[n_off[i]:n_off[i + 1]] for i in range(num_patches)]
+        patch_row_template = read_arr(np.uint16, num_patches * 16).astype(np.int64).reshape(num_patches, 16)
+        l_off = read_arr(np.uint32, num_patches * 16 + 1).astype(np.int64)
+        l_flat = read_arr(np.uint8, int(l_off[-1]) if l_off.size else 0).astype(np.int64)
+        patch_row_local = []
+        for i in range(num_patches):
+            rows = []
+            for k in range(16):
+                j = i * 16 + k
+                rows.append(l_flat[l_off[j]:l_off[j + 1]])
+            patch_row_local.append(rows)
+    else:
+        raise SruFormatError(f"未知 PATCH mode {mode}")
     mat_arr = read_arr(np.uint16, num_patches).astype(np.int32).reshape(num_patches)
     ds_arr = read_arr(np.uint8, num_patches).astype(np.uint8).reshape(num_patches)
     flip_arr = read_arr(np.uint8, num_patches).astype(np.uint8).reshape(num_patches)
     slot_arr = read_arr(np.int16, num_patches).astype(np.int32).reshape(num_patches)
     disp_arr = read_arr(np.int16, num_patches).astype(np.int32).reshape(num_patches)
+
+    if stencil_mode:
+        if CHUNK_STENCIL not in chunks:
+            raise SruFormatError("缺少 STENCIL chunk")
+        q = chunks[CHUNK_STENCIL]
+        if len(q) < 5:
+            raise SruFormatError("STENCIL chunk 过短")
+        n_tmpl = struct.unpack("<I", q[:4])[0]
+        stencil_frac_bits = int(q[4])
+        oo = 5
+        for _ in range(n_tmpl):
+            if oo + 2 > len(q):
+                raise SruFormatError("STENCIL 数据不足")
+            n_terms = struct.unpack("<H", q[oo:oo + 2])[0]; oo += 2
+            nb = n_terms * 2
+            if oo + nb > len(q):
+                raise SruFormatError("STENCIL 数据不足")
+            stencil_weights.append(np.frombuffer(q[oo:oo + nb], dtype=np.int16).astype(np.int64))
+            oo += nb
 
     # SKIN
     bone_names = []
@@ -356,6 +469,12 @@ def read_sru(path) -> SruAsset:
         spring_data=spring_data,
         metadata=metadata,
         texture_chunk=texture_raw,
+        stencil_mode=stencil_mode,
+        patch_neighbors=patch_neighbors,
+        patch_row_template=patch_row_template,
+        patch_row_local=patch_row_local,
+        stencil_weights=stencil_weights,
+        stencil_frac_bits=stencil_frac_bits,
     )
     return asset
 

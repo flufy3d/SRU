@@ -177,7 +177,7 @@ custom 表情名：detail_aa, detail_angry_eye, detail_angry_mouth, detail_blink
 | 脸 (面部皮肤) (prims=1) | 1 | 14883 | 9082 | 0.405, 0.274, 0.181 | True | OPAQUE | 1108 | 8 | 19 | 8000 |
 | 口内 (prims=4) | 4 | 1766 | 3166 | 0.057, 0.042, 0.061 | True | OPAQUE | 144 | 4 | 4 | 957 |
 
-注：头发摇摆束共 0 条独立 mesh。
+注：头发摇摆束共 **57 条独立 mesh**（`Spring_01..Spring_58` 中的 hair mesh；另有 1 个主发块 `Hair`）。57 条合计 19728 三角面、14193 个顶点。上一版这里写「0 条」是错的：清点时把 hair spring 并进了主发块，M2.3 的 `build_unit_set` 按 `Spring_*_hair_*` 节点名重新分出了 57 个单元。
 
 ## 6. 与计划书/查看器数字的核对
 

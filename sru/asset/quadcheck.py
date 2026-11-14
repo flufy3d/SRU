@@ -613,11 +613,12 @@ def vertices_valence(vertices, quads, tris) -> np.ndarray:
     return val
 
 
-def normal_agreement(vertices, quads, tris, orig_vertices, orig_tris) -> float:
+def _face_dots_vs_original(vertices, quads, tris, orig_vertices, orig_tris) -> np.ndarray:
+    """每个笼面法线与「最近原三角面」法线的点积（M2.3 返修后的翻面判据）。"""
     centers, normals = face_normals(vertices, quads, tris)
     ot = as_tris(orig_tris)
     if centers.shape[0] == 0 or ot.shape[0] == 0:
-        return 0.0
+        return np.zeros(0, dtype=np.float64)
     ov = np.asarray(orig_vertices, dtype=np.float64)
     oc = ov[ot].mean(axis=1)
     on = np.cross(ov[ot[:, 1]] - ov[ot[:, 0]], ov[ot[:, 2]] - ov[ot[:, 0]])
@@ -630,7 +631,12 @@ def normal_agreement(vertices, quads, tris, orig_vertices, orig_tris) -> float:
         d2 = ((centers[s:e, None, :] - oc[None, :, :]) ** 2).sum(axis=2)
         j = np.argmin(d2, axis=1)
         dots[s:e] = (normals[s:e] * on[j]).sum(axis=1)
-    return float((dots > 0.0).mean())
+    return dots
+
+
+def normal_agreement(vertices, quads, tris, orig_vertices, orig_tris) -> float:
+    dots = _face_dots_vs_original(vertices, quads, tris, orig_vertices, orig_tris)
+    return float((dots > 0.0).mean()) if dots.size else 0.0
 
 
 # --------------------------------------------------------------------------- #
@@ -666,6 +672,7 @@ class CageCheck:
     max_aspect_ratio: float
     median_aspect_ratio: float
     flipped_faces: int
+    adjacent_angle_gt150: int
     # 统计
     interior_vertex_count: int
     singular_vertex_count: int
@@ -740,7 +747,11 @@ def check_cage(
 
     angs = face_angles_deg(cv, q, t)
     aspects = face_aspect_ratios(cv, q, t)
-    flipped = flipped_adjacent_faces(cv, q, t, 150.0)
+    # 翻面判据（M2.3 返修）：面法线相对最近原三角面的符号。
+    # 相邻面夹角 >150° 只作为折痕统计，不判失败。
+    dots = _face_dots_vs_original(cv, q, t, ov, ot)
+    flipped = int((dots <= 0.0).sum()) if dots.size else 0
+    adjacent_150 = flipped_adjacent_faces(cv, q, t, 150.0)
 
     # 顶点价
     val = vertices_valence(cv, q, t)
@@ -805,6 +816,7 @@ def check_cage(
         max_aspect_ratio=float(aspects.max()) if aspects.size else 0.0,
         median_aspect_ratio=float(np.median(aspects)) if aspects.size else 0.0,
         flipped_faces=int(flipped),
+        adjacent_angle_gt150=int(adjacent_150),
         interior_vertex_count=int(len(interior)),
         singular_vertex_count=int(singular),
         singular_ratio=float(singular_ratio),

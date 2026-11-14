@@ -1381,6 +1381,76 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
                            density_mode=density_mode, density_safety=density_safety,
                            cull_backface=cull_backface, cull_hiz=cull_hiz, hiz_block=hiz_block, hiz_batch=hiz_batch,
                            double_sided=double_sided, flip=flip, **kwargs)
+# ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
+
+def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
+                        stencil_weights):
+    """把（邻域索引、行模板、行局部索引）整理成向量化数组。
+
+    返回 (term_idx (P,16,K), term_w (P,16,K), K)：
+    - term_idx 是每个 Bézier 控制点第 j 项对应的全局笼顶点索引；
+    - term_w 是 Q14 整数权重；
+    - 不足 K 的位置权重为 0、索引为 0。
+    本函数只做整数整理，不含浮点。
+    """
+    P = int(np.asarray(patch_row_template).shape[0])
+    Kmax = 0
+    for rows in patch_row_local:
+        for a in rows:
+            Kmax = max(Kmax, int(len(a)))
+    term_idx = np.zeros((P, 16, Kmax), dtype=np.int64)
+    term_w = np.zeros((P, 16, Kmax), dtype=np.int64)
+    for p in range(P):
+        neigh = np.asarray(patch_neighbors[p], dtype=np.int64).reshape(-1)
+        for k in range(16):
+            rid = int(patch_row_template[p, k])
+            loc = np.asarray(patch_row_local[p][k], dtype=np.int64).reshape(-1)
+            w = np.asarray(stencil_weights[rid], dtype=np.int64).reshape(-1)
+            n = int(min(len(loc), len(w)))
+            if n:
+                term_idx[p, k, :n] = neigh[loc[:n]]
+                term_w[p, k, :n] = w[:n]
+    return term_idx, term_w, int(Kmax)
+
+
+def apply_stencils(ctrl_q, term_idx, term_w, frac_bits=14):
+    """定点模板：笼顶点 Q12 -> 每片 16 个 Q12 Bézier 控制点。
+
+    乘加用 int64 精确求和，最后只做一次 round_div(2^frac_bits)。
+    """
+    ctrl_q = np.asarray(ctrl_q, dtype=np.int64)
+    vals = ctrl_q[np.asarray(term_idx, dtype=np.int64)]  # (P,16,K,3)
+    acc = (vals * np.asarray(term_w, dtype=np.int64)[..., None]).sum(axis=2)
+    return round_div(acc, 1 << int(frac_bits))
+
+
+def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
+                   stencil_weights, camera, stencil_frac_bits=14,
+                   max_k=MAX_K, order=None, k_cap=None, split_max_depth=None,
+                   density_mode=None, density_safety=None,
+                   cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
+                   double_sided=None, flip=None, **kwargs):
+    """M2.4：模板设置 -> 现有的拆分/切分/投影/z-buffer/法线/G-buffer。"""
+    term_idx, term_w, Kmax = build_stencil_terms(
+        patch_neighbors, patch_row_template, patch_row_local, stencil_weights)
+    C = apply_stencils(ctrl_q, term_idx, term_w, frac_bits=stencil_frac_bits)
+    P = int(C.shape[0])
+    index = np.arange(P * 16, dtype=np.int64).reshape(P, 4, 4)
+    frame = _render_integer(C.reshape(P * 16, 3), index, "bezier", camera, max_k=max_k, order=order,
+                            k_cap=k_cap, split_max_depth=split_max_depth,
+                            density_mode=density_mode, density_safety=density_safety,
+                            cull_backface=cull_backface, cull_hiz=cull_hiz,
+                            hiz_block=hiz_block, hiz_batch=hiz_batch,
+                            double_sided=double_sided, flip=flip, **kwargs)
+    macs = int(np.count_nonzero(term_w)) * 3  # 每个 Bézier 控制点 3 个坐标
+    frame.stats["stencil_macs"] = int(np.count_nonzero(term_w)) * 3
+    frame.stats["stencil_terms"] = int(np.count_nonzero(term_w))
+    frame.stats["stencil_kmax"] = int(Kmax)
+    # 峰值乘法器估计：每拍 16×Kmax 个乘法中的 Kmax 个并行项
+    frame.stats["stencil_multipliers_est"] = int(16 * Kmax * 3)
+    return frame
+
+
 # ---- M1.4 G-buffer 打包与着色 ----
 
 def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w):

@@ -43,6 +43,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--split-components", type=int, default=1)
     ap.add_argument("--quadriflow", type=int, default=0)
     ap.add_argument("--max-iterations", type=int, default=4)
+    # M2.3 补充：纯四边笼允许单个分量缩到一个三角形（3 顶点）。
+    ap.add_argument("--min-vertices", type=int, default=4)
+    # M2.3 补充：先在不拆非流形的网格上减面，减完再拆；避免碎片分量数
+    # 在减面之前就把顶点数下限顶死。
+    ap.add_argument("--split-after", type=int, default=0)
     return ap.parse_args(args)
 
 
@@ -237,14 +242,10 @@ def boundary_loop_paths(me):
     return loops
 
 
-def clean_mesh(obj) -> tuple[bool, str]:
-    """焊接、删退化/孤立、拆非流形边；返回 (manifold_ok, note)。"""
+def split_nonmanifold_edges(obj) -> None:
+    """把多面共享的非流形边拆开（不处理边界）。"""
     activate(obj)
     bpy.ops.object.mode_set(mode="EDIT")
-    bpy.ops.mesh.select_all(action="SELECT")
-    bpy.ops.mesh.remove_doubles(threshold=1e-6)
-    bpy.ops.mesh.delete_loose()
-    # 只选多面共享的非流形边（不选边界），沿边拆开成两张单层曲面。
     bpy.ops.mesh.select_all(action="DESELECT")
     try:
         bpy.ops.mesh.select_non_manifold(
@@ -252,9 +253,8 @@ def clean_mesh(obj) -> tuple[bool, str]:
             use_multi_face=True, use_non_contiguous=False, use_verts=False,
         )
         bpy.ops.mesh.edge_split(type="EDGE")
-    except Exception as e:
-        bpy.ops.object.mode_set(mode="OBJECT")
-        return False, f"edge_split failed: {e}"
+    except Exception:
+        pass
     bpy.ops.mesh.select_all(action="SELECT")
     bpy.ops.mesh.delete_loose()
     try:
@@ -262,8 +262,37 @@ def clean_mesh(obj) -> tuple[bool, str]:
     except Exception:
         pass
     bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def clean_mesh(obj, split_nonmanifold: bool = True) -> tuple[bool, str]:
+    """焊接、删退化/孤立、拆非流形边；返回 (manifold_ok, note)。"""
+    activate(obj)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.remove_doubles(threshold=1e-6)
+    bpy.ops.mesh.delete_loose()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    # 只选多面共享的非流形边（不选边界），沿边拆开成两张单层曲面。
+    if split_nonmanifold:
+        bpy.ops.mesh.select_all(action="DESELECT")
+        try:
+            bpy.ops.mesh.select_non_manifold(
+                extend=False, use_wire=True, use_boundary=False,
+                use_multi_face=True, use_non_contiguous=False, use_verts=False,
+            )
+            bpy.ops.mesh.edge_split(type="EDGE")
+        except Exception as e:
+            bpy.ops.object.mode_set(mode="OBJECT")
+            return False, f"edge_split failed: {e}"
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.delete_loose()
+        try:
+            bpy.ops.mesh.normals_make_consistent(inside=False)
+        except Exception:
+            pass
+        bpy.ops.object.mode_set(mode="OBJECT")
     st = mesh_stats(obj.data)
-    if st["nonmanifold_edges"] > 0:
+    if split_nonmanifold and st["nonmanifold_edges"] > 0:
         # 再拆一次（少数交叠边需要）
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.mesh.select_all(action="DESELECT")
@@ -304,11 +333,11 @@ def pin_boundary_anchors(obj, max_anchors: int = 12) -> int:
     return len(anchors)
 
 
-def decimate_to(obj_ref, target: int, pin_loops: bool, max_iter: int):
+def decimate_to(obj_ref, target: int, pin_loops: bool, max_iter: int, min_vertices: int = 4):
     """从 obj_ref 的清理后网格反复重建并 Decimate，逼近 target 顶点数。"""
     me0 = obj_ref.data
     v0 = len(me0.vertices)
-    target = max(4, int(target))
+    target = max(int(min_vertices), int(target))
     ratio = min(1.0, target / max(v0, 1))
     best = None
     best_err = 1e18
@@ -381,7 +410,7 @@ def _polygon_area(obj) -> float:
     return float(sum(p.area for p in obj.data.polygons))
 
 
-def decimate_components(obj, target: int, pin_loops: bool, max_iter: int):
+def decimate_components(obj, target: int, pin_loops: bool, max_iter: int, min_vertices: int = 4):
     """按连通分量分片，面积比例分配目标顶点，再分片减面、合并。
 
     大面积分量单独减面（保留边界形状）；面积占比很小的碎片合并成一批减面，
@@ -391,23 +420,23 @@ def decimate_components(obj, target: int, pin_loops: bool, max_iter: int):
     if len(parts) <= 1:
         if len(parts) == 0:
             return None
-        return decimate_to(parts[0], target, pin_loops, max_iter)
+        return decimate_to(parts[0], target, pin_loops, max_iter, min_vertices)
 
     areas = np.array([max(_polygon_area(p), 1e-12) for p in parts], dtype=np.float64)
     total = float(areas.sum())
-    target = max(4, int(target))
+    target = max(int(min_vertices), int(target))
 
     # 分量不太多、预算又够时，逐分量减面，保留每个分量。
-    if len(parts) <= 24 and target >= 4 * len(parts):
-        cont = areas / total * max(0, target - 4 * len(parts))
-        alloc = np.full(len(parts), 4, dtype=np.int64) + np.floor(cont).astype(np.int64)
+    if len(parts) <= 24 and target >= min_vertices * len(parts):
+        cont = areas / total * max(0, target - min_vertices * len(parts))
+        alloc = np.full(len(parts), min_vertices, dtype=np.int64) + np.floor(cont).astype(np.int64)
         left = target - int(alloc.sum())
         frac = cont - np.floor(cont)
         for k in np.argsort(-frac)[:max(0, left)]:
             alloc[k] += 1
         decimated = []
         for p, tgt in zip(parts, alloc):
-            d = decimate_to(p, int(tgt), pin_loops, max_iter)
+            d = decimate_to(p, int(tgt), pin_loops, max_iter, min_vertices)
             if d is not None:
                 decimated.append(d)
             remove_object(p)
@@ -426,7 +455,7 @@ def decimate_components(obj, target: int, pin_loops: bool, max_iter: int):
     large = [int(i) for i in order if areas[i] >= large_threshold and len(parts[i].data.vertices) >= 8]
     small = [i for i in range(len(parts)) if i not in set(large)]
     # 大面积分量至少要能分到 4 个顶点，否则退回整体减面
-    if not large or target < 4 * len(large):
+    if not large or target < min_vertices * len(large):
         bpy.ops.object.select_all(action="DESELECT")
         for p in parts:
             p.select_set(True)
@@ -434,20 +463,20 @@ def decimate_components(obj, target: int, pin_loops: bool, max_iter: int):
         if len(parts) > 1:
             bpy.ops.object.join()
         joined = bpy.context.view_layer.objects.active
-        return decimate_to(joined, target, pin_loops, max_iter)
+        return decimate_to(joined, target, pin_loops, max_iter, min_vertices)
 
     large_area = float(sum(areas[i] for i in large))
     small_area = float(sum(areas[i] for i in small))
-    small_budget = max(4, int(round(target * small_area / max(total, 1e-12)))) if small else 0
-    large_budget = max(4 * len(large), target - small_budget)
+    small_budget = max(min_vertices, int(round(target * small_area / max(total, 1e-12)))) if small else 0
+    large_budget = max(min_vertices * len(large), target - small_budget)
     # 修正到 target
     if large_budget + small_budget != target:
         small_budget = max(0, target - large_budget)
 
     # 大面积分量按面积分配
     cont = np.array([areas[i] for i in large], dtype=np.float64)
-    cont = cont / cont.sum() * max(0, large_budget - 4 * len(large))
-    alloc = np.full(len(large), 4, dtype=np.int64) + np.floor(cont).astype(np.int64)
+    cont = cont / cont.sum() * max(0, large_budget - min_vertices * len(large))
+    alloc = np.full(len(large), min_vertices, dtype=np.int64) + np.floor(cont).astype(np.int64)
     left = large_budget - int(alloc.sum())
     frac = cont - np.floor(cont)
     for k in np.argsort(-frac)[:max(0, left)]:
@@ -456,7 +485,7 @@ def decimate_components(obj, target: int, pin_loops: bool, max_iter: int):
     decimated = []
     for i, tgt in zip(large, alloc):
         p = parts[i]
-        d = decimate_to(p, int(tgt), pin_loops, max_iter)
+        d = decimate_to(p, int(tgt), pin_loops, max_iter, min_vertices)
         if d is not None:
             decimated.append(d)
         remove_object(p)
@@ -470,7 +499,7 @@ def decimate_components(obj, target: int, pin_loops: bool, max_iter: int):
         if len(small) > 1:
             bpy.ops.object.join()
         batch = bpy.context.view_layer.objects.active
-        d = decimate_to(batch, int(max(3, small_budget)), False, max_iter)
+        d = decimate_to(batch, int(max(min_vertices, small_budget)), False, max_iter, min_vertices)
         if d is not None:
             decimated.append(d)
         remove_object(batch)
@@ -653,7 +682,7 @@ def main() -> None:
         vertex_component = np.asarray(d["vertex_component"], dtype=np.int32) if "vertex_component" in d else np.zeros(len(verts), dtype=np.int32)
 
         obj = build_mesh(verts, tris, name="src")
-        clean_ok, clean_note = clean_mesh(obj)
+        clean_ok, clean_note = clean_mesh(obj, split_nonmanifold=not bool(args.split_after))
         ref = mesh_stats(obj.data)
 
         method = "decimate_tris2quads"
@@ -675,9 +704,9 @@ def main() -> None:
 
         if done is None:
             if args.split_components:
-                done = decimate_components(obj, target, bool(args.pin_loops), int(args.max_iterations))
+                done = decimate_components(obj, target, bool(args.pin_loops), int(args.max_iterations), int(args.min_vertices))
             else:
-                done = decimate_to(obj, target, bool(args.pin_loops), int(args.max_iterations))
+                done = decimate_to(obj, target, bool(args.pin_loops), int(args.max_iterations), int(args.min_vertices))
             if done is None:
                 status[name] = {"ok": False, "method": "fail", "error": "decimate failed",
                                 "reference": ref}
@@ -691,6 +720,10 @@ def main() -> None:
         else:
             to_all_triangles(done)
             q, t = tris_to_quads(done)
+        if args.split_after:
+            split_nonmanifold_edges(done)
+            q = sum(1 for p in done.data.polygons if len(p.vertices) == 4)
+            t = sum(1 for p in done.data.polygons if len(p.vertices) != 4)
 
         # 法线朝向：以原网格最近面为准；若整体反了，翻转全部面。
         nc = normal_consistency(done, verts, tris)

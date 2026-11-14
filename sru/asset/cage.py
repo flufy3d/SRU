@@ -1,0 +1,66 @@
+"""M2.4 控制笼与拟合结果的读取（离线工具）。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+CAGE_ROOT = REPO / "tmp" / "cage_quad"
+ORIG_ROOT = REPO / "tmp" / "m2_3_work" / "input"
+
+
+@dataclass
+class CageUnit:
+    safe_name: str
+    category: str
+    group: str
+    vertices: np.ndarray
+    quads: np.ndarray
+    orig_vertices: np.ndarray
+    orig_tris: np.ndarray
+    target: int = 0
+
+
+def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
+    root = Path(root) if root is not None else CAGE_ROOT / str(budget)
+    manifest = json.loads((root / "_manifest.json").read_text(encoding="utf-8"))
+    out = []
+    for row in manifest["units"]:
+        name = row["safe_name"]
+        p = root / f"{name}.npz"
+        if not p.exists():
+            continue
+        d = np.load(p)
+        v = np.asarray(d["vertices"], dtype=np.float64)
+        q = np.asarray(d["quads"], dtype=np.int64)
+        op = ORIG_ROOT / f"{name}.npz"
+        if op.exists():
+            o = np.load(op)
+            ov = np.asarray(o["vertices"], dtype=np.float64)
+            ot = np.asarray(o["triangles"], dtype=np.int64)
+        else:
+            ov = np.zeros((0, 3), dtype=np.float64)
+            ot = np.zeros((0, 3), dtype=np.int64)
+        out.append(CageUnit(name, row.get("category", ""), row.get("group", ""),
+                            v, q, ov, ot, int(row.get("target", 0))))
+    return out
+
+
+def merge_units(units: List[CageUnit]):
+    vs, qs, patch_unit = [], [], []
+    off = 0
+    for i, u in enumerate(units):
+        vs.append(u.vertices)
+        qs.append(u.quads + off)
+        patch_unit.append(np.full(u.quads.shape[0], i, dtype=np.int64))
+        off += u.vertices.shape[0]
+    if not vs:
+        return np.zeros((0, 3)), np.zeros((0, 4), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return (np.concatenate(vs, axis=0),
+            np.concatenate(qs, axis=0).astype(np.int64),
+            np.concatenate(patch_unit, axis=0))

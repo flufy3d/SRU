@@ -145,6 +145,49 @@ def test_asset_to_scene_roundtrip(tmp_path):
     assert np.allclose(s2.ctrl, scene.ctrl, atol=1e-3)
 
 
+def test_stencil_asset_roundtrip(tmp_path):
+    from sru.asset.stencil import build_stencils
+    n = 4
+    v = np.array([[float(i), float(j), 0.0] for j in range(n) for i in range(n)])
+    q = []
+    for j in range(n - 1):
+        for i in range(n - 1):
+            q.append([j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i])
+    q = np.asarray(q, dtype=np.int64)
+    st = build_stencils(v, q)
+    P = st.num_patches
+    asset = SruAsset(
+        control_points=np.rint(v * 4096).astype(np.int64),
+        patch_indices=np.zeros((0, 4, 4), dtype=np.int64),
+        patch_basis=np.zeros(P, dtype=np.int8),
+        patch_material=np.zeros(P, dtype=np.int32),
+        patch_double_sided=np.ones(P, dtype=np.uint8),
+        patch_flip=np.zeros(P, dtype=np.uint8),
+        patch_texture_slot=np.full(P, -1, dtype=np.int32),
+        patch_max_displacement=np.zeros(P, dtype=np.int32),
+        materials=[{"category": "test"}],
+        metadata={"source": "synthetic"},
+        stencil_mode=True,
+        patch_neighbors=st.patch_neighbors,
+        patch_row_template=st.patch_row_template,
+        patch_row_local=st.patch_row_local,
+        stencil_weights=st.row_template_weights,
+        stencil_frac_bits=14,
+    )
+    path = tmp_path / "stencil.sru"
+    write_sru(path, asset)
+    a2 = read_sru(path)
+    assert a2.stencil_mode
+    assert a2.num_patches == P
+    assert a2.num_control_points == v.shape[0]
+    assert len(a2.stencil_weights) == len(st.row_template_weights)
+    assert np.array_equal(a2.patch_row_template, st.patch_row_template)
+    for x, y in zip(a2.patch_neighbors, st.patch_neighbors):
+        assert np.array_equal(x, y)
+    for x, y in zip(a2.stencil_weights, st.row_template_weights):
+        assert np.array_equal(x, y)
+
+
 def test_version_mismatch(tmp_path):
     scene = SCENES["torus"]()
     asset = scene_to_asset(scene, name="torus")
@@ -152,7 +195,7 @@ def test_version_mismatch(tmp_path):
     write_sru(path, asset)
     data = bytearray(path.read_bytes())
     # change version field (bytes 4..8)
-    data[4:8] = struct.pack("<I", 0x00020000)
+    data[4:8] = struct.pack("<I", 0x00030000)
     path.write_bytes(data)
     with pytest.raises(SruFormatError):
         read_sru(path)
