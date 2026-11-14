@@ -421,3 +421,349 @@ def residual(v, q, reps, orig_v):
     d = np.linalg.norm(pts - cp, axis=1) * 1000.0
     return {"median_mm": float(np.median(d)), "p95_mm": float(np.percentile(d, 95)),
             "max_mm": float(d.max()), "samples": int(d.size)}
+
+
+# --------------------------------------------------------------------------- #
+# 批量弦收缩（M2.4i）：便宜代价 + 局部验证
+# --------------------------------------------------------------------------- #
+
+
+def _forced_pair_tris(tris, v):
+    """把剩余三角形按共享边强制配对成四边面；孤立三角形丢弃并统计面积。"""
+    t = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+    if t.shape[0] == 0:
+        return np.zeros((0, 4), np.int64), 0, 0.0
+    emap: Dict[Tuple[int, int], List[int]] = {}
+    for ti, tri in enumerate(t):
+        for k in range(3):
+            a, b = int(tri[k]), int(tri[(k + 1) % 3])
+            emap.setdefault(_edge(a, b), []).append(ti)
+    used = np.zeros(t.shape[0], bool)
+    quads = []
+    for key, fl in sorted(emap.items(), key=lambda kv: -np.linalg.norm(v[kv[0][0]] - v[kv[0][1]])):
+        if len(fl) != 2:
+            continue
+        t1, t2 = fl
+        if used[t1] or used[t2]:
+            continue
+        u, w = key
+        p = [int(x) for x in t[t1] if int(x) not in (u, w)]
+        q = [int(x) for x in t[t2] if int(x) not in (u, w)]
+        if not p or not q:
+            continue
+        used[t1] = used[t2] = True
+        quads.append([p[0], u, q[0], w])
+    area_drop = float(gc.face_areas(v, t[~used]).sum())
+    return (np.asarray(quads, np.int64) if quads else np.zeros((0, 4), np.int64),
+            int((~used).sum()), area_drop)
+
+
+def _visibility_weight(p):
+    x, y, z = p
+    if y < 0.95 or y > 1.85 or abs(x) > 0.55 or z > 0.5 or z < -0.2:
+        return 0.3
+    return 1.0
+
+
+def _round_tables(v, q):
+    ef: Dict[Tuple[int, int], List[int]] = {}
+    vf: Dict[int, List[int]] = {}
+    for fi, f in enumerate(q):
+        for k in range(4):
+            a, b = int(f[k]), int(f[(k + 1) % 4])
+            ef.setdefault(_edge(a, b), []).append(fi)
+        for x in f:
+            vf.setdefault(int(x), []).append(fi)
+    normals = np.zeros((q.shape[0], 3))
+    for fi, f in enumerate(q):
+        normals[fi] = _face_normal(v, f)
+    return ef, vf, normals
+
+
+def _chord_cost(v, q, ch, ef, normals, rep_err):
+    faces, rungs = ch
+    bend = 1.0
+    length = 0.0
+    for a, b in rungs:
+        length = max(length, float(np.linalg.norm(v[a] - v[b])))
+        fl = ef.get(_edge(a, b), [])
+        if len(fl) == 2:
+            dot = float(np.dot(normals[fl[0]], normals[fl[1]]))
+            bend = max(bend, 1.0 + 2.0 * (1.0 - min(1.0, max(-1.0, dot))))
+    groups, _ = _group_rungs(rungs)
+    rep = 0.0
+    for r, vids in groups.items():
+        onb = [x for x in vids if _is_boundary(x, ef)]
+        if onb:
+            p = np.asarray(v)[onb].mean(axis=0)
+        else:
+            p = np.asarray(v)[vids].mean(axis=0)
+        for vid in vids:
+            rep = max(rep, float(rep_err[vid]) + float(np.linalg.norm(np.asarray(v)[vid] - p)))
+    c = np.mean([np.asarray(v)[q[f]].mean(axis=0) for f in faces], axis=0)
+    return (length * bend + rep) * _visibility_weight(c)
+
+
+def _is_boundary(vid, ef):
+    # 只用与顶点相连的边判断（调用点传的是全局 ef，线性扫描太慢，改用缓存）
+    return vid in _BOUNDARY_VERTS
+
+
+_BOUNDARY_VERTS = set()
+_REJ = {}
+
+
+def _apply_fast(v, q, ch, rep_err, bangle, ignore_bad):
+    """收缩一条弦（全网格验证版，仅对批内被选中的弦调用）。"""
+    faces, rungs = ch
+    chord_faces = set(int(x) for x in faces)
+    ef, vf, _ = _round_tables(v, q)
+    # 边界粘连
+    for a, b in rungs:
+        if a in _BOUNDARY_VERTS and b in _BOUNDARY_VERTS and _edge(a, b) not in _BOUNDARY_EDGES:
+            return False, None, None, None
+    groups, parent = _group_rungs(rungs)
+
+    def root(x):
+        while parent.get(x, x) != x:
+            x = parent[x]
+        return x
+
+    newpos = {}
+    newerr = {}
+    for r, vids in groups.items():
+        onb = [x for x in vids if x in _BOUNDARY_VERTS]
+        if onb:
+            corners = [x for x in onb if bangle.get(x, 180.0) < 140.0]
+            p = np.asarray(v)[corners[0]] if corners else np.asarray(v)[onb].mean(axis=0)
+        else:
+            p = np.asarray(v)[vids].mean(axis=0)
+        newpos[r] = p
+        newerr[r] = max(rep_err[x] + float(np.linalg.norm(np.asarray(v)[x] - p)) for x in vids)
+    remap = -np.ones(len(v), np.int64)
+    out_v = []
+    out_rep = []
+    root_of = {}
+    for vid in range(len(v)):
+        r = root(vid) if vid in parent else None
+        if r is None:
+            remap[vid] = len(out_v)
+            out_v.append(np.asarray(v)[vid].copy())
+            out_rep.append(rep_err[vid])
+        else:
+            if r not in root_of:
+                root_of[r] = len(out_v)
+                out_v.append(newpos[r])
+                out_rep.append(newerr[r])
+            remap[vid] = root_of[r]
+    out_v = np.asarray(out_v)
+    q2 = remap[q]
+    alive = []
+    for fi, row in enumerate(q2):
+        u = len(set(map(int, row)))
+        if u == 4:
+            alive.append(row)
+        elif fi not in chord_faces:
+            return False, None, None, None
+    if not alive:
+        return False, None, None, None
+    q2 = np.asarray(alive, np.int64)
+    s = np.sort(q2, axis=1)
+    if np.unique(s, axis=0).shape[0] != s.shape[0]:
+        return False, None, None, None
+    ef2, _, _ = _round_tables(out_v, q2)
+    if any(len(fl) > 2 and k not in ignore_bad for k, fl in ef2.items()):
+        return False, None, None, None
+    old_n = {}
+    for fi, f in enumerate(q):
+        if fi in chord_faces:
+            continue
+        old_n[tuple(sorted(remap[f].tolist()))] = _face_normal(v, f)
+    for f2 in q2:
+        n0 = old_n.get(tuple(sorted(f2.tolist())))
+        if n0 is not None and float(np.dot(n0, _face_normal(out_v, f2))) < 0.0:
+            return False, None, None, None
+    return True, out_v, q2, np.asarray(out_rep)
+
+
+def simplify_batched(v, quads, tris, target: int, max_rounds: int = 200, verbose=False):
+    """分批弦收缩：每轮追一次弦、按便宜代价选互不冲突的一批，再逐条原地收缩。"""
+    global _BOUNDARY_VERTS, _BOUNDARY_EDGES
+    total_area = float(gc.face_areas(np.asarray(v), np.asarray(quads)).sum()
+                      + gc.face_areas(np.asarray(v), np.asarray(tris)).sum())
+    v, q, t, inv = weld_quads(v, quads, tris)
+    rep_err = np.zeros(len(v))
+    fq, drop_tris, drop_area = (_forced_pair_tris(t, v) if t.shape[0]
+                                else (np.zeros((0, 4), np.int64), 0, 0.0))
+    if fq.shape[0]:
+        q = np.vstack([q, fq])
+    ef0, _, _ = _round_tables(v, q)
+    bad0 = {k for k, fl in ef0.items() if len(fl) > 2}
+    stats = {"start_verts": int(len(v)), "start_quads": int(q.shape[0]),
+             "triangle_splits": 0, "discarded_tris": int(drop_tris),
+             "discarded_area_ratio": float(drop_area / max(total_area, 1e-30)),
+             "collapses": 0, "rounds": 0, "blocked": 0}
+    for rnd in range(max_rounds):
+        if len(v) <= target:
+            break
+        ef, vf, normals = _round_tables(v, q)
+        bedges = {k for k, fl in ef.items() if len(fl) == 1}
+        bverts = set()
+        for a, b in bedges:
+            bverts.add(a)
+            bverts.add(b)
+        _BOUNDARY_VERTS = bverts
+        _BOUNDARY_EDGES = bedges
+        bangle = boundary_angles(v, q)
+        chords = all_chords(q)
+        if not chords:
+            stats["blocked"] += 1
+            break
+        costs = np.asarray([_chord_cost(v, q, ch, ef, normals, rep_err) for ch in chords])
+        order = np.argsort(costs)
+        med = float(np.median(costs))
+        remain = len(v) - target
+        lim = max(1, int(0.13 * len(chords)))
+        if remain < 4 * lim:
+            lim = max(1, remain // 2)
+        if remain <= 8:
+            lim = 1
+        occupied = set()
+        picked = []
+        for k in order:
+            if len(picked) >= lim:
+                break
+            if float(costs[k]) > med * 1.001:
+                break
+            ch = chords[int(k)]
+            fs = set(int(x) for x in ch[0])
+            touch = set(fs)
+            for f in ch[0]:
+                for vid in q[f]:
+                    touch |= set(vf.get(int(vid), []))
+            if touch & occupied:
+                continue
+            picked.append(ch)
+            occupied |= touch
+        if not picked:
+            stats["blocked"] += 1
+            break
+        vpos = np.asarray(v, np.float64).copy()
+        vmap = np.arange(len(vpos), dtype=np.int64)
+        alive = np.ones(len(q), dtype=bool)
+        applied = 0
+        for ch in picked:
+            if _apply_inplace(vpos, vmap, q, alive, rep_err, ch, bangle, bad0):
+                applied += 1
+                if int(alive.sum()) * 4 and int(np.count_nonzero(vmap == np.arange(len(vmap)))) <= target:
+                    pass
+        # 压缩顶点与面
+        roots = sorted({_find(vmap, int(x)) for x in q[alive].reshape(-1)})
+        newidx = -np.ones(len(vpos), dtype=np.int64)
+        newidx[roots] = np.arange(len(roots))
+        v2 = vpos[roots]
+        e2 = rep_err[roots]
+        q2 = newidx[vmap[q[alive]]]
+        v, q, rep_err = v2, q2, e2
+        stats["rounds"] += 1
+        stats["collapses"] += applied
+        if verbose:
+            print(f"  round {rnd}: picked {len(picked)} applied {applied} V {len(v)} Q {len(q)}", flush=True)
+        if applied == 0:
+            # 本批全被局部检查拒绝：按代价顺序全量兜底，找第一条能收缩的弦
+            for k in order:
+                if _apply_inplace(vpos, vmap, q, alive, rep_err, chords[int(k)], bangle, bad0):
+                    applied = 1
+                    break
+            if applied:
+                roots = sorted({_find(vmap, int(x)) for x in q[alive].reshape(-1)})
+                newidx = -np.ones(len(vpos), dtype=np.int64)
+                newidx[roots] = np.arange(len(roots))
+                v = vpos[roots]
+                rep_err = rep_err[roots]
+                q = newidx[vmap[q[alive]]]
+        if applied == 0:
+            stats["blocked"] += 1
+            break
+    stats["verts"] = int(len(v))
+    stats["quads"] = int(q.shape[0])
+    reps = [{i} for i in range(len(v))]
+    return v, q, reps, stats
+
+
+def _find(vmap, x):
+    while vmap[x] != x:
+        vmap[x] = vmap[vmap[x]]
+        x = vmap[x]
+    return x
+
+
+def _apply_inplace(vpos, vmap, q, alive, rep_err, ch, bangle, bad0):
+    faces, rungs = ch
+    if any(not alive[fi] for fi in faces):
+        return False
+    chord_faces = set(int(x) for x in faces)
+    rungs2 = [(_find(vmap, a), _find(vmap, b)) for a, b in rungs]
+    for a, b in rungs2:
+        if a == b:
+            continue
+        if a in _BOUNDARY_VERTS and b in _BOUNDARY_VERTS and _edge(a, b) not in _BOUNDARY_EDGES:
+            return False
+    groups, parent = _group_rungs(rungs2)
+    newpos, newerr = {}, {}
+    for r, vids in groups.items():
+        onb = [x for x in vids if x in _BOUNDARY_VERTS]
+        if onb:
+            corners = [x for x in onb if bangle.get(x, 180.0) < 140.0]
+            p = vpos[corners[0]] if corners else vpos[onb].mean(axis=0)
+        else:
+            p = vpos[vids].mean(axis=0)
+        newpos[r] = p
+        newerr[r] = max(rep_err[x] + float(np.linalg.norm(vpos[x] - p)) for x in vids)
+
+    def fail(reason):
+        global _REJ
+        _REJ[reason] = _REJ.get(reason, 0) + 1
+        vmap[:] = old_map
+        return False
+
+    alive2 = alive.copy()
+    for fi in chord_faces:
+        alive2[fi] = False
+    old_map = vmap.copy()
+    for r, vids in groups.items():
+        for x in vids:
+            if x != r:
+                vmap[x] = r
+    q2 = vmap[q]
+    for fi in range(len(q)):
+        if alive2[fi] and len(set(map(int, q2[fi]))) != 4:
+            return fail("tri")
+    s = np.sort(q2[alive2], axis=1)
+    if np.unique(s, axis=0).shape[0] != s.shape[0]:
+        return fail("dup")
+    touched = set()
+    for vids in groups.values():
+        touched.update(vids)
+    ecount = {}
+    for fi in np.nonzero(alive2)[0]:
+        if not (set(map(int, q2[fi])) & touched):
+            continue
+        for k in range(4):
+            e = _edge(int(q2[fi, k]), int(q2[fi, (k + 1) % 4]))
+            ecount[e] = ecount.get(e, 0) + 1
+    if any(c > 2 and e not in bad0 for e, c in ecount.items()):
+        return fail("nm")
+    for fi in range(len(q)):
+        if not alive2[fi] or fi in chord_faces:
+            continue
+        if not (set(map(int, q2[fi])) & touched):
+            continue
+        if float(np.dot(_face_normal(vpos, q[fi]), _face_normal(vpos, q2[fi]))) < 0.0:
+            return fail("flip")
+    for r, p in newpos.items():
+        vpos[r] = p
+        rep_err[r] = newerr[r]
+    alive[:] = alive2
+    q[:] = q2
+    return True
