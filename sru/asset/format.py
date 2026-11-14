@@ -1,10 +1,16 @@
-"""SRU 资产格式 v0.2.0 读写（M2.2 起，M2.4 增加模板面片）。
+"""SRU 资产格式 v0.2.1 读写（M2.2 起，M2.4 增加模板面片，M2.6 增加绑定/表情数据）。
 
 v0.2.0 在 v0.1.0 的基础上增加：
   - PATCH chunk mode=1：每片存「邻域笼顶点索引 + 16 个行模板编号 + 行局部索引」，
     不再存 16 个独立 Bézier 控制点；
   - STENCIL chunk：行模板表（Q14 整数权重）。
 旧 mode=0（16 索引 B 样条/Bézier 面片）继续支持，茶壶/圆环往返不变。
+
+v0.2.1（M2.6）：
+  - SKIN JSON 增加 bone_inverse_bind_matrices、bone_nodes、humanoid 映射；
+  - EXPR JSON 增加 expr_frac_bits（默认 Q16），增量支持紧凑数组形式
+    {"cps": [...], "dx": [...], "dy": [...], "dz": [...]}；
+    旧 per-entry 形式 {"cp":..,"dx":..} 继续读取。
 """
 
 from __future__ import annotations
@@ -19,10 +25,13 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00020000
+FORMAT_VERSION = 0x00020001
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
+# 表情增量用 Q16：1 ulp = 1/65536 m ≈ 0.0153 mm，int16 范围 ±0.5 m。
+# Q12（0.244 mm）太粗，眨眼/眉毛这类 0.1–1 mm 的增量会被量化掉。
+EXPR_FRAC_BITS_DEFAULT = 16
 
 # chunk types
 CHUNK_CTRL = 1
@@ -57,11 +66,15 @@ class SruAsset:
     bone_names: List[str] = field(default_factory=list)
     bone_parents: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
     bone_rest_matrices: np.ndarray = field(default_factory=lambda: np.zeros((0, 4, 4), dtype=np.float64))
+    bone_inverse_bind_matrices: np.ndarray = field(default_factory=lambda: np.zeros((0, 4, 4), dtype=np.float64))
+    bone_nodes: List[int] = field(default_factory=list)
+    humanoid: Dict[str, int] = field(default_factory=dict)
     cp_bone_indices: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), dtype=np.int32))
     cp_bone_weights: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), dtype=np.int32))
     # expressions
     expression_names: List[str] = field(default_factory=list)
     expression_increments: List[dict] = field(default_factory=list)
+    expr_frac_bits: int = EXPR_FRAC_BITS_DEFAULT
     # materials
     materials: List[dict] = field(default_factory=list)
     # spring/host
@@ -127,6 +140,41 @@ def _validate(asset: SruAsset) -> None:
         pi = np.asarray(asset.patch_indices)
         if pi.min() < 0 or pi.max() > 65535:
             raise SruFormatError("控制点索引超出 uint16 范围")
+    # 蒙皮权重：每行和恰为 1<<skin_weight_frac（全零行允许，表示无蒙皮）
+    cbw = np.asarray(asset.cp_bone_weights, dtype=np.int64)
+    if cbw.size:
+        if cbw.shape != (cp.shape[0], 4):
+            raise SruFormatError("cp_bone_weights 必须是 (V,4)")
+        if cbw.min() < 0:
+            raise SruFormatError("cp_bone_weights 不能为负")
+        one = 1 << int(asset.skin_weight_frac)
+        sums = cbw.sum(axis=1)
+        bad = (sums != 0) & (sums != one)
+        if bad.any():
+            raise SruFormatError("cp_bone_weights 每行和必须为 0 或 2^skin_weight_frac")
+        cbi = np.asarray(asset.cp_bone_indices, dtype=np.int64)
+        if cbi.size and cbi.shape != (cp.shape[0], 4):
+            raise SruFormatError("cp_bone_indices 必须是 (V,4)")
+        if cbi.size and asset.bone_names and cbi.max() >= len(asset.bone_names):
+            raise SruFormatError("cp_bone_indices 超出骨骼表范围")
+    # 表情增量：Q(expr_frac_bits) int16 范围
+    bits = int(asset.expr_frac_bits)
+    if not (0 < bits <= 20):
+        raise SruFormatError("expr_frac_bits 超出范围")
+    lim = (1 << 15) - 1
+    for entry in asset.expression_increments:
+        if "cps" in entry:
+            n = len(entry.get("cps", []))
+            if any(len(entry.get(k, [])) != n for k in ("dx", "dy", "dz")):
+                raise SruFormatError("表情增量的 cps/dx/dy/dz 长度不一致")
+        entries = [entry]
+        if isinstance(entry.get("increments"), list):
+            entries = list(entry["increments"])
+        for item in entries:
+            for key in ("dx", "dy", "dz"):
+                vals = np.asarray(item.get(key, []), dtype=np.int64).reshape(-1)
+                if vals.size and (vals.min() < -(lim + 1) or vals.max() > lim):
+                    raise SruFormatError(f"表情增量 {key} 超出 int16 范围")
 
 
 def write_sru(path, asset: SruAsset) -> None:
@@ -207,6 +255,9 @@ def write_sru(path, asset: SruAsset) -> None:
             "bone_names": list(asset.bone_names),
             "bone_parents": [int(x) for x in np.asarray(asset.bone_parents).reshape(-1).tolist()],
             "bone_rest_matrices": np.asarray(asset.bone_rest_matrices, dtype=np.float64).reshape(-1, 16).tolist() if np.asarray(asset.bone_rest_matrices).size else [],
+            "bone_inverse_bind_matrices": np.asarray(asset.bone_inverse_bind_matrices, dtype=np.float64).reshape(-1, 16).tolist() if np.asarray(asset.bone_inverse_bind_matrices).size else [],
+            "bone_nodes": [int(x) for x in list(asset.bone_nodes)],
+            "humanoid": {str(k): int(v) for k, v in dict(asset.humanoid).items()},
             "cp_bone_indices": np.asarray(asset.cp_bone_indices, dtype=np.int64).tolist() if np.asarray(asset.cp_bone_indices).size else [],
             "cp_bone_weights": np.asarray(asset.cp_bone_weights, dtype=np.int64).tolist() if np.asarray(asset.cp_bone_weights).size else [],
             "skin_weight_frac": int(asset.skin_weight_frac),
@@ -217,6 +268,7 @@ def write_sru(path, asset: SruAsset) -> None:
         expr_obj = {
             "expression_names": list(asset.expression_names),
             "increments": asset.expression_increments,
+            "expr_frac_bits": int(asset.expr_frac_bits),
         }
         _write_chunk(f, CHUNK_EXPR, json.dumps(expr_obj, ensure_ascii=False).encode("utf-8"))
 
@@ -383,6 +435,9 @@ def read_sru(path) -> SruAsset:
     bone_names = []
     bone_parents = np.zeros(0, dtype=np.int32)
     bone_rest = np.zeros((0, 4, 4), dtype=np.float64)
+    bone_ibm = np.zeros((0, 4, 4), dtype=np.float64)
+    bone_nodes: List[int] = []
+    humanoid: Dict[str, int] = {}
     cp_bone_idx = np.zeros((num_ctrl, 4), dtype=np.int32)
     cp_bone_w = np.zeros((num_ctrl, 4), dtype=np.int32)
     swf = int(skin_weight_frac)
@@ -397,6 +452,11 @@ def read_sru(path) -> SruAsset:
         brm = skin_obj.get("bone_rest_matrices", [])
         if brm:
             bone_rest = np.asarray(brm, dtype=np.float64).reshape(-1, 4, 4)
+        bibm = skin_obj.get("bone_inverse_bind_matrices", [])
+        if bibm:
+            bone_ibm = np.asarray(bibm, dtype=np.float64).reshape(-1, 4, 4)
+        bone_nodes = [int(x) for x in skin_obj.get("bone_nodes", [])]
+        humanoid = {str(k): int(v) for k, v in (skin_obj.get("humanoid", {}) or {}).items()}
         cbi = skin_obj.get("cp_bone_indices", [])
         if cbi:
             cp_bone_idx = np.asarray(cbi, dtype=np.int32).reshape(num_ctrl, 4)
@@ -408,6 +468,7 @@ def read_sru(path) -> SruAsset:
     # EXPR
     expression_names = []
     expression_increments = []
+    expr_frac_bits = EXPR_FRAC_BITS_DEFAULT
     if CHUNK_EXPR in chunks:
         try:
             expr_obj = json.loads(chunks[CHUNK_EXPR].decode("utf-8"))
@@ -415,6 +476,7 @@ def read_sru(path) -> SruAsset:
             raise SruFormatError(f"EXPR JSON 解析失败: {e}")
         expression_names = list(expr_obj.get("expression_names", []))
         expression_increments = list(expr_obj.get("increments", []))
+        expr_frac_bits = int(expr_obj.get("expr_frac_bits", 12))
 
     # MATERIAL
     materials = []
@@ -461,10 +523,14 @@ def read_sru(path) -> SruAsset:
         bone_names=bone_names,
         bone_parents=bone_parents,
         bone_rest_matrices=bone_rest,
+        bone_inverse_bind_matrices=bone_ibm,
+        bone_nodes=bone_nodes,
+        humanoid=humanoid,
         cp_bone_indices=cp_bone_idx,
         cp_bone_weights=cp_bone_w,
         expression_names=expression_names,
         expression_increments=expression_increments,
+        expr_frac_bits=expr_frac_bits,
         materials=materials,
         spring_data=spring_data,
         metadata=metadata,

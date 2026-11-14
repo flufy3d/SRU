@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List
 
@@ -24,6 +24,7 @@ class CageUnit:
     orig_vertices: np.ndarray
     orig_tris: np.ndarray
     target: int = 0
+    source_units: List[str] = field(default_factory=list)
 
 
 def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
@@ -38,6 +39,10 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
         d = np.load(p)
         v = np.asarray(d["vertices"], dtype=np.float64)
         q = np.asarray(d["quads"], dtype=np.int64)
+        if "source_units" in d.files:
+            src = [str(x) for x in np.atleast_1d(d["source_units"])]
+        else:
+            src = [name]
         op = ORIG_ROOT / f"{name}.npz"
         if op.exists():
             o = np.load(op)
@@ -47,7 +52,7 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
             ov = np.zeros((0, 3), dtype=np.float64)
             ot = np.zeros((0, 3), dtype=np.int64)
         out.append(CageUnit(name, row.get("category", ""), row.get("group", ""),
-                            v, q, ov, ot, int(row.get("target", 0))))
+                            v, q, ov, ot, int(row.get("target", 0)), src))
     return out
 
 

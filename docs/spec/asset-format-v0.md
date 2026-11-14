@@ -1,8 +1,10 @@
 # SRU 资产格式 v0（asset-format-v0）
 
-版本：`0.2.0`  
+版本：`0.2.1`  
 日期：2026-11-14  
-状态：M2.4 定稿。增加模板面片（PATCH mode=1 + STENCIL chunk）；旧 16 索引 B 样条/Bézier 面片继续支持。与原语规范 `docs/spec/primitive-fd-bicubic-v0.md` 第 1 节预算对照。
+状态：M2.6 更新。0.2.0 的模板面片（PATCH mode=1 + STENCIL）不变；SKIN 增加 inverse bind / 节点 / humanoid，
+EXPR 增加 Q16 小数位与紧凑数组形式。版本字段升为 `0x00020001`。与原语规范
+`docs/spec/primitive-fd-bicubic-v0.md` 第 1 节预算对照。
 
 ## 1. 设计目标
 
@@ -17,7 +19,7 @@
 | 偏移 | 字段 | 类型 | 说明 |
 |---|---|---|---|
 | 0 | magic | 4 bytes | `SRU\0` (0x00555253) |
-| 4 | format_version | u32 | `0x00020000`（0.2.0） |
+| 4 | format_version | u32 | `0x00020001`（0.2.1） |
 | 8 | ctrl_frac_bits | u8 | 控制点小数位（默认 12） |
 | 9 | ctrl_coord_bits | u8 | 控制点坐标位宽（默认 16） |
 | 10 | skin_weight_frac | u8 | 蒙皮权重小数位（默认 12） |
@@ -112,35 +114,60 @@ v0 允许贴图块为空（M2.5 才烘焙）。若存在，负载为不透明的
 
 ## 6. 蒙皮块（SKIN chunk, type=4，JSON）
 
+v0.2.1：
+
 ```json
 {
   "bone_names": ["root", "..."],
   "bone_parents": [-1, 0, "..."],
   "bone_rest_matrices": [[16 floats], "..."],
+  "bone_inverse_bind_matrices": [[16 floats], "..."],
+  "bone_nodes": [0, "... (glTF 节点索引)"],
+  "humanoid": {"hips": 0, "head": 3, "...": 0},
   "cp_bone_indices": [[b0, b1, b2, b3], "..."],
   "cp_bone_weights": [[w0, w1, w2, w3], "..."],
   "skin_weight_frac": 12
 }
 ```
 
-- 每控制点最多 4 个骨骼：`cp_bone_indices` 为骨骼索引，`cp_bone_weights` 为定点权重，和为 `1 << skin_weight_frac`（默认 4096）。
-- 骨骼表：名称、父节点索引（-1 为根）、静止矩阵（4×4，浮点，主机端）。
-- inverse bind 矩阵可由静止矩阵离线求逆得到，v0 先存静止矩阵；M2.6 绑定转移时补充 inverse bind。
+- 每控制点最多 4 个骨骼：`cp_bone_indices` 为骨骼索引，`cp_bone_weights` 为定点权重，
+  和为 `1 << skin_weight_frac`（默认 4096）。
+- 骨骼表：名称、父节点索引（-1 为根）、静止世界矩阵、inverse bind matrix（均为 4×4 浮点，主机端）。
+  `bone_nodes` 是每根骨骼对应的 glTF 节点索引，`humanoid` 是 VRM humanoid 名称到骨骼索引的映射，
+  供 M3.1 的姿态/表情驱动直接使用。
+- 0.2.0 只存静止矩阵；0.2.1 按 M2.6 要求补上 inverse bind。
+- **权重部分运行时需要（控制点更新）；骨骼表/inverse bind 只主机端用。**
+  当前两类数据同在 JSON 块里。M2.6 实测 5000 档 SKIN 块 315,441 B，而按
+  `4894 × 4 × (2+2)` 的二进制估计只有约 78 KB；JSON 文本是主要开销。
+  下一版应把 `cp_bone_indices/weights` 拆成二进制数组块，或整块改用二进制。
 
 ## 7. 表情增量块（EXPR chunk, type=5，JSON）
 
+v0.2.1：
+
 ```json
 {
-  "expression_names": ["smile", "..."],
+  "expression_names": ["aa", "..."],
+  "expr_frac_bits": 16,
   "increments": [
-    {"name": "smile", "increments": [{"cp": 12, "dx": 10, "dy": 2, "dz": -1}, "..."]},
+    {"name": "aa", "cps": [12, 45, "..."], "dx": [10, 2, "..."],
+     "dy": [2, 0, "..."], "dz": [-1, 4, "..."]},
     ...
   ]
 }
 ```
 
-- 稀疏存储：每个表情只存受影响的控制点索引 + 定点增量（Q12，int16 范围）。
-- 表情名称表与 VRM expressions 对应（preset + custom）。
+- 稀疏存储：每个表情只存受影响的控制点索引 + 定点增量。
+- **小数位 `expr_frac_bits` 默认 16**：1 ulp = 1/65536 m ≈ 0.0153 mm，int16 范围 ±0.5 m。
+  0.2.0 文本写的 Q12（0.244 mm/ulp）对眨眼、眉毛这类 0.1–1 mm 的增量太粗，M2.6 改为 Q16。
+  平移/微表情最大实测 32–36 mm，远小于 ±0.5 m。
+- 紧凑数组：`cps` + `dx/dy/dz` 等长数组。旧 per-entry 形式
+  `{"name":"smile","increments":[{"cp":12,"dx":10,"dy":2,"dz":-1}]}` 继续读取。
+- 表情名称表与 VRM expressions 对应（preset + custom，按 VRM 顺序）。
+- 运行时不需要该块：主机端把表情权重换算成控制点增量。
+- M2.6 实测 5000 档：41 个表情、19,870 个受影响的控制点项、46,088 个非零分量，
+  EXPR 块 368,745 B（JSON）。如果改成 `cps u16` + `dx/dy/dz i16` 的二进制数组，
+  按 19,870×2 + 46,088×2 估算约 132 KB，约 2.8 倍压缩。
 
 ## 8. 材质表（MATERIAL chunk, type=6，JSON）
 
@@ -195,12 +222,33 @@ v0 定义字段，M4 使用；v0 先留默认值。每项示例：
 | PATCH 行模板编号 | 122,016 B | 3813×16×2 B |
 | PATCH 行局部索引 | 342,205 B | 每行 term 的 8 位局部索引 |
 | STENCIL 行模板表 | 约 1.0 KB | 65 张、495 个权重 |
-| PATCH + STENCIL 合计 | **571,847 B = 4.57 Mb** | 是规范 1.04 Mb 的 4.4 倍 |
+| PATCH + STENCIL 合计 | **861,783 B = 6.89 Mb** | 实测 chunk；0.2.0 文档的 571,847 B 是统计脚本漏算属性数组的估算 |
 | TEXTURE | 3813 × 64×64 × 4 × 1.33 ≈ 83 MB | DDR，M2.5 才烘焙 |
 | SKIN | ~4894 × 4 × (2+2) ≈ 78 KB + 骨骼表 | JSON，M2.6 |
 | EXPR | 稀疏，< 1 MB | 41 表情 |
 | MATERIAL/META/SPRING | < 100 KB | JSON |
 | 文件总大小 | 892,854 B | `tmp/mingyue_5000.sru` |
+
+> 更正：0.2.0 文本把「PATCH + STENCIL」写成 571,847 B（4.57 Mb），那是 `stencil.stats` 里
+> 邻域+行模板编号+行局部索引+模板表四项之和，不是文件里的 PATCH chunk；实际 PATCH chunk
+> 860,658 B + STENCIL 1,125 B = 861,783 B（6.89 Mb），是 1.04 Mb 预算的 6.6 倍。
+> 差异来自每片属性数组和 chunk 头，以及统计脚本没有计入所有邻域数据。0.2.1 起以实测 chunk 为准。
+
+### 12.1 M2.6 实测（5000 档，0.2.1）
+
+| 块 | 实测 | 说明 |
+|---|---:|---|
+| CTRL | 29,364 B | 与 0.2.0 相同 |
+| PATCH + STENCIL | 861,783 B | 与 0.2.0 相同（6.89 Mb，超 1.04 Mb 预算） |
+| SKIN | 315,441 B | 229 骨骼 + 4894×4 权重，JSON；二进制估计约 78 KB |
+| EXPR | 368,745 B | 41 表情、19,870 个控制点项、46,088 个非零分量；二进制估计约 132 KB |
+| SPRING | 38,326 B | 40 条链、11 个碰撞体、4 组 |
+| META | 4,831 B | 含 M2.6 统计 |
+| 文件总大小 | 1,619,822 B | `tmp/mingyue_5000.sru` |
+| 1500 / 3000 档总大小 | 526,037 / 926,351 B | 同样含 SKIN/EXPR/SPRING |
+
+**控制点预算 0.24 Mb 仍然成立**（29,364 B = 0.235 Mb）。M2.6 没有增加每帧必须更新的
+控制点数量；表情增量是主机端算到控制点上的稀疏表，蒙皮权重是运行时控制点更新用。
 
 **面片索引超预算 4.4 倍**。原因与压缩办法见原语规范第 1 节与 M2.4 结果文档第 2 节：行局部索引是主要开销；按规范角色顺序从模板推导局部索引后，估算可降到约 0.72 Mb。本轮没有实现该排序，资产里仍存局部索引。
 
@@ -208,5 +256,7 @@ v0 定义字段，M4 使用；v0 先留默认值。每项示例：
 
 - 魔数不符、版本不符、CRC 不符 → 抛 `SruFormatError`，信息含块类型。
 - 控制点超出 int16 范围、索引超出 uint16 范围 → 写入时抛 `SruFormatError`。
+- 蒙皮权重为负，或每行和既不是 0 也不是 `2^skin_weight_frac` → 写入时抛错。
+- 表情增量超出 int16 范围、`expr_frac_bits` 不在 1–20 → 写入时抛错。
 - 未知 chunk 类型 → 跳过（前向兼容）。
 PY

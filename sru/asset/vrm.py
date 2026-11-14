@@ -601,9 +601,10 @@ def _parse_skins(gltf, bin_data) -> List[SkinInfo]:
         joints = list(sk.get("joints", []))
         ibm_acc = sk.get("inverseBindMatrices")
         if ibm_acc is not None:
-            arr = decode_accessor(gltf, bin_data, ibm_acc)  # (J,4,4) or (J*16,)
+            arr = decode_accessor(gltf, bin_data, ibm_acc)  # (J,16)，glTF MAT4 列主序
             if arr.ndim == 2:
-                arr = arr.reshape(len(joints), 4, 4)
+                # accessor 里的 16 个数按列主序存放；转成行主序矩阵
+                arr = arr.reshape(len(joints), 4, 4).transpose(0, 2, 1)
         else:
             arr = np.tile(np.eye(4)[None, ...], (len(joints), 1, 1))
         out.append(SkinInfo(

@@ -17,6 +17,8 @@ CHECKED_FILES = [
     REPO_ROOT / "sru" / "golden.py",
     REPO_ROOT / "sru" / "normal.py",
     REPO_ROOT / "sru" / "zbuffer.py",
+    # M1.7 实验模块：与硬件对应，同样不允许浮点
+    REPO_ROOT / "sru" / "experimental" / "microquad.py",
 ]
 PATCH_PATH = REPO_ROOT / "sru" / "patch.py"
 PATCH_FLOAT_WHITELIST = {"eval_float", "max_ctrl_step", "bspline_to_bezier"}

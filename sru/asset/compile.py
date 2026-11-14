@@ -1,7 +1,8 @@
-"""M2.4 资产编译：拟合后的纯四边控制笼 -> .sru（0.2.0 模板面片）。
+"""M2.5/M2.6 资产编译：拟合后的纯四边控制笼 -> .sru（0.2.1 模板面片 + 绑定）。
 
   python -m sru.asset.compile --budget 5000
   python -m sru.asset.compile --budget 5000 --no-fit
+  python -m sru.asset.compile --budget 5000 --no-rig   # 只写静态面片
 """
 
 from __future__ import annotations
@@ -13,10 +14,11 @@ from pathlib import Path
 import numpy as np
 
 from .cage import load_units
-from .format import SruAsset, write_sru
+from .format import SruAsset, read_sru, write_sru
 from .stencil import build_stencils
 
 REPO = Path(__file__).resolve().parents[2]
+DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 
 CATEGORY_COLOR = {
     "脸皮": (224, 170, 150),
@@ -58,7 +60,9 @@ def load_fitted_units(budget: int, fit: bool = True):
     return units
 
 
-def compile_asset(budget: int, fit: bool = True, out: Path | None = None) -> SruAsset:
+def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
+                  rig: bool = True, model_path: Path | None = None,
+                  verbose: bool = False) -> SruAsset:
     units = load_fitted_units(budget, fit=fit)
     if not units:
         raise SystemExit(f"没有找到 budget {budget} 的控制笼")
@@ -85,6 +89,22 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None) -> Sru
         r, g, b = CATEGORY_COLOR.get(c, (128, 128, 128))
         materials.append({"category": c, "color": [int(r), int(g), int(b)]})
 
+    # M2.6：蒙皮 + 表情增量 + 骨骼表 + 摇摆骨骼
+    rig_obj = None
+    rig_meta = {}
+    if rig:
+        from .rig import build_rig
+        from .vrm import load_vrm
+
+        mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
+        if not mp.exists():
+            raise SystemExit(f"找不到模型 {mp}；可用 --no-rig 只编译静态面片")
+        model = load_vrm(mp)
+        rig_obj = build_rig(model, units, verbose=verbose)
+        rig_meta = dict(rig_obj.metadata)
+        if rig_obj.cp_bone_indices.shape[0] != V.shape[0]:
+            raise RuntimeError("绑定转移的控制点数与笼顶点数不一致")
+
     P = st.num_patches
     asset = SruAsset(
         ctrl_frac_bits=12,
@@ -101,11 +121,12 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None) -> Sru
             "source": "DeepSeek-chan.vrm",
             "license": "CC BY-NC-SA 4.0",
             "credit": "required",
-            "generator": "sru.asset.compile 0.2.0",
+            "generator": "sru.asset.compile 0.2.1",
             "budget": int(budget),
             "num_units": len(units),
             "control_points": int(ctrl_q.shape[0]),
             "patches": int(P),
+            "rig": rig_meta,
         },
         stencil_mode=True,
         patch_neighbors=st.patch_neighbors,
@@ -114,25 +135,74 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None) -> Sru
         stencil_weights=[np.asarray(w, dtype=np.int64) for w in st.row_template_weights],
         stencil_frac_bits=14,
     )
+    if rig_obj is not None:
+        asset.bone_names = list(rig_obj.bone_names)
+        asset.bone_parents = np.asarray(rig_obj.bone_parents, dtype=np.int32)
+        asset.bone_rest_matrices = np.asarray(rig_obj.bone_rest_matrices, dtype=np.float64)
+        asset.bone_inverse_bind_matrices = np.asarray(rig_obj.bone_inverse_bind_matrices,
+                                                      dtype=np.float64)
+        asset.bone_nodes = [int(x) for x in rig_obj.bone_nodes]
+        asset.humanoid = {str(k): int(v) for k, v in rig_obj.humanoid.items()}
+        asset.cp_bone_indices = np.asarray(rig_obj.cp_bone_indices, dtype=np.int32)
+        asset.cp_bone_weights = np.asarray(rig_obj.cp_bone_weights, dtype=np.int32)
+        asset.skin_weight_frac = 12
+        asset.expression_names = list(rig_obj.expression_names)
+        asset.expression_increments = list(rig_obj.expression_increments)
+        asset.expr_frac_bits = int(rig_obj.expr_frac_bits)
+        asset.spring_data = rig_obj.spring_data
     if out is not None:
         write_sru(out, asset)
     return asset
 
 
+def verify_roundtrip(path: Path, asset: SruAsset) -> dict:
+    """写回后读，逐位核对绑定/表情/控制点数据。"""
+    a2 = read_sru(path)
+    checks = {
+        "control_points": np.array_equal(np.asarray(asset.control_points), np.asarray(a2.control_points)),
+        "cp_bone_indices": np.array_equal(np.asarray(asset.cp_bone_indices), np.asarray(a2.cp_bone_indices)),
+        "cp_bone_weights": np.array_equal(np.asarray(asset.cp_bone_weights), np.asarray(a2.cp_bone_weights)),
+        "bone_rest_matrices": np.array_equal(np.asarray(asset.bone_rest_matrices),
+                                             np.asarray(a2.bone_rest_matrices)),
+        "bone_inverse_bind_matrices": np.array_equal(np.asarray(asset.bone_inverse_bind_matrices),
+                                                     np.asarray(a2.bone_inverse_bind_matrices)),
+        "expression_increments": asset.expression_increments == a2.expression_increments,
+        "expression_names": list(asset.expression_names) == list(a2.expression_names),
+        "bone_nodes": list(asset.bone_nodes) == list(a2.bone_nodes),
+        "humanoid": dict(asset.humanoid) == dict(a2.humanoid),
+        "spring_data": asset.spring_data == a2.spring_data,
+    }
+    if not all(checks.values()):
+        raise RuntimeError(f"资产往返不一致: {checks}")
+    return checks
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="编译 M2.4 模板面片资产")
+    ap = argparse.ArgumentParser(description="编译 M2.4/M2.6 模板面片 + 绑定资产")
     ap.add_argument("--budget", type=int, default=5000)
     ap.add_argument("--no-fit", action="store_true", help="使用未拟合的控制笼")
+    ap.add_argument("--no-rig", action="store_true", help="不写蒙皮/表情/摇摆骨骼块")
+    ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
     out = a.out or (REPO / "tmp" / f"mingyue_{a.budget}.sru")
-    asset = compile_asset(a.budget, fit=not a.no_fit, out=out)
+    asset = compile_asset(a.budget, fit=not a.no_fit, out=out, rig=not a.no_rig,
+                          model_path=a.model, verbose=a.verbose)
+    checks = verify_roundtrip(out, asset)
+    meta = dict(asset.metadata)
     print(json.dumps({
         "out": str(out),
         "control_points": asset.num_control_points,
         "patches": asset.num_patches,
         "row_templates": len(asset.stencil_weights),
-        **{k: v for k, v in asset.metadata.items() if k in ("budget",)},
+        "bones": len(asset.bone_names),
+        "expressions": len(asset.expression_names),
+        "expr_increments": int(sum(len(e.get("cps", [])) for e in asset.expression_increments)),
+        "cp_bones_max": int((np.asarray(asset.cp_bone_weights) > 0).sum(axis=1).max())
+        if np.asarray(asset.cp_bone_weights).size else 0,
+        "roundtrip": all(checks.values()),
+        **{k: v for k, v in meta.items() if k in ("budget",)},
         "size_bytes": int(out.stat().st_size),
     }, ensure_ascii=False))
 
