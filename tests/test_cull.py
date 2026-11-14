@@ -23,8 +23,8 @@ def test_hiz_identity_torus(view):
     ctrl_view = golden.view_transform(ctrl_q, camq.view)
     depths = np.array([-ctrl_view[idx[n]].reshape(-1, 3)[:, 2].max() for n in range(idx.shape[0])])
     order = np.argsort(depths)
-    f0 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=False, order=order)
-    f1 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=8, hiz_batch=64, order=order)
+    f0 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=False, order=order, visibility="point")
+    f1 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=8, hiz_batch=64, order=order, visibility="point")
     assert np.array_equal(f0.depth, f1.depth)
     assert np.array_equal(f0.normal, f1.normal)
     assert np.array_equal(f0.patch_id, f1.patch_id)
@@ -41,8 +41,8 @@ def test_hiz_block_batch_effect():
     ctrl_view = golden.view_transform(ctrl_q, camq.view)
     depths = np.array([-ctrl_view[idx[n]].reshape(-1, 3)[:, 2].max() for n in range(idx.shape[0])])
     order = np.argsort(depths)
-    f8 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=8, hiz_batch=64, order=order)
-    f16 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=16, hiz_batch=64, order=order)
+    f8 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=8, hiz_batch=64, order=order, visibility="point")
+    f16 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=16, hiz_batch=64, order=order, visibility="point")
     assert f8.stats["hiz_culled_subpatches"] >= f16.stats["hiz_culled_subpatches"]
 
 

@@ -9,7 +9,7 @@ from sru.scenes import teapot, torus
 @pytest.fixture(scope="session")
 def small_frame():
     cam = Camera(width=64, height=48, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
-    return quantize.render_scene(teapot(), cam, rate=1.0, k_cap=2)
+    return quantize.render_scene(teapot(), cam, rate=1.0, k_cap=2, visibility="point")
 
 
 def test_zbuffer_equivalence_large_D(small_frame):

@@ -86,7 +86,7 @@ def test_oct_roundtrip_angle():
 def teapot_frame():
     cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = teapot()
-    frame = quantize.render_scene(scene, cam, rate=1.0)
+    frame = quantize.render_scene(scene, cam, rate=1.0, visibility="point")
     return frame, scene, cam
 
 
@@ -94,7 +94,7 @@ def teapot_frame():
 def torus_frame():
     cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = torus()
-    frame = quantize.render_scene(scene, cam, rate=1.0)
+    frame = quantize.render_scene(scene, cam, rate=1.0, visibility="point")
     return frame, scene, cam
 
 

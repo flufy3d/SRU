@@ -44,10 +44,19 @@ MAX_K = K_CAP
 
 # M1.3 密度估计默认方案（实验选定后更新）
 DENSITY_MODE_DEFAULT = "maxadj"
-DENSITY_SAFETY_DEFAULT = 3
+# 点采样方式的安全系数：规范/计划书写 4（M1.7 发现 236ea9b 曾静默改成 3，M1.8 改回 4）。
+DENSITY_SAFETY_DEFAULT = 4
+
+# 可见性一级（M1.8）：point = 原点采样（对照），microquad = 微四边形填充 + 缝合
+VISIBILITY_DEFAULT = "microquad"
+MICROQUAD_G_PX_DEFAULT = 4      # 目标切分间距（像素）
+MICROQUAD_DILATE_Q4_DEFAULT = 0 # 整体外扩（Q4，0 = 不外扩）
+MICROQUAD_GRAZE_Q4_DEFAULT = 0  # 只对细窄四边形外扩（Q4）
+MICROQUAD_GRAZE_RATIO_Q8_DEFAULT = 64
 
 density_mode = DENSITY_MODE_DEFAULT
 density_safety = DENSITY_SAFETY_DEFAULT
+visibility = VISIBILITY_DEFAULT
 
 
 class CameraI:
@@ -573,7 +582,9 @@ def choose_k(ctrl_view_q, index, cam, max_k=MAX_K):
 
 def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None,
                     cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
-                    double_sided=None, flip=None, **kwargs):
+                    double_sided=None, flip=None, visibility=None, g_px=None,
+                    dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
+                    fill_stitch=True, attr_map=None, **kwargs):
     # 别名与 cull 选项解析
     if "cull" in kwargs and kwargs["cull"] is not None:
         c = kwargs["cull"]
@@ -601,6 +612,21 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         hiz_batch = int(kwargs["batch"])
     if "batch_size" in kwargs:
         hiz_batch = int(kwargs["batch_size"])
+    if visibility is None:
+        visibility = kwargs.pop("vis", None)
+    if visibility is None:
+        visibility = globals().get("visibility", VISIBILITY_DEFAULT)
+    if visibility not in ("point", "microquad"):
+        raise ValueError("未知可见性方式 %r" % (visibility,))
+    if visibility == "microquad":
+        return _render_microquad(
+            ctrl_table, patch_index, basis, camera, g_px=g_px,
+            dilate_q4=dilate_q4, graze_q4=graze_q4,
+            graze_ratio_q8=graze_ratio_q8, fill_stitch=fill_stitch,
+            order=order, attr_map=attr_map,
+            cull_backface=cull_backface, cull_hiz=cull_hiz,
+            hiz_block=hiz_block, hiz_batch=hiz_batch)
+
     import gc as _gc
     _gc.collect()
     try:
@@ -1407,13 +1433,108 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
     )
 
 
+def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
+                      dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
+                      fill_stitch=True, order=None, attr_map=None,
+                      cull_backface=False, cull_hiz=False, hiz_block=8,
+                      hiz_batch=32):
+    """可见性一级 = 微四边形填充 + 缝合（M1.8）。
+
+    g_px 目标切分间距（像素，默认 4）；dilate_q4 整体外扩（Q4，默认 0）；
+    graze_q4 / graze_ratio_q8 只对细窄四边形外扩（默认关）；fill_stitch 是否缝合
+    （默认开）；attr_map 可选的逐面片参数域标量场 (P,S,S)，在四边形内插值后
+    `< 0` 的像素不写入（裁剪距离的接口）。
+
+    返回的 GoldenFrame 与点采样方式同构：depth/patch_id/u/v/normal/gbuffer/color
+    来自 `sru.fill`；u_true/v_true 取插值后的 u/v（像素中心处的参数）；
+    sample_pixel 是发射顺序的写入像素流（M1.5 的命中率统计用）。
+    """
+    from . import fill as _fill
+    if g_px is None:
+        g_px = globals().get("microquad_g_px", MICROQUAD_G_PX_DEFAULT)
+    g_q4 = int(g_px) * 16 if isinstance(g_px, int) else int(round(g_px * 16))
+    if g_q4 < 1:
+        raise ValueError("g_px 必须 > 0")
+    if dilate_q4 is None:
+        dilate_q4 = MICROQUAD_DILATE_Q4_DEFAULT
+    if graze_q4 is None:
+        graze_q4 = MICROQUAD_GRAZE_Q4_DEFAULT
+    if graze_ratio_q8 is None:
+        graze_ratio_q8 = MICROQUAD_GRAZE_RATIO_Q8_DEFAULT
+
+    prep = _fill.prepare(ctrl_table, patch_index, basis, camera,
+                         _fill.density_from_g(g_q4), order=order,
+                         attr_map=attr_map)
+    stitch_info = {}
+    if fill_stitch:
+        stitch_info = _fill.stitch_prepared(prep)
+    frame = _fill.render_prepared(prep, rule="exact_interp",
+                                  normal_mode="interp",
+                                  dilate_q4=int(dilate_q4),
+                                  grazing_q4=int(graze_q4),
+                                  grazing_ratio_q8=int(graze_ratio_q8),
+                                  clip=attr_map is not None)
+    h, w = int(camera.height), int(camera.width)
+    stats = dict(frame.stats)
+    stats.update({
+        "visibility": "microquad",
+        "fill_rule": "exact_interp",
+        "g_px_x100": (int(g_q4) * 100) // 16,
+        "g_q4": int(g_q4),
+        "dilate_q4": int(dilate_q4),
+        "graze_q4": int(graze_q4),
+        "graze_ratio_q8": int(graze_ratio_q8),
+        "stitched": bool(fill_stitch),
+        "samples": int(prep.n_vertices),
+        "samples_per_covered_pixel_x100": int(
+            stats.get("vertices_per_covered_pixel_x100", 0)),
+        "patches": int(np.asarray(prep.accepted).size),
+        "patches_visible": int(np.asarray(prep.accepted).sum()),
+        "discarded": int(prep.stats.get("discarded", 0)),
+        "adjacent_power_diff_edges": int(prep.stats.get(
+            "adjacent_power_diff_edges", 0)),
+        "bitwidth_splits": 0,
+        "max_split_edge_deviation_px": 0,
+        "seam_triangles": int(stitch_info.get("triangles", 0)),
+        "seam_interfaces": int(stitch_info.get("interfaces", 0)),
+        "backface_culled_subpatches": 0,
+        "hiz_culled_subpatches": 0,
+        "culled_subpatches": 0,
+        "culled_samples": 0,
+        "samples_saved_ratio_x100": 0,
+        "hiz_table_bits": 0,
+    })
+    u_true = frame.u_q16 if frame.u_q16 is not None else np.zeros((h, w), dtype=np.int64)
+    v_true = frame.v_q16 if frame.v_q16 is not None else np.zeros((h, w), dtype=np.int64)
+    emit = np.asarray(getattr(frame, "emit_pixels", np.zeros(0)), dtype=np.int64)
+    return GoldenFrame(
+        color=np.asarray(frame.color, dtype=np.uint8),
+        depth=np.asarray(frame.depth, dtype=np.int64),
+        patch_id=np.asarray(frame.patch_id, dtype=np.int64),
+        u=np.asarray(frame.u_q16, dtype=np.int64),
+        v=np.asarray(frame.v_q16, dtype=np.int64),
+        normal=np.asarray(frame.normal, dtype=np.int64),
+        gbuffer=np.asarray(frame.gbuffer, dtype=np.uint64),
+        material=np.zeros((h, w), dtype=np.uint8),
+        stats=stats,
+        u_true=np.asarray(u_true, dtype=np.int64),
+        v_true=np.asarray(v_true, dtype=np.int64),
+        sample_pixel=emit,
+    )
+
+
 def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None,
           cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
-          double_sided=None, flip=None, **kwargs):
+          double_sided=None, flip=None, visibility=None, g_px=None,
+          dilate_q4=None, graze_q4=None, graze_ratio_q8=None, fill_stitch=True,
+          attr_map=None, **kwargs):
     return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth,
                            density_mode=density_mode, density_safety=density_safety,
                            cull_backface=cull_backface, cull_hiz=cull_hiz, hiz_block=hiz_block, hiz_batch=hiz_batch,
-                           double_sided=double_sided, flip=flip, **kwargs)
+                           double_sided=double_sided, flip=flip,
+                           visibility=visibility, g_px=g_px, dilate_q4=dilate_q4,
+                           graze_q4=graze_q4, graze_ratio_q8=graze_ratio_q8,
+                           fill_stitch=fill_stitch, attr_map=attr_map, **kwargs)
 # ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
 
 def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
@@ -1462,7 +1583,9 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                    max_k=MAX_K, order=None, k_cap=None, split_max_depth=None,
                    density_mode=None, density_safety=None,
                    cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
-                   double_sided=None, flip=None, **kwargs):
+                   double_sided=None, flip=None, visibility=None, g_px=None,
+                   dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
+                   fill_stitch=True, attr_map=None, **kwargs):
     """M2.4：模板设置 -> 现有的拆分/切分/投影/z-buffer/法线/G-buffer。"""
     term_idx, term_w, Kmax = build_stencil_terms(
         patch_neighbors, patch_row_template, patch_row_local, stencil_weights)
@@ -1474,7 +1597,10 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                             density_mode=density_mode, density_safety=density_safety,
                             cull_backface=cull_backface, cull_hiz=cull_hiz,
                             hiz_block=hiz_block, hiz_batch=hiz_batch,
-                            double_sided=double_sided, flip=flip, **kwargs)
+                            double_sided=double_sided, flip=flip,
+                            visibility=visibility, g_px=g_px, dilate_q4=dilate_q4,
+                            graze_q4=graze_q4, graze_ratio_q8=graze_ratio_q8,
+                            fill_stitch=fill_stitch, attr_map=attr_map, **kwargs)
     macs = int(np.count_nonzero(term_w)) * 3  # 每个 Bézier 控制点 3 个坐标
     frame.stats["stencil_macs"] = int(np.count_nonzero(term_w)) * 3
     frame.stats["stencil_terms"] = int(np.count_nonzero(term_w))

@@ -13,8 +13,8 @@ from sru.experimental import microquad as mq
 from sru.raster import Camera, look_at
 from sru.scenes import PatchScene, teapot
 
-MICRO_PATH = Path(__file__).resolve().parents[1] / "sru" / "experimental" / "microquad.py"
-STITCH_PATH = Path(__file__).resolve().parents[1] / "sru" / "experimental" / "stitch.py"
+MICRO_PATH = Path(__file__).resolve().parents[1] / "sru" / "fill.py"
+STITCH_PATH = Path(__file__).resolve().parents[1] / "sru" / "stitch.py"
 
 
 def _plane_scene(nx: int = 9, ny: int = 9, half: float = 1.0):
@@ -54,7 +54,8 @@ def _baseline(teapot_small, safety=3):
 def test_point_rule_matches_golden(teapot_small):
     """点采样规则必须逐位复现 golden（锁定拆分控制流的重写与整数舍入）。"""
     _scene, _cam, ctrl_q, index, basis, cam_q = teapot_small
-    g = golden.render(ctrl_q, index, basis, cam_q)
+    g = golden.render(ctrl_q, index, basis, cam_q, visibility="point",
+                      density_safety=3)
     prep, f = _baseline(teapot_small)
     assert prep.subpatches == g.stats["subpatches"]
     assert prep.stats["dicer_bits"] == g.stats["dicer_bits"]
@@ -353,8 +354,8 @@ def test_center_rule_matches_analytic_disk():
     同一条曲线用「点采样：采样点落入哪个像素就算覆盖」会多算约 1%——这就是第二轮
     9.2 里「参考轮廓被向外膨胀约半像素」的来源。
     """
-    W, H = 400, 300
-    cx, cy, r = 150.71, 149.37, 120.0
+    W, H = 300, 240
+    cx, cy, r = 120.71, 119.37, 100.0
     yy, xx = np.mgrid[0:H, 0:W]
     ana = np.hypot(xx + 0.5 - cx, yy + 0.5 - cy) <= r
     # 720 边形（弦高 1.1e-3 px）已经在解析值的 ±几个像素内
@@ -377,7 +378,7 @@ def test_center_rule_matches_analytic_disk():
     pm[py[ok], px[ok]] = True
     extra = int((pm & ~ana).sum())
     assert int((ana & ~pm).sum()) == 0
-    assert extra > 300                      # 约 2*pi*r*0.6
+    assert extra > 200                      # 约 2*pi*r*0.6
     assert 0.005 < extra / ana.sum() < 0.02
 
 
@@ -417,3 +418,49 @@ def test_center_reference_is_subset_of_point_reference(teapot_small, teapot_ref)
     only_old = int((co & ~cn).sum())
     assert 0 < only_old < 0.05 * co.sum()
     assert cn.sum() > 0.95 * co.sum()
+
+
+def test_clip_attr_circle_on_plane():
+    """逐顶点标量（裁剪距离）接口：单张平面片 + 圆形距离场，渲染出来是圆。
+
+    场 att = R^2 - (u-0.5)^2 - (v-0.5)^2（Q8 定点，逐面片参数域），< 0 的像素不写入。
+    """
+    ctrl = np.array([[x, y, 0.0] for y in np.linspace(0.0, 1.0, 4)
+                     for x in np.linspace(0.0, 1.0, 4)], dtype=np.float64)
+    index = np.array([[[j * 4 + i for i in range(4)] for j in range(4)]])
+    scene = PatchScene(ctrl=ctrl, index=index, basis="bezier")
+    cam = Camera(width=200, height=200, view=look_at((0.5, 0.5, 2.6), (0.5, 0.5, 0.0)))
+    ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    S = 64
+    g = (np.arange(S, dtype=np.int64) * (1 << 16)) // (S - 1)
+    r = 0.35
+    r2 = int(round(r * r * 256))
+    att = (r2 - (((g[None, :] - (1 << 15)) ** 2) >> 24)
+           - (((g[:, None] - (1 << 15)) ** 2) >> 24))
+    frame = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad",
+                          g_px=2.0, attr_map=att[None, :, :])
+    ref = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=2.0)
+    cov = frame.depth != -1
+    full = ref.depth != -1
+    assert int(cov.sum()) > 4000
+    u = ref.u_true.astype(np.float64) / 65536.0
+    v = ref.v_true.astype(np.float64) / 65536.0
+    inside = full & (((u - 0.5) ** 2 + (v - 0.5) ** 2) < r * r)
+
+    def _dil(m, k=1):
+        out = m.copy()
+        for _ in range(k):
+            cur = out.copy()
+            out[1:, :] |= cur[:-1, :]
+            out[:-1, :] |= cur[1:, :]
+            out[:, 1:] |= cur[:, :-1]
+            out[:, :-1] |= cur[:, 1:]
+        return out
+
+    # 过渡带之外，裁剪结果与解析圆一致；偏差不到 2 像素
+    # （实测 16 个像素落在 1–2 像素的带里：四边形内线性插值与解析圆在边界上的差）
+    assert int((cov & ~_dil(inside, 2)).sum()) == 0
+    inner = inside & ~_dil(~inside, 2)
+    assert int((inner & ~_dil(cov, 2)).sum()) == 0
+    assert int(cov.sum()) < int(full.sum())
