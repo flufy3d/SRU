@@ -80,7 +80,7 @@ def required_bits(ctrl_max_abs: int, ku: int, kv: int) -> int:
     外层状态要同时带两个方向的保护位，这是位宽的主要来源；
     内层（沿 u）理论上只需 3ku 位保护位，能否截短由 M1 的位精确实验决定。
     """
-    bound = int(ctrl_max_abs) * 144 * 64 << (3 * ku + 3 * kv)
+    bound = int(ctrl_max_abs) * 576 << (3 * ku + 3 * kv)
     return bound.bit_length() + 1
 
 

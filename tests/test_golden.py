@@ -1,4 +1,5 @@
 import ast
+import time
 from pathlib import Path
 
 import numpy as np
@@ -19,6 +20,15 @@ def test_golden_has_no_float_ops():
             raise AssertionError(f"float literal at line {node.lineno}")
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             raise AssertionError(f"true division at line {node.lineno}")
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            exp = node.right
+            neg = False
+            if isinstance(exp, ast.UnaryOp) and isinstance(exp.op, ast.USub):
+                neg = True
+            elif isinstance(exp, ast.Constant) and isinstance(exp.value, (int, float)) and exp.value < 0:
+                neg = True
+            if neg:
+                raise AssertionError(f"negative exponent power at line {node.lineno}")
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id == "float":
@@ -32,7 +42,6 @@ def test_golden_has_no_float_ops():
                         raise AssertionError(f"astype(float) at line {node.lineno}")
                     if isinstance(arg, ast.Name) and "float" in arg.id:
                         raise AssertionError(f"astype(float) at line {node.lineno}")
-    # 不导入 math 的浮点函数
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -70,15 +79,17 @@ def _max_subpixel_error(scene, cam):
                     d_raw = -z_raw
                     if d_raw <= 0:
                         continue
-                    d_q = golden.round_div(d_raw << 12, fs)
-                    if d_q <= camq.near:
+                    fs_q = fs >> 4
+                    if fs_q < 1:
+                        fs_q = 1
+                    x_q = golden.round_div(x_raw, fs_q)
+                    y_q = golden.round_div(y_raw, fs_q)
+                    d_q = golden.round_div(d_raw, fs_q)
+                    if d_q <= (camq.near << 4):
                         continue
-                    x_q = golden.round_div(x_raw << 12, fs)
-                    y_q = golden.round_div(y_raw << 12, fs)
-                    r = golden.reciprocal(d_q, golden.RECIP_FRAC)
-                    term_x = golden.round_div(int(camq.focal) * x_q * r, 1 << (golden.RECIP_FRAC - F))
+                    term_x = (int(camq.focal) * x_q * (1 << F) + (d_q // 2)) // d_q
                     px_sub = ((800 // 2) << F) + term_x
-                    term_y = golden.round_div(int(camq.focal) * y_q * r, 1 << (golden.RECIP_FRAC - F))
+                    term_y = (int(camq.focal) * y_q * (1 << F) + (d_q // 2)) // d_q
                     py_sub = ((600 // 2) << F) - term_y
                     px = px_sub >> F
                     py = py_sub >> F
@@ -113,36 +124,44 @@ def test_golden_deterministic_and_order_independent():
 
     rng = np.random.default_rng(123)
     perm = rng.permutation(idx.shape[0])
-    idx_perm = idx[perm]
-    f3 = golden.render(ctrl_q, idx_perm, basis, camq, rate=2.0)
+    f3 = golden.render(ctrl_q, idx, basis, camq, rate=2.0, order=perm)
     assert f3.depth.tobytes() == f1.depth.tobytes()
-    # 标识缓冲按逆置换还原后应一致
-    mapped = np.where(f3.patch_id != -1, perm[f3.patch_id], -1)
-    assert np.array_equal(mapped, f1.patch_id)
+    assert f3.patch_id.tobytes() == f1.patch_id.tobytes()
+    assert f3.u.tobytes() == f1.u.tobytes()
+    assert f3.v.tobytes() == f1.v.tobytes()
 
 
 def test_reciprocal_error_bound():
     K = golden.RECIP_FRAC
-    # 密集抽样 + 边界
     ds = list(range(1, 10001))
     ds += [1 << i for i in range(0, 40)]
-    ds += [ (1 << 40) + 1, (1 << 50), (1 << 60) ]
+    ds += [(1 << 40) + 1, (1 << 50), (1 << 60)]
     for d in ds:
         if d <= 0:
             continue
         r = golden.reciprocal(d, K)
-        # 0.5 ulp 上界
         assert abs(r * d - (1 << K)) <= (d + 1) // 2, (d, r)
 
 
 def test_render_golden_runs():
-    # 端到端冒烟
-    import subprocess, sys
-    # 直接调用 golden.render
     cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = torus()
-    ctrl_q, idx, basis = quantize.quantize_scene(scene)
-    camq = quantize.quantize_camera(cam, rate=2.0)
-    frame = golden.render(ctrl_q, idx, basis, camq, rate=2.0)
+    frame = quantize.render_scene(scene, cam, rate=2.0)
     assert frame.depth.shape == (600, 800)
     assert frame.color.dtype == np.uint8
+
+
+def test_golden_perf_smoke():
+    cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    # teapot
+    scene = teapot()
+    t0 = time.time()
+    frame = quantize.render_scene(scene, cam, rate=2.0)
+    dt = time.time() - t0
+    assert dt < 5.0, dt
+    # torus
+    scene = torus()
+    t0 = time.time()
+    frame = quantize.render_scene(scene, cam, rate=2.0)
+    dt = time.time() - t0
+    assert dt < 15.0, dt

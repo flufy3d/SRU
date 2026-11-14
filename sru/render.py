@@ -28,11 +28,9 @@ def main(argv=None) -> int:
     cam = Camera(width=args.size[0], height=args.size[1], view=look_at(args.eye, (0, 0, 0)))
     scene = SCENES[args.scene]()
     if args.golden:
-        from . import golden, quantize
+        from . import quantize
 
-        ctrl_q, index, basis = quantize.quantize_scene(scene)
-        cam_q = quantize.quantize_camera(cam, rate=args.rate)
-        frame = golden.render(ctrl_q, index, basis, cam_q, rate=args.rate)
+        frame = quantize.render_scene(scene, cam, rate=args.rate)
     else:
         frame = render(scene, cam, rate=args.rate)
     args.out.parent.mkdir(parents=True, exist_ok=True)

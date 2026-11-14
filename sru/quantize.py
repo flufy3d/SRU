@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .golden import CameraI
+from . import golden
 
 CTRL_FRAC_BITS = 12
 MATRIX_FRAC_BITS = 12
@@ -20,7 +20,7 @@ def quantize_camera(cam, rate: float = 2.0):
     view_q = np.rint(view * (1 << MATRIX_FRAC_BITS)).astype(np.int64)
     focal_q = int(round(float(cam.focal)))
     near_q = int(round(float(cam.near) * (1 << CTRL_FRAC_BITS)))
-    return CameraI(
+    return golden.CameraI(
         width=int(cam.width),
         height=int(cam.height),
         view=view_q,
@@ -28,3 +28,12 @@ def quantize_camera(cam, rate: float = 2.0):
         near=near_q,
         rate=int(round(rate)),
     )
+
+
+def render_scene(scene, cam, rate: float = 2.0, max_k: int = None):
+    """便捷封装：浮点场景 + 相机 -> 全定点 golden 帧。"""
+    if max_k is None:
+        max_k = golden.MAX_K
+    ctrl_q, index, basis = quantize_scene(scene)
+    cam_q = quantize_camera(cam, rate=rate)
+    return golden.render(ctrl_q, index, basis, cam_q, rate=int(round(rate)), max_k=max_k)
