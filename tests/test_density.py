@@ -22,8 +22,8 @@ def teapot_ref():
 
 
 @pytest.fixture(scope="session")
-def teapot_frame():
-    return quantize.render_scene(teapot(), _cam(), rate=1.0, visibility="point")
+def teapot_frame(point_frame_teapot_800):
+    return point_frame_teapot_800[0]
 
 
 @pytest.fixture(scope="session")
@@ -32,8 +32,8 @@ def torus_ref():
 
 
 @pytest.fixture(scope="session")
-def torus_frame():
-    return quantize.render_scene(torus(), _cam(), rate=1.0, visibility="point")
+def torus_frame(point_frame_torus_800):
+    return point_frame_torus_800[0]
 
 
 def test_teapot_hole_rate(teapot_frame, teapot_ref):

@@ -464,3 +464,40 @@ def test_clip_attr_circle_on_plane():
     inner = inside & ~_dil(~inside, 2)
     assert int((inner & ~_dil(cov, 2)).sum()) == 0
     assert int(cov.sum()) < int(full.sum())
+
+
+def test_chord_rule_only_refines():
+    """弦高准则只会加细：同一场景开弦高后幂次与顶点数不减，且高曲率片确实升幂。"""
+    scene = teapot()
+    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    f0 = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=4.0)
+    f1 = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=4.0,
+                       chord_px=0.125)
+    assert f1.stats["samples"] >= f0.stats["samples"]
+    assert f1.stats["dicer_bits"] >= 1
+    # 弦高准则本身：ε 越小幂次不减（单调），且对高曲率片确实给出 >0 的幂次
+    from sru import fill as _fill, patch as _patch
+    cv = golden.view_transform(ctrl_q, np.asarray(cam_q.view))
+    pc = _patch.bspline_to_bezier_int(cv[idx] * golden.BSPLINE_SCALE)
+    ku_c, kv_c = _fill._chord_k(pc, golden.BSPLINE_SCALE, cam_q, 2)    # 0.125 px
+    ku_w, kv_w = _fill._chord_k(pc, golden.BSPLINE_SCALE, cam_q, 64)   # 4 px
+    assert bool((ku_c >= ku_w).all()) and bool((kv_c >= kv_w).all())
+    assert int(ku_c.max()) > int(ku_w.max()) or int(kv_c.max()) > int(kv_w.max())
+
+
+def test_hiz_bitwise_identity_microquad():
+    """microquad 的 Hi-Z 两级保守剔除：开关前后 G-buffer 逐位相同，且确实剔掉了四边形。"""
+    scene = teapot()
+    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    a = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0)
+    b = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0, cull_hiz=True, hiz_block=8)
+    assert np.array_equal(a.depth, b.depth)
+    assert np.array_equal(a.gbuffer, b.gbuffer)
+    assert np.array_equal(a.normal, b.normal)
+    assert np.array_equal(a.patch_id, b.patch_id)
+    assert b.stats["writes"] <= a.stats["writes"]
+    assert b.stats["hiz_culled_quads"] > 0

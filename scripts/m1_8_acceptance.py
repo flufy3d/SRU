@@ -90,8 +90,10 @@ def run_case(case, g_list):
         ("microquad", "microquad g=4", dict(g_px=4.0)),
         ("microquad", "microquad g=3", dict(g_px=3.0)),
         ("microquad", "microquad g=2", dict(g_px=2.0)),
+        ("microquad", "microquad g=4+hiz", dict(g_px=4.0, cull_hiz=True, hiz_block=8)),
     ):
-        if label.startswith("microquad") and (g_list and float(label.split("=")[1]) not in g_list):
+        if label.startswith("microquad") and (g_list and "=" in label
+                                              and float(label.split("=")[1].split("+")[0]) not in g_list):
             continue
         t0 = time.time()
         fr = golden.render(case.ctrl_q, case.index, case.basis, case.cam_q,
@@ -112,6 +114,11 @@ def run_case(case, g_list):
         px = fr.stats.get("writes", 0)
         cycles = (row["vertices"] + 12 * (row["quads"] + row["seam_quads"])
                   + 2 * px) if vis == "microquad" else row["vertices"]
+        if vis == "microquad" and kw.get("cull_hiz"):
+            row["hiz_culled_quads"] = int(fr.stats.get("hiz_culled_quads", 0))
+            row["hiz_saved_writes"] = int(fr.stats.get("hiz_saved_writes", 0))
+        row["hit_rate_lag1"] = float(fr.stats.get("hit_rate_lag1", 0.0))
+        row["longest_run"] = int(fr.stats.get("longest_run", 0))
         row["cycles"] = int(cycles)
         row["fill_units"] = int(np.ceil(cycles / BUDGET))
         rows.append(row)

@@ -1436,8 +1436,8 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
 def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                       fill_stitch=True, order=None, attr_map=None,
-                      cull_backface=False, cull_hiz=False, hiz_block=8,
-                      hiz_batch=32):
+                      chord_px=None, cull_backface=False, cull_hiz=False,
+                      hiz_block=8, hiz_batch=32):
     """可见性一级 = 微四边形填充 + 缝合（M1.8）。
 
     g_px 目标切分间距（像素，默认 4）；dilate_q4 整体外扩（Q4，默认 0）；
@@ -1462,8 +1462,11 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
     if graze_ratio_q8 is None:
         graze_ratio_q8 = MICROQUAD_GRAZE_RATIO_Q8_DEFAULT
 
+    chord_q4 = 0
+    if chord_px is not None and chord_px > 0:
+        chord_q4 = int(round(chord_px * 16)) if not isinstance(chord_px, int) else chord_px * 16
     prep = _fill.prepare(ctrl_table, patch_index, basis, camera,
-                         _fill.density_from_g(g_q4), order=order,
+                         _fill.density_from_g(g_q4, chord_q4), order=order,
                          attr_map=attr_map)
     stitch_info = {}
     if fill_stitch:
@@ -1473,7 +1476,8 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                                   dilate_q4=int(dilate_q4),
                                   grazing_q4=int(graze_q4),
                                   grazing_ratio_q8=int(graze_ratio_q8),
-                                  clip=attr_map is not None)
+                                  clip=attr_map is not None,
+                                  hiz_block=(int(hiz_block) if cull_hiz else 0))
     h, w = int(camera.height), int(camera.width)
     stats = dict(frame.stats)
     stats.update({
@@ -1507,6 +1511,14 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
     u_true = frame.u_q16 if frame.u_q16 is not None else np.zeros((h, w), dtype=np.int64)
     v_true = frame.v_q16 if frame.v_q16 is not None else np.zeros((h, w), dtype=np.int64)
     emit = np.asarray(getattr(frame, "emit_pixels", np.zeros(0)), dtype=np.int64)
+    # M1.5 口径的同像素连续命中统计（微面元的写入流）
+    from . import zbuffer as _zb
+    hits = _zb.pixel_hit_stats(emit)
+    # 命中率是给报告用的统计量（测试对照），用 Q16 定点存，避免在 golden 里引入浮点
+    stats["hit_rate_lag1_q16"] = int(hits["hit_rate_lag1"] * 65536)
+    stats["hit_rate_lag2_q16"] = int(hits["hit_rate_lag2"] * 65536)
+    stats["hit_rate_lag8_q16"] = int(hits["hit_rate_lag8"] * 65536)
+    stats["longest_run"] = int(hits["longest_run"])
     return GoldenFrame(
         color=np.asarray(frame.color, dtype=np.uint8),
         depth=np.asarray(frame.depth, dtype=np.int64),
@@ -1527,14 +1539,15 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
           cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
           double_sided=None, flip=None, visibility=None, g_px=None,
           dilate_q4=None, graze_q4=None, graze_ratio_q8=None, fill_stitch=True,
-          attr_map=None, **kwargs):
+          attr_map=None, chord_px=None, **kwargs):
     return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth,
                            density_mode=density_mode, density_safety=density_safety,
                            cull_backface=cull_backface, cull_hiz=cull_hiz, hiz_block=hiz_block, hiz_batch=hiz_batch,
                            double_sided=double_sided, flip=flip,
                            visibility=visibility, g_px=g_px, dilate_q4=dilate_q4,
                            graze_q4=graze_q4, graze_ratio_q8=graze_ratio_q8,
-                           fill_stitch=fill_stitch, attr_map=attr_map, **kwargs)
+                           fill_stitch=fill_stitch, attr_map=attr_map,
+                           chord_px=chord_px, **kwargs)
 # ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
 
 def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
@@ -1585,7 +1598,7 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                    cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
                    double_sided=None, flip=None, visibility=None, g_px=None,
                    dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
-                   fill_stitch=True, attr_map=None, **kwargs):
+                   fill_stitch=True, attr_map=None, chord_px=None, **kwargs):
     """M2.4：模板设置 -> 现有的拆分/切分/投影/z-buffer/法线/G-buffer。"""
     term_idx, term_w, Kmax = build_stencil_terms(
         patch_neighbors, patch_row_template, patch_row_local, stencil_weights)
@@ -1600,7 +1613,8 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                             double_sided=double_sided, flip=flip,
                             visibility=visibility, g_px=g_px, dilate_q4=dilate_q4,
                             graze_q4=graze_q4, graze_ratio_q8=graze_ratio_q8,
-                            fill_stitch=fill_stitch, attr_map=attr_map, **kwargs)
+                            fill_stitch=fill_stitch, attr_map=attr_map,
+                           chord_px=chord_px, **kwargs)
     macs = int(np.count_nonzero(term_w)) * 3  # 每个 Bézier 控制点 3 个坐标
     frame.stats["stencil_macs"] = int(np.count_nonzero(term_w)) * 3
     frame.stats["stencil_terms"] = int(np.count_nonzero(term_w))

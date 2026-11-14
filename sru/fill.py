@@ -34,12 +34,16 @@ _HALF_PIXEL = 8          # 半个像素的 Q4 单位
 _SCREEN_Y_DOWN = 1       # 屏幕 y 向下（与 golden 一致）
 
 
-def density_from_g(g_q4: int) -> dict:
-    """目标间距 g（Q4 定点，16 = 1 像素）。"""
+def density_from_g(g_q4: int, chord_q4: int = 0) -> dict:
+    """目标间距 g（Q4 定点，16 = 1 像素）。
+
+    chord_q4 > 0 时再叠一条**弦高准则**：每段微四边形边相对真实三次曲线的弦高
+    不超过 chord_q4 个 Q4 单位（见 `_chord_k`）。
+    """
     g_q4 = int(g_q4)
     if g_q4 < 1:
         raise ValueError("g_q4 必须 >= 1")
-    return {"kind": "target_g", "g_q4": g_q4}
+    return {"kind": "target_g", "g_q4": g_q4, "chord_q4": int(chord_q4)}
 
 
 def density_safety(safety: int = 3, rate: int = 16) -> dict:
@@ -88,6 +92,58 @@ def _ks_from_lengths(maxdu, maxdv, density: dict):
     return golden._ceil_log2_arr(req_u), golden._ceil_log2_arr(req_v)
 
 
+def _chord_k(pcs, sc: int, cam, chord_q4: int):
+    """弦高准则：每方向所需的切分幂次，使每段微四边形边的屏幕弦高 ≤ chord_q4。
+
+    三次 Bézier 的一段相对其弦的偏差有上界 `(3/4)·max(|P0-2P1+P2|, |P1-2P2+P3|)`
+    （控制多边形的二阶差分；长度取 L1，是欧氏长度的上界，所以结论保守）。
+    再细分一次（幂次 +1）时子控制多边形的二阶差分恰好减到 1/4，所以
+    `4^k ≥ 3H/(4ε)` 即可，k = ceil(log4(need))。
+
+    输入用的是**投影后的控制点**（Q4 像素），所以 H 与 ε 都是 Q4 单位，全程整数。
+    落在近平面后的控制点（valid=False）不参与差分，避免投影值爆炸。
+    """
+    chord_q4 = int(chord_q4)
+    n = int(pcs.shape[0]) if np.ndim(pcs) >= 3 else 1
+    if chord_q4 <= 0 or n == 0:
+        return np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
+    pxg, pyg, validg = golden._project_ctrl_points(np.asarray(pcs), sc, cam)
+    # 无效点的坐标清零，并在差分后按有效三元组掩码
+    vx = np.where(validg, pxg, 0)
+    vy = np.where(validg, pyg, 0)
+
+    def _max_d2(x, y, axis):
+        if axis == 1:
+            d2x = x[:, :, :-2] - 2 * x[:, :, 1:-1] + x[:, :, 2:]
+            d2y = y[:, :, :-2] - 2 * y[:, :, 1:-1] + y[:, :, 2:]
+            ok = validg[:, :, :-2] & validg[:, :, 1:-1] & validg[:, :, 2:]
+        else:
+            d2x = x[:, :-2, :] - 2 * x[:, 1:-1, :] + x[:, 2:, :]
+            d2y = y[:, :-2, :] - 2 * y[:, 1:-1, :] + y[:, 2:, :]
+            ok = validg[:, :-2, :] & validg[:, 1:-1, :] & validg[:, 2:, :]
+        d2 = np.abs(d2x) + np.abs(d2y)
+        d2 = np.where(ok, d2, 0)
+        return d2.reshape(d2.shape[0], -1).max(axis=1) if d2.size else np.zeros(n, dtype=np.int64)
+
+    h_u = _max_d2(vx, vy, 1).astype(np.int64)
+    h_v = _max_d2(vx, vy, 2).astype(np.int64)
+
+    def _k_from_h(h):
+        # need = ceil(3H / (4 eps))
+        need = (3 * h + 4 * chord_q4 - 1) // (4 * chord_q4)
+        k = np.zeros_like(need)
+        step = np.ones_like(need, dtype=bool)
+        for _ in range(12):
+            grow = step & ((np.int64(1) << (2 * k)) < need)
+            if not bool(grow.any()):
+                break
+            k = k + grow.astype(k.dtype)
+            step = grow
+        return k
+
+    return _k_from_h(h_u), _k_from_h(h_v)
+
+
 def _patch_edges(index_row):
     idxp = np.asarray(index_row).reshape(4, 4)
     return {
@@ -106,7 +162,8 @@ class Prepared:
                  "vpatch", "vsub", "vulocal", "vvlocal", "vvalid",
                  "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal",
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
-                 "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs")
+                 "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
+                 "qcull")
 
 
 def _sample_attr_q16(attr_map, vpatch, vu, vv):
@@ -165,6 +222,13 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
 
     maxdu0, maxdv0, vis_arr, cross_arr = _estimate_lengths(pc_all, sc, cam)
     ku_orig, kv_orig = _ks_from_lengths(maxdu0, maxdv0, density)
+    chord_q4 = int(density.get("chord_q4", 0))
+    chord_raised = 0
+    if chord_q4 > 0:
+        ku_ch, kv_ch = _chord_k(pc_all, sc, cam, chord_q4)
+        chord_raised = int(np.count_nonzero((ku_ch > ku_orig) | (kv_ch > kv_orig)))
+        ku_orig = np.maximum(ku_orig, ku_ch)
+        kv_orig = np.maximum(kv_orig, kv_ch)
     if max_k is not None:
         ku_orig = np.minimum(ku_orig, int(max_k))
         kv_orig = np.minimum(kv_orig, int(max_k))
@@ -200,6 +264,10 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             pcs = np.stack([p[0] for p in pending], axis=0).astype(np.int64)
             maxdu_p, maxdv_p, vis_p, cross_p = _estimate_lengths(pcs, sc, cam)
             ku_need, kv_need = _ks_from_lengths(maxdu_p, maxdv_p, density)
+            if chord_q4 > 0:
+                ku_ch, kv_ch = _chord_k(pcs, sc, cam, chord_q4)
+                ku_need = np.maximum(ku_need, ku_ch)
+                kv_need = np.maximum(kv_need, kv_ch)
             next_pending = []
             for i, (pc_i, su_i, sv_i, iu_i, iv_i) in enumerate(pending):
                 if not bool(vis_p[i]) or bool(cross_p[i]):
@@ -432,6 +500,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 可选：逐顶点有符号标量（裁剪距离）。attr_map 是每个原始面片在参数域上的
     # (S,S) 整数场，顶点处按双线性取值；M1.8 只提供接口与合成测试，不接资产。
     prep.va = _sample_attr_q16(attr_map, prep.vpatch, prep.vu, prep.vv)
+    prep.qcull = None
     prep.vulocal = np.concatenate(vulocal_l) if vulocal_l else np.zeros(0, dtype=np.int64)
     prep.vvlocal = np.concatenate(vvlocal_l) if vvlocal_l else np.zeros(0, dtype=np.int64)
     prep.q0 = np.concatenate(q0_l) if q0_l else np.zeros(0, dtype=np.int64)
@@ -461,6 +530,8 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     prep.qpad = np.zeros(prep.n_quads, dtype=np.int64)
     prep.stitch = {}
     prep.stats = {
+        "chord_q4": int(density.get("chord_q4", 0)),
+        "chord_raised_patches": int(chord_raised),
         "patches": int(N),
         "patches_visible": int((vis_arr & (~cross_arr)).sum()) if vis_arr.size else 0,
         "subpatches": int(len(ready)),
@@ -676,6 +747,8 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
         s1 = np.sign((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
         s2 = np.sign((x2 - x0) * (y3 - y0) - (y2 - y0) * (x3 - x0))
         keepq = depth_ok & ((s1 != 0) | (s2 != 0))
+        if prep.qcull is not None:
+            keepq = keepq & (~prep.qcull[start:stop])
         n_degenerate += int((depth_ok & ~keepq).sum())
         if not bool(keepq.any()):
             continue
@@ -1004,25 +1077,142 @@ def _resolve(writes, W, H, rule):
             emit, int(n), seam_flat.reshape(H, W))
 
 
+def _block_max_depth(depth, block):
+    """块最大深度表（只统计已覆盖像素；整块未覆盖记 +inf = 不能剔除）。"""
+    H, W = depth.shape
+    bh, bw = H // block, W // block
+    if bh == 0 or bw == 0:
+        return None, 0, 0
+    d = depth[:bh * block, :bw * block].reshape(bh, block, bw, block)
+    cov = (d != -1).any(axis=(1, 3))
+    mx = np.where(cov, np.where(d == -1, -1, d).max(axis=(1, 3)), 1 << 62)
+    return mx, bh, bw
+
+
+def hiz_cull(prep, depth, block: int = 8):
+    """保守的 Hi-Z 剔除：返回 (qcull, stats)。
+
+    判据（对每个微四边形）：它的屏幕包围盒落在哪些块里，如果这些块的**最大**
+    已写深度都**严格小于**该四边形四个角点的**最小**深度，则它不可能赢任何像素
+    （四边形内的插值是角点的凸组合，像素深度 ≥ 最小角点深度），整块跳过。
+    块跨度过大的四边形一律不剔除（保守）。子片一级用同样的判据（整片的所有顶点）。
+
+    `depth` 是**同一次渲染**解析后的深度（两遍法：第一遍正常渲染，第二遍按剔除表
+    渲染），所以开关前后只差「不可能赢的写入」，G-buffer 逐位相同。
+    """
+    mx, bh, bw = _block_max_depth(np.asarray(depth), int(block))
+    nq = int(prep.n_quads)
+    stats = {"hiz_block": int(block), "hiz_block_max_depth": 0,
+             "hiz_culled_quads": 0, "hiz_culled_subpatches": 0,
+             "hiz_culled_writes_est": 0, "hiz_cull_conservative_skip": 0}
+    if mx is None or nq == 0:
+        return np.zeros(nq, dtype=bool), stats
+    b = int(block)
+    x = np.stack([prep.vx[prep.q0] // _Q4, prep.vx[prep.q1] // _Q4,
+                  prep.vx[prep.q2] // _Q4, prep.vx[prep.q3] // _Q4], axis=1)
+    y = np.stack([prep.vy[prep.q0] // _Q4, prep.vy[prep.q1] // _Q4,
+                  prep.vy[prep.q2] // _Q4, prep.vy[prep.q3] // _Q4], axis=1)
+    d = np.stack([prep.vd[prep.q0], prep.vd[prep.q1],
+                  prep.vd[prep.q2], prep.vd[prep.q3]], axis=1)
+    # 包围盒向外放 2 像素：填充器的候选像素按像素中心取（_expand_pixels + qpad），
+    # 取整与缝合的 1/16 像素保守外扩会让它比顶点包围盒多出 1–2 列/行。
+    x0 = np.clip(x.min(axis=1) - 2, 0, bw * b - 1)
+    x1 = np.clip(x.max(axis=1) + 2, 0, bw * b - 1)
+    y0 = np.clip(y.min(axis=1) - 2, 0, bh * b - 1)
+    y1 = np.clip(y.max(axis=1) + 2, 0, bh * b - 1)
+    bx0, bx1 = x0 // b, x1 // b
+    by0, by1 = y0 // b, y1 // b
+    wide = ((bx1 - bx0) > 1) | ((by1 - by0) > 1)
+    stats["hiz_cull_conservative_skip"] = int(wide.sum())
+    dmin = d.min(axis=1)
+    blk = np.maximum(mx[by0, bx0], mx[by0, bx1])
+    blk = np.maximum(blk, mx[by1, bx0])
+    blk = np.maximum(blk, mx[by1, bx1])
+    cull = (~wide) & (blk < dmin)
+    stats["hiz_culled_quads"] = int(cull.sum())
+    # 写入估计：包围盒面积（保守上界）
+    stats["hiz_culled_writes_est"] = int(((x1 - x0 + 1) * (y1 - y0 + 1))[cull].sum())
+    # 子片一级
+    sub = np.asarray(prep.vsub, dtype=np.int64)
+    vp = np.asarray(prep.vpatch, dtype=np.int64)
+    nsub = int(sub.max()) + 1 if sub.size else 0
+    if nsub:
+        sx = np.full(nsub, 1 << 62, dtype=np.int64)
+        sy = np.full(nsub, 1 << 62, dtype=np.int64)
+        ex = np.full(nsub, -(1 << 62), dtype=np.int64)
+        ey = np.full(nsub, -(1 << 62), dtype=np.int64)
+        smin = np.full(nsub, 1 << 62, dtype=np.int64)
+        np.minimum.at(sx, sub, prep.vx // _Q4)
+        np.minimum.at(sy, sub, prep.vy // _Q4)
+        np.maximum.at(ex, sub, prep.vx // _Q4)
+        np.maximum.at(ey, sub, prep.vy // _Q4)
+        np.minimum.at(smin, sub, prep.vd)
+        h, w = int(prep.height), int(prep.width)
+        inb = (ex >= 0) & (sx < w) & (ey >= 0) & (sy < h)
+        # 子片一级用更粗的块（4x4 个细块），否则子片总是跨块、永远保守跳过
+        mx2, bh2, bw2 = _block_max_depth(np.asarray(depth), int(b) * 4)
+        if mx2 is not None:
+            mx, bh, bw, b = mx2, bh2, bw2, int(b) * 4
+        sx = np.clip(sx, 0, bw * b - 1)
+        sy = np.clip(sy, 0, bh * b - 1)
+        ex = np.clip(ex, 0, bw * b - 1)
+        ey = np.clip(ey, 0, bh * b - 1)
+        sbx0, sbx1 = sx // b, ex // b
+        sby0, sby1 = sy // b, ey // b
+        swide = ((sbx1 - sbx0) > 3) | ((sby1 - sby0) > 3)
+        sblk = np.full(nsub, -(1 << 62), dtype=np.int64)
+        for dy in range(4):
+            yy = np.minimum(sby0 + dy, sby1)
+            for dx in range(4):
+                xx = np.minimum(sbx0 + dx, sbx1)
+                sblk = np.maximum(sblk, mx[yy, xx])
+        scull = inb & (~swide) & (sblk < smin)
+        stats["hiz_culled_subpatches"] = int(scull.sum())
+        if bool(scull.any()):
+            qsub = np.asarray(prep.qsub, dtype=np.int64)
+            cull = cull | scull[np.clip(qsub, 0, nsub - 1)]
+            stats["hiz_culled_quads"] = int(cull.sum())
+    return cull, stats
+
+
 def render_prepared(prep: Prepared, rule: str = "exact_interp",
                     normal_mode: str = "interp",
                     dilate_q4: int = 0, grazing_q4: int = 0,
                     grazing_ratio_q8: int = 0,
                     silhouette_q4: int = 0, band_cos_q8: int = 0,
-                    clip: bool = False) -> MicroQuadFrame:
+                    clip: bool = False, hiz_block: int = 0) -> MicroQuadFrame:
     """在 prepare() 的结果上运行一种填充规则。"""
     if rule not in RULES:
         raise ValueError("未知填充规则 %r" % (rule,))
     W, H = prep.width, prep.height
 
+    hiz_stats = {}
     if rule == "point":
         writes = _fill_points(prep, clip=clip)
     else:
-        writes = _fill_quads(prep, rule, int(dilate_q4), normal_mode,
-                             grazing_q4=int(grazing_q4),
-                             grazing_ratio_q8=int(grazing_ratio_q8),
-                             silhouette_q4=int(silhouette_q4),
-                             band_cos_q8=int(band_cos_q8), clip=clip)
+        def _fill():
+            return _fill_quads(prep, rule, int(dilate_q4), normal_mode,
+                               grazing_q4=int(grazing_q4),
+                               grazing_ratio_q8=int(grazing_ratio_q8),
+                               silhouette_q4=int(silhouette_q4),
+                               band_cos_q8=int(band_cos_q8), clip=clip)
+
+        writes = _fill()
+        if hiz_block and writes is not None:
+            # 两遍：第一遍解析出本帧最终深度，据此建块最大深度表做保守剔除。
+            d1 = _resolve(writes, W, H, rule)[0]
+            cull, hiz_stats = hiz_cull(prep, d1, int(hiz_block))
+            if bool(cull.any()):
+                prep.qcull = cull
+                try:
+                    writes2 = _fill()
+                finally:
+                    prep.qcull = None
+                n1 = int(sum(a.size for a in writes["pixel"]))
+                n2 = (int(sum(a.size for a in writes2["pixel"]))
+                      if writes2 is not None else 0)
+                hiz_stats["hiz_saved_writes"] = int(n1 - n2)
+                writes = writes2 if writes2 is not None else writes
 
     if writes is None:
         depth = np.full((H, W), -1, dtype=np.int64)
@@ -1050,6 +1240,8 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
         stats["seam_pixels"] = int((covered & seam_mask).sum())
         stats["seam_quads"] = int(prep.qseam.sum()) if getattr(prep, "qseam", None) is not None else 0
         stats.update(stats_extra)
+        if hiz_stats:
+            stats.update(hiz_stats)
 
         # G-buffer 与延迟着色（复用 golden 的打包/着色）
         depth_flat = depth.reshape(-1)
