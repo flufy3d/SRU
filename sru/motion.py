@@ -10,7 +10,7 @@ import argparse
 import csv
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -383,6 +383,46 @@ def camera_from_motion(motion: Sequence[float],
     return new_eye, target
 
 
+def _euler_world(entries) -> np.ndarray:
+    """按给定顺序左乘世界轴旋转：[(axis, deg), ...]。"""
+    out = np.eye(3)
+    for axis, deg in entries:
+        a = math.radians(float(deg))
+        c, s = math.cos(a), math.sin(a)
+        if axis == "x":
+            r = np.array([[1, 0, 0], [0, c, -s], [0, s, c]], dtype=np.float64)
+        elif axis == "y":
+            r = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float64)
+        else:
+            r = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=np.float64)
+        out = out @ r
+    return out
+
+
+def body_clamped(body) -> np.ndarray:
+    """v1 body -> (6,6) clamp 后的数组。"""
+    b = np.asarray(body, dtype=np.float64).reshape(6, 6).copy()
+    b[0, :3] = np.clip(b[0, :3], [-20, -40, -20], [20, 40, 20])
+    b[1, :3] = np.clip(b[1, :3], [-20, -20, -20], [20, 20, 20])
+    b[2:4, :4] = np.clip(b[2:4, :4], [-90, -90, -60, 0], [90, 90, 60, 120])
+    b[0, 3:] = 0.0
+    b[1, 3:] = 0.0
+    b[2:4, 4:] = 0.0
+    b[4:6] = 0.0
+    return b
+
+
+def camera_from_v1(camera, base_eye, base_target):
+    """v1 camera：position 偏移 + rotation_euler 绕目标点的世界轴旋转 + fov。"""
+    eye = np.asarray(base_eye, dtype=np.float64)
+    target = np.asarray(base_target, dtype=np.float64)
+    pos = np.asarray(camera.get("position", [0, 0, 0]), dtype=np.float64)
+    rot = np.asarray(camera.get("rotation_euler", [0, 0, 0]), dtype=np.float64)
+    offset = eye - target
+    R = _euler_world([("x", float(rot[0])), ("y", float(rot[1])), ("z", float(rot[2]))])
+    return target + R @ offset + pos, target + pos, float(camera.get("fov_deg", 0.0) or 0.0)
+
+
 @dataclass
 class PoseRig:
     """骨骼表 + 蒙皮所需的主机端缓存（与具体笼无关，只依赖资产的骨骼块）。"""
@@ -392,6 +432,8 @@ class PoseRig:
     parents: np.ndarray         # (B,) 父骨骼索引，-1 为根
     head_bone: int              # humanoid `head` 的骨骼索引
     order: list[int]            # 从根到叶的骨骼顺序
+    names: list = field(default_factory=list)
+    humanoid: dict = field(default_factory=dict)
 
     @classmethod
     def from_asset(cls, asset) -> "PoseRig":
@@ -417,7 +459,9 @@ class PoseRig:
             stack.extend(children[b])
         if len(order) != num:
             raise ValueError("骨骼父表有环")
-        return cls(rest=rest, ibm=ibm, parents=parents, head_bone=head, order=order)
+        return cls(rest=rest, ibm=ibm, parents=parents, head_bone=head, order=order,
+                   names=list(getattr(asset, "bone_names", [])),
+                   humanoid=dict(getattr(asset, "humanoid", {}) or {}))
 
     def rest_relative(self) -> np.ndarray:
         """每个骨骼相对父骨骼的静止变换 (B,4,4)；根骨骼为自身世界矩阵。"""
@@ -428,44 +472,79 @@ class PoseRig:
             rel[b] = self.rest[b] if p < 0 else np.linalg.inv(self.rest[p]) @ self.rest[b]
         return rel
 
+    def _rotations_for(self, motion, body=None) -> dict:
+        """18 维 + 可选 v1 body -> {bone: [(axis, deg), ...]}。"""
+        rot = {}
+        m = clamp_motion(np.asarray(motion, dtype=np.float64).reshape(NUM_DIMS))
+        head = int(self.head_bone)
+        rot[head] = [("y", -HEAD_LIMITS_DEG["head_yaw"] * float(m[DIM_INDEX["head_yaw"]])),
+                     ("x", -HEAD_LIMITS_DEG["head_pitch"] * float(m[DIM_INDEX["head_pitch"]])),
+                     ("z", HEAD_LIMITS_DEG["head_roll"] * float(m[DIM_INDEX["head_roll"]]))]
+        if body is None:
+            return rot
+        b = np.asarray(body, dtype=np.float64).reshape(6, 6)
+        h = self.humanoid
+        def put(name, entries):
+            bone = h.get(name)
+            if bone is not None and entries:
+                rot.setdefault(int(bone), []).extend(entries)
+        put("spine", [("y", float(b[0, 1])), ("x", float(b[0, 0])), ("z", float(b[0, 2]))])
+        put("neck", [("y", float(b[1, 1])), ("x", float(b[1, 0])), ("z", float(b[1, 2]))])
+        for col, (upper, lower, sgn) in enumerate((
+                ("leftUpperArm", "leftLowerArm", 1.0),
+                ("rightUpperArm", "rightLowerArm", -1.0))):
+            put(upper, [("z", sgn * float(b[2 + col, 0])),
+                        ("y", -sgn * float(b[2 + col, 1])),
+                        ("x", float(b[2 + col, 2]))])
+            put(lower, [("y", -sgn * float(b[2 + col, 3]))])
+        return rot
+
+    def pose_world(self, motion, body=None, root=None) -> np.ndarray:
+        """18 维 + 可选 body/root -> 所有骨骼的世界矩阵。"""
+        rot = self._rotations_for(motion, body)
+        rest = self.rest
+        parents = self.parents
+        rel = self.rest_relative()
+        pose = np.empty_like(rest)
+        for b in self.order:
+            p = int(parents[b])
+            base = rel[b].copy() if p < 0 else pose[p] @ rel[b]
+            entries = rot.get(b)
+            if entries:
+                mrot = _euler_world(entries)
+                anchor = rest[b][:3, 3]
+                trot = np.eye(4)
+                trot[:3, :3] = mrot
+                trot[:3, 3] = anchor - mrot @ anchor
+                if p >= 0:
+                    base = pose[p] @ (np.linalg.inv(rest[p]) @ trot @ rest[b])
+                else:
+                    base = trot @ rest[b]
+            pose[b] = base
+        if root is not None:
+            rp = np.asarray(root.get("position", [0, 0, 0]), dtype=np.float64)
+            re = np.asarray(root.get("rotation_euler", [0, 0, 0]), dtype=np.float64)
+            r4 = np.eye(4)
+            r4[:3, :3] = _euler_world([("x", float(re[0])), ("y", float(re[1])), ("z", float(re[2]))])
+            r4[:3, 3] = rp
+            for b in range(pose.shape[0]):
+                pose[b] = r4 @ pose[b]
+        return pose
+
     def skin_matrices_float(self, motion: Sequence[float],
                             spring_simulator=None,
-                            dt: float = 1.0 / 60.0) -> np.ndarray:
+                            dt: float = 1.0 / 60.0,
+                            body=None, root=None) -> np.ndarray:
         """返回 (B,4,4) 蒙皮矩阵 S_j = pose_world_j · IBM_j。
 
-        Motion State v0 只旋转 head；head 的世界轴旋转绕它的静止世界位置，
-        并按骨骼层级带动所有后代（头发、眼睛、下巴等）。
-
-        M3.2：传入 `SpringSimulator` 时，先按固定 1/60 s 子步推进摇摆骨骼，
-        再由它返回包含发/裙/丝带关节的完整蒙皮矩阵。不传时是单帧无历史渲染
-        的静止姿态（与 M3.1 行为逐位相同）。
+        18 维只驱动 head；v1 的 `body` 可驱动 spine/neck/双臂，`root` 给整身
+        平移/旋转（只影响蒙皮结果，摇摆骨骼仍按世界坐标模拟）。传
+        `SpringSimulator` 时先推进摇摆骨骼并返回含发/裙/丝带的完整矩阵。
         """
         if spring_simulator is not None:
-            return spring_simulator.advance(np.asarray(motion, dtype=np.float64), dt)
-        node = self.rest
-        num = int(node.shape[0])
-        rel = self.rest_relative()
-        head = self.head_bone
-        anchor = node[head][:3, 3]
-        r3 = head_world_rotation(motion)
-        trot = np.eye(4)
-        trot[:3, :3] = r3
-        trot[:3, 3] = anchor - r3 @ anchor
-        # 旋转在「父静止坐标系」里左乘到该骨骼的静止变换上。M3.1 只有 head 一根骨骼被驱动，
-        # 它的父链（neck/spine/...）没有姿态，所以这等于绕 head 静止世界位置的世界轴旋转。
-        if int(self.parents[head]) >= 0:
-            local_head = np.linalg.inv(node[int(self.parents[head])]) @ trot @ node[head]
-        else:
-            local_head = trot @ node[head]
-
-        pose = np.empty_like(node)
-        for b in self.order:
-            p = int(self.parents[b])
-            base = rel[b].copy() if p < 0 else pose[p] @ rel[b]
-            if b == head:
-                base = local_head if p < 0 else pose[p] @ local_head
-            pose[b] = base
-        return pose @ self.ibm
+            return spring_simulator.advance(np.asarray(motion, dtype=np.float64), dt,
+                                            body=body, root=root)
+        return self.pose_world(motion, body=body, root=root) @ self.ibm
 
 
 def quantize_skin_matrices(skin: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

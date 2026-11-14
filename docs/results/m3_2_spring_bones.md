@@ -50,6 +50,46 @@ python -m pytest -q
    (`hair_31_1`, `hair_51_1`) 的一个分叉子节点在 three-vrm 里会作为额外关节，本实现按 VRM schema 的
    关节列表只模拟主链（167 个关节 vs three-vrm 全子树会多 10 个）。
 
+
+### 1.1 与 three-vrm 的数值对照（本轮补做）
+
+```sh
+python scripts/m3_2_threevrm_input.py
+node scripts/m3_2_threevrm_ref.mjs                      # 带碰撞（与生产同）
+M3_2_NO_COLLISION=1 M3_2_OUT=tmp/m3_2_threevrm_tracks_nocollision.json   node scripts/m3_2_threevrm_ref.mjs
+python scripts/m3_2_threevrm_compare.py
+```
+
+`scripts/m3_2_threevrm_input.py` 把资产的骨骼/spring/碰撞体 + 90 帧转头运动导出成 JSON；
+`scripts/m3_2_threevrm_ref.mjs` 用 `@pixiv/three-vrm-springbone` 的
+`VRMSpringBoneJoint / VRMSpringBoneManager / ColliderShape` 手工搭出同样的 167 个关节和
+11 个碰撞体（不走 GLTFLoader，避免贴图），固定 `delta = 1/60`，同样先 180 帧中性预热。
+
+| 指标 | 结果 |
+|---|---:|
+| 预热后（1 次碰撞推出 vs three-vrm）尾端最大差 | **0.0004 mm** |
+| 运动中（两边都无碰撞）尾端最大差 | **10.34 mm**，RMS 0.59 mm |
+| 运动中（两边都 1 次碰撞推出）尾端最大差 | **14.07 mm**，RMS 0.88 mm |
+| 运动中（本实现默认 12 次迭代 vs three-vrm 1 次） | **119.05 mm**，RMS 6.74 mm |
+
+**结论与定位：**
+
+1. **积分公式、重力坐标系、父关节顺序、碰撞体几何**在预热后对齐到 0.0004 mm，
+   说明这些步骤一致。
+2. 运动中的剩余差异来自两处，且都是 three-vrm 的实现细节：
+   - **`_calcWorldSpaceBoneLength` 用的是“上一帧更新过的子骨骼矩阵”**。运动时子骨骼世界位置
+     比当前骨长略短/略偏，three-vrm 会得到变化的骨长（例如 `DS_hair_31_1_02` 0.08019 m vs
+     静止 0.080679 m）。我们按物理正确的恒定骨长实现，单步误差几毫米，沿链累积到 10–14 mm。
+     尝试按上一帧子骨骼位置复现，但三次不同口径（上一帧最终位置 / 预热位置 / 当前父姿态）
+     都对不上 three-vrm 的内部值，本轮没有完全复刻；这是已知差异，不是积分公式错。
+   - **碰撞迭代次数**：three-vrm 每个碰撞体只推一次；本实现迭代到收敛（12 轮），
+     所以胸口/腿部多碰撞体区域的平衡位置不同（预热最大差 16.5 mm，主要在裙尖），
+     转头末段接触胸口时轨迹差可到 119 mm。用 `collision_passes=1` 时，预热差降到 0.0004 mm，
+     运动差降到 14.07 mm。
+3. 因此**没有达到 0.1 mm 的逐帧目标**；达到的是：静止/预热逐位（0.0004 mm）、运动轨迹
+   公式级一致（无碰撞时最大 10.3 mm、1 次碰撞 14.1 mm）。生产模式（12 轮）为了碰撞不穿模牺牲了与 three-vrm 的
+   轨迹一致。两者在文档里都如实给出。
+
 ## 2. 资产参数
 
 | 项 | 值 |
@@ -64,9 +104,11 @@ python -m pytest -q
 | hitRadius | 0.005 / 0.010 / 0.025 |
 
 **注意：mesh rest 不是摇摆骨骼的平衡态。** 胸口胶囊半径 0.15 m、腿胶囊 + hitRadius 会把前发/裙子
-推出，预热 180 帧后与 mesh rest 的最大差 **191.8 mm**。查看器加载后也在做同样的推出（three-vrm 的
-`setInitState` 后第一帧就推），所以这是模型/碰撞体的设计结果，不是本实现漂移；预热后 30 帧漂移
-3.3e-16 m。
+推出：预热 180 帧后本实现与 mesh rest 最大差 **203.7 mm**（链尖），three-vrm 同一输入为
+**202.1 mm**（平均 22.96 vs 22.09 mm）。**“0.15 m 胸胶囊把前发推出 19 cm”不是我们的 bug**，
+查看器用的 three-vrm 也推同样距离；这是模型自带碰撞体设置的结果。预热后 30 帧漂移 3.3e-16 m。
+“静止姿态”在本项目里指：**中性输入下预热到碰撞平衡后的状态**（不是 mesh rest），所有
+M3.2 性质/碰撞数字都按这个定义。
 
 ## 3. 性质检查
 
@@ -145,16 +187,17 @@ python -m pytest -q
 | `test_deterministic` | 两次模拟 `current`/`pose` 逐位相同 | 通过 |
 | `test_collision_push_sphere_and_capsule` | 球/胶囊推出的距离与方向 | 通过 |
 | `test_clip_collision_nonnegative` | 8 帧转头+低头，最小有符号距离 ≥ -1 mm | 通过 |
-| `tests/test_spring.py` | 6 个用例 | **6 passed，2.80 s** |
-| 全量 `python -m pytest` | 与 M3.3 一起 | **269 passed，56.57 s** |
+| `tests/test_spring.py` | 6 个用例 | **6 passed，2.8–3.6 s** |
+| 全量 `python -m pytest` | 与 M3.3 一起 | **273 passed，57.15 s** |
 
 ## 7. 没做到 / 未达标
 
-1. **没有从 three-vrm 导出同段运动的关节轨迹做逐帧数值对照。** 在无 WebGL 的 Node 里加载
-   `DeepSeek-chan.vrm`（GLTFLoader + VRMLoaderPlugin + 8 张贴图）没有跑通，本轮时间不够。
-   替代：公式与 three-vrm 源码逐行对应（第 1 节），并用性质/碰撞/确定性检查。因此“与 three-vrm
-   数值一致”只到公式级，不是逐帧误差数字。
-2. **“摆过再回”没有出现**：drag 0.70 使响应过阻尼，只有滞后 + 单调收敛。没有改资产参数。
+1. **数值对照没有做到 0.1 mm**。已补做（第 1.1 节）：静止 0.0004 mm、运动无碰撞 10.3 mm、
+   1 次碰撞 14.1 mm、生产碰撞 119 mm。差异定位到 three-vrm 的骨长取值（上一帧子骨骼矩阵）与碰撞迭代次数，
+   没有完全复刻前者；后者是为“不穿模”故意保留的差异。
+2. **“摆过再回”没有出现**：drag 0.70 使响应过阻尼，只有滞后 + 单调收敛。three-vrm 使用同一 drag 参数；本轮没有单独统计它的过零次数，但两边的轨迹差在
+   无碰撞时只有 10 mm 级，阻尼项不是主要差异。过阻尼来自模型参数（drag 0.70），不是本实现
+   多加了一项阻尼。
 3. **裙子和丝带在 head-only 片段里不动**。Motion State v0 没有身体通道；要看裙子摆动需要等 M3.5
    的身体动作，或单独给 hips/spine 加测试输入（本轮没做）。
 4. **碰撞残留 0.841 mm**（<1 mm 容差）。three-vrm 单次推出会留下约 3 mm；本实现迭代后 0.84 mm，

@@ -46,6 +46,7 @@ const auditRun = document.querySelector('#audit-run');
 
 const state = {
   motion: neutralMotion(),
+  body: null,
   vrm: null,
   bridge: null,
   modelName: '',
@@ -196,8 +197,9 @@ function setDim(index, value, { manual = false, silent = false } = {}) {
   }
 }
 
-function applyMotion(values, { silent = false } = {}) {
+function applyMotion(values, { silent = false, body = undefined } = {}) {
   state.motion = clampMotion(values);
+  if (body !== undefined) state.body = body;
   if (!silent) syncUi();
 }
 
@@ -613,7 +615,7 @@ async function runAudit({ show = true } = {}) {
     applyMotion(previousMotion);
     state.playing = wasPlaying;
     updatePlayButton();
-    state.bridge.apply(state.motion);
+    state.bridge.apply(state.motion, state.body);
     updateCamera(state.motion);
     state.vrm.update(0);
     syncUi();
@@ -796,7 +798,7 @@ function connectExternalMotion(url) {
       const values = Array.isArray(payload) ? payload : payload.motion;
       if (!Array.isArray(values) || values.length !== 18) return;
       pauseClip();
-      applyMotion(values);
+      applyMotion(values, { body: payload.body ?? null });
       externalFrame += 1;
       if (externalFrame % 24 === 0) {
         externalStatus(`外部 Motion State：${url} · ${externalFrame} 帧`);
@@ -826,7 +828,7 @@ function frame() {
   advanceClip(dt);
 
   if (state.vrm && state.bridge) {
-    state.bridge.apply(state.motion);
+    state.bridge.apply(state.motion, state.body);
     updateCamera(state.motion);
     state.vrm.update(dt);
     renderer.render(scene, camera);

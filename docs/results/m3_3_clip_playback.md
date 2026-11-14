@@ -220,8 +220,8 @@ iFacialMocap 的 `_L/_R` 后缀由 `_arkit_key` 转成 ARKit 的 `Left/Right` �
 | `test_clip_roundtrip_and_message` | 片段写/读、dims、WebSocket 消息 | 通过 |
 | `test_builtin_clips_are_valid` | 3 段内置片段范围/有限性 | 通过 |
 | `tests/test_ipad.py` | 4 个用例 | **4 passed，0.1 s** |
-| `tests/test_spring.py` | 6 个用例（M3.2） | 6 passed，2.80 s |
-| 全量 `python -m pytest` | 与 M3.2 一起 | **269 passed，56.57 s** |
+| `tests/test_spring.py` | 6 个用例（M3.2） | 6 passed，2.8–3.6 s |
+| 全量 `python -m pytest` | 与 M3.2 一起 | **273 passed，57.15 s** |
 
 ## 7. 没做到 / 未达标
 

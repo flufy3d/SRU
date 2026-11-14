@@ -25,6 +25,18 @@ export const EXPRESSION_BINDINGS = {
   mouth_close: [{ name: 'detail_ih', gain: 0.65 }],
 };
 
+
+// Motion State v1 body channels (see docs/spec/motion-state-v1.md).
+// Each entry: [boneName, [[axis, arrayIndex, sign], ...]]
+export const BODY_BINDINGS = {
+  spine: [['y', 1, 1], ['x', 0, 1], ['z', 2, 1]],
+  neck: [['y', 1, 1], ['x', 0, 1], ['z', 2, 1]],
+  leftUpperArm: [['z', 0, 1], ['y', 1, -1], ['x', 2, 1]],
+  rightUpperArm: [['z', 0, -1], ['y', 1, 1], ['x', 2, 1]],
+  leftLowerArm: [['y', 3, -1]],
+  rightLowerArm: [['y', 3, 1]],
+};
+
 export const HEAD_LIMITS = {
   yaw_deg: 30,
   pitch_deg: 20,
@@ -54,6 +66,10 @@ function setWorldAxisRotation(node, restQuat, yaw, pitch, roll) {
   node.quaternion.copy(_q);
 }
 
+const BONE_ROW = {
+  spine: 0, neck: 1, leftUpperArm: 2, rightUpperArm: 3, leftLowerArm: 2, rightLowerArm: 3,
+};
+
 export class VrmMotionBridge {
   constructor(vrm) {
     this.vrm = vrm;
@@ -74,6 +90,14 @@ export class VrmMotionBridge {
     this.rightUpperArm = bone('rightUpperArm');
     this.leftLowerArm = bone('leftLowerArm');
     this.rightLowerArm = bone('rightLowerArm');
+    this.bodyNodes = {
+      spine: bone('spine'),
+      neck: bone('neck'),
+      leftUpperArm: this.leftUpperArm,
+      rightUpperArm: this.rightUpperArm,
+      leftLowerArm: this.leftLowerArm,
+      rightLowerArm: this.rightLowerArm,
+    };
 
     this.restQuaternions = new Map();
     for (const node of [
@@ -82,6 +106,8 @@ export class VrmMotionBridge {
       this.rightUpperArm,
       this.leftLowerArm,
       this.rightLowerArm,
+      this.bodyNodes.spine,
+      this.bodyNodes.neck,
     ]) {
       if (node) this.restQuaternions.set(node, node.quaternion.clone());
     }
@@ -131,7 +157,7 @@ export class VrmMotionBridge {
    * Expressions are applied with max() so overlapping dimensions never
    * exceed 1.0, matching the old Blender bridge contract.
    */
-  apply(motion) {
+  apply(motion, body = null) {
     if (!this.vrm) return;
 
     const m = (name) => motion[DIM_INDEX[name]] ?? 0;
@@ -174,7 +200,27 @@ export class VrmMotionBridge {
       this.lookAt.pitch = -clamp(m('eye_gaze_y'), -1, 1) * GAZE_INPUT_DEG;
     }
 
+    if (body) this.applyBody(body);
+
     // three-vrm does not call expressionManager.update() until vrm.update().
+  }
+
+  applyBody(body) {
+    const qTmp = new THREE.Quaternion();
+    for (const [boneName, channels] of Object.entries(BODY_BINDINGS)) {
+      const node = this.bodyNodes[boneName];
+      if (!node) continue;
+      const rest = this.restQuaternions.get(node);
+      const values = body[BONE_ROW[boneName]];
+      if (!values) continue;
+      qTmp.copy(rest);
+      for (const [axisName, index, sign] of channels) {
+        const axis = axisName === 'x' ? AXIS_X : axisName === 'y' ? AXIS_Y : AXIS_Z;
+        _qRoll.setFromAxisAngle(axis, sign * values[index] * DEG);
+        qTmp.multiply(_qRoll);
+      }
+      node.quaternion.copy(qTmp);
+    }
   }
 
   getStatus() {
