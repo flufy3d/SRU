@@ -19,7 +19,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="SRU 软件金模型渲染")
     ap.add_argument("--scene", choices=sorted(SCENES), default="torus")
     ap.add_argument("--size", type=int, nargs=2, default=(800, 600), metavar=("W", "H"))
-    ap.add_argument("--rate", type=float, default=2.0, help="每个方向每像素的采样数")
+    ap.add_argument("--rate", type=float, default=4.0, help="每个方向每像素的采样数")
     ap.add_argument("--eye", type=float, nargs=3, default=(0.0, 2.2, 4.0))
     ap.add_argument("--out", type=Path, default=Path("tmp/sru_render.png"))
     ap.add_argument("--golden", action="store_true", help="走全定点 golden 通路")

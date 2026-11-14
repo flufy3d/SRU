@@ -15,7 +15,7 @@ def quantize_scene(scene):
     return ctrl_q, scene.index, scene.basis
 
 
-def quantize_camera(cam, rate: float = 2.0):
+def quantize_camera(cam, rate: float = 1.0):
     view = np.asarray(cam.view, dtype=np.float64)
     view_q = np.rint(view * (1 << MATRIX_FRAC_BITS)).astype(np.int64)
     focal_q = int(round(float(cam.focal)))
@@ -26,14 +26,14 @@ def quantize_camera(cam, rate: float = 2.0):
         view=view_q,
         focal=focal_q,
         near=near_q,
-        rate=int(round(rate)),
+        rate=int(round(rate * 16)),
     )
 
 
-def render_scene(scene, cam, rate: float = 2.0, max_k: int = None):
+def render_scene(scene, cam, rate: float = 1.0, max_k: int = None, k_cap: int = None, split_max_depth: int = None, order=None):
     """便捷封装：浮点场景 + 相机 -> 全定点 golden 帧。"""
     if max_k is None:
         max_k = golden.MAX_K
     ctrl_q, index, basis = quantize_scene(scene)
     cam_q = quantize_camera(cam, rate=rate)
-    return golden.render(ctrl_q, index, basis, cam_q, max_k=max_k)
+    return golden.render(ctrl_q, index, basis, cam_q, max_k=max_k, k_cap=k_cap, split_max_depth=split_max_depth, order=order)

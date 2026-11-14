@@ -135,8 +135,21 @@ def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline") -> np.ndarr
     m = _basis_matrix(basis).astype(object)
     eu = fd_init_matrix(ku)
     ev = fd_init_matrix(kv)
+    mu = (eu @ m).astype(object)
+    mv = (ev @ m).astype(object)
+    ctrl_o = ctrl.astype(object)
     # d[n, i, j, c]：u 方向第 i 阶差分的 v 方向第 j 阶差分。
-    d = np.einsum("ia,nabc,jb->nijc", eu @ m, ctrl.astype(object), ev @ m).astype(dtype)
+    # 用两次矩阵乘法（BLAS）替代 einsum，加速大批量子片。
+    if dtype != object:
+        # int/float fast path
+        N, _, _, C = ctrl.shape
+        ctrl_r = np.asarray(ctrl).astype(dtype).transpose(0, 3, 1, 2).reshape(N * C, 4, 4)
+        mu64 = np.asarray(mu).astype(dtype)
+        mv64 = np.asarray(mv).astype(dtype)
+        d_r = mu64 @ ctrl_r @ mv64.T
+        d = d_r.reshape(N, C, 4, 4).transpose(0, 2, 3, 1).astype(dtype)
+    else:
+        d = np.einsum("ia,nabc,jb->nijc", mu, ctrl_o, mv).astype(dtype)
 
     nu, nv = 1 << ku, 1 << kv
     out = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
@@ -233,3 +246,104 @@ def bspline_to_bezier_int(ctrl: np.ndarray) -> np.ndarray:
 # 兼容别名
 bspline_to_bezier_integer = bspline_to_bezier_int
 bspline_to_bezier_exact = bspline_to_bezier_int
+
+
+def actual_max_reg(ctrl, ku: int, kv: int, basis: str = "bezier") -> int:
+    """切分器递推过程中寄存器绝对值的最大值（实际位宽依据）。"""
+    ctrl = np.asarray(ctrl)
+    if ctrl.ndim == 3:
+        ctrl = ctrl[None, ...]
+    if ctrl.size == 0:
+        return 0
+    m = _basis_matrix(basis).astype(object)
+    eu = fd_init_matrix(ku)
+    ev = fd_init_matrix(kv)
+    d = np.einsum("ia,nabc,jb->nijc", eu @ m, ctrl.astype(object), ev @ m).astype(object)
+    nu, nv = 1 << ku, 1 << kv
+    maxreg = 0
+    for j in range(nv + 1):
+        row = d[:, :, 0, :].copy()
+        if row.size:
+            maxreg = max(maxreg, int(np.max(np.abs(row))))
+        for i in range(nu + 1):
+            if row.size:
+                maxreg = max(maxreg, int(np.max(np.abs(row[:, 0, :]))))
+            row[:, 0, :] = row[:, 0, :] + row[:, 1, :]
+            row[:, 1, :] = row[:, 1, :] + row[:, 2, :]
+            row[:, 2, :] = row[:, 2, :] + row[:, 3, :]
+            if row.size:
+                maxreg = max(maxreg, int(np.max(np.abs(row))))
+        d[:, :, 0, :] = d[:, :, 0, :] + d[:, :, 1, :]
+        d[:, :, 1, :] = d[:, :, 1, :] + d[:, :, 2, :]
+        d[:, :, 2, :] = d[:, :, 2, :] + d[:, :, 3, :]
+        if d.size:
+            maxreg = max(maxreg, int(np.max(np.abs(d))))
+    return int(maxreg)
+
+
+def _round_div_int(num, den):
+    """整数四舍五入除法（支持标量与数组，半入舍入离开零）。"""
+    arr = np.asarray(num)
+    if den < 0:
+        num = -np.asarray(num)
+        den = -den
+        arr = np.asarray(num)
+    half = den // 2
+    out = np.where(arr >= 0, (arr + half) // den, -((-arr + half) // den))
+    if np.isscalar(num) and np.ndim(num) == 0 and not isinstance(num, np.ndarray):
+        return int(out)
+    return out
+
+
+def split_bezier_ctrl(ctrl, axis: int = 0):
+    """把一个三次 Bézier 面片沿参数方向 axis（0=u，1=v）在 t=1/2 处拆成两片。
+
+    ctrl: (..., 4, 4, C) 或 (4, 4, C) 的整数数组。返回 (left, right)，形状与输入一致。
+    拆分后的控制点按整数舍入回输入的定点格式（分母 2/4/8）。
+    """
+    ctrl = np.asarray(ctrl)
+    squeeze = False
+    if ctrl.ndim == 3:
+        ctrl = ctrl[None, ...]
+        squeeze = True
+    if ctrl.ndim != 4 or ctrl.shape[-3:-1] != (4, 4):
+        raise ValueError("ctrl 形状必须是 (..., 4, 4, C)")
+
+    # 在指定方向上拆分：axis=0 -> 沿 u（第 2 维），axis=1 -> 沿 v（第 3 维）。
+    if axis == 0:
+        # 对每一行 v 做 de Casteljau
+        P = ctrl  # (B,4,4,C)
+        left = np.empty_like(P)
+        right = np.empty_like(P)
+        # L0=P0, L1=(P0+P1)/2, L2=(P0+2P1+P2)/4, L3=(P0+3P1+3P2+P3)/8
+        left[:, 0, :, :] = P[:, 0, :, :]
+        left[:, 1, :, :] = _round_div_int(P[:, 0, :, :] + P[:, 1, :, :], 2)
+        left[:, 2, :, :] = _round_div_int(P[:, 0, :, :] + 2 * P[:, 1, :, :] + P[:, 2, :, :], 4)
+        left[:, 3, :, :] = _round_div_int(P[:, 0, :, :] + 3 * P[:, 1, :, :] + 3 * P[:, 2, :, :] + P[:, 3, :, :], 8)
+        right[:, 0, :, :] = left[:, 3, :, :].copy()
+        right[:, 1, :, :] = _round_div_int(P[:, 1, :, :] + 2 * P[:, 2, :, :] + P[:, 3, :, :], 4)
+        right[:, 2, :, :] = _round_div_int(P[:, 2, :, :] + P[:, 3, :, :], 2)
+        right[:, 3, :, :] = P[:, 3, :, :]
+    elif axis == 1:
+        P = ctrl
+        left = np.empty_like(P)
+        right = np.empty_like(P)
+        left[:, :, 0, :] = P[:, :, 0, :]
+        left[:, :, 1, :] = _round_div_int(P[:, :, 0, :] + P[:, :, 1, :], 2)
+        left[:, :, 2, :] = _round_div_int(P[:, :, 0, :] + 2 * P[:, :, 1, :] + P[:, :, 2, :], 4)
+        left[:, :, 3, :] = _round_div_int(P[:, :, 0, :] + 3 * P[:, :, 1, :] + 3 * P[:, :, 2, :] + P[:, :, 3, :], 8)
+        right[:, :, 0, :] = left[:, :, 3, :].copy()
+        right[:, :, 1, :] = _round_div_int(P[:, :, 1, :] + 2 * P[:, :, 2, :] + P[:, :, 3, :], 4)
+        right[:, :, 2, :] = _round_div_int(P[:, :, 2, :] + P[:, :, 3, :], 2)
+        right[:, :, 3, :] = P[:, :, 3, :]
+    else:
+        raise ValueError("axis 必须是 0 或 1")
+
+    if squeeze:
+        left = left[0]
+        right = right[0]
+    # 保持整数 dtype
+    if np.issubdtype(ctrl.dtype, np.integer):
+        left = left.astype(ctrl.dtype)
+        right = right.astype(ctrl.dtype)
+    return left, right

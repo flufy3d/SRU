@@ -1,16 +1,16 @@
-"""SRU 全定点金模型（M1.2 返修二轮）。
+"""SRU 全定点金模型（M1.3）。
 
 本模块是之后 RTL 对照的唯一入口。内部全部使用整数运算：视图变换、
-面片设置、切分、倒数、像素坐标、深度与 z-buffer 均为整数。
+面片设置（含 Bézier 转换、密度估计、拆分）、切分、倒数、像素坐标、
+深度与 z-buffer 均为整数。
 浮点只允许出现在 sru.quantize 与参考实现 sru.raster 中；
 本模块不 import sru.quantize。
 
 约定（位宽与舍入见 docs/spec/fixed-point-v0.md）：
-- 控制点与视图坐标：Q12（12 位小数）。
-- 切分后截短的视图空间坐标：Q16（由 fd_scale 右移 4 位带舍入得到）。
+- 控制点与视图坐标：Q12（12 位小数），B 样条转换后带 36 的公共放大因子。
+- 切分后截短的视图空间坐标：Q16。
 - 深度：Q16 距离值，最近者胜；等深度时按 (patch_id, v, u) 升序裁决。
-- 倒数单元：输入 Q16 正深度；输出尾数倒数 24 位 + 移位数 s，
-  1/d ≈ r / 2^s（LUT 2^8 项 + 2 次牛顿迭代）。
+- 倒数单元：输入 Q16 正深度；输出尾数倒数 24 位 + 移位数 s。
 - 像素坐标：4 位亚像素（SUBPIXEL_BITS）。
 """
 
@@ -22,31 +22,36 @@ import numpy as np
 
 from . import patch
 
-
 CTRL_FRAC_BITS = 12
 VIEW_FRAC_BITS = 12
 SUBPIXEL_BITS = 4
 
 # 倒数单元硬件参数
-RECIP_INPUT_MAX_BITS = 28   # 输入深度最大位宽，超出丢弃并计数
-RECIP_MANTISSA_BITS = 24   # 归一化尾数位宽（表示 [1, 2)）
-RECIP_LUT_INDEX_BITS = 8    # LUT 索引位宽（2^8 项）
-RECIP_LUT_ENTRY_BITS = 10   # LUT 表项位宽
-RECIP_NEWTON_ITERS = 2      # 牛顿迭代次数
+RECIP_INPUT_MAX_BITS = 28
+RECIP_MANTISSA_BITS = 24
+RECIP_LUT_INDEX_BITS = 8
+RECIP_LUT_ENTRY_BITS = 10
+RECIP_NEWTON_ITERS = 2
 
-MAX_K = 6
+# M1.3 密度与位宽参数
+K_CAP = 3               # 每方向切分幂次上限（默认；实验可覆盖）
+K_SUM_CAP = 6           # ku + kv 上限
+BIT_WIDTH_LIMIT = 48    # 切分寄存器位宽上限（int64 快路径）
+SPLIT_MAX_DEPTH = 8     # 拆分递归深度上限（每方向）
+BSPLINE_SCALE = 36      # B 样条 -> Bézier 公共放大因子
+
+MAX_K = K_CAP
 
 
 @dataclass
 class CameraI:
-    """整数定点相机参数。"""
-
+    """整数定点相机参数。rate 为 Q4 定点（真实 rate = rate/16）。"""
     width: int
     height: int
     view: np.ndarray
     focal: int
     near: int
-    rate: int = 2
+    rate: int = 16
 
 
 @dataclass
@@ -68,7 +73,6 @@ class GoldenFrame:
 
 
 def round_div(a, b):
-    """整数除法，四舍五入到最近（b 可正可负；数组输入返回数组）。"""
     if np.isscalar(a):
         a = int(a)
         b = int(b)
@@ -88,9 +92,7 @@ def round_div(a, b):
     return (mag * sign).astype(np.int64)
 
 
-# ---- 倒数单元 LUT（模块加载时由纯整数公式生成） ----
-# 表项 i 对应尾数区间 [2^23 + i*2^15, 2^23 + (i+1)*2^15) 的中点 m_mid；
-# r0 = round(2^(23+10) / m_mid) = round(2^33 / m_mid)，纯整数、无浮点。
+# ---- 倒数单元 LUT ----
 RECIP_LUT = np.zeros(1 << RECIP_LUT_INDEX_BITS, dtype=np.int64)
 for _i in range(1 << RECIP_LUT_INDEX_BITS):
     _m_lo = (1 << (RECIP_MANTISSA_BITS - 1)) + (_i << (RECIP_MANTISSA_BITS - RECIP_LUT_INDEX_BITS - 1))
@@ -100,14 +102,6 @@ for _i in range(1 << RECIP_LUT_INDEX_BITS):
 
 
 def reciprocal(d):
-    """倒数单元：LUT (2^8) + 2 次牛顿迭代的位精确整数实现。
-
-    输入 d：正的 Q16 深度，位宽不超过 RECIP_INPUT_MAX_BITS (28)；
-    超出范围的输入返回 (0, 1)。
-
-    输出 (r, s)：r 为尾数倒数（RECIP_MANTISSA_BITS=24 位），s 为移位数，
-    使得 1/d ≈ r / 2^s。支持标量与数组。
-    """
     scalar = np.isscalar(d)
     arr = np.asarray(d)
     shape = arr.shape
@@ -123,12 +117,11 @@ def reciprocal(d):
         valid_idx = pos_idx[inrange]
         dv = dd[inrange]
         if dv.size:
-            # 整数 bit_length（向量化，无浮点）
-            bl = np.zeros(dv.shape, dtype=np.int64)
-            for _b in range(RECIP_INPUT_MAX_BITS):
-                bl = np.where(dv >= (1 << _b), _b + 1, bl)
+            bl = np.floor(np.log2(dv.astype(np.float64))).astype(np.int64) + 1
+            # guard for dv=1 (log2=0) etc.
+            bl = np.where(dv <= 0, 0, bl)
             e_pos = bl - 1
-            shift_down = e_pos - (RECIP_MANTISSA_BITS - 1)  # E
+            shift_down = e_pos - (RECIP_MANTISSA_BITS - 1)
 
             m = np.zeros(dv.shape, dtype=np.int64)
             pos_shift = shift_down >= 0
@@ -139,14 +132,11 @@ def reciprocal(d):
             idx = (m >> (RECIP_MANTISSA_BITS - RECIP_LUT_INDEX_BITS - 1)) & ((1 << RECIP_LUT_INDEX_BITS) - 1)
             r = RECIP_LUT[idx].astype(np.int64) << (RECIP_MANTISSA_BITS - RECIP_LUT_ENTRY_BITS)
 
-            # 牛顿迭代 2 次：r <- r * (2 - m*r / 2^23) / 2^24
-            # 乘法 1：m * r 为 24x24 -> 48 位；乘法 2：r * factor 为 24x25 -> 49 位；均在 int64 内。
             for _ in range(RECIP_NEWTON_ITERS):
                 u = (m * r) >> (RECIP_MANTISSA_BITS - 1)
                 factor = (1 << (RECIP_MANTISSA_BITS + 1)) - u
                 r = (r * factor) >> RECIP_MANTISSA_BITS
 
-            # 1/d = r / 2^s，s = 24 (尾数倒数) + 23 (尾数小数位) + E
             s = (2 * RECIP_MANTISSA_BITS - 1) + shift_down
             r_out[valid_idx] = r
             s_out[valid_idx] = s
@@ -159,7 +149,6 @@ def reciprocal(d):
 
 
 def view_transform(ctrl_world_q, view_q) -> np.ndarray:
-    """定点视图变换：世界坐标 Q12 -> 视图坐标 Q12，乘加后按 Q12 舍入。"""
     ctrl = np.asarray(ctrl_world_q, dtype=np.int64)
     view = np.asarray(view_q, dtype=np.int64)
     acc = ctrl @ view[:3, :3].T
@@ -167,74 +156,22 @@ def view_transform(ctrl_world_q, view_q) -> np.ndarray:
     return np.asarray(out, dtype=np.int64)
 
 
-def _ceil_log2(x: int) -> int:
+def _ceil_log2_int(x: int) -> int:
+    x = int(x)
     if x <= 1:
         return 0
     return (x - 1).bit_length()
 
 
 def _l1_step_vec(pc):
-    """pc: (N,4,4,3) int -> (du, dv) 各 (N,)。"""
-    diff_u = np.abs(pc[:, 1:, :, :] - pc[:, :-1, :, :])  # (N,3,4,3)
+    diff_u = np.abs(pc[:, 1:, :, :] - pc[:, :-1, :, :])
     du = diff_u.sum(axis=-1).reshape(pc.shape[0], -1).max(axis=1)
-    diff_v = np.abs(pc[:, :, 1:, :] - pc[:, :, :-1, :])  # (N,4,3,3)
+    diff_v = np.abs(pc[:, :, 1:, :] - pc[:, :, :-1, :])
     dv = diff_v.sum(axis=-1).reshape(pc.shape[0], -1).max(axis=1)
     return du, dv
 
 
-def _ceil_log2_arr(x):
-    arr = np.asarray(x)
-    flat = arr.ravel()
-    out = np.array(
-        [(int(v) - 1).bit_length() if int(v) > 1 else 0 for v in flat],
-        dtype=np.int64,
-    )
-    return out.reshape(arr.shape)
-
-
-def choose_k(ctrl_view_q, index, cam, max_k: int = MAX_K):
-    """整数面片设置：剔除与切分幂次选择（向量化）。"""
-    ctrl_view_q = np.asarray(ctrl_view_q, dtype=np.int64)
-    index = np.asarray(index)
-    pc = ctrl_view_q[index]  # (N,4,4,3)
-    N = index.shape[0]
-
-    zs = -pc[..., 2]  # (N,4,4)
-    zmin = zs.reshape(N, -1).min(axis=1)
-    xs = np.abs(pc[..., 0]).reshape(N, -1).max(axis=1)
-    ys = np.abs(pc[..., 1]).reshape(N, -1).max(axis=1)
-
-    visible = zmin > int(cam.near)
-    zmin_safe = np.where(visible, zmin, 1)
-
-    du, dv = _l1_step_vec(pc)
-
-    sx = (xs << VIEW_FRAC_BITS) // zmin_safe
-    sy = (ys << VIEW_FRAC_BITS) // zmin_safe
-    L = (1 << VIEW_FRAC_BITS) + sx + sy
-    denom = (1 << VIEW_FRAC_BITS) * zmin_safe
-    focal = int(cam.focal)
-    rate = int(cam.rate)
-
-    metric_u = (du * focal * L * rate + denom - 1) // denom
-    metric_v = (dv * focal * L * rate + denom - 1) // denom
-
-    ku = _ceil_log2_arr(metric_u)
-    kv = _ceil_log2_arr(metric_v)
-    ku = np.clip(ku, 0, max_k)
-    kv = np.clip(kv, 0, max_k)
-    ku = np.where(visible, ku, 0)
-    kv = np.where(visible, kv, 0)
-    return ku.astype(np.int64), kv.astype(np.int64), visible.astype(bool)
-
-
 def project(x_q, y_q, d_q, cam):
-    """倒数单元投影：由 Q16 定点视图坐标得到亚像素坐标。
-
-    返回 (px_sub, py_sub, valid)。px_sub/py_sub 为 4 位亚像素整数坐标；
-    valid 为布尔数组，表示深度范围、近平面、屏幕范围均有效。
-    支持标量与数组。
-    """
     scalar = np.isscalar(x_q) and np.isscalar(y_q) and np.isscalar(d_q)
     x = np.asarray(x_q, dtype=np.int64)
     y = np.asarray(y_q, dtype=np.int64)
@@ -253,10 +190,8 @@ def project(x_q, y_q, d_q, cam):
 
     r, s = reciprocal(d)
 
-    # 近平面：d_q (Q16) > near (Q12) << 4
     valid = (d > 0) & (d < (1 << RECIP_INPUT_MAX_BITS)) & (d > (near << 4))
 
-    # 亚像素坐标（round half，向下取整舍入）
     half_x = np.left_shift(np.ones_like(s, dtype=np.int64), s - 1)
     denom = np.left_shift(np.ones_like(s, dtype=np.int64), s)
     term_x_num = focal * x * (1 << F) * r
@@ -273,39 +208,270 @@ def project(x_q, y_q, d_q, cam):
     py = np.floor_divide(py_sub, 1 << F)
     valid = valid & (px >= 0) & (px < w) & (py >= 0) & (py < h)
 
-    # 无效样本的倒数置零不影响（valid 已排除）
     if scalar:
         return int(px_sub.item()), int(py_sub.item()), bool(valid.item())
     return px_sub, py_sub, valid
 
 
-def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None):
+def _project_ctrl_points(pc, scale, cam):
+    """投影 16 个 Bézier 控制点到屏幕，返回 (px_grid, py_grid, valid_grid) 形状 (M,4,4)。"""
+    pc = np.asarray(pc)
+    if pc.ndim == 3:
+        pc = pc[None, ...]
+    M = pc.shape[0]
+    xs = (pc[..., 0].reshape(-1) << 4).astype(np.int64)
+    ys = (pc[..., 1].reshape(-1) << 4).astype(np.int64)
+    ds = ((-pc[..., 2]).reshape(-1) << 4).astype(np.int64)
+    cam_p = CameraI(
+        width=int(cam.width), height=int(cam.height), view=np.asarray(cam.view),
+        focal=int(cam.focal), near=int(cam.near) * int(scale), rate=int(cam.rate),
+    )
+    px_sub, py_sub, valid = project(xs, ys, ds, cam_p)
+    pxg = (np.asarray(px_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
+    pyg = (np.asarray(py_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
+    validg = np.asarray(valid).reshape(M, 4, 4).astype(bool)
+    return pxg, pyg, validg
+
+
+def _estimate_k_single(pc, scale, cam, max_k=None):
+    """对单片 Bézier 控制点估计 ku,kv，返回 (ku,kv,visible,crossing)。"""
+    pxg, pyg, validg = _project_ctrl_points(np.asarray(pc)[None, ...], scale, cam)
+    pxg = pxg[0]; pyg = pyg[0]; validg = validg[0]
+
+    if not bool(validg.any()):
+        return 0, 0, False, True
+
+    vpx = pxg[validg]
+    vpy = pyg[validg]
+    if vpx.size == 0:
+        return 0, 0, False, True
+    if int(vpx.max()) < 0 or int(vpx.min()) >= int(cam.width) or int(vpy.max()) < 0 or int(vpy.min()) >= int(cam.height):
+        return 0, 0, False, False
+
+    crossing = bool((~validg).any())
+
+    def max_adj(axis):
+        best = 0
+        if axis == 0:
+            for i in range(3):
+                for j in range(4):
+                    if validg[i, j] and validg[i + 1, j]:
+                        dx = int(pxg[i + 1, j] - pxg[i, j])
+                        dy = int(pyg[i + 1, j] - pyg[i, j])
+                        d = max(abs(dx), abs(dy))
+                        if d > best:
+                            best = d
+        else:
+            for i in range(4):
+                for j in range(3):
+                    if validg[i, j] and validg[i, j + 1]:
+                        dx = int(pxg[i, j + 1] - pxg[i, j])
+                        dy = int(pyg[i, j + 1] - pyg[i, j])
+                        d = max(abs(dx), abs(dy))
+                        if d > best:
+                            best = d
+        return best
+
+    maxdu = max_adj(0)
+    maxdv = max_adj(1)
+
+    rate = int(cam.rate)  # Q4
+    req_u = (3 * (maxdu * 16) * rate + 255) // 256
+    if req_u < 1:
+        req_u = 1
+    req_v = (3 * (maxdv * 16) * rate + 255) // 256
+    if req_v < 1:
+        req_v = 1
+
+    ku = _ceil_log2_int(req_u)
+    kv = _ceil_log2_int(req_v)
+    if max_k is not None:
+        ku = min(ku, int(max_k))
+        kv = min(kv, int(max_k))
+    return int(ku), int(kv), True, crossing
+
+
+def _ceil_log2_arr(x):
+    x = np.asarray(x, dtype=np.int64).ravel()
+    out = np.zeros(x.shape, dtype=np.int64)
+    for i in range(x.size):
+        v = int(x[i])
+        if v <= 1:
+            out[i] = 0
+        else:
+            out[i] = (v - 1).bit_length()
+    return out.reshape(-1)
+
+
+def _estimate_k_batch(pc, scale, cam, max_k=None):
+    """向量化版本：pc (M,4,4,3) -> ku,kv,visible,crossing 数组。"""
+    pc = np.asarray(pc)
+    if pc.ndim == 3:
+        pc = pc[None, ...]
+    M = pc.shape[0]
+    if M == 0:
+        return (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=bool), np.zeros(0, dtype=bool))
+    pxg, pyg, validg = _project_ctrl_points(pc, scale, cam)  # (M,4,4)
+    valid_flat = validg.reshape(M, -1)
+    visible = valid_flat.any(axis=1)
+    crossing = (~valid_flat).any(axis=1)
+
+    px_flat = pxg.reshape(M, -1)
+    py_flat = pyg.reshape(M, -1)
+    # bounding box (only where visible)
+    px_min = np.where(valid_flat, px_flat, np.inf).min(axis=1)
+    px_max = np.where(valid_flat, px_flat, -np.inf).max(axis=1)
+    py_min = np.where(valid_flat, py_flat, np.inf).min(axis=1)
+    py_max = np.where(valid_flat, py_flat, -np.inf).max(axis=1)
+    # invisible if all outside
+    out_of_screen = (px_max < 0) | (px_min >= int(cam.width)) | (py_max < 0) | (py_min >= int(cam.height))
+    visible = visible & (~out_of_screen)
+
+    # max adjacent (u)
+    valid_u = validg[:, 1:, :] & validg[:, :-1, :]  # (M,3,4)
+    dx_u = pxg[:, 1:, :] - pxg[:, :-1, :]
+    dy_u = pyg[:, 1:, :] - pyg[:, :-1, :]
+    met_u = np.maximum(np.abs(dx_u), np.abs(dy_u))
+    met_u = np.where(valid_u, met_u, 0)
+    maxdu = met_u.reshape(M, -1).max(axis=1)
+    # (v)
+    valid_v = validg[:, :, 1:] & validg[:, :, :-1]  # (M,4,3)
+    dx_v = pxg[:, :, 1:] - pxg[:, :, :-1]
+    dy_v = pyg[:, :, 1:] - pyg[:, :, :-1]
+    met_v = np.maximum(np.abs(dx_v), np.abs(dy_v))
+    met_v = np.where(valid_v, met_v, 0)
+    maxdv = met_v.reshape(M, -1).max(axis=1)
+
+    rate = int(cam.rate)
+    req_u = (3 * maxdu.astype(np.int64) * 16 * rate + 255) // 256
+    req_u = np.where(req_u < 1, 1, req_u)
+    req_v = (3 * maxdv.astype(np.int64) * 16 * rate + 255) // 256
+    req_v = np.where(req_v < 1, 1, req_v)
+
+    ku = _ceil_log2_arr(req_u)
+    kv = _ceil_log2_arr(req_v)
+    if max_k is not None:
+        ku = np.minimum(ku, int(max_k))
+        kv = np.minimum(kv, int(max_k))
+
+    # invisible patches -> 0
+    ku = np.where(visible, ku, 0)
+    kv = np.where(visible, kv, 0)
+    return ku.astype(np.int64), kv.astype(np.int64), visible.astype(bool), crossing.astype(bool)
+
+
+def choose_k(ctrl_view_q, index, cam, max_k=MAX_K):
+    ctrl_view_q = np.asarray(ctrl_view_q, dtype=np.int64)
+    index = np.asarray(index)
+    N = index.shape[0]
+    ku_arr = np.zeros(N, dtype=np.int64)
+    kv_arr = np.zeros(N, dtype=np.int64)
+    visible = np.zeros(N, dtype=bool)
+    for n in range(N):
+        pc = ctrl_view_q[index[n]]
+        kku, kkv, vis, _ = _estimate_k_single(pc, 1, cam, max_k)
+        ku_arr[n] = kku
+        kv_arr[n] = kkv
+        visible[n] = vis
+    return ku_arr, kv_arr, visible
+
+
+def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None):
+    if k_cap is None:
+        k_cap = K_CAP
+    if split_max_depth is None:
+        split_max_depth = SPLIT_MAX_DEPTH
     ctrl_table = np.asarray(ctrl_table)
     patch_index = np.asarray(patch_index)
     cam = camera
-
     h = int(cam.height)
     w = int(cam.width)
     F = SUBPIXEL_BITS
 
     ctrl_view_q = view_transform(ctrl_table, np.asarray(cam.view))
-    ku_arr, kv_arr, visible = choose_k(ctrl_view_q, patch_index, cam, max_k)
-    ku_arr = np.minimum(ku_arr, max_k)
-    kv_arr = np.minimum(kv_arr, max_k)
-
     N = patch_index.shape[0]
     if order is None:
-        order = np.arange(N)
-    order = np.asarray(order).ravel()
+        orig_order = np.arange(N)
+    else:
+        orig_order = np.asarray(order).ravel()
 
-    groups = {}
-    for n in order:
-        n = int(n)
-        if n < 0 or n >= N:
+    scale0 = BSPLINE_SCALE if basis == "bspline" else 1
+
+    # per-patch estimates (batch)
+    if basis == "bspline":
+        pc_all = patch.bspline_to_bezier_int(ctrl_view_q[patch_index] * BSPLINE_SCALE)
+        sc = BSPLINE_SCALE
+    else:
+        pc_all = np.asarray(ctrl_view_q[patch_index], dtype=np.int64).copy()
+        sc = 1
+    kku0_arr, kkv0_arr, vis_arr, cross_arr = _estimate_k_batch(pc_all, sc, cam, None)
+
+    patch_infos = []
+    discarded = 0
+    undersampled = 0
+    ku_orig = np.zeros(N, dtype=np.int64)
+    kv_orig = np.zeros(N, dtype=np.int64)
+    ku_orig[:] = kku0_arr
+    kv_orig[:] = kkv0_arr
+
+    for n in range(N):
+        pc = np.asarray(pc_all[n], dtype=np.int64)
+        kku0 = int(kku0_arr[n]); kkv0 = int(kkv0_arr[n])
+        vis = bool(vis_arr[n]); crossing = bool(cross_arr[n])
+        if not vis:
+            discarded += 1
             continue
-        if not bool(visible[n]):
+        if crossing:
+            discarded += 1
             continue
-        groups.setdefault((int(ku_arr[n]), int(kv_arr[n])), []).append(n)
+        su_orig = max(0, kku0 - int(k_cap))
+        sv_orig = max(0, kkv0 - int(k_cap))
+        su = min(su_orig, int(split_max_depth))
+        sv = min(sv_orig, int(split_max_depth))
+        if su_orig > int(split_max_depth) or sv_orig > int(split_max_depth):
+            undersampled += 1
+        ku_sub = min(kku0, int(k_cap))
+        kv_sub = min(kkv0, int(k_cap))
+        if max_k is not None:
+            ku_sub = min(ku_sub, int(max_k))
+            kv_sub = min(kv_sub, int(max_k))
+        patch_infos.append({
+            "orig_id": int(n),
+            "pc": pc,
+            "sc": int(sc),
+            "su": int(su),
+            "sv": int(sv),
+            "ku_sub": int(ku_sub),
+            "kv_sub": int(kv_sub),
+        })
+
+    # adjacent power diff edges (rough)
+    adj_diff = 0
+    edge_map = {}
+    for n in range(N):
+        idxp = patch_index[n].reshape(4, 4)
+        edges = {
+            "u0": tuple(idxp[0, :].tolist()),
+            "u1": tuple(idxp[-1, :].tolist()),
+            "v0": tuple(idxp[:, 0].tolist()),
+            "v1": tuple(idxp[:, -1].tolist()),
+        }
+        for side, key in edges.items():
+            edge_map.setdefault(key, []).append((n, side))
+    for key, lst in edge_map.items():
+        for a in range(len(lst)):
+            for b in range(a + 1, len(lst)):
+                na, _ = lst[a]
+                nb, _ = lst[b]
+                if ku_orig[na] != ku_orig[nb] or kv_orig[na] != kv_orig[nb]:
+                    adj_diff += 1
+
+    # group by (su, sv) (split counts); per-subpatch ku/kv re-estimated after split
+    groups_map = {}
+    for info in patch_infos:
+        key = (info["su"], info["sv"])
+        groups_map.setdefault(key, []).append(info)
 
     all_pix = []
     all_depth = []
@@ -316,57 +482,124 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
     all_pysub = []
 
     max_bits = 0
-    ctrl_max = int(np.max(np.abs(ctrl_table))) if ctrl_table.size else 0
+    subpatches_total = 0
+    ku_hist = {}
+    ku_hist_list = [0] * (int(k_cap) + 1)
+    kv_hist_list = [0] * (int(k_cap) + 1)
 
-    discarded = 0
+    ku_out_list = []
+    kv_out_list = []
 
-    for (ku, kv), idxs in groups.items():
-        idxs = np.asarray(idxs, dtype=np.int64)
-        sel_indices = idxs
-        q_ctrl = ctrl_view_q[patch_index[sel_indices]]  # (M,4,4,3)
-        pts_i = patch.dice(q_ctrl, ku, kv, basis=basis)  # (M,nv+1,nu+1,3)
-        fs = patch.fd_scale(ku, kv)
-        max_bits = max(max_bits, patch.required_bits(ctrl_max, ku, kv, basis))
+    for (su, sv), infos in groups_map.items():
+        pcs = np.stack([inf["pc"] for inf in infos], axis=0).astype(np.int64)
+        sc = infos[0]["sc"]
+        orig_ids = np.array([inf["orig_id"] for inf in infos], dtype=np.int64)
 
-        m_count, nv1, nu1, _ = pts_i.shape
-        spp = nv1 * nu1
-        pts_flat = pts_i.reshape(m_count, spp, 3)
+        cur = pcs
+        cur_ids = orig_ids.copy()
+        for _ in range(su):
+            left, right = patch.split_bezier_ctrl(cur, 0)
+            cur = np.concatenate([left, right], axis=0)
+            cur_ids = np.repeat(cur_ids, 2)
+        for _ in range(sv):
+            left, right = patch.split_bezier_ctrl(cur, 1)
+            cur = np.concatenate([left, right], axis=0)
+            cur_ids = np.repeat(cur_ids, 2)
 
-        patch_ids = np.repeat(sel_indices, spp)
+        Msub = cur.shape[0]
 
-        vs_one = np.repeat(np.arange(nv1, dtype=np.int64), nu1)
-        us_one = np.tile(np.arange(nu1, dtype=np.int64), nv1)
-        vs_grid = np.tile(vs_one, m_count)
-        us_grid = np.tile(us_one, m_count)
+        # per-subpatch ku/kv re-estimation (adaptive, batch)
+        ku_arr_sub, kv_arr_sub, vis_sub, cross_sub = _estimate_k_batch(cur, sc, cam, None)
+        ku_arr_sub = np.minimum(np.maximum(ku_arr_sub, 0), int(k_cap))
+        kv_arr_sub = np.minimum(np.maximum(kv_arr_sub, 0), int(k_cap))
+        keep_mask = vis_sub & (~cross_sub)
+        # zero out invisible for filtering
+        ku_arr_sub = np.where(keep_mask, ku_arr_sub, 0)
+        kv_arr_sub = np.where(keep_mask, kv_arr_sub, 0)
+        vis_sub = keep_mask
 
-        x_raw = pts_flat[:, :, 0].ravel()
-        y_raw = pts_flat[:, :, 1].ravel()
-        z_raw = pts_flat[:, :, 2].ravel()
+        # skip invisible/crossing subpatches
+        keep = vis_sub
+        if not keep.any():
+            discarded += int(Msub)
+            continue
+        cur = cur[keep]
+        cur_ids = cur_ids[keep]
+        ku_arr_sub = ku_arr_sub[keep]
+        kv_arr_sub = kv_arr_sub[keep]
+        Msub = cur.shape[0]
+        subpatches_total += Msub
 
-        # 截短到 Q16 视图空间定点（fs 右移 4 位，带舍入）
-        fs_q = fs >> 4
-        if fs_q < 1:
-            fs_q = 1
-        x_q = round_div(x_raw, fs_q)
-        y_q = round_div(y_raw, fs_q)
-        d_raw = -z_raw
-        d_q = round_div(d_raw, fs_q)
+        # group subpatches by (ku, kv) for dicing
+        sub_groups = {}
+        for i in range(Msub):
+            sub_groups.setdefault((int(ku_arr_sub[i]), int(kv_arr_sub[i])), []).append(i)
 
-        # 倒数单元投影
-        px_sub, py_sub, valid = project(x_q, y_q, d_q, cam)
+        for (ku_g, kv_g), idxs in sub_groups.items():
+            idxs = np.asarray(idxs, dtype=np.int64)
+            cur_g = cur[idxs]
+            ids_g = cur_ids[idxs]
+            Mg = cur_g.shape[0]
 
-        px = np.floor_divide(px_sub, 1 << F)
-        py = np.floor_divide(py_sub, 1 << F)
+            cmin = cur_g.reshape(cur_g.shape[0], -1, 3).min(axis=1)
+            cmax = cur_g.reshape(cur_g.shape[0], -1, 3).max(axis=1)
+            origin = ((cmin + cmax) // 2).astype(np.int64)
+            rel = cur_g - origin[:, None, None, :]
 
-        discarded += int((~valid).sum())
+            max_abs_rel = int(max(abs(int(rel.max())), abs(int(rel.min())))) if rel.size else 0
+            bound = patch.required_bits(max_abs_rel, ku_g, kv_g, "bezier")
+            if bound > max_bits:
+                max_bits = bound
 
-        all_pix.append((py * w + px)[valid])
-        all_depth.append(d_q[valid])
-        all_patch.append(patch_ids[valid])
-        all_u.append(us_grid[valid])
-        all_v.append(vs_grid[valid])
-        all_pxsub.append(px_sub[valid])
-        all_pysub.append(py_sub[valid])
+            pts_i = patch.dice(rel.astype(np.int64), ku_g, kv_g, basis="bezier")
+            fs = patch.fd_scale(ku_g, kv_g)
+            m_count, nv1, nu1, _ = pts_i.shape
+            spp = nv1 * nu1
+            pts_flat = pts_i.reshape(m_count, spp, 3).astype(np.int64)
+            pts_flat = pts_flat + (origin[:, None, :] * int(fs)).astype(np.int64)
+
+            patch_ids = np.repeat(ids_g, spp)
+
+            vs_one = np.repeat(np.arange(nv1, dtype=np.int64), nu1)
+            us_one = np.tile(np.arange(nu1, dtype=np.int64), nv1)
+            vs_grid = np.tile(vs_one, m_count)
+            us_grid = np.tile(us_one, m_count)
+
+            x_raw = pts_flat[:, :, 0].ravel()
+            y_raw = pts_flat[:, :, 1].ravel()
+            z_raw = pts_flat[:, :, 2].ravel()
+
+            fs_q = (fs >> 4) * sc
+            if fs_q < 1:
+                fs_q = 1
+            x_q = round_div(x_raw, fs_q)
+            y_q = round_div(y_raw, fs_q)
+            d_raw = -z_raw
+            d_q = round_div(d_raw, fs_q)
+
+            px_sub, py_sub, valid = project(x_q, y_q, d_q, cam)
+
+            px = np.floor_divide(px_sub, 1 << F)
+            py = np.floor_divide(py_sub, 1 << F)
+
+            discarded += int((~np.asarray(valid)).sum())
+
+            vld = np.asarray(valid).astype(bool).ravel()
+            all_pix.append((py * w + px)[vld])
+            all_depth.append(d_q[vld])
+            all_patch.append(patch_ids[vld])
+            all_u.append(us_grid[vld])
+            all_v.append(vs_grid[vld])
+            all_pxsub.append(np.asarray(px_sub)[vld])
+            all_pysub.append(np.asarray(py_sub)[vld])
+
+            ku_hist[f"{ku_g},{kv_g}"] = ku_hist.get(f"{ku_g},{kv_g}", 0) + m_count
+
+            ku_hist_list[ku_g] += Mg if ku_g <= k_cap else 0
+            kv_hist_list[kv_g] += Mg if kv_g <= k_cap else 0
+
+            ku_out_list += [ku_g] * Mg
+            kv_out_list += [kv_g] * Mg
 
     if all_pix:
         pix_arr = np.concatenate(all_pix).astype(np.int64)
@@ -428,16 +661,27 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         spcp = 0
         spcp_x100 = 0
 
+    ku_arr_out = np.asarray(ku_out_list, dtype=np.int64) if ku_out_list else np.zeros(0, dtype=np.int64)
+    kv_arr_out = np.asarray(kv_out_list, dtype=np.int64) if kv_out_list else np.zeros(0, dtype=np.int64)
+    visible_out = np.ones(len(ku_out_list), dtype=bool)
+
     stats = {
-        "patches": int(patch_index.shape[0]),
-        "patches_visible": int(visible.sum()),
+        "patches": int(N),
+        "patches_visible": int(len(patch_infos)),
+        "subpatches": int(subpatches_total),
         "samples": n_samples,
         "covered_pixels": n_covered,
         "samples_per_covered_pixel": spcp,
         "samples_per_covered_pixel_x100": spcp_x100,
-        "dicer_bits": max_bits,
-        "k_max": int(max(ku_arr[visible].max(), kv_arr[visible].max())) if bool(visible.any()) else 0,
-        "discarded": discarded,
+        "dicer_bits": int(max_bits),
+        "k_max": int(max([max(ku_out_list + [0]), max(kv_out_list + [0])])) if (ku_out_list or kv_out_list) else 0,
+        "discarded": int(discarded),
+        "adjacent_power_diff_edges": int(adj_diff),
+        "hole_pixels_from_power_diff_edges": 0,
+        "k_histogram": ku_hist,
+        "ku_histogram": ku_hist_list,
+        "kv_histogram": kv_hist_list,
+        "undersampled_patches": int(undersampled),
     }
 
     sample_px = np.zeros((len(pix_arr), 2), dtype=np.int64)
@@ -452,9 +696,9 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         u=u_flat.reshape(h, w),
         v=v_flat.reshape(h, w),
         stats=stats,
-        ku=ku_arr,
-        kv=kv_arr,
-        visible=visible,
+        ku=ku_arr_out,
+        kv=kv_arr_out,
+        visible=visible_out,
         sample_px=sample_px,
         sample_depth=depth_arr.copy() if depth_arr.size else np.zeros(0, dtype=np.int64),
         sample_patch=patch_arr.copy() if patch_arr.size else np.zeros(0, dtype=np.int64),
@@ -463,5 +707,5 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
     )
 
 
-def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None):
-    return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order)
+def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None):
+    return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth)

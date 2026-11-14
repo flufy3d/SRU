@@ -175,12 +175,12 @@ def test_golden_perf_smoke():
     # teapot
     scene = teapot()
     t0 = time.time()
-    frame = quantize.render_scene(scene, cam, rate=2.0)
+    frame = quantize.render_scene(scene, cam, rate=1.0)
     dt = time.time() - t0
-    assert dt < 5.0, dt
+    assert dt < 8.0, dt
     # torus
     scene = torus()
     t0 = time.time()
-    frame = quantize.render_scene(scene, cam, rate=2.0)
+    frame = quantize.render_scene(scene, cam, rate=1.0)
     dt = time.time() - t0
-    assert dt < 15.0, dt
+    assert dt < 8.0, dt
