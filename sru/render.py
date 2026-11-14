@@ -22,10 +22,19 @@ def main(argv=None) -> int:
     ap.add_argument("--rate", type=float, default=2.0, help="每个方向每像素的采样数")
     ap.add_argument("--eye", type=float, nargs=3, default=(0.0, 2.2, 4.0))
     ap.add_argument("--out", type=Path, default=Path("tmp/sru_render.png"))
+    ap.add_argument("--golden", action="store_true", help="走全定点 golden 通路")
     args = ap.parse_args(argv)
 
     cam = Camera(width=args.size[0], height=args.size[1], view=look_at(args.eye, (0, 0, 0)))
-    frame = render(SCENES[args.scene](), cam, rate=args.rate)
+    scene = SCENES[args.scene]()
+    if args.golden:
+        from . import golden, quantize
+
+        ctrl_q, index, basis = quantize.quantize_scene(scene)
+        cam_q = quantize.quantize_camera(cam, rate=args.rate)
+        frame = golden.render(ctrl_q, index, basis, cam_q, rate=args.rate)
+    else:
+        frame = render(scene, cam, rate=args.rate)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(frame.color).save(args.out)
     print(json.dumps({"out": str(args.out), **frame.stats}, ensure_ascii=False))

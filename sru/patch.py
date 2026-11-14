@@ -178,3 +178,26 @@ def bezier_to_bspline(ctrl: np.ndarray) -> np.ndarray:
     if np.issubdtype(np.asarray(ctrl).dtype, np.integer):
         return out.astype(np.int64)
     return out.astype(np.float64)
+
+
+def bspline_to_bezier_int(ctrl: np.ndarray) -> np.ndarray:
+    """B 样条 -> Bézier 的纯整数版本。
+
+    前提：输入的 B 样条控制点已经整体放大 36 倍（即真实控制点 * 36），
+    这样转换矩阵 BS2BZ_INT 的除数 36 能整除，结果为整数 Bézier 控制点。
+    不做任何浮点运算与除法以外的舍入；仅做整数矩阵乘加与一次精确的整除。
+    """
+    ctrl = np.asarray(ctrl)
+    if not np.issubdtype(ctrl.dtype, np.integer):
+        raise TypeError("bspline_to_bezier_int 只接受整数控制点")
+    out = _transform_ctrl(ctrl, BS2BZ_INT)
+    out = np.asarray(out)
+    # 输入已放大 36 倍，输出除以 36 得到整数 Bézier 控制点（精确整除）。
+    if np.any(out % 36 != 0):
+        raise ValueError("输入未按 36 倍放大，转换结果不是整数")
+    return (out // 36).astype(np.int64)
+
+
+# 兼容别名
+bspline_to_bezier_integer = bspline_to_bezier_int
+bspline_to_bezier_exact = bspline_to_bezier_int

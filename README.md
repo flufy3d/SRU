@@ -26,7 +26,7 @@ SRU 的软件金模型和板卡输出都与它比较。
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 文档、框架、种子实现 | ✅ 2026-11-14 |
-| M1 | 切分器与定点金模型（犹他茶壶） | 进行中（M1.1 完成） |
+| M1 | 切分器与定点金模型（犹他茶壶） | 进行中（M1.2 完成） |
 | M2 | 资产编译器（溟月 VRM → 面片资产） | 待做 |
 | M3 | 动画与驱动（18 维、iPad、身体） | 待做 |
 | M4 | 材质、光照、Deep Shadow Maps | 待做 |
@@ -60,6 +60,7 @@ cd vrm-viewer && npm install && npm run dev      # http://127.0.0.1:5173
 | 路径 | 内容 |
 |---|---|
 | `sru/patch.py` | 双三次面片：浮点参考、位精确前向差分切分 |
+| `sru/golden.py`、`sru/quantize.py` | 全定点金模型与离线量化 |
 | `sru/raster.py`、`sru/render.py` | 软件金模型（种子版）与命令行 |
 | `sru/scenes.py` | 测试场景 |
 | `sru/motion.py`、`sru/ipad.py` | Motion State v0、iPad 面捕 UDP 接收 |

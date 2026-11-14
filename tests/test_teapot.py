@@ -36,9 +36,8 @@ def test_basis_change_exact():
     """同一曲面：B 样条控制点与等价 Bézier 控制点，两种基切分结果逐位一致。"""
     rng = np.random.default_rng(7)
     bs = rng.integers(-50, 50, size=(3, 4, 4, 2)) * 36
-    bz = patch.bspline_to_bezier(bs)
-    bz_int = np.rint(bz).astype(np.int64)
-    assert np.allclose(bz, bz_int, atol=0)
+    bz_int = patch.bspline_to_bezier_int(bs)
+    assert np.issubdtype(bz_int.dtype, np.integer)
 
     ku, kv = 3, 4
     out_bs = patch.dice(bs, ku, kv, basis="bspline")

@@ -67,7 +67,10 @@ def _load_teapot_raw() -> tuple[np.ndarray, np.ndarray]:
 
 def teapot() -> PatchScene:
     ctrl, index = _load_teapot_raw()
-    ctrl = (ctrl - ctrl.mean(axis=0)) * 0.5
+    # 原始数据是 z 轴朝上（高度沿 z）；转为 y 轴朝上（x 右、y 上、z 深度），
+    # 壶嘴/壶把在左右、壶盖朝上。再居中并缩放，使默认相机下完整入画。
+    ctrl = np.column_stack([ctrl[:, 0], ctrl[:, 2], -ctrl[:, 1]])
+    ctrl = (ctrl - ctrl.mean(axis=0)) * 0.4
     return PatchScene(ctrl=ctrl, index=index, basis="bezier")
 
 

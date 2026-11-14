@@ -9,8 +9,8 @@
 ```bash
 .venv/Scripts/python.exe -m sru.render --scene teapot --out tmp/teapot.png
 # -> {"out": "tmp\\teapot.png", "patches": 32, "patches_visible": 32,
-#    "patches_k_clamped": 32, "samples": 130668, "covered_pixels": 76460,
-#    "samples_per_covered_pixel": 1.71, "dicer_bits": 65, "k_max": 6}
+#    "patches_k_clamped": 32, "samples": 135200, "covered_pixels": 64234,
+#    "samples_per_covered_pixel": 2.1, "dicer_bits": 65, "k_max": 6}
 
 .venv/Scripts/python.exe -m pytest
 # -> 20 passed
@@ -21,7 +21,7 @@
 ## 实测数字
 
 - 茶壶数据：306 个控制点、32 片、每片 16 个控制点索引（来源 `dasch/graphics` 的 `data/teapot.data`，对应 Newell/Blinn 茶壶，800×600 默认相机）。
-- 渲染：32 片全部可见，采样点 130668，覆盖像素 76460，每被覆盖像素 1.71 个采样，切分寄存器位宽 65 位（bigint 回退），单方向最大幂次 6。
+- 渲染：32 片全部可见，采样点 135200，覆盖像素 64234，每被覆盖像素 2.10 个采样，切分寄存器位宽 65 位（bigint 回退），单方向最大幂次 6。
 - 测试：20 项（原有 16 + 新增 4），全部通过。
 
 ![茶壶渲染图](../images/m1_1_teapot.png)
@@ -31,4 +31,4 @@
 - 所有 32 片都达到 `MAX_K=6` 并被截断（`patches_k_clamped=32`），密度上界仍偏保守；位宽 65 位超出 63 位，走 Python 大整数慢路径。这两点留给 M1.3 收紧密度与位宽。
 - 视图变换、透视除法、法线、着色仍为浮点占位（M1.2 任务）。
 - 位移贴图、材质、阴影、半透明未实现。
-- 茶壶坐标做了居中与 0.5 缩放以适配默认相机；原始数据仍保存在 `sru/data/teapot.data`。
+- 茶壶坐标已从 z 轴朝上转为 y 轴朝上（壶嘴/壶把在左右、壶盖朝上），居中并按 0.4 缩放以适配默认相机；原始数据仍保存在 `sru/data/teapot.data`。
