@@ -1089,8 +1089,12 @@ def _block_max_depth(depth, block):
     return mx, bh, bw
 
 
-def hiz_cull(prep, depth, block: int = 8):
+def hiz_cull(prep, depth, block: int = 8, two_level: bool = False):
     """保守的 Hi-Z 剔除：返回 (qcull, stats)。
+
+    **只用四边形一级。** 子片一级（`two_level=True`）在分层几何上实测会丢覆盖
+    （缝合扇形的顶点来自邻居子片、块最大深度被同块远层占满），保留开关但默认关闭，
+    正确的两级判据需要一个「最近深度」而不是「最大深度」的粗表，见 m1_8 结果文档。
 
     判据（对每个微四边形）：它的屏幕包围盒落在哪些块里，如果这些块的**最大**
     已写深度都**严格小于**该四边形四个角点的**最小**深度，则它不可能赢任何像素
@@ -1132,21 +1136,22 @@ def hiz_cull(prep, depth, block: int = 8):
     stats["hiz_culled_quads"] = int(cull.sum())
     # 写入估计：包围盒面积（保守上界）
     stats["hiz_culled_writes_est"] = int(((x1 - x0 + 1) * (y1 - y0 + 1))[cull].sum())
-    # 子片一级
-    sub = np.asarray(prep.vsub, dtype=np.int64)
-    vp = np.asarray(prep.vpatch, dtype=np.int64)
-    nsub = int(sub.max()) + 1 if sub.size else 0
+    # 子片一级：包围盒与最近深度必须按**该子片的所有四边形**（含缝合扇形）聚合——
+    # 扇形的顶点来自邻居子片，用 prep.vsub 的顶点聚合会漏掉它们（会剔掉可见扇形）。
+    qsub = np.asarray(prep.qsub, dtype=np.int64)
+    nsub = int(qsub.max()) + 1 if (qsub.size and two_level) else 0
     if nsub:
         sx = np.full(nsub, 1 << 62, dtype=np.int64)
         sy = np.full(nsub, 1 << 62, dtype=np.int64)
         ex = np.full(nsub, -(1 << 62), dtype=np.int64)
         ey = np.full(nsub, -(1 << 62), dtype=np.int64)
         smin = np.full(nsub, 1 << 62, dtype=np.int64)
-        np.minimum.at(sx, sub, prep.vx // _Q4)
-        np.minimum.at(sy, sub, prep.vy // _Q4)
-        np.maximum.at(ex, sub, prep.vx // _Q4)
-        np.maximum.at(ey, sub, prep.vy // _Q4)
-        np.minimum.at(smin, sub, prep.vd)
+        qr = np.repeat(qsub, 4)
+        np.minimum.at(sx, qr, x.ravel() - 2)
+        np.minimum.at(sy, qr, y.ravel() - 2)
+        np.maximum.at(ex, qr, x.ravel() + 2)
+        np.maximum.at(ey, qr, y.ravel() + 2)
+        np.minimum.at(smin, qr, d.ravel())
         h, w = int(prep.height), int(prep.width)
         inb = (ex >= 0) & (sx < w) & (ey >= 0) & (sy < h)
         # 子片一级用更粗的块（4x4 个细块），否则子片总是跨块、永远保守跳过
@@ -1169,7 +1174,6 @@ def hiz_cull(prep, depth, block: int = 8):
         scull = inb & (~swide) & (sblk < smin)
         stats["hiz_culled_subpatches"] = int(scull.sum())
         if bool(scull.any()):
-            qsub = np.asarray(prep.qsub, dtype=np.int64)
             cull = cull | scull[np.clip(qsub, 0, nsub - 1)]
             stats["hiz_culled_quads"] = int(cull.sum())
     return cull, stats

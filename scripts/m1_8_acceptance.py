@@ -43,6 +43,17 @@ def split_holes(holes, rc):
     return ref3.rim_split(holes, rc)
 
 
+def offset_stats(cov, rc):
+    """轮廓的有符号偏移：新参考边界带（|sd|<=2.5）内 sd(方案)-sd(参考) 的均值与 |d| 的 95 分位。"""
+    sd_ref = ref3.signed_distance(rc)
+    sd = ref3.signed_distance(cov)
+    band = np.abs(sd_ref) <= 2.5
+    diff = (sd - sd_ref)[band]
+    if diff.size == 0:
+        return 0.0, 0.0
+    return float(diff.mean()), float(np.percentile(np.abs(diff), 95))
+
+
 def measure(frame, ref, rc):
     cov = np.asarray(frame.depth != -1, dtype=bool)
     holes = rc & ~cov
@@ -55,7 +66,10 @@ def measure(frame, ref, rc):
     v_true = getattr(frame, "v_true", frame.v)
     m = reference.compare_render(frame.depth, frame.patch_id, u_true, v_true,
                                  frame.normal, ref)
+    off_mean, off_p95 = offset_stats(cov, rc)
     return {
+        "offset_mean_px": off_mean,
+        "offset_abs_p95_px": off_p95,
         "covered": int(cov.sum()),
         "ref_covered": int(rc.sum()),
         "holes": int(holes.sum()),

@@ -501,3 +501,23 @@ def test_hiz_bitwise_identity_microquad():
     assert np.array_equal(a.patch_id, b.patch_id)
     assert b.stats["writes"] <= a.stats["writes"]
     assert b.stats["hiz_culled_quads"] > 0
+
+
+def test_hiz_identity_regression_microquad():
+    """回归：曾经丢掉 10 个覆盖像素的场景（缝合扇形落在画面下缘）。
+
+    构造：一张 5×5 的平面片网格 + 强制不同切分幂次（产生缝合扇形），在 200×150 下
+    开关 Hi-Z 必须逐位相同。
+    """
+    scene = _plane_scene(9, 9)
+    cam = Camera(width=200, height=150, view=look_at((0.0, 0.0, 4.0), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    fk = {n: ((4, 4) if (n % 3) else (2, 2)) for n in range(scene.num_patches)}
+    a = golden.render(ctrl_q, index, basis, cam_q, g_px=4.0, max_k=None,
+                      density_safety=4, visibility="microquad")
+    b = golden.render(ctrl_q, index, basis, cam_q, g_px=4.0, cull_hiz=True,
+                      hiz_block=8, visibility="microquad")
+    assert np.array_equal(a.depth, b.depth)
+    assert np.array_equal(a.gbuffer, b.gbuffer)
+    assert b.stats["writes"] <= a.stats["writes"]

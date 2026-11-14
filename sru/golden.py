@@ -581,7 +581,7 @@ def choose_k(ctrl_view_q, index, cam, max_k=MAX_K):
 
 
 def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None,
-                    cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
+                    cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
                     double_sided=None, flip=None, visibility=None, g_px=None,
                     dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                     fill_stitch=True, attr_map=None, **kwargs):
@@ -618,6 +618,8 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         visibility = globals().get("visibility", VISIBILITY_DEFAULT)
     if visibility not in ("point", "microquad"):
         raise ValueError("未知可见性方式 %r" % (visibility,))
+    if cull_hiz is None:
+        cull_hiz = (visibility == "microquad")
     if visibility == "microquad":
         return _render_microquad(
             ctrl_table, patch_index, basis, camera, g_px=g_px,
@@ -1433,6 +1435,30 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
     )
 
 
+def depth_bucket_order(ctrl_table, patch_index, camera, buckets: int = 64):
+    """按（最近深度桶, 面片号）排序的面片提交顺序（M1.8，整数、确定）。
+
+    最近深度 = 该片视图空间控制点的最大 -z（Q12）。深度按 64（或 256）个等宽桶量化，
+    **同桶按面片号升序**——于是即使多个面片深度相同，提交顺序也是确定的，
+    金模型与 RTL 只要用同一个桶数就逐位一致。分桶可以在面片设置阶段用
+    一次计数排序（O(N+桶数)）实现，不需要比较器网络。
+    """
+    ctrl = np.asarray(ctrl_table, dtype=np.int64)
+    idx = np.asarray(patch_index)
+    view = view_transform(ctrl, np.asarray(camera.view))
+    z = -view[idx].reshape(idx.shape[0], -1, 3)[..., 2]
+    if z.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    dmin = z.max(axis=1)
+    lo = max(int(dmin.min()), 1)
+    hi = max(int(dmin.max()), lo + 1)
+    nb = max(int(buckets), 1)
+    step = max((hi - lo + nb - 1) // nb, 1)
+    b = (dmin - lo) // step
+    n = idx.shape[0]
+    return np.lexsort((np.arange(n, dtype=np.int64), b)).astype(np.int64)
+
+
 def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                       fill_stitch=True, order=None, attr_map=None,
@@ -1536,7 +1562,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
 
 
 def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None,
-          cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
+          cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
           double_sided=None, flip=None, visibility=None, g_px=None,
           dilate_q4=None, graze_q4=None, graze_ratio_q8=None, fill_stitch=True,
           attr_map=None, chord_px=None, **kwargs):
@@ -1595,7 +1621,7 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                    stencil_weights, camera, stencil_frac_bits=14,
                    max_k=MAX_K, order=None, k_cap=None, split_max_depth=None,
                    density_mode=None, density_safety=None,
-                   cull_backface=False, cull_hiz=False, hiz_block=8, hiz_batch=32,
+                   cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
                    double_sided=None, flip=None, visibility=None, g_px=None,
                    dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                    fill_stitch=True, attr_map=None, chord_px=None, **kwargs):
