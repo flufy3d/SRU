@@ -29,6 +29,7 @@ class CageUnit:
     cage_comp: np.ndarray | None = None   # 每个笼顶点来自哪个原分量
     orig_comp: np.ndarray | None = None   # 每个原顶点属于哪个分量
     pin_boundary: bool = False
+    no_fit: bool = False
 
 
 def resolve_root(budget: int, root: Path | None = None) -> Path:
@@ -60,6 +61,7 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
         cage_comp = np.asarray(d["cage_comp"], dtype=np.int64) if "cage_comp" in d.files else None
         orig_comp = np.asarray(d["orig_comp"], dtype=np.int64) if "orig_comp" in d.files else None
         pin_boundary = bool(int(d["pin_boundary"])) if "pin_boundary" in d.files else False
+        no_fit = bool(int(d["no_fit"])) if "no_fit" in d.files else False
         # 原网格：优先用笼目录里记录的分量标记，否则退回 M2.3 的 input
         op = root / "orig" / f"{name}.npz"
         if op.exists():
@@ -79,7 +81,7 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
                 ot = np.zeros((0, 3), dtype=np.int64)
         out.append(CageUnit(name, row.get("category", ""), row.get("group", ""),
                             v, q, ov, ot, int(row.get("target", 0)), src,
-                            cage_comp, orig_comp, pin_boundary))
+                            cage_comp, orig_comp, pin_boundary, no_fit))
     return out
 
 

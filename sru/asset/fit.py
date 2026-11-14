@@ -414,7 +414,12 @@ def run_fit(budget: int, out_root: Path | None = None, units: List[CageUnit] | N
     for i, u in enumerate(units):
         if verbose:
             print(f"[{i+1}/{len(units)}] {u.safe_name} V={u.vertices.shape[0]} Q={u.quads.shape[0]}", flush=True)
-        P, stats = fit_unit(u, n_samples=n_samples, iterations=iterations, verbose=verbose)
+        if getattr(u, "no_fit", False):
+            # M2.4g：条带笼已按 (s,t) 参数在模板曲面上最小二乘拟合，禁止最近点拟合
+            P = np.asarray(u.vertices, dtype=np.float64).copy()
+            stats = {"skipped": True, "reason": "ribbon pre-fit"}
+        else:
+            P, stats = fit_unit(u, n_samples=n_samples, iterations=iterations, verbose=verbose)
         # 口内小件的前后关系保护：控制点的 +z（朝向镜头）不得越过初始笼
         # 顶点 0.3 mm 以上。笼顶点在原始口内表面上，这条上限保证面片曲面
         # 不会鼓到嘴唇/脸皮前面（M2.4 脸部图里「嘴像张开」的根因之一）。

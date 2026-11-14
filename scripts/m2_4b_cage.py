@@ -32,6 +32,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from sru.asset import gridcage as gc  # noqa: E402
+from sru.asset import ribbon  # noqa: E402
 from sru.asset.cage import CageUnit  # noqa: E402
 from sru.asset.parts import build_unit_set, load_model  # noqa: E402
 from sru.asset.purequad import (  # noqa: E402
@@ -430,6 +431,7 @@ def build_unit_cage(u, comp_targets, route_hint):
 
     vs, qs, comp_ids, rows = [], [], [], []
     next_id = 0
+    no_fit = False
     for c in u.components:
         target = int(comp_targets.get(c.index, 7))
         cc = build_component_cage(c, target, route_hint, u.category, c.stats)
@@ -447,7 +449,7 @@ def build_unit_cage(u, comp_targets, route_hint):
     v = np.concatenate(vs, axis=0)
     q = np.concatenate(qs, axis=0).astype(np.int32)
     cid = np.concatenate(comp_ids)
-    return v, q, cid, ov, ot, oc, rows
+    return v, q, cid, ov, ot, oc, rows, no_fit
 
 
 # --------------------------------------------------------------------------- #
@@ -557,7 +559,7 @@ def main():
         built = build_unit_cage(u, tgt, route_hint)
         if built is None:
             continue
-        v, q, cid, ov, ot, oc, rows = built
+        v, q, cid, ov, ot, oc, rows, no_fit = built
         # 拓扑清理：拆非流形捏点、删退化四边面（在建笼之后、拟合之前）
         v, q, cstats = gc.clean_cage_topology(v, q)
         from scipy.spatial import cKDTree
@@ -571,6 +573,7 @@ def main():
         np.savez(out_dir / f"{u.safe_name}.npz", vertices=v.astype(np.float64),
                  quads=q.astype(np.int32), cage_comp=cid.astype(np.int32),
                  orig_comp=oc.astype(np.int32), pin_boundary=np.int8(pin_flag),
+                 no_fit=np.int8(1 if no_fit else 0),
                  source_units=np.array([u.safe_name]))
         odir = out_dir / "orig"
         odir.mkdir(exist_ok=True)

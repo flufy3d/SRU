@@ -460,3 +460,256 @@ def fit_ribbon_plan(component_v, component_t, weight=1.0):
         out.append({"ribbon": r, "w": w, "rows": rows, "err": err,
                     "weight": float(weight)})
     return out, stats
+
+
+# --------------------------------------------------------------------------- #
+# 4) 链 -> 发带（并查集合并），参数 (s,t) 与模板曲面最小二乘拟合
+# --------------------------------------------------------------------------- #
+
+
+def _chain_grids(v, chains):
+    out = []
+    for ch in chains:
+        r = _chain_to_ribbon(v, ch)
+        if r is not None and r.grid.shape[0] >= 2:
+            out.append(r)
+    return out
+
+
+def merge_chains(ribs: List[Ribbon], min_share: float = 0.5):
+    """并排共享一串顶点的链并成一条发带。返回 [[Ribbon,...], ...]"""
+    n = len(ribs)
+    if n == 0:
+        return []
+    # 用「沿长度方向的共享边」判并排，避免多条链只在发根共享一个顶点就被并成一团
+    edges = []
+    for r in ribs:
+        e = set()
+        for c in (0, 1):
+            col = r.grid[:, c]
+            for a, b in zip(col[:-1], col[1:]):
+                e.add((int(a), int(b)) if a < b else (int(b), int(a)))
+        edges.append(e)
+    parent = list(range(n))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            inter = len(edges[i] & edges[j])
+            if inter >= max(2, int(min_share * min(len(edges[i]), len(edges[j])))):
+                ra, rb = find(i), find(j)
+                if ra != rb:
+                    parent[rb] = ra
+    groups: Dict[int, List[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return [[ribs[i] for i in g] for g in groups.values()]
+
+
+def _order_group(v, group: List[Ribbon]):
+    """把一组并排链排成路径并统一方向（t=0 在发根）。返回 [(rib, side)]。
+
+    side=0 表示网格第 0 列是「左」边线；side=1 表示第 1 列是左边线。
+    """
+    n = len(group)
+    if n == 1:
+        r = group[0]
+        # 方向：行 0 的一端取 y 更大（靠近头顶）为发根
+        a = np.asarray(v)[r.grid[0]].mean(axis=0)
+        b = np.asarray(v)[r.grid[-1]].mean(axis=0)
+        if b[1] > a[1]:
+            r.grid = r.grid[::-1]
+        return [(r, 0)]
+    # 邻接（共享顶点数）
+    sets = [set(r.grid.reshape(-1).tolist()) for r in group]
+    adj = [[] for _ in group]
+    for i in range(n):
+        for j in range(i + 1, n):
+            if len(sets[i] & sets[j]) >= 2:
+                adj[i].append(j)
+                adj[j].append(i)
+    deg = [len(a) for a in adj]
+    start = int(np.argmin(deg)) if min(deg) <= 1 else 0
+    order = []
+    seen = set()
+    stack = [start]
+    while stack:
+        i = stack.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        order.append(i)
+        for j in sorted(adj[i], key=lambda x: deg[x]):
+            if j not in seen:
+                stack.append(j)
+    for i in range(n):
+        if i not in seen:
+            order.append(i)
+    # 方向统一
+    for i in order:
+        r = group[i]
+        a = np.asarray(v)[r.grid[0]].mean(axis=0)
+        b = np.asarray(v)[r.grid[-1]].mean(axis=0)
+        if b[1] > a[1]:
+            r.grid = r.grid[::-1]
+    # 每一列选哪一侧与前一列共享
+    out = [(group[order[0]], 0)]
+    prev = group[order[0]]
+    prev_side = 0
+    for i in order[1:]:
+        r = group[i]
+        prev_shared = set(prev.grid[:, prev_side].tolist())
+        left = 0 if len(prev_shared & set(r.grid[:, 0].tolist())) >= \
+            len(prev_shared & set(r.grid[:, 1].tolist())) else 1
+        out.append((r, left))
+        prev = r
+        prev_side = left
+    return out
+
+
+def ribbon_params(v, group: List[Ribbon]):
+    """一组并排链 -> {vid: (s,t)}，t 用链中心线累计弧长比例。"""
+    order = _order_group(v, group)
+    W = len(order)
+    st_sum: Dict[int, List[float]] = {}
+
+    def add(vid, s, t):
+        a = st_sum.setdefault(int(vid), [0.0, 0.0, 0.0])
+        a[0] += s
+        a[1] += t
+        a[2] += 1.0
+
+    for k, (r, side) in enumerate(order):
+        p = np.asarray(v)[r.grid]
+        mid = 0.5 * (p[:, 0] + p[:, 1])
+        seg = np.linalg.norm(np.diff(mid, axis=0), axis=1)
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        t = cum / max(cum[-1], 1e-12)
+        left = side
+        right = 1 - side
+        for j in range(r.grid.shape[0]):
+            add(r.grid[j, left], k / W, t[j])
+            add(r.grid[j, right], (k + 1) / W, t[j])
+    return {vid: (a[0] / a[2], a[1] / a[2]) for vid, a in st_sum.items()}, W
+
+
+def _initial_control(v, params, w, l):
+    src = np.asarray([[params[vid][0], params[vid][1]] for vid in params])
+    pts = np.asarray([v[vid] for vid in params])
+    out = np.zeros(((l + 1) * (w + 1), 3))
+    for j in range(l + 1):
+        for i in range(w + 1):
+            q = np.array([i / w, j / l])
+            d = np.sum((src - q[None, :]) ** 2, axis=1)
+            k = int(np.argmin(d))
+            out[j * (w + 1) + i] = pts[k]
+    return out
+
+
+def _control_quads(w, l):
+    q = []
+    for j in range(l):
+        for i in range(w):
+            a = j * (w + 1) + i
+            q.append([a, a + 1, a + w + 2, a + w + 1])
+    return np.asarray(q, dtype=np.int64)
+
+
+def _B16(u, v_):
+    s = 1.0 - u
+    bu = np.array([s ** 3, 3 * u * s ** 2, 3 * u * u * s, u ** 3])
+    s2 = 1.0 - v_
+    bv = np.array([s2 ** 3, 3 * v_ * s2 ** 2, 3 * v_ * v_ * s2, v_ ** 3])
+    return np.outer(bv, bu).reshape(-1)
+
+
+def fit_ribbon_surface(v, params, w, l, reg: float = 2e-4, iters: int = 1):
+    """模板曲面（规则控制网格）在 (s,t) 处对原顶点的最小二乘拟合。
+
+    返回值 (P (l+1)(w+1)×3, quads, err dict)。系数矩阵由 build_stencils 的
+    行模板给出，所以拟合目标就是将来金模型渲染的同一条曲面。
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    from .fit import patch_A
+
+    P0 = _initial_control(v, params, w, l)
+    q = _control_quads(w, l)
+    st = build_stencils(P0, q)
+    rows, cols, vals = [], [], []
+    targets = []
+    ids = list(params.keys())
+    for ri, vid in enumerate(ids):
+        s, t = params[vid]
+        u = min(max(s * w, 0.0), w - 1e-9)
+        vv = min(max(t * l, 0.0), l - 1e-9)
+        i = int(np.floor(u))
+        j = int(np.floor(vv))
+        uu = u - i
+        vv2 = vv - j
+        p = j * w + i
+        A, neigh = patch_A(st, p)
+        B = _B16(uu, vv2)
+        coef = B @ A
+        for k, c in enumerate(coef):
+            if abs(c) > 1e-12:
+                rows.append(ri)
+                cols.append(int(neigh[k]))
+                vals.append(float(c))
+        targets.append(np.asarray(v)[vid])
+    targets = np.asarray(targets)
+    n = len(ids)
+    K = P0.shape[0]
+    M = coo_matrix((vals, (rows, cols)), shape=(n, K)).tocsr()
+    MtM = (M.T @ M).toarray() + reg * np.eye(K)
+    MtX = np.asarray(M.T @ targets)
+    lamP = reg * P0
+    P = np.linalg.solve(MtM, MtX + lamP)
+    pred = np.asarray(M @ P)
+    d = np.linalg.norm(pred - targets, axis=1) * 1000.0
+    err = {"p95_mm": float(np.percentile(d, 95)), "max_mm": float(d.max()),
+           "median_mm": float(np.median(d)), "samples": int(n),
+           "control_points": int(K)}
+    return P, q, err
+
+
+def build_ribbon_cage(v, t, w: int = 1, l: int = 8, min_coverage: float = 0.6,
+                      min_share: float = 0.5):
+    """一个连通分量 -> 若干条发带笼。返回 (cages, stats)。
+
+    cages: [{"vertices","quads","params","err","W","chains","area"}]
+    """
+    ribbons, _, _, st = decompose(v, t)
+    if not ribbons:
+        return [], {"coverage": 0.0, "ribbons": 0, "fallback": True, **st}
+    groups = merge_chains(ribbons, min_share=min_share)
+    # 宽发带限制在 4 列以内：超过的按已排序的链路径切成多条，避免把折返的
+    # 两层发带并成一条 W=17 的「扇子」（拟合会在层间拉出 20–100 mm 的曲面）。
+    split_groups = []
+    for g in groups:
+        if len(g) <= 4:
+            split_groups.append(g)
+            continue
+        ordered = [r for r, _ in _order_group(v, g)]
+        for k in range(0, len(ordered), 4):
+            split_groups.append(ordered[k:k + 4])
+    cages = []
+    for g in split_groups:
+        if not g:
+            continue
+        params, W = ribbon_params(v, g)
+        if W < 1 or len(params) < 6:
+            continue
+        P, q, err = fit_ribbon_surface(v, params, w, l)
+        cages.append({"vertices": P, "quads": q, "params": params, "err": err,
+                      "W": W, "chains": len(g),
+                      "area": float(sum(r.area for r in g))})
+    cov = sum(c["area"] for c in cages) / max(float(gc.face_areas(v, t).sum()), 1e-30)
+    return cages, {"coverage": float(min(cov, st["coverage"])), "ribbons": len(cages),
+                   "groups": len(groups), "fallback": bool(cov < min_coverage), **st}
