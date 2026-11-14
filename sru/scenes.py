@@ -15,6 +15,19 @@ class PatchScene:
     ctrl: np.ndarray
     index: np.ndarray
     basis: str = "bspline"
+    double_sided: np.ndarray = field(default=None)
+    flip: np.ndarray = field(default=None)
+
+    def __post_init__(self):
+        N = int(self.index.shape[0])
+        if self.double_sided is None:
+            self.double_sided = np.ones(N, dtype=bool)
+        else:
+            self.double_sided = np.asarray(self.double_sided).astype(bool).reshape(N)
+        if self.flip is None:
+            self.flip = np.zeros(N, dtype=bool)
+        else:
+            self.flip = np.asarray(self.flip).astype(bool).reshape(N)
 
     @property
     def num_patches(self) -> int:
