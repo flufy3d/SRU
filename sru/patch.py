@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import numpy as np
+from functools import lru_cache
 
 # 6 * (B 样条基 -> 幂基)。第 i 行是 t^i 的系数，列是 4 个控制点。
 BSPLINE_M6 = np.array(

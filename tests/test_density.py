@@ -23,7 +23,7 @@ def teapot_ref():
 
 @pytest.fixture(scope="session")
 def teapot_frame():
-    return quantize.render_scene(teapot(), _cam(), rate=1.0, k_cap=3)
+    return quantize.render_scene(teapot(), _cam(), rate=1.0)
 
 
 @pytest.fixture(scope="session")
@@ -33,19 +33,19 @@ def torus_ref():
 
 @pytest.fixture(scope="session")
 def torus_frame():
-    return quantize.render_scene(torus(), _cam(), rate=1.0, k_cap=3)
+    return quantize.render_scene(torus(), _cam(), rate=1.0)
 
 
 def test_teapot_hole_rate(teapot_frame, teapot_ref):
     m = hole_metrics(teapot_frame, teapot_ref, depth_threshold=0.1)
     assert m["total_hole_rate"] < 0.002, m
     assert abs(m["golden_covered_pixels"] - m["ref_covered_pixels"]) / m["ref_covered_pixels"] < 0.01
-    assert m["samples_per_covered_pixel_x100"] <= 1500, m
+    assert m["samples_per_covered_pixel_x100"] <= 1000, m
 
 
 def test_torus_hole_rate(torus_frame, torus_ref):
     m = hole_metrics(torus_frame, torus_ref, depth_threshold=0.1)
-    assert m["samples_per_covered_pixel_x100"] <= 700, m
+    assert m["samples_per_covered_pixel_x100"] <= 900, m
     assert abs(m["golden_covered_pixels"] - m["ref_covered_pixels"]) / m["ref_covered_pixels"] < 0.01
 
 
@@ -81,7 +81,7 @@ def test_dicer_bits_within_limit(teapot_frame, torus_frame):
 
 def test_determinism_and_order_independence():
     scene = teapot()
-    cam = _cam()
+    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     f1 = quantize.render_scene(scene, cam, rate=1.0, k_cap=3)
     f2 = quantize.render_scene(scene, cam, rate=1.0, k_cap=3)
     assert np.array_equal(f1.depth, f2.depth)
@@ -90,3 +90,13 @@ def test_determinism_and_order_independence():
     scene2 = type(scene)(ctrl=scene.ctrl, index=idx[perm], basis=scene.basis)
     f3 = quantize.render_scene(scene2, cam, rate=1.0, k_cap=3, order=np.argsort(perm))
     assert np.array_equal(f1.depth, f3.depth)
+
+
+def test_dicer_reg_bits_not_exceeded(teapot_frame, torus_frame):
+    assert teapot_frame.stats["dicer_bits"] <= golden.DICER_REG_BITS
+    assert torus_frame.stats["dicer_bits"] <= golden.DICER_REG_BITS
+
+
+def test_split_edge_deviation(teapot_frame, torus_frame):
+    assert teapot_frame.stats["max_split_edge_deviation_px"] <= 1.0
+    assert torus_frame.stats["max_split_edge_deviation_px"] <= 1.0

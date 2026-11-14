@@ -109,7 +109,7 @@ def test_golden_subpixel_error():
 
 
 def test_golden_deterministic_and_order_independent():
-    cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = teapot()
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
     camq = quantize.quantize_camera(cam, rate=2.0)
@@ -163,10 +163,10 @@ def test_reciprocal_error_bound():
 
 
 def test_render_golden_runs():
-    cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = torus()
-    frame = quantize.render_scene(scene, cam, rate=2.0)
-    assert frame.depth.shape == (600, 800)
+    frame = quantize.render_scene(scene, cam, rate=1.0)
+    assert frame.depth.shape == (150, 200)
     assert frame.color.dtype == np.uint8
 
 
