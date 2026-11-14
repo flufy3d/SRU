@@ -16,6 +16,35 @@ from .raster import Camera, look_at, render
 from .scenes import SCENES
 
 
+def _parse_motion_arg(values) -> np.ndarray | None:
+    """--motion 接受 18 个数或一个 JSON 文件。"""
+    if values is None:
+        return None
+    if len(values) == 1:
+        path = Path(values[0])
+        if path.exists():
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                obj = obj.get("motion", obj.get("params"))
+            arr = np.asarray(obj, dtype=np.float64)
+            if arr.ndim == 2:
+                arr = arr[0]
+            motion = arr.reshape(-1)
+            if motion.size == 18:
+                return motion
+            # 字典形式的命名参数
+            if isinstance(obj, dict):
+                from .motion import DIM_INDEX, DIM_NAMES
+                return np.array([float(obj.get(n, 0.0)) for n in DIM_NAMES], dtype=np.float64)
+            raise SystemExit(f"{path}: 需要 18 维 motion")
+        if len(values[0].split(",")) == 18:
+            values = values[0].split(",")
+    motion = np.asarray([float(x) for x in values], dtype=np.float64)
+    if motion.size != 18:
+        raise SystemExit("--motion 需要 18 个数或一个 JSON 文件")
+    return motion
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="SRU 软件金模型渲染")
     ap.add_argument("--scene", choices=sorted(SCENES), default="torus")
@@ -30,6 +59,8 @@ def main(argv=None) -> int:
     ap.add_argument("--golden", action="store_true", help="走全定点 golden 通路")
     ap.add_argument("--view", choices=["depth", "normal", "shade"], default="shade",
                     help="输出视图")
+    ap.add_argument("--motion", nargs="+", default=None, metavar="V",
+                    help="18 维 Motion State：18 个数，或一个 JSON 文件（list / {motion:[...]} / 片段取第一帧）")
     args = ap.parse_args(argv)
 
     presets = {
@@ -52,6 +83,11 @@ def main(argv=None) -> int:
         target = tuple(args.target)
     if args.fov is not None:
         fov = float(args.fov)
+    motion_vec = _parse_motion_arg(args.motion)
+    if (motion_vec is not None and args.eye is None and args.target is None
+            and eye is not None and target is not None):
+        from .motion import camera_from_motion
+        eye, target = camera_from_motion(motion_vec, eye, target)
     cam = Camera(width=args.size[0], height=args.size[1], fov_y_deg=fov,
                  view=look_at(eye, target))
     if args.asset is not None:
@@ -60,9 +96,25 @@ def main(argv=None) -> int:
         from .asset.format import read_sru
         asset = read_sru(args.asset)
         cam_q = quantize.quantize_camera(cam, rate=args.rate)
+        ctrl_q = np.asarray(asset.control_points, dtype=np.int64)
+        update_stats = {}
+        if motion_vec is not None:
+            # Motion State -> 表情权重 / 蒙皮矩阵 -> 定点控制点更新
+            from . import control_update
+            from . import motion as motion_mod
+            data = control_update.ControlUpdateData.from_asset(asset)
+            pose = motion_mod.PoseRig.from_asset(asset)
+            weights = motion_mod.expression_weight_vector(motion_vec, asset.expression_names)
+            weights_q = motion_mod.quantize_expression_weights(weights)
+            skin = pose.skin_matrices_float(motion_vec)
+            rot_q, trans_q = motion_mod.quantize_skin_matrices(skin)
+            ctrl_q, saturated = control_update.update(
+                data, weights_q, rot_q, trans_q, return_saturated=True)
+            update_stats = control_update.frame_macs(data, weights_q)
+            update_stats["saturated_control_points"] = int(saturated)
         if getattr(asset, "stencil_mode", False):
             frame = golden.render_stencil(
-                np.asarray(asset.control_points, dtype=np.int64),
+                ctrl_q,
                 asset.patch_neighbors, asset.patch_row_template,
                 asset.patch_row_local, asset.stencil_weights, cam_q,
                 stencil_frac_bits=int(asset.stencil_frac_bits),
@@ -109,7 +161,10 @@ def main(argv=None) -> int:
             color = frame.color
         args.out.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(np.asarray(color, dtype=np.uint8)).save(args.out)
-        print(json.dumps({"out": str(args.out), **getattr(frame, "stats", {})}, ensure_ascii=False))
+        payload = {"out": str(args.out)}
+        if update_stats:
+            payload["control_update"] = update_stats
+        print(json.dumps({**payload, **getattr(frame, "stats", {})}, ensure_ascii=False))
         return 0
 
     if args.scene not in SCENES:
