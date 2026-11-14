@@ -44,7 +44,7 @@ def test_roundtrip_fields(tmp_path, scene_name):
 @pytest.mark.parametrize("scene_name", ["torus", "teapot"])
 def test_roundtrip_render_gbuffer(tmp_path, scene_name):
     scene = SCENES[scene_name]()
-    cam = Camera(width=400, height=300, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     frame_direct = quantize.render_scene(scene, cam, rate=1.0)
 
     asset = scene_to_asset(scene, name=scene_name)

@@ -216,8 +216,8 @@ def test_golden_perf_smoke():
     import subprocess, sys
     repo = str(Path(__file__).resolve().parents[1])
     proc = subprocess.run(
-        [sys.executable, "scripts/perf_smoke.py"],
-        capture_output=True, text=True, timeout=300, cwd=repo,
+        [sys.executable, "scripts/perf_smoke.py", "--width", "400", "--height", "300", "--limit", "5.0"],
+        capture_output=True, text=True, timeout=120, cwd=repo,
     )
     print(proc.stdout)
     print(proc.stderr)

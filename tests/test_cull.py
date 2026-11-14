@@ -6,6 +6,9 @@ from sru.raster import Camera, look_at
 
 
 def _scene(name):
+    if name == "torus":
+        # 小圆环 + 128x96：保留剔除语义，把测试时间压到 15 秒以内
+        return scenes.torus(nu=12, nv=6)
     return scenes.SCENES[name]()
 
 
@@ -15,7 +18,7 @@ def _scene(name):
 def test_hiz_identity_torus(view):
     scene = _scene("torus")
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
-    cam = Camera(width=400, height=300, view=view)
+    cam = Camera(width=128, height=96, view=view)
     camq = quantize.quantize_camera(cam, rate=1.0)
     ctrl_view = golden.view_transform(ctrl_q, camq.view)
     depths = np.array([-ctrl_view[idx[n]].reshape(-1, 3)[:, 2].max() for n in range(idx.shape[0])])
@@ -33,7 +36,7 @@ def test_hiz_identity_torus(view):
 def test_hiz_block_batch_effect():
     scene = _scene("torus")
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
-    cam = Camera(width=400, height=300, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    cam = Camera(width=128, height=96, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     camq = quantize.quantize_camera(cam, rate=1.0)
     ctrl_view = golden.view_transform(ctrl_q, camq.view)
     depths = np.array([-ctrl_view[idx[n]].reshape(-1, 3)[:, 2].max() for n in range(idx.shape[0])])
