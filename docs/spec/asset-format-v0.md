@@ -1,9 +1,10 @@
 # SRU 资产格式 v0（asset-format-v0）
 
-版本：`0.2.1`  
+版本：`0.2.2`  
 日期：2026-11-14  
-状态：M2.6 更新。0.2.0 的模板面片（PATCH mode=1 + STENCIL）不变；SKIN 增加 inverse bind / 节点 / humanoid，
-EXPR 增加 Q16 小数位与紧凑数组形式。版本字段升为 `0x00020001`。与原语规范
+状态：M2.4b 更新。新增 **PATCH mode=2**：邻域按「角点 → 各角点一环」的规范角色顺序排列，
+行局部索引移到 STENCIL 模板表里，不再逐片存；mode=1（0.2.0/0.2.1）仍可读。
+其余块与 0.2.1 相同。版本字段升为 `0x00020002`。与原语规范
 `docs/spec/primitive-fd-bicubic-v0.md` 第 1 节预算对照。
 
 ## 1. 设计目标
@@ -19,7 +20,7 @@ EXPR 增加 Q16 小数位与紧凑数组形式。版本字段升为 `0x00020001`
 | 偏移 | 字段 | 类型 | 说明 |
 |---|---|---|---|
 | 0 | magic | 4 bytes | `SRU\0` (0x00555253) |
-| 4 | format_version | u32 | `0x00020001`（0.2.1） |
+| 4 | format_version | u32 | `0x00020002`（0.2.2；同 major.minor 的 0.2.x 可互读） |
 | 8 | ctrl_frac_bits | u8 | 控制点小数位（默认 12） |
 | 9 | ctrl_coord_bits | u8 | 控制点坐标位宽（默认 16） |
 | 10 | skin_weight_frac | u8 | 蒙皮权重小数位（默认 12） |
@@ -76,6 +77,32 @@ EXPR 增加 Q16 小数位与紧凑数组形式。版本字段升为 `0x00020001`
 
 运行时：取第 p 片第 k 行的行模板权重 `w_k`、局部索引 `loc_k`、邻域表 `neigh_p`，则
 `Bézier_k = round(Σ_j w_k[j] · ctrl[neigh_p[loc_k[j]]] / 2^14)`。相邻片公共边使用同一个行模板和同一组邻域顶点，结果逐位相同。
+
+### 4.2 mode=2：规范角色排序（M2.4b）
+
+每片的 16 行用到的顶点只可能来自「4 个角点 + 各角点的一环」。把这些顶点按
+**角点 0..3、然后每个角点的一环（从指向下一个角点的方向起按环上角度排序）** 的固定顺序排列，
+每一行用到的局部索引序列就只取决于该片的局部连接，也就是只取决于行模板。因此：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| neighbor_offsets | u32[P+1] | 每片邻域顶点在 `neighbor_flat` 中的起止 |
+| neighbor_flat | u16[] | 邻域笼顶点索引，总长 = ΣK（规范顺序） |
+| row_template | u16[P×16] | 每片 16 行的行模板编号 |
+| material / double_sided / flip / texture_slot / max_displacement | — | 与 mode=1 相同 |
+
+STENCIL 块在 mode=2 下每张模板多存一份 slot 序列：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| num_templates | u32 | 模板数 |
+| frac_bits | u8 | Q14 |
+| 每模板 | — | `n_terms u16` + `weights i16[n]` + `slots u8[n]` |
+
+读回时 `patch_row_local[p][k] = slots[row_template[p,k]]`，运行时数据与 mode=1 完全一致。
+5000 档实测：模板 2949 张、权重 17,235 个；PATCH 261,123 B、STENCIL 76,469 B，
+合计 337,592 B（2.70 Mb），比 0.2.1 的 861,783 B 少 2.55 倍。渲染结果与 mode=1 逐位相同
+（`tests/test_asset_gridcage.py::test_asset_mode2_roundtrip_matches_mode1`）。
 
 ## 4bis. 行模板表（STENCIL chunk, type=9）
 
@@ -233,6 +260,20 @@ v0 定义字段，M4 使用；v0 先留默认值。每项示例：
 > 邻域+行模板编号+行局部索引+模板表四项之和，不是文件里的 PATCH chunk；实际 PATCH chunk
 > 860,658 B + STENCIL 1,125 B = 861,783 B（6.89 Mb），是 1.04 Mb 预算的 6.6 倍。
 > 差异来自每片属性数组和 chunk 头，以及统计脚本没有计入所有邻域数据。0.2.1 起以实测 chunk 为准。
+
+### 12.2 M2.4b 实测（5000 档，0.2.2，mode=2）
+
+| 块 | 实测 | 说明 |
+|---|---:|---|
+| CTRL | 29,538 B | 4923 个控制点，Q12 |
+| PATCH | 261,123 B | mode=2（规范角色邻域 + 16 行模板号） |
+| STENCIL | 76,469 B | 2949 张行模板，含 slot 序列 |
+| PATCH + STENCIL | **337,592 B = 2.70 Mb** | 是 1.04 Mb 预算的 2.6 倍（0.2.1 是 6.6 倍） |
+| SKIN | 316,320 B | 229 骨骼 + 4923×4 权重，JSON |
+| EXPR | 389,453 B | 41 表情，20,797 个控制点项 |
+| SPRING | 38,326 B | 未变 |
+| META | 4,852 B | 含 M2.4b 统计 |
+| 文件总大小 | 1,117,534 B | `tmp/mingyue_5000.sru` |
 
 ### 12.1 M2.6 实测（5000 档，0.2.1）
 

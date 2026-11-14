@@ -15,7 +15,7 @@ import numpy as np
 
 from .cage import load_units
 from .format import SruAsset, read_sru, write_sru
-from .stencil import build_stencils
+from .stencil import (build_stencils, check_patch_geometry, describe_patch_problem)
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
@@ -27,6 +27,9 @@ CATEGORY_COLOR = {
     "脸部-耳朵": (220, 170, 155),
     "脸部-未识别": (210, 160, 150),
     "眼睛": (80, 150, 210),
+    "眼睛-眼白": (242, 242, 248),
+    "眼睛-虹膜": (62, 120, 196),
+    "眼睛-高光": (255, 255, 255),
     "眉毛": (110, 80, 140),
     "睫毛": (130, 100, 160),
     "口内-内壁": (150, 70, 70),
@@ -78,6 +81,24 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
     patch_unit = np.concatenate(patch_unit)
 
     st = build_stencils(V, Q)
+    # 模板自检：塌陷的面片直接失败（打印单元名与面片号），避免静默产出。
+    report = check_patch_geometry(V, Q, st, patch_unit=patch_unit,
+                                  unit_names=[u.safe_name for u in units])
+    if report["collapsed_count"]:
+        raise SystemExit("[compile] " + describe_patch_problem(report["collapsed"], "collapsed")
+                         + f"（共 {report['collapsed_count']} 片）")
+    if report["corner_bad_count"]:
+        raise SystemExit("[compile] " + describe_patch_problem(report["corner_bad"], "corner")
+                         + f"（共 {report['corner_bad_count']} 片）")
+    if report["inflated_count"]:
+        print(f"[compile] 警告：{report['inflated_count']} 片面积比 > {report['area_high']}"
+              f"（笼上四边面退化，面片本身未塌）："
+              + describe_patch_problem(report["inflated"], "inflated"))
+    if report["nonmanifold_count"]:
+        print(f"[compile] 警告：{report['nonmanifold_count']} 片落在非流形捏点上"
+              f"（笼拓扑本身不满足极限位置规则的前提，面片角点会被拉偏）："
+              + describe_patch_problem(
+                  [(nm, pi, 0.0) for nm, pi in report["nonmanifold"]], "nonmanifold"))
     ctrl_q = np.rint(V * (1 << 12)).astype(np.int64)
 
     # 每片材质：按单元类别合并成少量材质表
@@ -121,11 +142,19 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             "source": "DeepSeek-chan.vrm",
             "license": "CC BY-NC-SA 4.0",
             "credit": "required",
-            "generator": "sru.asset.compile 0.2.1",
+            "generator": "sru.asset.compile 0.2.2",
             "budget": int(budget),
             "num_units": len(units),
             "control_points": int(ctrl_q.shape[0]),
             "patches": int(P),
+            "patch_check": {
+                "area_ratio_min": round(float(report["area_ratio_min"]), 4),
+                "area_ratio_median": round(float(report["area_ratio_median"]), 4),
+                "area_ratio_max": round(float(report["area_ratio_max"]), 4),
+                "corner_err_max_mm": round(float(report["corner_err_max_mm"]), 6),
+                "collapsed": 0,
+                "inflated": int(report["inflated_count"]),
+            },
             "rig": rig_meta,
         },
         stencil_mode=True,
@@ -133,6 +162,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         patch_row_template=st.patch_row_template.astype(np.int64),
         patch_row_local=st.patch_row_local,
         stencil_weights=[np.asarray(w, dtype=np.int64) for w in st.row_template_weights],
+        stencil_slots=[np.asarray(x, dtype=np.int64) for x in (st.row_template_slots or [])],
         stencil_frac_bits=14,
     )
     if rig_obj is not None:
@@ -160,18 +190,21 @@ def verify_roundtrip(path: Path, asset: SruAsset) -> dict:
     a2 = read_sru(path)
     checks = {
         "control_points": np.array_equal(np.asarray(asset.control_points), np.asarray(a2.control_points)),
-        "cp_bone_indices": np.array_equal(np.asarray(asset.cp_bone_indices), np.asarray(a2.cp_bone_indices)),
-        "cp_bone_weights": np.array_equal(np.asarray(asset.cp_bone_weights), np.asarray(a2.cp_bone_weights)),
-        "bone_rest_matrices": np.array_equal(np.asarray(asset.bone_rest_matrices),
-                                             np.asarray(a2.bone_rest_matrices)),
-        "bone_inverse_bind_matrices": np.array_equal(np.asarray(asset.bone_inverse_bind_matrices),
-                                                     np.asarray(a2.bone_inverse_bind_matrices)),
-        "expression_increments": asset.expression_increments == a2.expression_increments,
-        "expression_names": list(asset.expression_names) == list(a2.expression_names),
-        "bone_nodes": list(asset.bone_nodes) == list(a2.bone_nodes),
-        "humanoid": dict(asset.humanoid) == dict(a2.humanoid),
-        "spring_data": asset.spring_data == a2.spring_data,
     }
+    if asset.cp_bone_indices is not None and np.asarray(asset.cp_bone_indices).size:
+        checks.update({
+            "cp_bone_indices": np.array_equal(np.asarray(asset.cp_bone_indices), np.asarray(a2.cp_bone_indices)),
+            "cp_bone_weights": np.array_equal(np.asarray(asset.cp_bone_weights), np.asarray(a2.cp_bone_weights)),
+            "bone_rest_matrices": np.array_equal(np.asarray(asset.bone_rest_matrices),
+                                                 np.asarray(a2.bone_rest_matrices)),
+            "bone_inverse_bind_matrices": np.array_equal(np.asarray(asset.bone_inverse_bind_matrices),
+                                                         np.asarray(a2.bone_inverse_bind_matrices)),
+            "expression_increments": asset.expression_increments == a2.expression_increments,
+            "expression_names": list(asset.expression_names) == list(a2.expression_names),
+            "bone_nodes": list(asset.bone_nodes) == list(a2.bone_nodes),
+            "humanoid": dict(asset.humanoid) == dict(a2.humanoid),
+            "spring_data": asset.spring_data == a2.spring_data,
+        })
     if not all(checks.values()):
         raise RuntimeError(f"资产往返不一致: {checks}")
     return checks

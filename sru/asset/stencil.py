@@ -267,6 +267,7 @@ class StencilMesh:
     patch_row_template: np.ndarray = None
     row_template_weights: List[np.ndarray] = None
     patch_row_local: List[List[np.ndarray]] = None
+    row_template_slots: List[List[np.ndarray]] = None   # 每行模板的 16 行 slot 序列
     stats: dict = field(default_factory=dict)
 
     @property
@@ -296,6 +297,7 @@ def build_stencils(vertices: np.ndarray, quads: np.ndarray, frac_bits: int = WEI
     template_kmax = 0
     row_template_map: Dict[tuple, int] = {}
     row_template_weights: List[np.ndarray] = []
+    row_template_slots: List[List[np.ndarray]] = []
     patch_row_template = np.zeros((topo.num_faces, 16), dtype=np.int64)
     patch_row_local: List[List[np.ndarray]] = []
     k_hist: Dict[int, int] = defaultdict(int)
@@ -306,14 +308,15 @@ def build_stencils(vertices: np.ndarray, quads: np.ndarray, frac_bits: int = WEI
         ordered = [sorted(row.items(), key=lambda kv: (-kv[1], int(topo.valence[kv[0]]),
                                                         int(topo.boundary[kv[0]]), kv[0]))
                    for row in qrows]
-        # 局部顶点表：按 16 行的顺序首次出现
-        local: Dict[int, int] = {}
-        neigh = []
+        # 规范角色顺序：邻域按「角点 -> 各角点一环」排列，行内按 slot 升序
+        cslots, slot_of = _canonical_slots(topo, fi)
+        local = slot_of
+        neigh = list(cslots)
+        resorted = []
         for items in ordered:
-            for v, _ in items:
-                if v not in local:
-                    local[v] = len(neigh)
-                    neigh.append(v)
+            items2 = sorted(items, key=lambda kv: local.get(kv[0], 10 ** 6))
+            resorted.append(items2)
+        ordered = resorted
         # 模板 key：每行的 (局部索引, 权重)。模板表按局部索引顺序存权重。
         row_idx = []
         row_w = []
@@ -335,15 +338,18 @@ def build_stencils(vertices: np.ndarray, quads: np.ndarray, frac_bits: int = WEI
             template_kmax = max(template_kmax, kmax)
         patch_neighbors.append(np.asarray(neigh, dtype=np.int64))
         patch_template[fi] = tid
-        # 行模板：权重序列去重；每片存 16 个行模板 id + 每行的局部索引
+        # 行模板：按「权重 + 局部索引序列」去重。局部索引序列由该片的邻域
+        # 顺序（按行首次出现排列）唯一决定，所以同一模板的片序列相同 ——
+        # 每片只存行模板号，索引序列存在模板表里（资产格式 mode=2）。
         locals_row = []
         for k, (idx, w) in enumerate(zip(row_idx, row_w)):
-            keyw = tuple(w)
+            keyw = (tuple(w), tuple(idx))
             rid = row_template_map.get(keyw)
             if rid is None:
                 rid = len(row_template_weights)
                 row_template_map[keyw] = rid
                 row_template_weights.append(np.asarray(w, dtype=np.int64))
+                row_template_slots.append(np.asarray(idx, dtype=np.int64))
             patch_row_template[fi, k] = rid
             locals_row.append(np.asarray(idx, dtype=np.int64))
         patch_row_local.append(locals_row)
@@ -379,7 +385,8 @@ def build_stencils(vertices: np.ndarray, quads: np.ndarray, frac_bits: int = WEI
         + len(template_rows) * 16 * template_kmax * 2)
     return StencilMesh(topo.vertices, topo.quads, topo, patch_neighbors,
                        patch_template, template_rows, template_kmax,
-                       patch_row_template, row_template_weights, patch_row_local, stats)
+                       patch_row_template, row_template_weights, patch_row_local,
+                       stats=stats, row_template_slots=row_template_slots)
 
 
 def apply_stencils_float(vertices: np.ndarray, st: StencilMesh) -> np.ndarray:
@@ -424,3 +431,337 @@ def _round_div(a, b: int):
         a = -a
         b = -b
     return np.where(a >= 0, (a + b // 2) // b, -((-a + b // 2) // b))
+
+
+# --------------------------------------------------------------------------- #
+# 规范角色排序（M2.4b 存储压缩）
+# --------------------------------------------------------------------------- #
+#
+# 每片的 16 行用到的顶点只可能来自：
+#   slot 0..3   面片四个角点 c0..c3
+#   slot 4..11  四条边各自「另一侧的面」的两个顶点（近 c_i / 近 c_{i+1}）
+#   slot 12..15 边界角点的环外边界邻居（很少用）
+# 只要把每片邻域按这个固定顺序排好，每一行用到的局部索引就只取决于
+# 该片的局部连接（也就是行模板），不需要逐片存。`build_stencils` 同时
+# 算好这张 slot 表；资产格式 mode=2 只存 slot 表 + 行模板号 + 模板里的
+# slot 序列，读回时再展开成 patch_row_local，渲染通路不变。
+
+
+def _patch_slots(topo: CageTopology, fi: int):
+    """返回 (slots, 全局顶点->slot 映射, 每行 slot 序列, 是否有未映射项)。"""
+    c = [int(x) for x in topo.quads[fi]]
+    slots: List[int] = list(c) + [0] * 8 + [0] * 4
+    have = [False] * 16
+    for i in range(4):
+        have[i] = True
+
+    def edge_other(i):
+        a, b = c[i], c[(i + 1) % 4]
+        edge = (a, b) if a < b else (b, a)
+        for fj, u, w in topo.edge_faces.get(edge, []):
+            if fj == fi:
+                continue
+            f = [int(x) for x in topo.quads[fj]]
+            others = [x for x in f if x not in (a, b)]
+            # 在邻面里与 a / b 相邻的那个
+            na = nb = None
+            for x in others:
+                xa = abs(f.index(x) - f.index(a)) % 4
+                xb = abs(f.index(x) - f.index(b)) % 4
+                if xa in (1, 3):
+                    na = x
+                elif xb in (1, 3):
+                    nb = x
+            if na is None and others:
+                na = others[0]
+            if nb is None and len(others) > 1:
+                nb = others[1]
+            return na, nb
+        return None, None
+
+    for i in range(4):
+        na, nb = edge_other(i)
+        if na is not None:
+            slots[4 + 2 * i] = int(na)
+            have[4 + 2 * i] = True
+        if nb is not None:
+            slots[5 + 2 * i] = int(nb)
+            have[5 + 2 * i] = True
+    # 边界角点的环外邻居
+    for i in range(4):
+        v = c[i]
+        if not topo.boundary[v]:
+            continue
+        extra = None
+        for a, b in topo.vertex_edges[v]:
+            k = (a, b) if a < b else (b, a)
+            if k not in topo.boundary_edges:
+                continue
+            other = b if a == v else a
+            if other not in slots:
+                extra = int(other)
+                break
+        slots[12 + i] = int(extra) if extra is not None else 0
+        have[12 + i] = True if extra is not None else False
+    return slots, have
+
+
+def _canonical_slots(topo: CageTopology, fi: int):
+    """按「角点 -> 各角点的一环（按环上角度）」的规范顺序排邻域。
+
+    返回 (slots, slot_of)：slots 是全局顶点索引列表（可能有重复，重复是
+    安全的，因为同一个顶点在环上的两个位置都指向它），slot_of 是
+    顶点 -> 第一个 slot 的映射。角点固定占 0..3。
+    """
+    c = [int(x) for x in topo.quads[fi]]
+    v = topo.vertices
+    slots: List[int] = list(c)
+    used = set(c)
+    # 面片法线（用于排序一环）
+    p = v[c]
+    nrm = np.cross(p[2] - p[0], p[3] - p[1])
+    ln = float(np.linalg.norm(nrm))
+    nrm = nrm / ln if ln > 1e-12 else np.array([0.0, 0.0, 1.0])
+    for i in range(4):
+        vv = c[i]
+        ring = []
+        for a, b in topo.vertex_edges.get(vv, []):
+            other = b if a == vv else a
+            if other in used:
+                continue
+            ring.append(int(other))
+        for fj in topo.vertex_faces.get(vv, []):
+            f = [int(x) for x in topo.quads[fj]]
+            idx = f.index(vv)
+            diag = f[(idx + 2) % 4]
+            if diag not in used:
+                ring.append(int(diag))
+        ring = sorted(set(ring))
+        if len(ring) > 1:
+            # 以「指向下一个角点」的方向为 0 角，按环上角度排序
+            base = v[c[(i + 1) % 4]] - v[vv]
+            base = base - nrm * float(base @ nrm)
+            lb = np.linalg.norm(base)
+            if lb < 1e-12:
+                base = v[c[(i - 1) % 4]] - v[vv]
+                base = base - nrm * float(base @ nrm)
+                lb = np.linalg.norm(base)
+            base = base / lb if lb > 1e-12 else np.array([1.0, 0.0, 0.0])
+            side = np.cross(nrm, base)
+            ang = []
+            for x in ring:
+                d = v[x] - v[vv]
+                d = d - nrm * float(d @ nrm)
+                ang.append((float(np.arctan2(d @ side, d @ base)), x))
+            ang.sort()
+            ring = [x for _, x in ang]
+        slots.extend(ring)
+    slot_of: Dict[int, int] = {}
+    uniq: List[int] = []
+    for x in slots:
+        if x not in slot_of:
+            slot_of[x] = len(uniq)
+            uniq.append(x)
+    return uniq, slot_of
+
+
+# --------------------------------------------------------------------------- #
+# 面片几何自检（M2.4c）
+# --------------------------------------------------------------------------- #
+#
+# 模板算错（角色排序错、索引错、边界规则错）的后果不是崩溃，而是面片静默塌成
+# 一条线：顶点数、面积都在，渲染出来却是几个像素。所以每次编译都做两项与模板
+# 实现无关的检查：
+#
+#   1. 角点检查：每片 4 个角的 Bézier 控制点必须等于该笼顶点的 Catmull–Clark
+#      极限位置（内部 (n^2 V + 4 ΣE + ΣD)/(n(n+5))；边界 (4V + W1 + W2)/6）。
+#      这里从拓扑重新算一遍，不读模板行，因此能抓到「权重配到错误的笼顶点」。
+#   2. 面积检查：16 个控制点围成的控制网面积与笼上该四边面面积同量级。
+#      比值 < 0.2 视为塌陷（编译报错）；> 5 说明笼上那个四边面本身退化
+#      （顶点几乎共线），面片本身没塌，按警告列出。
+
+AREA_RATIO_LOW = 0.2
+AREA_RATIO_HIGH = 5.0
+# Q14 权重量化会带来 ~1e-4 m 量级的角点噪声，所以容差取 1 mm：
+# 角色配错（把行权重给到相邻笼顶点）移动的是毫米到厘米量级。
+CORNER_TOL_M = 1e-3
+
+
+class PatchGeometryError(Exception):
+    """模板产出了塌陷的面片。"""
+
+
+def patch_control_points(vertices: np.ndarray, st: StencilMesh) -> np.ndarray:
+    """向量化导出每片 16 个控制点（浮点）。形状 (P,4,4,3)。"""
+    v = np.asarray(vertices, dtype=np.float64)
+    P = st.num_patches
+    K = 1
+    for rows in st.patch_row_local:
+        for a in rows:
+            K = max(K, int(len(a)))
+    idx = np.zeros((P, 16, K), dtype=np.int64)
+    w = np.zeros((P, 16, K), dtype=np.float64)
+    for p in range(P):
+        neigh = np.asarray(st.patch_neighbors[p], dtype=np.int64)
+        for k in range(16):
+            loc = np.asarray(st.patch_row_local[p][k], dtype=np.int64)
+            ww = np.asarray(st.row_template_weights[int(st.patch_row_template[p, k])],
+                            dtype=np.float64) / float(WEIGHT_ONE)
+            n = min(int(len(loc)), int(len(ww)))
+            idx[p, k, :n] = neigh[loc[:n]]
+            w[p, k, :n] = ww[:n]
+    return (v[idx] * w[..., None]).sum(axis=2).reshape(P, 4, 4, 3)
+
+
+def control_net_area(C: np.ndarray) -> np.ndarray:
+    """16 个控制点围成的控制网面积（3×3 个子四边形三角化）。"""
+    p = np.asarray(C, dtype=np.float64).reshape(-1, 4, 4, 3)
+    s = np.zeros(p.shape[0], dtype=np.float64)
+    for j in range(3):
+        for i in range(3):
+            q00 = p[:, j, i]
+            q10 = p[:, j, i + 1]
+            q01 = p[:, j + 1, i]
+            q11 = p[:, j + 1, i + 1]
+            s += 0.5 * np.linalg.norm(np.cross(q10 - q00, q01 - q00), axis=1)
+            s += 0.5 * np.linalg.norm(np.cross(q11 - q10, q01 - q10), axis=1)
+    return s
+
+
+def catmull_clark_limit_positions(vertices: np.ndarray, quads: np.ndarray,
+                                  return_affine: bool = False):
+    """Catmull–Clark 极限位置规则，直接由拓扑算（不经过模板行）。
+
+    极限位置规则的前提是「角点 mask 权重和为 1」。面上出现非流形捏点
+    （一条边被 3 个以上四边面共用、或一个顶点上有多片独立的扇）时，
+    Σ权重 > 1，规则不再成立；`return_affine=True` 时同时返回每个顶点
+    是否满足该前提，供自检把「非流形」和「角色配错」分开。
+    """
+    topo = build_topology(vertices, quads)
+    v = np.asarray(vertices, dtype=np.float64)
+    out = np.zeros_like(v)
+    affine = np.ones(topo.num_vertices, dtype=bool)
+    for vi in range(topo.num_vertices):
+        n = int(topo.valence[vi])
+        edges = topo.vertex_edges.get(vi, [])
+        faces = topo.vertex_faces.get(vi, [])
+        if n == 0 or not faces:
+            out[vi] = v[vi]
+            continue
+        if topo.boundary[vi]:
+            bneigh = []
+            for a, b in edges:
+                k = (a, b) if a < b else (b, a)
+                if k in topo.boundary_edges:
+                    bneigh.append(int(b if a == vi else a))
+            bneigh = sorted(set(bneigh))
+            if len(bneigh) >= 2:
+                out[vi] = (4.0 * v[vi] + v[bneigh[0]] + v[bneigh[1]]) / 6.0
+            else:
+                out[vi] = v[vi]
+            continue
+        acc = float(n * n) * v[vi]
+        for a, b in edges:
+            acc = acc + 4.0 * v[int(b if a == vi else a)]
+        seen = set()
+        ndiag = 0
+        for fi in faces:
+            f = [int(x) for x in topo.quads[fi]]
+            diag = f[(f.index(vi) + 2) % 4]
+            if (fi, diag) in seen:
+                continue
+            seen.add((fi, diag))
+            acc = acc + v[diag]
+            ndiag += 1
+        out[vi] = acc / float(n * (n + 5))
+        # 权重的分子和必须是 5n 才等于 1（4·价 + 对角数 = 5n）
+        if 4 * len(edges) + ndiag != 5 * n:
+            affine[vi] = False
+    if return_affine:
+        return out, affine
+    return out
+
+
+def check_patch_geometry(vertices: np.ndarray, quads: np.ndarray,
+                         st: StencilMesh | None = None,
+                         patch_unit: np.ndarray | None = None,
+                         unit_names: List[str] | None = None,
+                         area_low: float = AREA_RATIO_LOW,
+                         area_high: float = AREA_RATIO_HIGH,
+                         corner_tol: float = CORNER_TOL_M,
+                         max_report: int = 12) -> dict:
+    """检查每片控制点的角点位置与面积。返回统计与违规清单。
+
+    违规清单里的元素是 (单元名, 面片号, 数值)，单元名在没给 patch_unit 时为空串。
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    q = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    if st is None:
+        st = build_stencils(v, q)
+    C = patch_control_points(v, st)
+    limit, affine = catmull_clark_limit_positions(v, q, return_affine=True)
+    P = q.shape[0]
+
+    corners = np.stack([C[:, 0, 0], C[:, 0, 3], C[:, 3, 3], C[:, 3, 0]], axis=1)
+    want = limit[q[:, [0, 1, 2, 3]]]
+    corner_err = np.linalg.norm(corners - want, axis=2)
+    # 非流形捏点上的角点不参与「角色配错」判定（极限位置规则在那里不成立），
+    # 单独统计，避免把笼本身的非流形算成模板错。
+    corner_affine = affine[q[:, [0, 1, 2, 3]]]
+    corner_err_affine = np.where(corner_affine, corner_err, 0.0).max(axis=1)
+    corner_err = corner_err.max(axis=1)
+    nonmanifold = (~corner_affine).any(axis=1)
+
+    net = control_net_area(C)
+    cage = 0.5 * np.linalg.norm(np.cross(v[q[:, 2]] - v[q[:, 0]],
+                                         v[q[:, 3]] - v[q[:, 1]]), axis=1)
+    ratio = net / np.maximum(cage, 1e-12)
+
+    units = (np.asarray(patch_unit, dtype=np.int64) if patch_unit is not None
+             else np.zeros(P, dtype=np.int64))
+    names = list(unit_names) if unit_names is not None else []
+
+    def label(i):
+        ui = int(units[i])
+        nm = names[ui] if 0 <= ui < len(names) else ""
+        return (nm, int(i))
+
+    def as_rows(mask, values):
+        rows = []
+        for i in np.nonzero(mask)[0]:
+            nm, pi = label(int(i))
+            rows.append((nm, pi, float(values[int(i)])))
+        return rows
+
+    collapsed = as_rows(ratio < float(area_low), ratio)
+    inflated = as_rows(ratio > float(area_high), ratio)
+    corner_bad = as_rows(corner_err_affine > float(corner_tol), corner_err_affine)
+    nonmanifold_patches = [label(int(i)) for i in np.nonzero(nonmanifold)[0]]
+    return {
+        "patches": int(P),
+        "area_ratio_min": float(ratio.min()) if P else 0.0,
+        "area_ratio_median": float(np.median(ratio)) if P else 0.0,
+        "area_ratio_max": float(ratio.max()) if P else 0.0,
+        "corner_err_max_mm": float(corner_err_affine.max() * 1000.0) if P else 0.0,
+        "collapsed": collapsed[:max_report],
+        "collapsed_count": len(collapsed),
+        "inflated": inflated[:max_report],
+        "inflated_count": len(inflated),
+        "corner_bad": corner_bad[:max_report],
+        "corner_bad_count": len(corner_bad),
+        "nonmanifold": nonmanifold_patches[:max_report],
+        "nonmanifold_count": len(nonmanifold_patches),
+        "area_low": float(area_low),
+        "area_high": float(area_high),
+    }
+
+
+def describe_patch_problem(rows, kind: str) -> str:
+    head = {"collapsed": "塌陷面片（面积比 < 阈值）",
+            "inflated": "笼上退化四边面（面积比 > 阈值）",
+            "nonmanifold": "非流形捏点上的面片（极限位置规则不适用）",
+            "corner": "角点与极限位置不符"}[kind]
+    parts = []
+    for nm, pi, val in rows:
+        parts.append(f"{nm or '<unit>'}#{pi} ({val:.3f})")
+    return f"{head}: " + ", ".join(parts)

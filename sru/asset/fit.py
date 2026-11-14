@@ -102,6 +102,82 @@ def nearest_targets(points: np.ndarray, ov: np.ndarray, ot: np.ndarray,
     return cp, dist, on, keep
 
 
+class LayerMatcher:
+    """按分量分层的最近点查询：只在自己的原分量三角形里找对应点。
+
+    M2.4 的拟合把整个单元的三角形混在一起查最近点，上衣的躯干会吸到袖口、
+    发束会吸到另一层头发上，这是「上衣鼓包、头发成板」的主要原因之一。
+    """
+
+    def __init__(self, ov: np.ndarray, ot: np.ndarray, orig_comp: np.ndarray | None,
+                 k: int = 16):
+        from scipy.spatial import cKDTree
+
+        self.ov = np.asarray(ov, dtype=np.float64)
+        self.ot = np.asarray(ot, dtype=np.int64)
+        self.k = int(k)
+        self.layers: dict[int, dict] = {}
+        if orig_comp is None or self.ot.shape[0] == 0:
+            layers = {-1: np.arange(self.ot.shape[0])}
+        else:
+            oc = np.asarray(orig_comp, dtype=np.int64)
+            tri_comp = oc[self.ot[:, 0]]
+            layers = {}
+            for c in np.unique(tri_comp):
+                layers[int(c)] = np.nonzero(tri_comp == c)[0]
+        for c, idx in layers.items():
+            tri = self.ot[idx]
+            a = self.ov[tri[:, 0]]
+            b = self.ov[tri[:, 1]]
+            cc = self.ov[tri[:, 2]]
+            cen = (a + b + cc) / 3.0
+            self.layers[c] = {"a": a, "b": b, "c": cc, "tree": cKDTree(cen),
+                              "n": int(tri.shape[0])}
+
+    def query(self, points: np.ndarray, comp: np.ndarray):
+        """points (N,3) 与每个点的分量编号 comp (N,)；返回 (cp, dist, normal, ok)。"""
+        from .quadcheck import _closest_points_multi
+
+        pts = np.asarray(points, dtype=np.float64)
+        comp = np.asarray(comp, dtype=np.int64)
+        cp = np.zeros_like(pts)
+        on = np.zeros_like(pts)
+        dist = np.full(pts.shape[0], np.inf)
+        ok = np.zeros(pts.shape[0], dtype=bool)
+        for c in np.unique(comp):
+            sel = comp == c
+            layer = self.layers.get(int(c))
+            if layer is None:
+                layer = self.layers.get(-1)
+            if layer is None:
+                continue
+            p = pts[sel]
+            kk = min(self.k, layer["n"])
+            dd, ii = layer["tree"].query(p, k=kk)
+            if kk == 1:
+                ii = ii[:, None]
+            best = np.full(p.shape[0], np.inf)
+            bp = np.zeros_like(p)
+            bn = np.zeros_like(p)
+            for j in range(kk):
+                col = ii[:, j]
+                cpt, dj = _closest_points_multi(p, layer["a"][col], layer["b"][col],
+                                                layer["c"][col])
+                take = dj < best
+                best[take] = dj[take]
+                bp[take] = cpt[take]
+                tn = np.cross(layer["b"][col] - layer["a"][col],
+                              layer["c"][col] - layer["a"][col])
+                ln = np.linalg.norm(tn, axis=1)
+                ln[ln < 1e-30] = 1.0
+                bn[take] = (tn / ln[:, None])[take]
+            cp[sel] = bp
+            on[sel] = bn
+            dist[sel] = best
+            ok[sel] = True
+        return cp, dist, on, ok
+
+
 def sample_normals(C: np.ndarray, n_samples: int = 8) -> np.ndarray:
     """从 Bézier 控制点差分得到采样点法线（浮点，仅拟合过滤用）。"""
     P = C.shape[0]
@@ -125,10 +201,17 @@ def sample_normals(C: np.ndarray, n_samples: int = 8) -> np.ndarray:
 
 def fit_unit(u: CageUnit, n_samples: int = 8, iterations: int = 4,
              lam_rel: float = 0.5, boundary_lam_rel: float = 5.0,
+             pin_boundary: bool | None = None, layer_constrained: bool = True,
              verbose: bool = False):
-    """对一个单元拟合，返回 (fitted_vertices, stats)。"""
+    """对一个单元拟合，返回 (fitted_vertices, stats)。
+
+    - layer_constrained：每个采样点只在自己所属的原分量三角形里找对应点；
+    - pin_boundary：边界顶点完全不参与求解（笼边界已按原边界弧长重采样）。
+    """
     if u.orig_tris.shape[0] == 0:
         return u.vertices.copy(), {"skipped": True}
+    if pin_boundary is None:
+        pin_boundary = bool(getattr(u, "pin_boundary", False))
     st = build_stencils(u.vertices, u.quads)
     M, S = build_M(st, n_samples=n_samples)
     P0 = u.vertices.copy()
@@ -152,38 +235,72 @@ def fit_unit(u: CageUnit, n_samples: int = 8, iterations: int = 4,
             bmask[b] = True
     reg_vec = np.full(V, reg)
     reg_vec[bmask] = max(reg, boundary_lam_rel * base)
-    A = (MtM + coo_matrix((reg_vec, (np.arange(V), np.arange(V))), shape=(V, V))).tocsc()
+
+    # 分层面板：每个面片属于哪个原分量（邻域顶点分量投票）
+    patch_comp = None
+    matcher = None
+    if layer_constrained and u.cage_comp is not None:
+        cage_comp = np.asarray(u.cage_comp, dtype=np.int64)
+        patch_comp = np.zeros(st.num_patches, dtype=np.int64)
+        for p, neigh in enumerate(st.patch_neighbors):
+            vals, counts = np.unique(cage_comp[neigh], return_counts=True)
+            patch_comp[p] = int(vals[int(np.argmax(counts))])
+        matcher = LayerMatcher(u.orig_vertices, u.orig_tris,
+                               getattr(u, "orig_comp", None), k=16)
+    row_comp = None
+    if patch_comp is not None:
+        row_comp = np.repeat(patch_comp, S)
+
+    def targets(pts, nrm):
+        if matcher is not None:
+            cp, dist, on, ok = matcher.query(pts, row_comp)
+            keep = ok.copy()
+            if nrm is not None and on.size:
+                keep &= np.sum(nrm * on, axis=1) > 0.15
+            return cp, dist, on, keep
+        return nearest_targets(pts, u.orig_vertices, u.orig_tris, normals=nrm)
+
+    # 固定集（边界钉住）
+    fixed = bmask if pin_boundary else np.zeros(V, dtype=bool)
+    free = ~fixed
+    free_idx = np.nonzero(free)[0]
+    if free_idx.size == 0:
+        return P0, {"skipped": True, "pinned": int(fixed.sum())}
+    MtM_ff = MtM[free][:, free].tocsc()
+    MtM_fb = MtM[free][:, fixed]
+    reg_free = reg_vec[free_idx]
+    A = (MtM_ff + coo_matrix((reg_free, (np.arange(free_idx.size), np.arange(free_idx.size))),
+                             shape=(free_idx.size, free_idx.size))).tocsc()
+    fixed_rhs = np.asarray(MtM_fb @ P0[fixed]) if fixed.any() else np.zeros((free_idx.size, 3))
+    if fixed_rhs.ndim == 1:
+        fixed_rhs = np.zeros((free_idx.size, 3))
 
     B, U, Vg = bezier_samples(n_samples)
-    normals_flat = None
     last_keep = None
+    med_before = None
     for it in range(iterations):
         C = compute_C(P, st)
-        # 采样点位置 = M @ P
         pts = np.asarray(M @ P)
         nrm = sample_normals(C, n_samples=n_samples)
-        cp, dist, on, keep = nearest_targets(pts, u.orig_vertices, u.orig_tris,
-                                             normals=nrm)
-        # 距离过大的对应也丢掉（多层结构/错误层）
+        cp, dist, on, keep = targets(pts, nrm)
         if np.any(keep):
             lim = max(1e-4, float(np.percentile(dist[keep], 99.0)) * 2.0)
             keep &= dist < lim
+        if not np.any(np.isfinite(dist)):
+            return P0, {"skipped": True, "reason": "no layer match"}
         if keep.sum() < 32:
             keep = np.ones_like(keep)
-        last_keep = keep
         med_before = float(np.median(dist[keep]))
         P_prev = P.copy()
         Mk = M[keep]
         T = cp[keep]
         MtT = Mk.T @ T
         for c in range(3):
-            rhs = np.asarray(MtT[:, c]).reshape(-1) + reg_vec * P0[:, c]
+            rhs = np.asarray(MtT[:, c]).reshape(-1)[free_idx] + reg_free * P0[free_idx, c] \
+                - fixed_rhs[:, c]
             sol = spsolve(A, rhs)
-            P[:, c] = np.asarray(sol, dtype=np.float64)
+            P[free_idx, c] = np.asarray(sol, dtype=np.float64)
         # 信任域：每个顶点每轮最多移动约一个笼边；防止薄片翻折/飞点。
-        step = P - P
-        # 上一轮的 P 是 P_prev，这里用当前解与 P_prev 的差
-        # （P 在循环开始时保存为 P_prev）
         edge_len = []
         for f in u.quads:
             for a, b in ((f[0], f[1]), (f[1], f[2]), (f[2], f[3]), (f[3], f[0])):
@@ -194,7 +311,6 @@ def fit_unit(u: CageUnit, n_samples: int = 8, iterations: int = 4,
         n = np.linalg.norm(step, axis=1)
         scale = np.minimum(1.0, lim / np.maximum(n, 1e-12))
         P_sol = P_prev + step * scale[:, None]
-        # 回溯线搜索：只接受让中位误差下降的步长
         alpha = 1.0
         accepted = False
         for _ in range(5):
@@ -202,8 +318,7 @@ def fit_unit(u: CageUnit, n_samples: int = 8, iterations: int = 4,
             pts_try = np.asarray(M @ P_try)
             C_try = compute_C(P_try, st)
             nrm_try = sample_normals(C_try, n_samples=n_samples)
-            _, dist_try, _, keep_try = nearest_targets(pts_try, u.orig_vertices, u.orig_tris,
-                                                       normals=nrm_try)
+            _, dist_try, _, keep_try = targets(pts_try, nrm_try)
             if keep_try.sum() >= 32:
                 med_try = float(np.median(dist_try[keep_try]))
             else:
@@ -225,13 +340,15 @@ def fit_unit(u: CageUnit, n_samples: int = 8, iterations: int = 4,
     C = compute_C(P, st)
     pts = np.asarray(M @ P)
     nrm = sample_normals(C, n_samples=n_samples)
-    cp, dist, on, keep = nearest_targets(pts, u.orig_vertices, u.orig_tris, normals=nrm)
+    cp, dist, on, keep = targets(pts, nrm)
     stats = {
         "forward_median_mm": float(np.median(dist[keep]) * 1000.0),
         "forward_p95_mm": float(np.percentile(dist[keep], 95) * 1000.0),
         "forward_max_mm": float(np.max(dist[keep]) * 1000.0),
         "samples": int(keep.sum()),
         "kept_ratio": float(keep.mean()),
+        "pinned_boundary": int(fixed.sum()),
+        "layer_constrained": bool(matcher is not None),
     }
     return P, stats
 
@@ -298,6 +415,13 @@ def run_fit(budget: int, out_root: Path | None = None, units: List[CageUnit] | N
         if verbose:
             print(f"[{i+1}/{len(units)}] {u.safe_name} V={u.vertices.shape[0]} Q={u.quads.shape[0]}", flush=True)
         P, stats = fit_unit(u, n_samples=n_samples, iterations=iterations, verbose=verbose)
+        # 口内小件的前后关系保护：控制点的 +z（朝向镜头）不得越过初始笼
+        # 顶点 0.3 mm 以上。笼顶点在原始口内表面上，这条上限保证面片曲面
+        # 不会鼓到嘴唇/脸皮前面（M2.4 脸部图里「嘴像张开」的根因之一）。
+        if getattr(u, "group", "") == "mouth" and "lip" not in u.safe_name:
+            P = np.asarray(P, dtype=np.float64).copy()
+            P[:, 2] = np.minimum(P[:, 2], np.asarray(u.vertices)[:, 2] + 3e-4)
+            stats["z_clamped"] = True
         ev = evaluate_unit(u, P)
         np.savez(out_root / f"{u.safe_name}.npz", vertices=P, quads=u.quads,
                  target=np.int32(u.target))
@@ -311,3 +435,22 @@ def run_fit(budget: int, out_root: Path | None = None, units: List[CageUnit] | N
     (out_root / "_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False),
                                             encoding="utf-8")
     return summary
+
+
+def surface_error(vertices: np.ndarray, quads: np.ndarray, ov: np.ndarray,
+                  ot: np.ndarray, n_samples: int = 4) -> dict:
+    """不拟合，直接量「笼顶点导出的面片曲面」到原网格的距离（中位/95%，mm）。
+
+    用于在几种笼路线之间做选择（规则网格 vs 模板路线）。
+    """
+    if np.asarray(quads).shape[0] == 0 or np.asarray(ot).shape[0] == 0:
+        return {"median_mm": float("inf"), "p95_mm": float("inf")}
+    st = build_stencils(vertices, quads)
+    M, S = build_M(st, n_samples=n_samples)
+    pts = np.asarray(M @ np.asarray(vertices, dtype=np.float64))
+    cp, dist, _, keep = nearest_targets(pts, ov, ot, normals=None)
+    if not np.any(np.isfinite(dist)):
+        return {"median_mm": float("inf"), "p95_mm": float("inf")}
+    d = dist[np.isfinite(dist)]
+    return {"median_mm": float(np.median(d) * 1000.0),
+            "p95_mm": float(np.percentile(d, 95) * 1000.0)}

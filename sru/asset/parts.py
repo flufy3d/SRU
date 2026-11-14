@@ -559,6 +559,9 @@ GROUP_TARGET_SHARE: Dict[str, float] = {
 
 CATEGORY_WEIGHT: Dict[str, float] = {
     "脸皮": 1.0,
+    "眼睛-眼白": 1.0,
+    "眼睛-虹膜": 1.4,
+    "眼睛-高光": 0.6,
     "脸部-额头": 1.0,
     "脸部-耳朵": 0.5,
     "脸部-鼻子": 0.8,
@@ -739,8 +742,8 @@ def _classify_head_components(
         merged_tri = np.concatenate(tris, axis=0)
         merged_stats = component_stats(merged_pos, merged_tri)
         # 单元类别：眼球组用「眼睛」，其余用分类
-        if category == "眼睛":
-            unit_cat = "眼睛"
+        if category in ("眼睛", "眼睛-眼白", "眼睛-虹膜", "眼睛-高光"):
+            unit_cat = category
         elif category == "眉毛":
             unit_cat = "眉毛"
         elif category == "睫毛":
@@ -761,6 +764,9 @@ def _classify_head_components(
             "脸部-耳朵": "face_ear",
             "头部-后脑皮肤": "head_back",
             "眼睛": "eye",
+            "眼睛-眼白": "eyewhite",
+            "眼睛-虹膜": "iris",
+            "眼睛-高光": "eyehi",
             "眉毛": "brow",
             "睫毛": "lash",
             "脸部-未识别": "face_unknown",
@@ -794,11 +800,17 @@ def _classify_head_components(
         sel = [i for i, c, g, n, s in assignments if c == cat]
         if sel:
             make_unit(sel, cat, grp)
-    # 左右眼球组：眼睛类别按 x 符号分两组
+    # 左右眼球组：把「眼白 / 虹膜 / 高光」拆成独立单元，各自一个笼和材质。
+    # 原来的做法把 4 个分量塞进一个笼，虹膜的小盘片被 60 mm 的眼球笼吞掉，
+    # 渲染出来就是「不规则蓝色块、左右不对称」。
     for side in ("x负", "x正"):
         sel = [i for i, c, g, n, s in assignments if c == "眼睛" and s == side]
-        if sel:
-            make_unit(sel, "眼睛", "eyes")
+        if not sel:
+            continue
+        sel = sorted(sel, key=lambda i: -stats_list[i].surface_area)
+        roles = ["眼睛-眼白", "眼睛-虹膜"] + ["眼睛-高光"] * max(0, len(sel) - 2)
+        for i, role in zip(sel, roles):
+            make_unit([i], role, "eyes")
     # 眉毛、睫毛按左右
     for cat, grp in (("眉毛", "brow_lash"), ("睫毛", "brow_lash")):
         for side in ("x负", "x正"):

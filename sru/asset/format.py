@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00020001
+FORMAT_VERSION = 0x00020002
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -90,6 +90,9 @@ class SruAsset:
     patch_row_local: List[List[np.ndarray]] = field(default_factory=list)
     stencil_weights: List[np.ndarray] = field(default_factory=list)
     stencil_frac_bits: int = 14
+    # M2.4b：行模板的规范角色 slot 序列（与 stencil_weights 一一对应）。
+    # 有它时 PATCH 用 mode=2，不再逐片存行局部索引。
+    stencil_slots: List[np.ndarray] = field(default_factory=list)
 
     @property
     def num_control_points(self) -> int:
@@ -201,7 +204,36 @@ def write_sru(path, asset: SruAsset) -> None:
         slot_arr = np.asarray(asset.patch_texture_slot, dtype=np.int64).reshape(P).astype(np.int16)
         disp_arr = np.asarray(asset.patch_max_displacement, dtype=np.int64).reshape(P).astype(np.int16)
 
-        if asset.stencil_mode:
+        if asset.stencil_mode and len(asset.stencil_slots) == len(asset.stencil_weights)                 and len(asset.stencil_slots) > 0:
+            # mode=2：每片只存邻域索引 + 16 个行模板号；行局部索引由模板里的
+            # 规范角色 slot 序列推出（不逐片存）。
+            neigh = [np.asarray(x, dtype=np.int64).reshape(-1) for x in asset.patch_neighbors]
+            neigh_off = np.zeros(P + 1, dtype=np.uint64)
+            for i, a in enumerate(neigh):
+                neigh_off[i + 1] = neigh_off[i] + a.size
+            neigh_flat = np.concatenate(neigh).astype(np.uint16) if neigh else np.zeros(0, dtype=np.uint16)
+            rids = np.asarray(asset.patch_row_template, dtype=np.int64).reshape(P, 16).astype(np.uint16)
+            parts = [struct.pack("<IB", P, 2)]
+            parts.append(neigh_off.astype("<u4").tobytes())
+            parts.append(neigh_flat.tobytes())
+            parts.append(rids.tobytes())
+            parts.append(mat_arr.tobytes())
+            parts.append(ds_arr.tobytes())
+            parts.append(flip_arr.tobytes())
+            parts.append(slot_arr.tobytes())
+            parts.append(disp_arr.tobytes())
+            _write_chunk(f, CHUNK_PATCH, b"".join(parts))
+            st_parts = [struct.pack("<IB", len(asset.stencil_weights), int(asset.stencil_frac_bits))]
+            for w, sl in zip(asset.stencil_weights, asset.stencil_slots):
+                a = np.asarray(w, dtype=np.int64).reshape(-1)
+                b = np.asarray(sl, dtype=np.int64).reshape(-1)
+                if a.size != b.size:
+                    raise SruFormatError("stencil 权重与 slot 数量不一致")
+                st_parts.append(struct.pack("<H", int(a.size)))
+                st_parts.append(a.astype(np.int16).tobytes())
+                st_parts.append(b.astype(np.uint8).tobytes())
+            _write_chunk(f, CHUNK_STENCIL, b"".join(st_parts))
+        elif asset.stencil_mode:
             neigh = [np.asarray(x, dtype=np.int64).reshape(-1) for x in asset.patch_neighbors]
             neigh_off = np.zeros(P + 1, dtype=np.uint64)
             for i, a in enumerate(neigh):
@@ -302,8 +334,9 @@ def read_sru(path) -> SruAsset:
     if data[:4] != MAGIC:
         raise SruFormatError(f"魔数不符: {data[:4]!r}")
     version = struct.unpack("<I", data[4:8])[0]
-    if version != FORMAT_VERSION:
+    if (version >> 8) != (FORMAT_VERSION >> 8):
         raise SruFormatError(f"格式版本不符: {version:#x} != {FORMAT_VERSION:#x}")
+    # 同 major.minor 的补丁版本可以互读（0.2.1 的 mode=1 文件仍能读）。
     ctrl_frac_bits, ctrl_coord_bits, skin_weight_frac, reserved = struct.unpack("<BBBB", data[8:12])
     num_ctrl, num_patches = struct.unpack("<II", data[12:20])
     off = 20
@@ -379,7 +412,7 @@ def read_sru(path) -> SruAsset:
         o += n
         return arr
 
-    stencil_mode = (mode == 1)
+    stencil_mode = mode in (0, 1, 2) and mode != 0
     patch_neighbors = []
     patch_row_template = np.zeros((0, 16), dtype=np.int64)
     patch_row_local = []
@@ -390,6 +423,12 @@ def read_sru(path) -> SruAsset:
     if mode == 0:
         idx_flat = read_arr(np.uint16, num_patches * 16).astype(np.int64).reshape(num_patches, 4, 4)
         basis_arr = read_arr(np.uint8, num_patches).astype(np.int8).reshape(num_patches)
+    elif mode == 2:
+        n_off = read_arr(np.uint32, num_patches + 1).astype(np.int64)
+        n_flat = read_arr(np.uint16, int(n_off[-1]) if n_off.size else 0).astype(np.int64)
+        patch_neighbors = [n_flat[n_off[i]:n_off[i + 1]] for i in range(num_patches)]
+        patch_row_template = read_arr(np.uint16, num_patches * 16).astype(np.int64).reshape(num_patches, 16)
+        patch_row_local = None   # 由 STENCIL 的 slot 序列表展开
     elif mode == 1:
         n_off = read_arr(np.uint32, num_patches + 1).astype(np.int64)
         n_flat = read_arr(np.uint16, int(n_off[-1]) if n_off.size else 0).astype(np.int64)
@@ -412,6 +451,7 @@ def read_sru(path) -> SruAsset:
     slot_arr = read_arr(np.int16, num_patches).astype(np.int32).reshape(num_patches)
     disp_arr = read_arr(np.int16, num_patches).astype(np.int32).reshape(num_patches)
 
+    stencil_slots = []
     if stencil_mode:
         if CHUNK_STENCIL not in chunks:
             raise SruFormatError("缺少 STENCIL chunk")
@@ -430,6 +470,18 @@ def read_sru(path) -> SruAsset:
                 raise SruFormatError("STENCIL 数据不足")
             stencil_weights.append(np.frombuffer(q[oo:oo + nb], dtype=np.int16).astype(np.int64))
             oo += nb
+            if mode == 2:
+                if oo + n_terms > len(q):
+                    raise SruFormatError("STENCIL slot 数据不足")
+                stencil_slots.append(np.frombuffer(q[oo:oo + n_terms], dtype=np.uint8).astype(np.int64))
+                oo += n_terms
+    if mode == 2:
+        if not stencil_slots:
+            raise SruFormatError("mode=2 缺少 STENCIL slot 序列")
+        patch_row_local = []
+        for i in range(num_patches):
+            rows = [stencil_slots[int(patch_row_template[i, k])] for k in range(16)]
+            patch_row_local.append(rows)
 
     # SKIN
     bone_names = []
@@ -536,6 +588,7 @@ def read_sru(path) -> SruAsset:
         metadata=metadata,
         texture_chunk=texture_raw,
         stencil_mode=stencil_mode,
+        stencil_slots=stencil_slots,
         patch_neighbors=patch_neighbors,
         patch_row_template=patch_row_template,
         patch_row_local=patch_row_local,

@@ -11,6 +11,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 CAGE_ROOT = REPO / "tmp" / "cage_quad"
+CAGE_ROOT_GRID = REPO / "tmp" / "cage_grid"
 ORIG_ROOT = REPO / "tmp" / "m2_3_work" / "input"
 
 
@@ -25,10 +26,23 @@ class CageUnit:
     orig_tris: np.ndarray
     target: int = 0
     source_units: List[str] = field(default_factory=list)
+    cage_comp: np.ndarray | None = None   # 每个笼顶点来自哪个原分量
+    orig_comp: np.ndarray | None = None   # 每个原顶点属于哪个分量
+    pin_boundary: bool = False
+
+
+def resolve_root(budget: int, root: Path | None = None) -> Path:
+    """优先用 M2.4b 的规则网格笼；没有时退回 M2.3 的 cage_quad。"""
+    if root is not None:
+        return Path(root)
+    p = CAGE_ROOT_GRID / str(budget)
+    if (p / "_manifest.json").exists():
+        return p
+    return CAGE_ROOT / str(budget)
 
 
 def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
-    root = Path(root) if root is not None else CAGE_ROOT / str(budget)
+    root = resolve_root(budget, root)
     manifest = json.loads((root / "_manifest.json").read_text(encoding="utf-8"))
     out = []
     for row in manifest["units"]:
@@ -43,16 +57,29 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
             src = [str(x) for x in np.atleast_1d(d["source_units"])]
         else:
             src = [name]
-        op = ORIG_ROOT / f"{name}.npz"
+        cage_comp = np.asarray(d["cage_comp"], dtype=np.int64) if "cage_comp" in d.files else None
+        orig_comp = np.asarray(d["orig_comp"], dtype=np.int64) if "orig_comp" in d.files else None
+        pin_boundary = bool(int(d["pin_boundary"])) if "pin_boundary" in d.files else False
+        # 原网格：优先用笼目录里记录的分量标记，否则退回 M2.3 的 input
+        op = root / "orig" / f"{name}.npz"
         if op.exists():
             o = np.load(op)
             ov = np.asarray(o["vertices"], dtype=np.float64)
             ot = np.asarray(o["triangles"], dtype=np.int64)
+            if "orig_comp" in o.files:
+                orig_comp = np.asarray(o["orig_comp"], dtype=np.int64)
         else:
-            ov = np.zeros((0, 3), dtype=np.float64)
-            ot = np.zeros((0, 3), dtype=np.int64)
+            op = ORIG_ROOT / f"{name}.npz"
+            if op.exists():
+                o = np.load(op)
+                ov = np.asarray(o["vertices"], dtype=np.float64)
+                ot = np.asarray(o["triangles"], dtype=np.int64)
+            else:
+                ov = np.zeros((0, 3), dtype=np.float64)
+                ot = np.zeros((0, 3), dtype=np.int64)
         out.append(CageUnit(name, row.get("category", ""), row.get("group", ""),
-                            v, q, ov, ot, int(row.get("target", 0)), src))
+                            v, q, ov, ot, int(row.get("target", 0)), src,
+                            cage_comp, orig_comp, pin_boundary))
     return out
 
 
