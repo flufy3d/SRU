@@ -34,7 +34,6 @@ sys.path.insert(0, str(REPO))
 from sru.asset import gridcage as gc  # noqa: E402
 from sru.asset.cage import CageUnit  # noqa: E402
 from sru.asset.parts import build_unit_set, load_model  # noqa: E402
-from sru.asset.fit import surface_error  # noqa: E402
 from sru.asset.purequad import (  # noqa: E402
     _minimal_triangle, cc_linear_subdivide, closest_points_and_normals,
     cluster_decimate_components, orient_faces, project_and_relax,
@@ -266,7 +265,13 @@ def template_cage(v, t, target, pin=True):
 
 
 def build_component_cage(comp, target, route_hint, unit_category, stats):
-    """对单个分量选路线并建笼。返回 CompCage 或 None。"""
+    """对单个分量建出所有可行候选路线，实测打分后选最优。
+
+    候选：grid（圆盘/圆筒/球面的调和等值线网格）、sheet（测地轴扫掠）、
+    tube（轴向环）、ring（两条边界环）、template（减面 + 纯四边 + 投影 + 边界钉住）。
+    打分 = 双向曲面距离（中位/p95）归一化 + 两个正交方向（front / side）的剪影 IoU。
+    没有候选的极碎片走 quad（一个四边面）。
+    """
     v0, t0 = comp.positions, comp.triangles
     v, t = gc.weld(v0, t0)
     if t.shape[0] == 0:
@@ -276,102 +281,127 @@ def build_component_cage(comp, target, route_hint, unit_category, stats):
             "area_mm2": float(stats.surface_area * 1e6)}
     if diag * 1000.0 < 8.0 or target < 12 or (target < 7 and v.shape[0] >= 8):
         cv, cq = quad_minimal(v, t)
-        return CompCage(cv, cq, "quad", {**meta, "kind": "tiny"})
+        return CompCage(cv, cq, "quad", {**meta, "kind": "tiny", "candidates": []})
 
     v2, t2, topo, info = gc.classify_component(v0, t0, hole_frac=0.02)
     meta.update({"kind": topo.kind, "loops": topo.loops, "chi": topo.chi,
                  "nonmanifold": topo.nonmanifold_edges,
                  "holes_filled": info["holes_filled"]})
-    # 路线决策
-    route = None
-    if route_hint in ("grid",):
-        route = "grid" if topo.kind in ("disc", "cylinder", "sphere") else "template"
-    elif route_hint == "hair":
-        route = "sheet_cmp"
-    elif route_hint == "sheet":
-        route = "sheet"
-    elif route_hint == "sheet!":
-        route = "sheet!"
-    elif route_hint == "tube!":
-        route = "tube!"
-    elif route_hint == "ring":
-        route = "ring"
-    elif route_hint == "tube":
-        route = "tube" if gc.tube_like(v2, t2) else "sheet"
-    elif route_hint == "auto":
-        if topo.kind in ("disc", "cylinder", "sphere"):
-            route = "grid"
-        elif gc.sheet_like(v2, t2):
-            route = "sheet"
-        elif gc.tube_like(v2, t2):
-            route = "tube"
-        else:
-            route = "template"
-    else:
-        route = "template"
+    if v2.shape[0] < 8 or t2.shape[0] < 4:
+        cv, cq = quad_minimal(v, t)
+        return CompCage(cv, cq, "quad", {**meta, "kind": "tiny", "candidates": []})
 
-    # 候选 1：规则网格路线
-    cand = []
-    if route in ("sheet", "sheet!", "sheet_cmp"):
-        g = gc.sheet_grid(v2, t2, target, max_width=4, u_scale=1.06)
-        if g is not None and g.vertices.shape[0]:
-            g.quads = gc.orient_quads(g.vertices, g.quads, v2, t2)
-            cand.append(CompCage(g.vertices, g.quads, "sheet",
-                                 {**meta, "grid": f"{g.n}x{g.m}", "periodic": False}))
-    elif route == "ring" and target >= 14:
-        g = gc.ring_grid(v2, t2, target, n_rows=2)
-        if g is not None and g.vertices.shape[0]:
-            g.quads = gc.orient_quads(g.vertices, g.quads, v2, t2)
-            cand.append(CompCage(g.vertices, g.quads, "ring",
-                                 {**meta, "grid": f"{g.n}x1", "periodic": True}))
-    elif route in ("tube", "tube!") and target >= 16:
-        g = gc.tube_grid(v2, t2, target)
-        if g is not None and g.vertices.shape[0]:
-            g.quads = gc.orient_quads(g.vertices, g.quads, v2, t2)
-            cand.append(CompCage(g.vertices, g.quads, "tube",
-                                 {**meta, "grid": f"{g.n}x{g.m}", "periodic": True}))
-    elif route == "grid":
+    # ---- 建候选 ----
+    cands: list[CompCage] = []
+    min_pts = max(6, int(0.5 * target))
+
+    def add_grid(kind):
+        if target < 8:
+            return
         g = gc.grid_component(v2, t2, target, topo, max_width=6)
-        if g is not None and g.vertices.shape[0]:
-            cand.append(CompCage(g.vertices, g.quads, "grid",
-                                 {**meta, "grid": f"{g.n}x{g.m}", "periodic": g.periodic,
-                                  "kind": g.kind, "note": g.note}))
-    # 网格结果要至少拿到目标点数的 55%，太少说明参数化退化（小嘴唇等），
-    # 这时直接走模板路线，避免 6 个点撑出失控面片。
-    cand = [c for c in cand if c.vertices.shape[0] >= max(8, 0.55 * target)]
-    for c in cand:
-        c.meta["surface_error_mm"] = surface_error(c.vertices, c.quads, v2, t2)["median_mm"]
-    diag_orig = max(diag, 1e-9)
-    if route in ("sheet!", "tube!") or (
-            route != "sheet_cmp" and cand and cand[0].meta.get("surface_error_mm", 1e9) < 1.2):
-        if cand:
-            return cand[0]
+        if g is not None and g.vertices.shape[0] >= min_pts:
+            cands.append(CompCage(g.vertices, g.quads, kind,
+                                  {**meta, "grid": f"{g.n}x{g.m}",
+                                   "periodic": bool(g.periodic), "note": g.note}))
+
+    def add_sheet():
+        if target < 8 or t2.shape[0] < 6:
+            return
+        try:
+            g = gc.sheet_grid(v2, t2, target, max_width=4, u_scale=1.06)
+        except Exception:
+            g = None
+        if g is not None and g.vertices.shape[0] >= min_pts:
+            g.quads = gc.orient_quads(g.vertices, g.quads, v2, t2)
+            cands.append(CompCage(g.vertices, g.quads, "sheet",
+                                  {**meta, "grid": f"{g.n}x{g.m}", "periodic": False}))
+
+    def add_tube():
+        if target < 16:
+            return
+        try:
+            g = gc.tube_grid(v2, t2, target)
+        except Exception:
+            g = None
+        if g is not None and g.vertices.shape[0] >= min_pts:
+            g.quads = gc.orient_quads(g.vertices, g.quads, v2, t2)
+            cands.append(CompCage(g.vertices, g.quads, "tube",
+                                  {**meta, "grid": f"{g.n}x{g.m}", "periodic": True}))
+
+    def add_ring():
+        if target < 14:
+            return
+        try:
+            g = gc.ring_grid(v2, t2, target, n_rows=2)
+        except Exception:
+            g = None
+        if g is not None and g.vertices.shape[0] >= max(8, min_pts):
+            g.quads = gc.orient_quads(g.vertices, g.quads, v2, t2)
+            cands.append(CompCage(g.vertices, g.quads, "ring",
+                                  {**meta, "grid": f"{g.n}x1", "periodic": True}))
+
+    if topo.kind == "disc":
+        add_grid("grid")
+        add_sheet()
+        add_tube()
+    elif topo.kind == "cylinder":
+        add_grid("grid")
+        add_tube()
+        add_sheet()
+    elif topo.kind == "sphere":
+        add_grid("grid")
+        add_sheet()
+    else:
+        add_sheet()
+        add_tube()
+        if topo.loops == 2:
+            add_ring()
+    # 显式路线约束（按实测教训）：上衣是一整件 T 形壳，绕竖轴的 tube 会把
+    # 两只袖子扫成一片大翅膀（front 剪影 IoU 0.795 -> 0.713），所以只比
+    # sheet/template；摇摆发束是细长片，tube 会把相邻束连成厚板，也只比
+    # sheet/template（候选距离已经足够分开两者）。
+    if route_hint == "sheet!" or unit_category == "头发-摇摆束":
+        cands = [c for c in cands if c.route in ("sheet", "template")]
+    # 眼白、眉、牙是薄贴片：tube 沿长轴扫一圈会把它压成窄条
+    # （眼白参考 27520 px 只剩 9918 px、眉 4235→1812），只看平面类候选。
+    if unit_category in ("眼睛-眼白", "眉毛", "口内-牙"):
+        cands = [c for c in cands if c.route != "tube"]
+    # 模板类永远参与：边界不规则时它才可能赢
     cv, cq = template_cage(v2, t2, target, pin=True)
-    err_t = surface_error(cv, cq, v2, t2)["median_mm"]
-    diag_t = float(np.linalg.norm(cv.max(0) - cv.min(0))) if cv.size else 0.0
+    if cq.shape[0] and cv.shape[0] >= 4:
+        cands.append(CompCage(cv, cq, "template", {**meta}))
 
-    def score(err, vt):
-        d = float(np.linalg.norm(vt.max(0) - vt.min(0))) if vt.size else 0.0
-        shrink = max(0.0, 0.9 - d / diag_orig) * 40.0   # 笼缩得比原分量小很多 -> 重罚
-        return err + shrink
+    if not cands:
+        cv, cq = quad_minimal(v, t)
+        return CompCage(cv, cq, "quad", {**meta, "candidates": []})
 
-    best = (score(err_t, cv), "template", cv, cq, err_t, diag_t)
-    for c in cand:
-        sc = score(c.meta.get("surface_error_mm", 1e9), c.vertices)
-        if sc < best[0]:
-            best = (sc, c.route, c.vertices, c.quads, c.meta.get("surface_error_mm", 1e9),
-                    float(np.linalg.norm(c.vertices.max(0) - c.vertices.min(0))))
-    if best[1] == "template":
-        return CompCage(cv, cq, "template", {**meta, "surface_error_mm": err_t,
-                                             "cage_diag_mm": diag_t * 1000.0})
-    # 找到对应候选
-    for c in cand:
-        if c.route == best[1] and np.allclose(c.vertices, best[2], atol=0):
-            c.meta["template_error_mm"] = err_t
-            c.meta["cage_diag_mm"] = best[5] * 1000.0
-            return c
-    return CompCage(best[2], best[3], best[1], {**meta, "surface_error_mm": best[4],
-                                                "cage_diag_mm": best[5] * 1000.0})
+    # ---- 打分：双向曲面距离 + front/side 剪影 IoU ----
+    diag_mm = max(diag * 1000.0, 1.0)
+    for c in cands:
+        d = gc.distance_both_ways(c.vertices, c.quads, v2, t2, n=4)
+        s = gc.silhouette_iou(v2, t2, c.vertices, c.quads, n=4, res=128)
+        dist_mm = 0.5 * (d["fwd_median_mm"] + d["fwd_p95_mm"]) \
+            + 0.5 * (d["rev_median_mm"] + d["rev_p95_mm"])
+        c.meta.update({**d, "iou_front": s["front"], "iou_side": s["side"],
+                       "iou_mean": s["mean"],
+                       "score": 8.0 * (dist_mm / diag_mm) + 4.0 * (1.0 - s["mean"])})
+    cands.sort(key=lambda c: c.meta["score"])
+    best = cands[0]
+    best.meta["candidates"] = [
+        {"route": c.route,
+         "verts": int(c.vertices.shape[0]),
+         "fwd_median_mm": round(float(c.meta["fwd_median_mm"]), 3),
+         "fwd_p95_mm": round(float(c.meta["fwd_p95_mm"]), 3),
+         "rev_median_mm": round(float(c.meta["rev_median_mm"]), 3),
+         "rev_p95_mm": round(float(c.meta["rev_p95_mm"]), 3),
+         "iou_front": round(float(c.meta["iou_front"]), 3),
+         "iou_side": round(float(c.meta["iou_side"]), 3),
+         "iou_mean": round(float(c.meta["iou_mean"]), 3),
+         "score": round(float(c.meta["score"]), 4)}
+        for c in cands]
+    best.meta["chosen"] = best.route
+    # 候选得分留在 meta 里；每片的 grid/note 等也保留
+    return best
 
 
 def pin_unit_boundary(v, q, ov, ot):
@@ -461,6 +491,7 @@ def main():
     targets, routes = allocate(units, budget)
     manifest = {"budget": budget, "units": []}
     rows_all = []
+    clean_rows = []
     total_pts = 0
     total_q = 0
     for ui, u in enumerate(units):
@@ -491,12 +522,18 @@ def main():
                                                for k, c in enumerate(u.components)]))
                            if u.group in ("face", "eyes", "brow_lash", "mouth")
                            else (v, {}))
+            # 拓扑清理：拆非流形捏点、删退化四边面
+            v, q, cstats = gc.clean_cage_topology(v, q)
+            _, j = cKDTree(ovs).query(v, k=1)
+            cid = comp[j]
             rows_all.append({"unit": u.safe_name, "comp": -1, "target": int(v.shape[0]),
                              "actual": int(v.shape[0]), "quads": int(q.shape[0]),
                              "route": "keep+pin",
                              "boundary_pinned": (matches or {}).get("snapped", 0),
                              "boundary_move_mean_mm": (matches or {}).get("mean_mm", 0.0),
-                             "boundary_move_max_mm": (matches or {}).get("max_mm", 0.0)})
+                             "boundary_move_max_mm": (matches or {}).get("max_mm", 0.0),
+                             "topology_clean": cstats})
+            clean_rows.append({"unit": u.safe_name, **cstats})
             np.savez(out_dir / f"{u.safe_name}.npz", vertices=v.astype(np.float64),
                      quads=q.astype(np.int32), cage_comp=cid.astype(np.int32),
                      orig_comp=comp.astype(np.int32),
@@ -521,6 +558,12 @@ def main():
         if built is None:
             continue
         v, q, cid, ov, ot, oc, rows = built
+        # 拓扑清理：拆非流形捏点、删退化四边面（在建笼之后、拟合之前）
+        v, q, cstats = gc.clean_cage_topology(v, q)
+        from scipy.spatial import cKDTree
+        _, j = cKDTree(ov).query(v, k=1)
+        cid = oc[j]
+        clean_rows.append({"unit": u.safe_name, **cstats})
         # 重建的单元不做边界吸附：网格顶点本来就在原表面上（钉住反而把
         # 共享边拉歪）。只有保留旧笼的脸部小件需要消除锯齿。
         pin_flag = int(u.group in ("face", "eyes", "brow_lash", "mouth") and
@@ -554,6 +597,11 @@ def main():
         "topology_counts": dict(Counter(r["kind"] for r in topo_rows)),
         "components": rows_all,
         "route_counts": dict(Counter(r["route"] for r in rows_all)),
+        "topology_clean": clean_rows,
+        "topology_clean_totals": {
+            k: int(sum(int(r.get(k, 0)) for r in clean_rows))
+            for k in ("pinch_vertices_split", "verts_added", "pinch_sectors",
+                      "degenerate_quads_removed", "duplicate_quads_removed")},
     }
     (out_dir / "_summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False),
                                            encoding="utf-8")

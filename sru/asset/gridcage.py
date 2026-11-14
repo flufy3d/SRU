@@ -239,6 +239,254 @@ def manifoldize(v: np.ndarray, t: np.ndarray, hole_frac: float = 0.10,
 
 
 # --------------------------------------------------------------------------- #
+# 笼拓扑清理：非流形捏点拆分 + 退化四边面删除
+# --------------------------------------------------------------------------- #
+
+
+def _quad_edges(q: np.ndarray):
+    q = np.asarray(q, dtype=np.int64).reshape(-1, 4)
+    return np.concatenate([q[:, [0, 1]], q[:, [1, 2]], q[:, [2, 3]], q[:, [3, 0]]], axis=0)
+
+
+def clean_cage_topology(vertices: np.ndarray, quads: np.ndarray,
+                        area_eps: float = 1e-9,
+                        edge_eps: float = 1e-9):
+    """把笼变成「每个顶点一个流形扇」的纯四边网格，并删掉退化四边面。
+
+    - 非流形捏点：一个顶点上的四边面按「共享一条以该顶点为端点的边」分成若干
+      连通扇区。扇区多于一个时，为第二及以后的扇区复制一个新顶点（位置相同），
+      各扇区独立成流形。这样每个顶点的面数不超过价数，极限位置权重和为 1。
+    - 退化四边面：顶点重复、最短边 < edge_eps、面积 < area_eps（默认 1e-9 m²
+      = 0.001 mm²）的面直接删除。被删面留下的边界在本工具里可接受：它们在
+      渲染时不可见，且比保留一个权重和 > 1 的捏点安全。
+    - 最后去掉没有被任何四边面使用的顶点。
+
+    返回 (vertices, quads, stats)。
+    """
+    v = np.asarray(vertices, dtype=np.float64).reshape(-1, 3).copy()
+    q = np.asarray(quads, dtype=np.int64).reshape(-1, 4).copy()
+    stats = {"verts_in": int(v.shape[0]), "quads_in": int(q.shape[0]),
+             "pinch_vertices_split": 0, "verts_added": 0,
+             "degenerate_quads_removed": 0, "duplicate_quads_removed": 0,
+             "pinch_sectors": 0, "nonmanifold_edges_split": 0,
+             "nonmanifold_edges_remaining": 0}
+    if q.shape[0] == 0:
+        return v, q, stats
+    # 1) 删退化面
+    rep = (q[:, 0] == q[:, 1]) | (q[:, 1] == q[:, 2]) | (q[:, 2] == q[:, 3]) | (q[:, 3] == q[:, 0])
+    p = v[q]
+    e = np.stack([np.linalg.norm(p[:, 1] - p[:, 0], axis=1),
+                  np.linalg.norm(p[:, 2] - p[:, 1], axis=1),
+                  np.linalg.norm(p[:, 3] - p[:, 2], axis=1),
+                  np.linalg.norm(p[:, 0] - p[:, 3], axis=1)], axis=1)
+    area = 0.5 * np.linalg.norm(np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1]), axis=1)
+    bad = rep | (e.min(axis=1) < float(edge_eps)) | (area < float(area_eps))
+    # 2) 重复面（同一组四个顶点，任意绕向）只留第一个
+    if q.shape[0]:
+        key = np.sort(q, axis=1)
+        _, first = np.unique(key, axis=0, return_index=True)
+        dup = np.ones(q.shape[0], dtype=bool)
+        dup[first] = False
+        bad |= dup
+    stats["degenerate_quads_removed"] = int((bad & ~dup).sum()) if q.shape[0] else 0
+    stats["duplicate_quads_removed"] = int(dup.sum())
+    q = q[~bad]
+    if q.shape[0] == 0:
+        return np.zeros((0, 3)), q, stats
+
+    # 3) 超价边（被 3 个以上四边面共用）：按面配对拆成多条流形边
+    #    双面薄壳（头发、舌头、丝带）的两层常沿一条边相触；复制边就得到两片
+    #    独立的流形面，几何位置不变。
+    new_v = v.copy()
+    next_v = new_v.shape[0]
+    for _ in range(500):
+        edge_faces: Dict[Tuple[int, int], List[int]] = {}
+        for fi, row in enumerate(q):
+            for k in range(4):
+                a, b = int(row[k]), int(row[(k + 1) % 4])
+                edge_faces.setdefault((a, b) if a < b else (b, a), []).append(fi)
+        bad = [k for k, fl in edge_faces.items() if len(fl) > 2]
+        if not bad:
+            break
+        key = sorted(bad)[0]
+        fl = edge_faces[key]
+        for gi in range(2, len(fl), 2):
+            grp = fl[gi:gi + 2]
+            na, nb = next_v, next_v + 1
+            next_v += 2
+            new_v = np.vstack([new_v, new_v[key[0]][None, :], new_v[key[1]][None, :]])
+            for fi in grp:
+                row = q[fi]
+                row[row == key[0]] = na
+                row[row == key[1]] = nb
+        stats["nonmanifold_edges_split"] += 1
+    stats["nonmanifold_edges_remaining"] = int(
+        sum(1 for fl in edge_faces.values() if len(fl) > 2))
+
+    # 4) 顶点 -> 面 的关联；按共享「以该顶点为端点的边」做扇区连通分量
+    nv = int(next_v)
+    inc: List[List[int]] = [[] for _ in range(nv)]
+    for fi, row in enumerate(q):
+        for k in range(4):
+            inc[int(row[k])].append(fi)
+    for vi in range(nv):
+        faces = inc[vi]
+        if len(faces) < 2:
+            continue
+        # 该顶点的环向邻居（每个面两个）
+        ring = {}
+        for fi in faces:
+            row = [int(x) for x in q[fi]]
+            k = row.index(vi)
+            ring[fi] = (row[(k + 3) % 4], row[(k + 1) % 4])
+        parent = {fi: fi for fi in faces}
+
+        def find(a):
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        by_ring: Dict[int, int] = {}
+        for fi in faces:
+            a, b = ring[fi]
+            for nb in (a, b):
+                other = by_ring.get(nb)
+                if other is None:
+                    by_ring[nb] = fi
+                else:
+                    ra, rb = find(other), find(fi)
+                    if ra != rb:
+                        parent[rb] = ra
+        groups: Dict[int, List[int]] = {}
+        for fi in faces:
+            groups.setdefault(find(fi), []).append(fi)
+        if len(groups) <= 1:
+            continue
+        stats["pinch_vertices_split"] += 1
+        stats["pinch_sectors"] += len(groups)
+        for gi, fl in enumerate(sorted(groups.values(), key=len, reverse=True)):
+            if gi == 0:
+                continue
+            nid = next_v
+            next_v += 1
+            new_v = np.vstack([new_v, new_v[vi][None, :]])
+            for fi in fl:
+                row = q[fi]
+                row[row == vi] = nid
+        # 新顶点也要登记，供后续顶点使用（它们只属于该扇区）
+    stats["verts_added"] = int(next_v - v.shape[0])
+    # 4) 去未用顶点
+    used = np.unique(q.reshape(-1))
+    if used.size != new_v.shape[0]:
+        remap = -np.ones(new_v.shape[0], dtype=np.int64)
+        remap[used] = np.arange(used.size)
+        new_v = new_v[used]
+        q = remap[q]
+    stats["verts_out"] = int(new_v.shape[0])
+    stats["quads_out"] = int(q.shape[0])
+    return new_v, q.astype(np.int64), stats
+
+
+# --------------------------------------------------------------------------- #
+# 路线候选的打分：双向曲面距离 + 两个正交方向的剪影 IoU
+# --------------------------------------------------------------------------- #
+
+
+def surface_sample_points(vertices: np.ndarray, quads: np.ndarray, n: int = 4):
+    """笼 -> Bézier 面片曲面上的采样点（每片 n×n）。用于反向距离与剪影。"""
+    from .fit import build_M
+    from .stencil import build_stencils
+
+    q = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    if q.shape[0] == 0:
+        return np.zeros((0, 3))
+    st = build_stencils(vertices, q)
+    M, _ = build_M(st, n_samples=int(n))
+    return np.asarray(M @ np.asarray(vertices, dtype=np.float64), dtype=np.float64)
+
+
+def surface_quads(vertices: np.ndarray, quads: np.ndarray, n: int = 4):
+    """笼 -> 采样点组成的 (P, n-1, n-1, 4) 小四边面（索引指向 sample_points）。"""
+    q = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
+    if q.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.int64)
+    idx = np.arange(q.shape[0] * n * n, dtype=np.int64).reshape(q.shape[0], n, n)
+    out = []
+    for j in range(n - 1):
+        for i in range(n - 1):
+            out.append(np.stack([idx[:, j, i], idx[:, j, i + 1],
+                                 idx[:, j + 1, i + 1], idx[:, j + 1, i]], axis=1))
+    return np.stack(out, axis=1).reshape(-1, 4)
+
+
+def _mask_from_tris(tris2d: np.ndarray, res: int, lo: np.ndarray, hi: np.ndarray):
+    from PIL import Image, ImageDraw
+
+    span = np.maximum(hi - lo, 1e-9)
+    scale = (res - 2) / float(np.max(span))
+    img = Image.new("L", (res, res), 0)
+    draw = ImageDraw.Draw(img)
+    p = (tris2d - lo[None, None, :]) * scale + 1.0
+    for tri in p:
+        draw.polygon([(float(tri[0, 0]), float(tri[0, 1])),
+                      (float(tri[1, 0]), float(tri[1, 1])),
+                      (float(tri[2, 0]), float(tri[2, 1]))], fill=255)
+    return np.asarray(img) > 0
+
+
+def silhouette_iou(orig_v: np.ndarray, orig_t: np.ndarray,
+                   cage_v: np.ndarray, cage_q: np.ndarray,
+                   n: int = 4, res: int = 128):
+    """原分量与笼曲面的剪影 IoU，正交方向：front (x,y)、side (z,y)。"""
+    ov = np.asarray(orig_v, dtype=np.float64)
+    ot = np.asarray(orig_t, dtype=np.int64).reshape(-1, 3)
+    if ot.shape[0] == 0 or np.asarray(cage_q).shape[0] == 0:
+        return {"front": 0.0, "side": 0.0, "mean": 0.0}
+    sp = surface_sample_points(cage_v, cage_q, n=n)
+    sq = surface_quads(cage_v, cage_q, n=n)
+    if sp.shape[0] == 0 or sq.shape[0] == 0:
+        return {"front": 0.0, "side": 0.0, "mean": 0.0}
+    allp = np.concatenate([ov, sp], axis=0)
+    out = {}
+    # front: 看 -z 方向 (x,y)；side: 看 -x 方向 (z,y)
+    for name, pick in (("front", (0, 1)), ("side", (2, 1))):
+        a = ov[:, pick]
+        b = sp[:, pick]
+        lo = allp[:, pick].min(axis=0)
+        hi = allp[:, pick].max(axis=0)
+        mo = _mask_from_tris(a[ot], res=res, lo=lo, hi=hi)
+        mc = _mask_from_tris(b[sq], res=res, lo=lo, hi=hi)
+        u = int((mo | mc).sum())
+        out[name] = float((mo & mc).sum() / u) if u else 0.0
+    out["mean"] = 0.5 * (out["front"] + out["side"])
+    return out
+
+
+def distance_both_ways(cage_v: np.ndarray, cage_q: np.ndarray,
+                       orig_v: np.ndarray, orig_t: np.ndarray, n: int = 4):
+    """双向曲面距离：笼曲面点 -> 原网格；原网格顶点 -> 笼曲面点。单位 mm。"""
+    from scipy.spatial import cKDTree
+
+    from .fit import nearest_targets
+
+    q = np.asarray(cage_q, dtype=np.int64).reshape(-1, 4)
+    if q.shape[0] == 0 or np.asarray(orig_t).shape[0] == 0:
+        return {"fwd_median_mm": float("inf"), "fwd_p95_mm": float("inf"),
+                "rev_median_mm": float("inf"), "rev_p95_mm": float("inf")}
+    sp = surface_sample_points(cage_v, q, n=n)
+    _, dist, _, _ = nearest_targets(sp, np.asarray(orig_v, dtype=np.float64),
+                                    np.asarray(orig_t, dtype=np.int64), normals=None)
+    d = dist[np.isfinite(dist)]
+    tree = cKDTree(sp)
+    dr, _ = tree.query(np.asarray(orig_v, dtype=np.float64), k=1)
+    return {"fwd_median_mm": float(np.median(d) * 1000.0) if d.size else float("inf"),
+            "fwd_p95_mm": float(np.percentile(d, 95) * 1000.0) if d.size else float("inf"),
+            "rev_median_mm": float(np.median(dr) * 1000.0),
+            "rev_p95_mm": float(np.percentile(dr, 95) * 1000.0)}
+
+
+# --------------------------------------------------------------------------- #
 # 拓扑分类
 # --------------------------------------------------------------------------- #
 
@@ -1352,6 +1600,10 @@ def tube_grid(v: np.ndarray, t: np.ndarray, target: int,
     circ = float(np.median(per_rows)) if per_rows else 2 * np.pi * float(np.percentile(rc, 90))
     area = float(face_areas(v, t).sum())
     n_cols, m_cells = _area_dims(target, area, circ, span, min_u=6, max_u=max_columns)
+    # 小分量的 min_u=6 会把点数撑到目标的两三倍（睫毛、眉毛、小发束）；
+    # 按目标反推环向行数，保证 n_cols × (m_cells+1) 不超过目标 15%。
+    if n_cols * (m_cells + 1) > 1.15 * max(int(target), 1):
+        m_cells = max(1, int(np.floor(max(int(target), 1) / float(n_cols))) - 1)
     rows = m_cells + 1
     row_idx = np.clip(((h - lo) / max(span, 1e-9) * m_cells).astype(np.int64), 0, m_cells)
     # 每层中心，按角度分扇区

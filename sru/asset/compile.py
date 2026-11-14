@@ -95,10 +95,9 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
               f"（笼上四边面退化，面片本身未塌）："
               + describe_patch_problem(report["inflated"], "inflated"))
     if report["nonmanifold_count"]:
-        print(f"[compile] 警告：{report['nonmanifold_count']} 片落在非流形捏点上"
-              f"（笼拓扑本身不满足极限位置规则的前提，面片角点会被拉偏）："
-              + describe_patch_problem(
-                  [(nm, pi, 0.0) for nm, pi in report["nonmanifold"]], "nonmanifold"))
+        raise SystemExit("[compile] " + describe_patch_problem(
+            [(nm, pi, 0.0) for nm, pi in report["nonmanifold"]], "nonmanifold")
+            + f"（共 {report['nonmanifold_count']} 片）；笼拓扑必须先在建笼阶段清理")
     ctrl_q = np.rint(V * (1 << 12)).astype(np.int64)
 
     # 每片材质：按单元类别合并成少量材质表
@@ -154,6 +153,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                 "corner_err_max_mm": round(float(report["corner_err_max_mm"]), 6),
                 "collapsed": 0,
                 "inflated": int(report["inflated_count"]),
+                "nonmanifold": 0,
             },
             "rig": rig_meta,
         },
