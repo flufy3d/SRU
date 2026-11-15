@@ -255,3 +255,32 @@ def test_displacement_boundary_watertight_two_patches():
     # 内部确实被位移了（深度有变化）
     m = np.asarray(f0.depth) != -1
     assert int((np.asarray(f1.depth)[m] != np.asarray(f0.depth)[m]).sum()) > 10
+
+
+def test_storage_order_matches_golden_sampling():
+    """内部格点第一个下标对应金模型的 u：按存储顺序写出后，金模型在 (u, v) 取到的就是 grid[u, v]。"""
+    L = 8
+    grid = (np.arange(L)[:, None] * 16 + np.arange(L)[None, :]).astype(np.int64)   # grid[i, j] = 16 i + j
+    stored = bk.to_storage_order(grid)[None]
+    iu, iv = np.meshgrid(np.arange(L), np.arange(L), indexing="ij")
+    u8 = (iu * 256) // L
+    v8 = (iv * 256) // L
+    got = golden.sample_patch_map_q8(stored, np.zeros_like(iu), u8, v8)
+    assert np.array_equal(got, grid)
+
+
+def test_golden_u_follows_first_control_index():
+    """方向约定的依据：只沿控制点第一个下标变化的平面片，frame.u 随之变化，frame.v 不变。"""
+    xs = np.linspace(-0.3, 0.3, 4); ys = np.linspace(-0.2, 0.2, 4)
+    C = np.zeros((4, 4, 3))
+    for a in range(4):
+        for b in range(4):
+            C[a, b] = (xs[b], ys[a], 0.0)
+    scene = PatchScene(ctrl=C.reshape(16, 3), index=np.arange(16, dtype=np.int64).reshape(1, 4, 4), basis="bezier")
+    ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    cam = Camera(width=80, height=60, view=look_at((0, 0, 2.0), (0, 0, 0)))
+    f = golden.render(ctrl_q, idx, basis, quantize.quantize_camera(cam, rate=1.0), visibility="microquad", g_px=4)
+    cov = np.asarray(f.depth) != -1
+    rows, cols = np.nonzero(cov)
+    u = np.asarray(f.u)[cov].astype(float); v = np.asarray(f.v)[cov].astype(float)
+    assert abs(np.corrcoef(u, rows)[0, 1]) > 0.99 and abs(np.corrcoef(v, cols)[0, 1]) > 0.99

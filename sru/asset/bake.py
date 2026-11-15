@@ -801,7 +801,22 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                            if c["uv_matched"].size else 1.0
                                            for c in ctx.values()])),
     })
+    # 存储方向：金模型取样是 map[v, u]，其中 u 沿面片控制点的第一个下标、v 沿第二个下标
+    # （实测：只沿第一个下标变化的平面片，frame.u 随之变化）。本模块内部的格点是按
+    # 「第一个下标 = v、第二个下标 = u」排的（patch_grid 的 C[v,u]），与金模型正好对调，
+    # 所以写出前统一转置。此前没有转置，颜色与位移在每片内部都是沿对角线镜像的。
+    res.disp = [to_storage_order(x) for x in res.disp]
+    res.color = [to_storage_order(x) for x in res.color]
+    res.alpha = [to_storage_order(x) for x in res.alpha]
     return res
+
+
+def to_storage_order(grid):
+    """内部格点 grid[i, j]（i 沿控制点第一个下标，j 沿第二个）-> 资产里的存储顺序 map[v, u]。
+
+    金模型的 u 沿第一个下标、v 沿第二个，取样是 map[v, u]，所以存储 = 内部格点的转置。
+    """
+    return np.ascontiguousarray(np.asarray(grid).T)
 
 
 # ---------------------------------------------------------------- 屏幕面积
