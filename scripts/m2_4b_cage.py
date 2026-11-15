@@ -144,8 +144,10 @@ _HAIR = ("头发-主发块", "头发-摇摆束")
 # 「头部-后脑皮肤」这个单元实际是头饰的褶边发带（部件分类按材质归到了头部）
 _REST = ("衣服-裙摆", "配饰-鲸尾", "配饰-丝带", "衣服-下身", "配饰", "头部-后脑皮肤")
 _TOP = ("衣服-上身",)
+_FACE_QS = ("口内-唇", "眼睛-眼白")
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
-              "qs_groups": [(_HAIR, 2790), (_REST, 1250), (_TOP, 900)]}
+              "qs_groups": [(_HAIR, 2760), (_REST, 1060), (_TOP, 900),
+                            (("口内-唇",), 36), (("眼睛-眼白",), 110)]}
 TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
 TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
 # 3000 档把脸皮压到 1000 点（M2.6 的 3000 档是 755 点 / 0.408 mm）
@@ -563,7 +565,7 @@ QUADSIMP_DEFAULT = ("头发-主发块", "头发-摇摆束", "衣服-裙摆", "�
 # 丝带 3.1%、鲸尾 2.5%、后脑 3.2%、身体皮肤 1.7%。腿脚与头饰在胸像里 0 像素，
 # 口内三件在中性表情下被唇盖住 —— 这些取 0.35。
 VIS_WEIGHT = {
-    "头发-主发块": 1.0, "头发-摇摆束": 1.0,
+    "头发-主发块": 3.2, "头发-摇摆束": 1.0,
     "衣服-上身": 1.0, "衣服-裙摆": 0.5, "衣服-下身": 0.35,
     "配饰": 1.0, "配饰-丝带": 1.0, "配饰-鲸尾": 0.6,
     "身体皮肤": 1.0, "头部-后脑皮肤": 1.0,
@@ -618,7 +620,8 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                 # 荷叶边（头饰、围裙花边）：褶子之间互相连通，亏格几十，弦收缩抽不动
                 # （实测头饰 1822 点卡在 740、围裙花边 2214 点卡在 664）。这种片改走带状
                 # 扫掠网格，只保外形包络，褶子留给位移贴图。
-                if not u.category.startswith("头发") and _is_ruffle(mesh):
+                face_group = u.category in _FACE_QS
+                if not u.category.startswith("头发") and not face_group and _is_ruffle(mesh):
                     tgt = int(np.clip(pv.shape[0] // 14, 60, 170))
                     g = (gc.tube_grid(pv, pt, tgt) if _two_rims(pv, pt) else None)                         or gc.sheet_grid(pv, pt, tgt)
                     if g is not None and g.quads.shape[0] > 0:
@@ -646,6 +649,8 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         # 小零件（纽扣、搭扣、袖口箍带，外接尺寸不到 6 厘米）是封闭的小壳，弦都是闭合的，
         # 收缩抽不动，会各自占上百个点。超过 SMALL_PART_MAX 点的改用一张小网格。
         diag = float(np.linalg.norm(m.orig_v.max(0) - m.orig_v.min(0)))
+        if u.category in _FACE_QS:
+            diag = 1.0        # 脸部小件不做小零件降级：它们本来就只有几十点
         small = (SMALL_PART_TARGET if diag < SMALL_PART_DIAG and len(m.v) > SMALL_PART_MAX else
                  2 * SMALL_PART_TARGET if diag < 2.5 * SMALL_PART_DIAG and len(m.v) > 3 * SMALL_PART_MAX
                  else 0)

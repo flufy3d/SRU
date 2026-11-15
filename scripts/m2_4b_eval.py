@@ -180,6 +180,30 @@ def clip_cat(pid, asset, cats):
     return out
 
 
+
+HAIR_CATS = ("头发-主发块", "头发-摇摆束")
+
+
+def hair_merged_agreement(gcat, ref_cat, both, cats):
+    """并列指标：两类头发算同一类后的类别一致率（原指标保留，不用它替换）。
+
+    主发块与摇摆束的归属本来就互相渗透（同一个发丝壳既有主发块也有摇摆束），
+    两边画的是同一个形状，只是归类不同。这个指标量的是「头发整体形状对不对」。
+    """
+    if int(both.sum()) == 0:
+        return 0.0
+    idx = {c: i for i, c in enumerate(cats)}
+    lohi = [idx[c] for c in HAIR_CATS if c in idx]
+    if len(lohi) < 2:
+        return float((gcat[both] == ref_cat[both]).mean())
+    lo, hi = min(lohi), max(lohi)
+    g = gcat[both].astype(np.int32)
+    r = ref_cat[both].astype(np.int32)
+    g[(g == lo) | (g == hi)] = -2
+    r[(r == lo) | (r == hi)] = -2
+    return float((g == r).mean())
+
+
 def shot_metrics(gold_mask, gcat, gold_depth, ref_mask, ref_cat, ref_depth, cats):
     inter = int((gold_mask & ref_mask).sum())
     union = int((gold_mask | ref_mask).sum())
@@ -217,6 +241,8 @@ def shot_metrics(gold_mask, gcat, gold_depth, ref_mask, ref_cat, ref_depth, cats
                               "pixels": v})
     pairs.sort(key=lambda d: -d["pixels"])
     return {"iou": float(iou), "category_agreement": float(cat_agree),
+            "category_agreement_merged_hair": hair_merged_agreement(
+                gcat, ref_cat, both, cats),
             "both_pixels": int(both.sum()), "reference_pixels": int(ref_mask.sum()),
             "golden_pixels": int(gold_mask.sum()),
             "depth_median_mm": float(np.median(dd)) if dd.size else 0.0,
@@ -291,6 +317,7 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
         both = gold_mask & ref_mask
         agree = int((gcat[both] == ref_cat[both]).sum())
         cat_agree = agree / max(int(both.sum()), 1)
+        cat_agree_mh = hair_merged_agreement(gcat, ref_cat, both, cats)
         same = both & (gcat == ref_cat) & (np.abs(ref_depth) > 0)
         dd = np.abs(gold_depth[same] - ref_depth[same]) * 1000.0
         depth_med = float(np.median(dd)) if dd.size else 0.0
@@ -359,6 +386,7 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
         pairs.sort(key=lambda d: -d["pixels"])
         res["shots"][preset] = {
             "iou": float(iou), "category_agreement": float(cat_agree),
+            "category_agreement_merged_hair": float(cat_agree_mh),
             "both_pixels": int(both.sum()), "reference_pixels": int(ref_mask.sum()),
             "golden_pixels": int(gold_mask.sum()),
             "depth_median_mm": depth_med, "depth_p95_mm": depth_p95,
@@ -424,6 +452,7 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
         if clipped is not None:
             tail = f" | clipped IoU {clipped['iou']:.3f} cat {clipped['category_agreement']:.3f}"
         print(f"[{budget}] {preset}: IoU {iou:.3f} cat {cat_agree:.3f} "
+              f"cat(合并头发) {cat_agree_mh:.3f} "
               f"depth med {depth_med:.2f} p95 {depth_p95:.2f} mm{tail}")
     res["part_error"] = part_error(budget, fit_root)
     if not images_only:
@@ -454,7 +483,8 @@ def main(argv=None):
             s = r["shots"]
             print(f"{b:>5s} pts={r['control_points']:4d} "
                   f"upper IoU {s['upper']['iou']:.3f}/cat {s['upper']['category_agreement']:.3f}  "
-                  f"face IoU {s['face']['iou']:.3f}/cat {s['face']['category_agreement']:.3f}  "
+                  f"face IoU {s['face']['iou']:.3f}/cat {s['face']['category_agreement']:.3f} "
+                  f"/cat合并 {s['face']['category_agreement_merged_hair']:.3f}  "
                   f"full IoU {s['full']['iou']:.3f}")
 
 
