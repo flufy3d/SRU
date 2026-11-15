@@ -161,3 +161,40 @@ def test_deterministic():
         qs.simplify(m, 30)
         out.append((m.v.copy(), m.quads.copy()))
     assert np.array_equal(out[0][0], out[1][0]) and np.array_equal(out[0][1], out[1][1])
+
+
+def test_group_floor_also_holds_while_removing_triangles():
+    # 一片全是三角形的平板：没有下限时消三角形阶段会把它削到只剩几个点
+    v, q, t = _grid(8, 8)
+    a = qs.build_mesh(v, t, np.zeros((0, 4), int), t)
+    qs.simplify_group([a], 10, floors=[40])
+    assert qs.mesh_stats(a)["vertices"] >= 40
+    b = qs.build_mesh(v, t, np.zeros((0, 4), int), t)
+    qs.simplify_group([b], 10)
+    assert qs.mesh_stats(b)["vertices"] < 40
+
+
+def test_folded_quads_keep_their_ring_order():
+    # 拧过去的四边面：按环绕顺序走的周长（约 4.0）比把对角线当边走（约 2.3）还长。
+    # 顶点顺序必须原样保留，否则对角线被当成边，和邻面对不上，拓扑就变了
+    # （荷叶边上实测欧拉示性数从 0 变成 -38，收缩卡死）。
+    v = np.array([[0, 0, 0], [1, 0, 0], [0.1, 0.1, 0], [1.1, 0.1, 0],
+                  [0.1, 1, 0], [1.1, 1, 0]], float)
+    q = np.array([[0, 1, 2, 3], [3, 2, 5, 4]])
+    t = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    assert np.array_equal(m.quads, q)
+    assert qs.mesh_stats(m)["euler"] == 1
+
+
+def test_group_stops_at_max_tau():
+    def bend(v):
+        a = v[:, 1] / 0.10 * 3.0
+        return np.stack([v[:, 0], 0.03 * np.sin(a), 0.03 * (1 - np.cos(a))], 1)
+    v, q, t = _grid(10, 10, fn=bend)
+    a = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    tau = qs.simplify_group([a], 8, max_tau=1e-4)
+    capped = qs.mesh_stats(a)["vertices"]
+    b = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    qs.simplify_group([b], 8)
+    assert tau <= 1e-4 and capped > qs.mesh_stats(b)["vertices"]

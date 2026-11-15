@@ -59,24 +59,6 @@ class Mesh:
         return int(len(self.v))
 
 
-def _fix_quad_order(v: np.ndarray, quads: np.ndarray) -> np.ndarray:
-    """保证四个顶点是环绕顺序（周长最小的那种排列）。"""
-    if len(quads) == 0:
-        return quads.reshape(0, 4)
-    q = quads.copy()
-    p = v[q]
-    def perim(o):
-        a = p[:, o]
-        return np.linalg.norm(a - np.roll(a, -1, axis=1), axis=2).sum(1)
-    orders = [(0, 1, 2, 3), (0, 1, 3, 2), (0, 2, 1, 3)]
-    per = np.stack([perim(list(o)) for o in orders], 1)
-    best = per.argmin(1)
-    for k, o in enumerate(orders):
-        m = best == k
-        q[m] = quads[m][:, list(o)]
-    return q
-
-
 def _edge_keys(a: np.ndarray, b: np.ndarray, n: int) -> np.ndarray:
     lo = np.minimum(a, b).astype(np.int64)
     hi = np.maximum(a, b).astype(np.int64)
@@ -182,7 +164,10 @@ def build_mesh(orig_v: np.ndarray, orig_t: np.ndarray, quads: np.ndarray,
     """由原网格（三角形）和它的配对结果（四边面 + 剩余三角形，同一套顶点编号）建网格。"""
     orig_v = np.asarray(orig_v, np.float64)
     orig_t = np.asarray(orig_t, np.int64).reshape(-1, 3)
-    quads = _fix_quad_order(orig_v, np.asarray(quads, np.int64).reshape(-1, 4))
+    # 四边面的顶点顺序必须已经是环绕顺序（pair_quads 按拓扑给出）。不能按几何去猜：
+    # 细长或对折的四边面（荷叶边）对角线比边还短，按「周长最短」重排会把对角线当成边，
+    # 拓扑就乱了（实测头饰褶边的欧拉示性数从 0 变成 -38，收缩卡死）。
+    quads = np.asarray(quads, np.int64).reshape(-1, 4)
     tris = np.asarray(tris, np.int64).reshape(-1, 3)
     n = len(orig_v)
     used = np.zeros(n, bool)
@@ -478,25 +463,36 @@ def _live_vertices(mesh: Mesh) -> int:
     return int(used.sum())
 
 
+# 自交的弦（同一个面被经过两次）是否允许收缩。交叉处四个顶点并成一个点，形状损失大，
+# 实测会把细丝带压出塌陷面片，默认不允许。
+ALLOW_SELF_CROSS = False
+
+
 def simplify(mesh: Mesh, target: int, max_cost: Optional[float] = None,
              batch_frac: float = 0.08, remove_tris: bool = True,
-             history: Optional[list] = None, verbose: bool = False) -> Mesh:
+             history: Optional[list] = None, verbose: bool = False,
+             floor: int = 0) -> Mesh:
     """收缩到不多于 target 个顶点（或代价超过 max_cost）为止。
 
     先消三角形（只收缩抵着三角形的弦），再做一般收缩。每轮重新追一次弦，按代价从小到大
     取一批互不相邻的弦收缩。history 若给出，每轮追加 (顶点数, 本轮最大代价)。
+    floor 是顶点数下限，消三角形阶段也遵守（到了下限就停，剩下的三角形留给调用方处理）。
     """
+    target = max(int(target), int(floor))
     phase_tri = remove_tris and len(mesh.tris) > 0
     stall = 0
     while True:
         nlive = _live_vertices(mesh)
+        if phase_tri and nlive <= floor:
+            phase_tri = False
         if not phase_tri and nlive <= target:
             break
         n = len(mesh.v)
         chords = _trace_chords(mesh.quads, mesh.tris, n)
         if phase_tri:
             chords = [c for c in chords if c.touches_tri]
-        chords = [c for c in chords if not c.self_cross]
+        if not ALLOW_SELF_CROSS:
+            chords = [c for c in chords if not c.self_cross]
         bkeys, _, _ = _boundary_and_nonmanifold(mesh.quads, mesh.tris, n)
         bmask = np.zeros(n, bool)
         if len(bkeys):
@@ -524,7 +520,7 @@ def simplify(mesh: Mesh, target: int, max_cost: Optional[float] = None,
                 break
             if max_cost is not None and cost > max_cost and not phase_tri:
                 break
-            if not phase_tri and nlive <= target:
+            if nlive <= (floor if phase_tri else target):
                 break
             vs = set()
             for a, b in c.rungs:
@@ -804,7 +800,8 @@ def mesh_stats(mesh: Mesh) -> Dict[str, float]:
 
 def simplify_group(meshes: List[Mesh], total_target: int, cost0: float = 2e-5,
                    growth: float = 1.25, history: Optional[list] = None,
-                   floors: Optional[Sequence[int]] = None, verbose: bool = False) -> float:
+                   floors: Optional[Sequence[int]] = None, verbose: bool = False,
+                   max_tau: Optional[float] = None) -> float:
     """把一组分量减到总顶点数不超过 total_target。
 
     所有分量共用一个代价门槛 τ：每个分量各自收缩到「最便宜的弦也比 τ 贵」为止，然后把 τ
@@ -812,12 +809,14 @@ def simplify_group(meshes: List[Mesh], total_target: int, cost0: float = 2e-5,
     里统一挑最便宜的弦收缩——点数自然流向弯得厉害、细节多的分量。
     floors[i] 是第 i 个分量的顶点数下限。返回最后用到的 τ。
     history 若给出，每档追加 (τ, 总顶点数, 各分量顶点数列表)。
+    max_tau 是 τ 的上限（米）：到了上限还没减到目标就停下，返回时总数会高于目标。
+    没有上限时，个别抽不动的分量会把 τ 顶到很大，别的分量被压坏来替它凑数。
     """
     tau = cost0
     floors = list(floors) if floors is not None else [0] * len(meshes)
-    for m in meshes:                      # 先把三角形消掉，这一步不受 τ 约束
+    for m, fl in zip(meshes, floors):     # 先把三角形消掉，这一步不受 τ 约束，但遵守下限
         if len(m.tris):
-            simplify(m, target=10 ** 9, remove_tris=True)
+            simplify(m, target=10 ** 9, remove_tris=True, floor=fl)
     while True:
         total = sum(_live_vertices(m) for m in meshes)
         if history is not None:
@@ -840,4 +839,8 @@ def simplify_group(meshes: List[Mesh], total_target: int, cost0: float = 2e-5,
         after = sum(_live_vertices(m) for m in meshes)
         if after == before and tau > 1.0:
             return tau                    # 再放大门槛也减不动了
+        if max_tau is not None and tau >= max_tau:
+            return tau
         tau *= growth
+        if max_tau is not None:
+            tau = min(tau, max_tau)

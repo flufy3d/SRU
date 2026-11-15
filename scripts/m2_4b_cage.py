@@ -32,6 +32,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from sru.asset import gridcage as gc  # noqa: E402
+from sru.asset import meshpatch  # noqa: E402
 from sru.asset import ribbon  # noqa: E402
 from sru.asset import quadsimp  # noqa: E402
 from sru.asset.cage import CageUnit  # noqa: E402
@@ -116,6 +117,37 @@ TIER = {
         "skirt": 150,
     },
 }
+
+# 8000 档（M2.4e 推荐配置）：头发 + 衣服/裙子/配饰走弦收缩共用一份预算，
+# 上衣仍走 sheet，脸部保留件不动。数值依据见结果文档第 3 节。
+_QA = {
+    "laces": {"lash_Head_p0_xneg": 30, "lash_Head_p0_xpos": 30},
+    "eyes": {"eyewhite_Head_p0_xneg": 55, "eyewhite_Head_p0_xpos": 55,
+             "iris_Head_p0_xneg": 34, "iris_Head_p0_xpos": 34,
+             "eyehi_Head_p0_xneg": 4, "eyehi_Head_p0_xneg_2": 4,
+             "eyehi_Head_p0_xpos": 4, "eyehi_Head_p0_xpos_2": 4},
+    "brows": {"brow_Head_p0_xneg": 45, "brow_Head_p0_xpos": 45},
+    "mouth_parts": {"mouth_inner_Head_p1": 110, "mouth_teeth_Head_p2": 92,
+                    "mouth_tongue_Head_p3": 35, "mouth_lip_Head_p4": 44},
+}
+_QA_KEEP = {k: v for k, v in FACE_KEEP.items()
+            if k not in ("accessory_Body_p2", "tail_Spring_60_whale_tail_p0",
+                         "ribbon_Spring_61_ribbon_left_loop_p0",
+                         "ribbon_Spring_62_ribbon_right_loop_p0",
+                         "ribbon_Spring_63_ribbon_left_tail_p0",
+                         "ribbon_Spring_64_ribbon_right_tail_p0",
+                         "lower_body_Body_p1", "head_back_Head_p0")}
+# 档位名沿用 5000（tmp/cage_grid/5000 -> tmp/mingyue_5000.sru 被 fit/compile/eval
+# 和 tests/test_asset_rig.py 引用）；它现在对应约 8000 个控制点。7000/6000 是同一套
+# 配置的降档，用来报告点数与指标的关系。
+_HAIR = ("头发-主发块", "头发-摇摆束")
+# 「头部-后脑皮肤」这个单元实际是头饰的褶边发带（部件分类按材质归到了头部）
+_REST = ("衣服-裙摆", "配饰-鲸尾", "配饰-丝带", "衣服-下身", "配饰", "头部-后脑皮肤")
+_TOP = ("衣服-上身",)
+TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
+              "qs_groups": [(_HAIR, 2790), (_REST, 1250), (_TOP, 900)]}
+TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
+TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
 # 3000 档把脸皮压到 1000 点（M2.6 的 3000 档是 755 点 / 0.408 mm）
 TIER[3000]["keep"]["face_skin_Head_p0"] = 700
 TIER[3000]["keep"]["body_skin_Body_p3"] = 200
@@ -184,15 +216,18 @@ def allocate(units, budget: int):
     for name, total in t["mouth_parts"].items():
         one(name, total, "ring" if "lip" in name else "auto")
     # 3) 头发
-    one("hair_main_Hair_p0", t["hair_main"], "hair")
-    springs = _hair_spring_targets(units, t["hair_springs"])
-    for name, total in springs.items():
-        u = next(x for x in units if x.safe_name == name)
-        targets[name] = {c.index: int(max(12, total)) for c in u.components}
-        routes[name] = "hair"
+    if "hair_main" in t:
+        one("hair_main_Hair_p0", t["hair_main"], "hair")
+        springs = _hair_spring_targets(units, t["hair_springs"])
+        for name, total in springs.items():
+            u = next(x for x in units if x.safe_name == name)
+            targets[name] = {c.index: int(max(12, total)) for c in u.components}
+            routes[name] = "hair"
     # 4) 衣服
-    one("upper_body_Body_p0", t["upper"], "sheet!")
-    one("skirt_Spring_59_skirt_p0", t["skirt"], "tube!")
+    if t.get("upper"):
+        one("upper_body_Body_p0", t["upper"], "sheet!")
+    if t.get("skirt"):
+        one("skirt_Spring_59_skirt_p0", t["skirt"], "tube!")
     return targets, routes
 
 
@@ -458,27 +493,149 @@ def build_unit_cage(u, comp_targets, route_hint):
 # --------------------------------------------------------------------------- #
 
 QUADSIMP_CATEGORIES = ("头发-主发块", "头发-摇摆束")
+RUFFLE_MIN_VERTS = 400     # 只对大片做荷叶边判定
+RUFFLE_TRIAL_FRAC = 0.12   # 试收缩的目标比例
+RUFFLE_STALL = 1.8         # 试收缩结果超过目标这么多倍就当荷叶边处理
+SMALL_PART_DIAG = 0.06     # 米
+SMALL_PART_MAX = 24
+SMALL_PART_TARGET = 12
+QS_MAX_TAU = 1.5e-2        # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
+
+
+RUFFLE_DIHEDRAL = 25.0     # 原网格内部边的平均二面角（度，按边长加权）高于它就是荷叶边
+# 实测：袖口 32.5、领口褶边 31.4、围裙花边 29.5、胸前褶边 28.4、胸前蝴蝶结 27.0；
+# 头发 10.6 ~ 19.3、裙摆 17 ~ 19、上衣主体 15.5、鲸尾 7.9。头饰褶边是平缓的大波浪（20.1），
+# 靠试收缩判定。
+
+
+def _mean_dihedral(v, t):
+    t = np.asarray(t, np.int64)
+    nrm = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-20)
+    e = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), 1)
+    f = np.tile(np.arange(len(t)), 3)
+    key = e[:, 0] * len(v) + e[:, 1]
+    o = np.argsort(key, kind="stable")
+    key, f, e = key[o], f[o], e[o]
+    same = key[1:] == key[:-1]
+    if not same.any():
+        return 0.0
+    a, b = f[:-1][same], f[1:][same]
+    ee = e[:-1][same]
+    L = np.linalg.norm(v[ee[:, 0]] - v[ee[:, 1]], axis=1)
+    ang = np.degrees(np.arccos(np.clip((nrm[a] * nrm[b]).sum(1), -1.0, 1.0)))
+    return float((L * ang).sum() / max(float(L.sum()), 1e-20))
+
+
+def _two_rims(v, t):
+    """有两条长度相近的大边界环（袖口这种一圈的褶边）→ 走管状网格；否则走带状。"""
+    loops, _ = gc.boundary_loops(np.asarray(t, np.int64))
+    per = sorted((float(np.linalg.norm(np.diff(np.vstack([v[l], v[l][:1]]), axis=0), axis=1).sum())
+                  for l in loops), reverse=True)
+    return len(per) >= 2 and per[1] > 0.6 * per[0]
+
+
+def _is_ruffle(mesh):
+    """试收缩判定：把一份拷贝收缩到原顶点数的 12%，卡在目标的 2.5 倍以上就是荷叶边。
+
+    荷叶边（头饰褶边、围裙花边）的褶子又深又密，三角配对出来的四边网格很不规整，
+    弦又长又自交，收缩到三四成就再也抽不动；光滑的衣片和发带不会这样。
+    """
+    import copy
+    n = len(mesh.v)
+    if n < RUFFLE_MIN_VERTS:
+        return False
+    if _mean_dihedral(mesh.orig_v, mesh.orig_t) > RUFFLE_DIHEDRAL:
+        return True
+    trial = copy.deepcopy(mesh)
+    target = max(4, int(n * RUFFLE_TRIAL_FRAC))
+    quadsimp.simplify(trial, target)
+    return quadsimp.mesh_stats(trial)["vertices"] > RUFFLE_STALL * target
+
+# 走弦收缩的类别（推荐配置）：摸底表（见结果文档「弦收缩推广到其余部件」第 1 节）
+# 里 25% 档残差中位 < 1.5 mm 且不提前卡死的类别。脸部保留件与上衣不走这条路线。
+QUADSIMP_DEFAULT = ("头发-主发块", "头发-摇摆束", "衣服-裙摆", "配饰-鲸尾",
+                    "配饰-丝带", "衣服-下身", "配饰")
+
+# 每个类别的控制点重要性权重（乘在收缩代价上，越小越先被抽掉）。
+# 数值来自原网格在三个验收镜头里的可见像素数（tmp/m2_4e_visibility.json）：
+# 胸像 166,166 px，其中上衣 37.8%、摇摆束 32.8%、主发块 9.2%、脸皮 4.8%、裙摆 3.2%、
+# 丝带 3.1%、鲸尾 2.5%、后脑 3.2%、身体皮肤 1.7%。腿脚与头饰在胸像里 0 像素，
+# 口内三件在中性表情下被唇盖住 —— 这些取 0.35。
+VIS_WEIGHT = {
+    "头发-主发块": 1.0, "头发-摇摆束": 1.0,
+    "衣服-上身": 1.0, "衣服-裙摆": 0.5, "衣服-下身": 0.35,
+    "配饰": 1.0, "配饰-丝带": 1.0, "配饰-鲸尾": 0.6,
+    "身体皮肤": 1.0, "头部-后脑皮肤": 1.0,
+    "口内-内壁": 0.35, "口内-牙": 0.35, "口内-舌": 0.35, "口内-唇": 1.0,
+}
+
+
+def _category_weight(category):
+    return float(VIS_WEIGHT.get(category, 1.0))
 
 
 def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, min_tris=4,
-                         verbose=True):
+                         verbose=True, split_patches=True, use_weight=True):
     """对指定类别的全部分量做三角配对 + 弦收缩，所有分量共用一份控制点预算。
 
     返回 {safe_name: (vertices, quads, cage_comp, rows)} 与汇总信息。笼顶点位置已经
     按「极限位置落在原曲面上」修正过，不再走 fit.py 的最近点拟合。
+
+    `split_patches`：先沿原网格的非流形边把分量拆成流形片（sru/asset/meshpatch.py），
+    切口成为普通边界，收缩不会被长接缝钉死。
+    `use_weight`：把 `VIS_WEIGHT`（胸像镜头的可见度）乘在收缩代价上。
     """
     sel = [u for u in units if u.category in categories]
-    meshes, owner = [], []
+    meshes, owner, floor_list = [], [], []
+    ruffles = []
+    split_info = {"components": 0, "patches": 0, "verts_before": 0, "verts_after": 0,
+                  "nonmanifold_before": 0, "nonmanifold_after": 0}
     for u in sel:
         for c in u.components:
             if c.triangles.shape[0] < min_tris:
                 continue
-            q, t, _ = ribbon.pair_quads(c.positions, c.triangles)
-            meshes.append(quadsimp.build_mesh(c.positions, c.triangles, q, t))
-            owner.append((u.safe_name, int(c.index)))
+            v0 = np.asarray(c.positions, np.float64)
+            t0 = np.asarray(c.triangles, np.int64)
+            # 头发是双面薄带，沿非流形边拆开会把一条发带拆成正反两层，每层只有
+            # 一格宽，反而更难收缩（M2.4e 实测：拆后同样点数残差 1.78 mm vs 0.61 mm）。
+            do_split = split_patches
+            split_info["components"] += 1
+            split_info["verts_before"] += int(v0.shape[0])
+            if do_split:
+                st = meshpatch.split_stats(v0, t0)
+                split_info["nonmanifold_before"] += st["nonmanifold_before"]
+                split_info["nonmanifold_after"] += st["nonmanifold_after"]
+                patches = meshpatch.split_all(v0, t0)
+            else:
+                patches = [(v0, t0)]
+            for pv, pt in patches:
+                if pt.shape[0] < min_tris:
+                    continue
+                q, t, _ = ribbon.pair_quads(pv, pt)
+                w = np.full(pv.shape[0], _category_weight(u.category)) if use_weight else None
+                mesh = quadsimp.build_mesh(pv, pt, q, t, weight=w)
+                # 荷叶边（头饰、围裙花边）：褶子之间互相连通，亏格几十，弦收缩抽不动
+                # （实测头饰 1822 点卡在 740、围裙花边 2214 点卡在 664）。这种片改走带状
+                # 扫掠网格，只保外形包络，褶子留给位移贴图。
+                if not u.category.startswith("头发") and _is_ruffle(mesh):
+                    tgt = int(np.clip(pv.shape[0] // 14, 60, 170))
+                    g = (gc.tube_grid(pv, pt, tgt) if _two_rims(pv, pt) else None)                         or gc.sheet_grid(pv, pt, tgt)
+                    if g is not None and g.quads.shape[0] > 0:
+                        ruffles.append((u.safe_name, int(c.index), np.asarray(g.vertices, np.float64),
+                                        np.asarray(g.quads, np.int64), pv, pt, "sheet(ruffle)"))
+                        split_info["patches"] += 1
+                        split_info["verts_after"] += int(pv.shape[0])
+                        continue
+                meshes.append(mesh)
+                owner.append((u.safe_name, int(c.index)))
+                split_info["patches"] += 1
+                split_info["verts_after"] += int(pv.shape[0])
+                floor_list.append(4)
     before = sum(len(m.v) for m in meshes)
     hist = []
-    tau = quadsimp.simplify_group(meshes, int(total_target), history=hist)
+    tau = quadsimp.simplify_group(meshes, int(total_target), history=hist,
+                                 floors=floor_list, max_tau=QS_MAX_TAU)
     out, rows = {}, []
     dropped_tris = 0
     for m, (name, ci) in zip(meshes, owner):
@@ -486,6 +643,18 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         dropped_tris += int(len(m.tris))
         if len(m.quads) == 0:
             continue
+        # 小零件（纽扣、搭扣、袖口箍带，外接尺寸不到 6 厘米）是封闭的小壳，弦都是闭合的，
+        # 收缩抽不动，会各自占上百个点。超过 SMALL_PART_MAX 点的改用一张小网格。
+        diag = float(np.linalg.norm(m.orig_v.max(0) - m.orig_v.min(0)))
+        small = (SMALL_PART_TARGET if diag < SMALL_PART_DIAG and len(m.v) > SMALL_PART_MAX else
+                 2 * SMALL_PART_TARGET if diag < 2.5 * SMALL_PART_DIAG and len(m.v) > 3 * SMALL_PART_MAX
+                 else 0)
+        if small:
+            g = (gc.tube_grid(m.orig_v, m.orig_t, small) if _two_rims(m.orig_v, m.orig_t) else None)                 or gc.sheet_grid(m.orig_v, m.orig_t, small)
+            if g is not None and g.quads.shape[0] > 0:
+                ruffles.append((name, ci, np.asarray(g.vertices, np.float64),
+                                np.asarray(g.quads, np.int64), m.orig_v, m.orig_t, "sheet(small)"))
+                continue
         quadsimp.fit_limit_to_surface(m)
         r = quadsimp.residual_to_original(m)
         # 丢掉剩余三角形后可能出现不属于任何四边面的顶点
@@ -505,15 +674,29 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         ent[2].append(np.full(len(v), ci, np.int32))
         ent[3].append(rows[-1])
         ent[4] += len(v)
+    for name, ci, v, q, pv, pt, rlabel in ruffles:
+        d = np.sqrt(((quadsimp.limit_positions(v, q)[:, None, :] - pv[None, :, :]) ** 2).sum(2)).min(1) * 1000.0
+        rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
+                     "quads": int(len(q)), "route": rlabel,
+                     "residual_median_mm": float(np.median(d)), "residual_p95_mm": float(np.percentile(d, 95)),
+                     "residual_max_mm": float(d.max()), "tris_dropped": 0})
+        ent = out.setdefault(name, [[], [], [], [], 0])
+        ent[0].append(v)
+        ent[1].append(q + ent[4])
+        ent[2].append(np.full(len(v), ci, np.int32))
+        ent[3].append(rows[-1])
+        ent[4] += len(v)
     built = {k: (np.concatenate(e[0]), np.concatenate(e[1]).astype(np.int32),
                  np.concatenate(e[2]), e[3]) for k, e in out.items()}
     info = {"categories": list(categories), "original_vertices": int(before),
             "control_points": int(sum(len(b[0]) for b in built.values())),
             "tau": float(tau), "tris_dropped": int(dropped_tris),
+            "split_patches": bool(split_patches), "use_weight": bool(use_weight),
+            "split": split_info,
             "history": [(float(a), int(b)) for a, b, _ in hist]}
     if verbose:
-        print(f"quadsimp: {len(meshes)} components {before} -> {info['control_points']} points, "
-              f"tris dropped {dropped_tris}")
+        print(f"quadsimp: {len(meshes)} patches {before} -> {info['control_points']} points, "
+              f"tris dropped {dropped_tris}, tau {tau:.2e}, split {split_info['patches']} patches")
     return built, info
 
 
@@ -530,10 +713,34 @@ def main():
     ap.add_argument("--topo-only", action="store_true")
     ap.add_argument("--hair-quadsimp", type=int, default=0,
                     help="头发改用保结构减面（弦收缩），数值是头发的控制点总数；0 表示不用")
+    ap.add_argument("--quadsimp-cats", type=str, default="",
+                    help="走弦收缩的类别（逗号分隔）；留空用 QUADSIMP_DEFAULT")
+    ap.add_argument("--quadsimp-points", type=int, default=0,
+                    help="走弦收缩的类别共用多少控制点；0 表示按档位/旧选项")
+    ap.add_argument("--no-split-patches", action="store_true",
+                    help="不做非流形边预拆分（对照用）")
+    ap.add_argument("--no-weight", action="store_true",
+                    help="不用胸像可见度权重（对照用）")
     a = ap.parse_args()
     budget = int(a.budget)
     out_dir = a.out_root / str(budget)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    qs_total, qs_cats = 0, QUADSIMP_CATEGORIES
+    if a.hair_quadsimp > 0:
+        qs_total, qs_cats = int(a.hair_quadsimp), QUADSIMP_CATEGORIES
+    elif a.quadsimp_points > 0:
+        qs_total = int(a.quadsimp_points)
+        qs_cats = (tuple(x.strip() for x in a.quadsimp_cats.split(",") if x.strip())
+                   if a.quadsimp_cats else QUADSIMP_DEFAULT)
+    elif "qs_total" in TIER.get(budget, {}):
+        qs_total, qs_cats = int(TIER[budget]["qs_total"]), QUADSIMP_DEFAULT
+    # 头发与其余部件各有一份预算（各自内部按代价自动分配）。头发的「点数—偏差」曲线是
+    # 实测过的，单独给预算才不会被裙子这类大片光滑曲面按边际代价挤掉。
+    qs_groups = [(qs_cats, qs_total)] if qs_total > 0 else []
+    if a.hair_quadsimp <= 0 and a.quadsimp_points <= 0 and "qs_groups" in TIER.get(budget, {}):
+        qs_groups = [(tuple(c), int(n)) for c, n in TIER[budget]["qs_groups"]]
+        qs_total = sum(n for _, n in qs_groups)
 
     model = load_model(a.model)
     uset = build_unit_set(model)
@@ -560,8 +767,14 @@ def main():
     targets, routes = allocate(units, budget)
     manifest = {"budget": budget, "units": []}
     qs_built, qs_info = ({}, None)
-    if a.hair_quadsimp > 0:
-        qs_built, qs_info = build_quadsimp_cages(units, a.hair_quadsimp)
+    for cats, n in qs_groups:
+        built_g, info_g = build_quadsimp_cages(
+            units, n, cats, split_patches=not a.no_split_patches,
+            use_weight=not a.no_weight)
+        qs_built.update(built_g)
+        if qs_info is None:
+            qs_info = {"groups": []}
+        qs_info["groups"].append(info_g)
     rows_all = []
     clean_rows = []
     total_pts = 0
@@ -576,6 +789,7 @@ def main():
         else:
             route_hint = routes.get(u.safe_name, "auto")
         old_ok = (u.safe_name in KEEP_UNITS and (OLD_CAGE / f"{u.safe_name}.npz").exists()
+                  and u.safe_name not in qs_built
                   and (budget >= 4000 or u.safe_name != "face_skin_Head_p0"))
         if old_ok:
             d = np.load(OLD_CAGE / f"{u.safe_name}.npz")
@@ -675,6 +889,12 @@ def main():
                                   "method": "+".join(sorted({r["route"] for r in rows}))})
         print(f"  [{ui+1}/{len(units)}] {u.safe_name:42s} V={v.shape[0]:4d} Q={q.shape[0]:4d} "
               f"{'+'.join(sorted({r['route'] for r in rows}))}")
+
+    for u in units:
+        if u.safe_name in targets:
+            continue
+        if u.category in qs_cats and u.safe_name not in qs_built:
+            print(f"  !! {u.safe_name} 在 {u.category}，但没有可收缩的面（全部碎片）")
 
     # 测试用的占位：把 cage 目录改成编译/拟合读的位置
     summary = {
