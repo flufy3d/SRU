@@ -36,7 +36,7 @@ from sru.asset import meshpatch  # noqa: E402
 from sru.asset import ribbon  # noqa: E402
 from sru.asset import quadsimp  # noqa: E402
 from sru.asset.cage import CageUnit  # noqa: E402
-from sru.asset.parts import build_unit_set, load_model  # noqa: E402
+from sru.asset.parts import build_unit_set, hard_edges_for_mesh, load_model  # noqa: E402
 from sru.asset.purequad import (  # noqa: E402
     _minimal_triangle, cc_linear_subdivide, closest_points_and_normals,
     cluster_decimate_components, orient_faces, project_and_relax,
@@ -145,8 +145,8 @@ _HAIR = ("头发-主发块", "头发-摇摆束")
 _REST = ("衣服-裙摆", "配饰-鲸尾", "配饰-丝带", "衣服-下身", "配饰", "头部-后脑皮肤")
 _TOP = ("衣服-上身",)
 _FACE_QS = ("口内-唇", "眼睛-眼白")
-_QA_KEEP["face_skin_Head_p0"] = 1360
-_QA_KEEP["body_skin_Body_p3"] = 240
+_QA_KEEP["face_skin_Head_p0"] = 1393
+_QA_KEEP["body_skin_Body_p3"] = 250
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
               "qs_groups": [(_HAIR, 2760), (_REST, 1060), (_TOP, 900),
                             (("口内-唇",), 36), (("眼睛-眼白",), 110)]}
@@ -502,13 +502,16 @@ QUADSIMP_CATEGORIES = ("头发-主发块", "头发-摇摆束")
 CREASE_ANGLE = 50.0
 CREASE_MIN_RATIO = 0.30
 CREASE_MAX_VERTS = 150
+FACET_ANGLE = 10.0
+FACET_MAX_VERTS = 60
+FACET_RATIO = 0.70
 _NO_CREASE_CATEGORIES = ("头发-主发块", "头发-摇摆束")
 RUFFLE_MIN_VERTS = 400     # 只对大片做荷叶边判定
 RUFFLE_TRIAL_FRAC = 0.12   # 试收缩的目标比例
 RUFFLE_STALL = 1.8         # 试收缩结果超过目标这么多倍就当荷叶边处理
 SMALL_PART_DIAG = 0.06     # 米
 SMALL_PART_MAX = 24
-SMALL_PART_TARGET = 10
+SMALL_PART_TARGET = 12
 QS_MAX_TAU = 1.5e-2        # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
 
 
@@ -586,7 +589,7 @@ def _category_weight(category):
 
 
 def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, min_tris=4,
-                         verbose=True, split_patches=True, use_weight=True):
+                         verbose=True, split_patches=True, use_weight=True, model=None):
     """对指定类别的全部分量做三角配对 + 弦收缩，所有分量共用一份控制点预算。
 
     返回 {safe_name: (vertices, quads, cage_comp, rows)} 与汇总信息。笼顶点位置已经
@@ -599,6 +602,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
     sel = [u for u in units if u.category in categories]
     meshes, owner, floor_list = [], [], []
     ruffles = []
+    facets = []          # 低面数切面零件：不减面，直接用原网格做笼
     split_info = {"components": 0, "patches": 0, "verts_before": 0, "verts_after": 0,
                   "nonmanifold_before": 0, "nonmanifold_after": 0}
     for u in sel:
@@ -622,18 +626,30 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
             for pv, pt in patches:
                 if pt.shape[0] < min_tris:
                     continue
-                # 折痕（硬边）：两侧法线夹角 ≥ CREASE_ANGLE 的流形内部边，且连成 ≥3 条边。
-                # 折痕在收缩中按边界对待，配对时不跨折痕配四边面。头发不做（发带侧棱不是硬边）。
-                cr = (quadsimp.detect_creases(pv, pt, angle_deg=CREASE_ANGLE)
-                      if u.category not in _NO_CREASE_CATEGORIES else np.zeros((0, 2), np.int64))
-                if len(cr):
-                    # 只用在小而多棱的零件上：折痕边占比 ≥ CREASE_MIN_RATIO 且原网格片 ≤ CREASE_MAX_VERTS 顶点
-                    # （宝石 35%、领口小件 12~13%、袖口箍带 14~17%）。大曲面上的 5~10%
-                    # 是曲率被误判成折痕，锁定它们会白花点数、还会让面变平。
-                    ne = len(np.unique(np.sort(np.concatenate(
-                        [pt[:, [0, 1]], pt[:, [1, 2]], pt[:, [2, 0]]]), 1), axis=0))
-                    if len(cr) / max(ne, 1) < CREASE_MIN_RATIO or pv.shape[0] > CREASE_MAX_VERTS:
-                        cr = np.zeros((0, 2), np.int64)
+                ne = len(np.unique(np.sort(np.concatenate(
+                    [pt[:, [0, 1]], pt[:, [1, 2]], pt[:, [2, 0]]]), 1), axis=0))
+                # 低面数切面零件（宝石）：顶点少、10° 以上的棱占三成以上 → 不减面，
+                # 直接用原网格当笼（这些棱全是折痕），剩余三角形走退化面片。
+                fac = (quadsimp.detect_creases(pv, pt, angle_deg=FACET_ANGLE, min_chain=1)
+                       if pv.shape[0] <= FACET_MAX_VERTS else np.zeros((0, 2), np.int64))
+                if pv.shape[0] <= FACET_MAX_VERTS and len(fac) / max(ne, 1) >= FACET_RATIO:
+                    q, t, _ = ribbon.pair_quads(pv, pt, forbid=fac)
+                    m = quadsimp.build_mesh(pv, pt, q, t, crease=fac)
+                    facets.append((u.safe_name, int(c.index), m, pv, pt))
+                    split_info["patches"] += 1
+                    split_info["verts_after"] += int(pv.shape[0])
+                    continue
+                # 其余片：原模型顶点法线判定的硬边（美术标的硬边）作为折痕；
+                # 没有法线硬边时退回「二面角 50° + 占比 ≥30% + ≤150 顶点」的小件规则。
+                cr = np.zeros((0, 2), np.int64)
+                if model is not None and not u.category.startswith("头发"):
+                    he = hard_edges_for_mesh(model, c.source_mesh, c.prim_index, pv, pt)
+                    if he is not None and len(he):
+                        cr = he
+                if len(cr) == 0 and u.category not in _NO_CREASE_CATEGORIES:
+                    d = quadsimp.detect_creases(pv, pt, angle_deg=CREASE_ANGLE)
+                    if len(d) / max(ne, 1) >= CREASE_MIN_RATIO and pv.shape[0] <= CREASE_MAX_VERTS:
+                        cr = d
                 q, t, _ = ribbon.pair_quads(pv, pt, forbid=cr if len(cr) else None)
                 w = np.full(pv.shape[0], _category_weight(u.category)) if use_weight else None
                 mesh = quadsimp.build_mesh(pv, pt, q, t, weight=w,
@@ -714,6 +730,31 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         ent[1].append(q + ent[4])
         ent[2].append(np.full(len(v), ci, np.int32))
         ent[3].append(rows[-1])
+        if len(ce):
+            ent[5].append(ce + ent[4])
+        ent[4] += len(v)
+    for name, ci, m, pv, pt in facets:
+        quadsimp._compact(m)
+        tri = np.asarray(m.tris, np.int64).reshape(-1, 3)
+        degq = (np.stack([tri[:, 0], tri[:, 1], tri[:, 2], tri[:, 2]], 1)
+                if len(tri) else np.zeros((0, 4), np.int64))
+        qq = np.concatenate([np.asarray(m.quads, np.int64), degq], axis=0)
+        used = np.zeros(len(m.v), bool); used[qq.ravel()] = True
+        remap = -np.ones(len(m.v), np.int64); remap[used] = np.arange(int(used.sum()))
+        v = m.v[used]; q = remap[qq]
+        q = gc.orient_quads_each(v, q, m.orig_v, m.orig_t)
+        ce = (remap[np.asarray(m.crease, np.int64)] if m.crease is not None and len(m.crease)
+              else np.zeros((0, 2), np.int64))
+        ce = ce[(ce >= 0).all(1)]
+        r = quadsimp.residual_to_original(m)
+        rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
+                     "quads": int(len(q)), "route": "faceted",
+                     "residual_median_mm": r["median_mm"], "residual_p95_mm": r["p95_mm"],
+                     "residual_max_mm": r["max_mm"], "tris_dropped": 0, "tris_as_quads": int(len(tri)),
+                     "crease_edges": int(len(ce))})
+        ent = out.setdefault(name, [[], [], [], [], 0, []])
+        ent[0].append(v); ent[1].append(q + ent[4])
+        ent[2].append(np.full(len(v), ci, np.int32)); ent[3].append(rows[-1])
         if len(ce):
             ent[5].append(ce + ent[4])
         ent[4] += len(v)
@@ -875,7 +916,7 @@ def main():
     for cats, n in qs_groups:
         built_g, info_g = build_quadsimp_cages(
             units, n, cats, split_patches=not a.no_split_patches,
-            use_weight=not a.no_weight)
+            use_weight=not a.no_weight, model=model)
         qs_built.update(built_g)
         if qs_info is None:
             qs_info = {"groups": []}

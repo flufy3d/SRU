@@ -111,6 +111,8 @@ class Component:
     prim_index: int
     importance_weight: float = 1.0
     notes: str = ""
+    # 原模型顶点法线判定的硬边（该分量局部顶点编号，(k,2)）。None = 没有法线数据
+    hard_edges: Optional[np.ndarray] = None
 
     @property
     def tri_count(self) -> int:
@@ -492,6 +494,91 @@ def _transform_points(positions: np.ndarray, world: np.ndarray) -> np.ndarray:
     R = np.asarray(world, dtype=np.float64)[:3, :3]
     t = np.asarray(world, dtype=np.float64)[:3, 3]
     return positions @ R.T + t[None, :]
+
+
+
+
+# --------------------------------------------------------------------------- #
+# 硬边：按原模型（glTF）顶点法线判定
+# --------------------------------------------------------------------------- #
+
+_NORMAL_SPLIT_CACHE: Dict[Tuple[str, int], Dict[Tuple[int, int, int], bool]] = {}
+
+
+def _primitive_split_normals(model: VRMModel, mesh_name: str, prim_index: int
+                              ) -> Optional[Dict[Tuple[int, int, int], bool]]:
+    """该图元上，按位置焊接后每个位置是否用了多个不同的顶点法线（拆分法线）。
+
+    返回 {位置的量化键: 是否拆分法线}；图元没有 NORMAL 时返回 None。
+    量化键与 weld_vertices 的 tol=1e-6 一致。
+    """
+    key = (mesh_name, int(prim_index))
+    if key in _NORMAL_SPLIT_CACHE:
+        return _NORMAL_SPLIT_CACHE[key]
+    mesh = next((m for m in model.meshes if m.name == mesh_name), None)
+    if mesh is None or int(prim_index) >= len(mesh.primitives):
+        return None
+    prim = mesh.primitives[int(prim_index)]
+    nrm = getattr(prim, "normals", None)
+    if nrm is None:
+        return None
+    pos = np.asarray(prim.positions, np.float64)
+    nrm = np.asarray(nrm, np.float64)
+    ln = np.linalg.norm(nrm, axis=1)
+    ln[ln < 1e-12] = 1.0
+    nrm = nrm / ln[:, None]
+    keys = np.round(pos / 1e-6).astype(np.int64)
+    table: Dict[Tuple[int, int, int], set] = {}
+    for i in range(len(keys)):
+        k = tuple(int(x) for x in keys[i])
+        table.setdefault(k, set()).add(tuple(np.round(nrm[i], 3)))
+    out = {k: len(v) > 1 for k, v in table.items()}
+    _NORMAL_SPLIT_CACHE[key] = out
+    return out
+
+
+def hard_edges_for_mesh(model: VRMModel, mesh_name: str, prim_index: int,
+                        positions: np.ndarray, triangles: np.ndarray,
+                        angle_deg: float = 5.0) -> Optional[np.ndarray]:
+    """任意子网格的硬边（按原模型顶点法线，按位置查拆分标记）。"""
+    table = _primitive_split_normals(model, mesh_name, int(prim_index))
+    if table is None:
+        return None
+    pos = np.asarray(positions, np.float64)
+    keys = np.round(pos / 1e-6).astype(np.int64)
+    split = np.zeros(len(pos), dtype=bool)
+    for i in range(len(pos)):
+        split[i] = bool(table.get(tuple(int(x) for x in keys[i]), False))
+    t = np.asarray(triangles, np.int64)
+    if len(t) == 0:
+        return np.zeros((0, 2), np.int64)
+    n = np.cross(pos[t[:, 1]] - pos[t[:, 0]], pos[t[:, 2]] - pos[t[:, 0]])
+    ln = np.linalg.norm(n, axis=1)
+    ln[ln < 1e-12] = 1.0
+    n = n / ln[:, None]
+    emap: Dict[Tuple[int, int], List[int]] = {}
+    for fi, tri in enumerate(t.tolist()):
+        a, b, cc = tri
+        for u, w in ((a, b), (b, cc), (cc, a)):
+            k = (u, w) if u < w else (w, u)
+            emap.setdefault(k, []).append(fi)
+    cos_thr = float(np.cos(np.radians(angle_deg)))
+    out = []
+    for (u, w), fl in emap.items():
+        if len(fl) != 2:
+            continue
+        if not (split[u] or split[w]):
+            continue
+        if float(n[fl[0]] @ n[fl[1]]) <= cos_thr:
+            out.append((u, w))
+    return np.asarray(sorted(out), np.int64) if out else np.zeros((0, 2), np.int64)
+
+
+def hard_edges_for_component(model: VRMModel, c: Component,
+                             angle_deg: float = 5.0) -> Optional[np.ndarray]:
+    """按原模型顶点法线求硬边：流形内部边，两端任一处用了不同法线且两面夹角 > 阈值。"""
+    return hard_edges_for_mesh(model, c.source_mesh, c.prim_index,
+                               c.positions, c.triangles, angle_deg)
 
 
 def _material_name(model: VRMModel, prim) -> str:
@@ -940,6 +1027,10 @@ def build_unit_set(
                 importance_weight=CATEGORY_WEIGHT.get(base_cat, 1.0),
             ))
 
+    # 硬边：按原模型顶点法线（美术标的硬边），逐分量算一次
+    for u in units:
+        for c in u.components:
+            c.hard_edges = hard_edges_for_component(model, c)
     return UnitSet(units=units, discarded=discarded, face_components=face_components)
 
 
