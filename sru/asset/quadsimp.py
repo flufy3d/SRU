@@ -27,13 +27,14 @@ import numpy as np
 
 __all__ = [
     "Mesh", "build_mesh", "simplify", "limit_positions", "fit_limit_to_surface",
-    "residual_to_original", "mesh_stats",
+    "residual_to_original", "mesh_stats", "detect_creases",
 ]
 
 BOUNDARY_WEIGHT = 30.0      # 边界约束平面相对面平面的权重
 TIP_DEG = 60.0              # 边界内角小于这个角度的顶点是尖端，位置冻结
 SOFT_DEG = 135.0            # 边界内角小于这个角度的顶点是软角点：合并时优先保留它的位置
 FLIP_DOT = 0.2              # 收缩前后面法线点积低于此值视为翻面
+CREASE_CORNER_DEG = 135.0   # 折痕线上的转角小于这个角度的顶点是折痕角点，位置冻结
 
 
 # --------------------------------------------------------------------------- #
@@ -53,6 +54,7 @@ class Mesh:
     orig_v: np.ndarray                  # 原顶点
     orig_t: np.ndarray                  # 原三角形
     weight: np.ndarray = field(default=None)   # (n,) 重要性权重（乘在代价上）
+    crease: np.ndarray = field(default=None)   # (k,2) 折痕边（当前顶点编号，小号在前）
 
     @property
     def n_vertices(self) -> int:
@@ -82,7 +84,8 @@ def _boundary_and_nonmanifold(quads, tris, n):
     return uk[cnt == 1], uk[cnt > 2], uk
 
 
-def _vertex_quadrics(orig_v: np.ndarray, orig_t: np.ndarray) -> np.ndarray:
+def _vertex_quadrics(orig_v: np.ndarray, orig_t: np.ndarray,
+                     crease: Optional[np.ndarray] = None) -> np.ndarray:
     n = len(orig_v)
     Q = np.zeros((n, 4, 4))
     if len(orig_t) == 0:
@@ -104,6 +107,9 @@ def _vertex_quadrics(orig_v: np.ndarray, orig_t: np.ndarray) -> np.ndarray:
     keys = _edge_keys(e[:, 0], e[:, 1], n)
     uk, inv, cnt = np.unique(keys, return_inverse=True, return_counts=True)
     bm = cnt[inv] == 1
+    if crease is not None and len(crease):
+        # 折痕边与边界同样加约束平面（两侧三角形各一张），顶点不许离开折痕线
+        bm |= np.isin(keys, _edge_keys(crease[:, 0], crease[:, 1], n))
     if bm.any():
         eb, tb = e[bm], tri_of[bm]
         ev = orig_v[eb[:, 1]] - orig_v[eb[:, 0]]
@@ -121,7 +127,7 @@ def _vertex_quadrics(orig_v: np.ndarray, orig_t: np.ndarray) -> np.ndarray:
     return Q
 
 
-def _corner_mask(v, quads, tris):
+def _corner_mask(v, quads, tris, crease=None):
     """返回 (fixed, soft, feature)。fixed：边界尖端，位置冻结，两个尖端不能合并。
     feature：非流形边上的顶点与边界捏点，可以互相合并（位置取其中之一），不许被拉离。
     soft：边界上的一般折角，合并时优先保留它的位置，但两个软角点可以合并。"""
@@ -133,6 +139,27 @@ def _corner_mask(v, quads, tris):
     if len(nmkeys):
         feature[nmkeys // n] = True
         feature[nmkeys % n] = True
+    if crease is not None and len(crease):
+        # 折痕线上的角点：端点、交汇点（含折痕碰到边界处）、转角小于 CREASE_CORNER_DEG 的点
+        ck = np.unique(_edge_keys(crease[:, 0], crease[:, 1], n))
+        allk = np.unique(np.concatenate([ck, bkeys]))
+        deg = np.bincount(np.concatenate([allk // n, allk % n]), minlength=n)
+        oncr = np.zeros(n, bool)
+        oncr[ck // n] = True
+        oncr[ck % n] = True
+        fixed |= oncr & (deg != 2)
+        cnb: Dict[int, List[int]] = {}
+        for x, y in zip((ck // n).tolist(), (ck % n).tolist()):
+            cnb.setdefault(x, []).append(y)
+            cnb.setdefault(y, []).append(x)
+        cos_c = np.cos(np.radians(CREASE_CORNER_DEG))
+        for x, ys in cnb.items():
+            if len(ys) != 2 or deg[x] != 2:
+                continue
+            d0, d1 = v[ys[0]] - v[x], v[ys[1]] - v[x]
+            l0, l1 = np.linalg.norm(d0), np.linalg.norm(d1)
+            if l0 > 1e-12 and l1 > 1e-12 and float(d0 @ d1) / (l0 * l1) > cos_c:
+                fixed[x] = True
     if len(bkeys) == 0:
         return fixed, soft, feature
     a, b = bkeys // n, bkeys % n
@@ -160,8 +187,13 @@ def _corner_mask(v, quads, tris):
 
 
 def build_mesh(orig_v: np.ndarray, orig_t: np.ndarray, quads: np.ndarray,
-               tris: np.ndarray, weight: Optional[np.ndarray] = None) -> Mesh:
-    """由原网格（三角形）和它的配对结果（四边面 + 剩余三角形，同一套顶点编号）建网格。"""
+               tris: np.ndarray, weight: Optional[np.ndarray] = None,
+               crease: Optional[np.ndarray] = None) -> Mesh:
+    """由原网格（三角形）和它的配对结果（四边面 + 剩余三角形，同一套顶点编号）建网格。
+
+    crease 是折痕边（原顶点编号，(k,2)）。折痕在收缩中像边界一样对待：折痕线不会被
+    抽掉或粘到别的折痕/边界上，折痕上的顶点只沿折痕线合并，折痕的端点、交汇点和拐角
+    位置冻结。不是当前网格的边的折痕（比如被配对成了四边面的对角线）会被丢掉。"""
     orig_v = np.asarray(orig_v, np.float64)
     orig_t = np.asarray(orig_t, np.int64).reshape(-1, 3)
     # 四边面的顶点顺序必须已经是环绕顺序（pair_quads 按拓扑给出）。不能按几何去猜：
@@ -181,12 +213,20 @@ def build_mesh(orig_v: np.ndarray, orig_t: np.ndarray, quads: np.ndarray,
     v = orig_v[ids].copy()
     q = remap[quads] if len(quads) else quads
     t = remap[tris] if len(tris) else tris
-    Q = _vertex_quadrics(orig_v, orig_t)[ids]
-    fixed, soft, feature = _corner_mask(v, q, t)
+    cr0 = (np.sort(np.asarray(crease, np.int64).reshape(-1, 2), 1)
+           if crease is not None and len(crease) else np.zeros((0, 2), np.int64))
+    Q = _vertex_quadrics(orig_v, orig_t, cr0)[ids]
+    cr = remap[cr0] if len(cr0) else cr0
+    if len(cr):
+        nn = len(v)
+        ok = (cr >= 0).all(1)
+        ok &= np.isin(_edge_keys(cr[:, 0], cr[:, 1], nn), _all_edges(q, t, nn))
+        cr = np.sort(cr[ok], 1)
+    fixed, soft, feature = _corner_mask(v, q, t, cr)
     reps = [np.array([i], np.int64) for i in ids]
     w = np.ones(len(v)) if weight is None else np.asarray(weight, np.float64)[ids]
     return Mesh(v=v, quads=q, tris=t, quadric=Q, fixed=fixed, soft=soft, feature=feature, reps=reps,
-                orig_v=orig_v, orig_t=orig_t, weight=w)
+                orig_v=orig_v, orig_t=orig_t, weight=w, crease=cr)
 
 
 # --------------------------------------------------------------------------- #
@@ -430,6 +470,10 @@ def _apply(mesh: Mesh, chord: Chord, plan, sig, alive: np.ndarray) -> bool:
     mesh.quads = vmap[q]
     alive[:] = keep
     mesh.tris = t2
+    if mesh.crease is not None and len(mesh.crease):
+        c2 = np.sort(vmap[mesh.crease], 1)
+        c2 = c2[c2[:, 0] != c2[:, 1]]
+        mesh.crease = np.unique(c2, axis=0) if len(c2) else c2
     return True
 
 
@@ -452,6 +496,9 @@ def _compact(mesh: Mesh) -> None:
     mesh.reps = [mesh.reps[i] for i in ids]
     mesh.quads = remap[mesh.quads] if len(mesh.quads) else mesh.quads
     mesh.tris = remap[mesh.tris] if len(mesh.tris) else mesh.tris
+    if mesh.crease is not None and len(mesh.crease):
+        c2 = remap[mesh.crease]
+        mesh.crease = c2[(c2 >= 0).all(1)]
 
 
 def _live_vertices(mesh: Mesh) -> int:
@@ -494,6 +541,10 @@ def simplify(mesh: Mesh, target: int, max_cost: Optional[float] = None,
         if not ALLOW_SELF_CROSS:
             chords = [c for c in chords if not c.self_cross]
         bkeys, _, _ = _boundary_and_nonmanifold(mesh.quads, mesh.tris, n)
+        if mesh.crease is not None and len(mesh.crease):
+            # 折痕边与边界边同样对待：不许粘合，合并位置留在折痕线上
+            bkeys = np.unique(np.concatenate(
+                [bkeys, _edge_keys(mesh.crease[:, 0], mesh.crease[:, 1], n)]))
         bmask = np.zeros(n, bool)
         if len(bkeys):
             bmask[bkeys // n] = True
@@ -572,14 +623,19 @@ def simplify(mesh: Mesh, target: int, max_cost: Optional[float] = None,
 # 极限位置与位置修正
 # --------------------------------------------------------------------------- #
 
-def limit_positions(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] = None) -> np.ndarray:
+def limit_positions(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] = None,
+                    sharp: Optional[np.ndarray] = None) -> np.ndarray:
     """Catmull–Clark 极限位置。内部顶点用价 n 的极限模板，边界顶点用三次 B 样条的
-    (1,4,1)/6，角点（corner 为真，或边界上只属于一个面的顶点）不动。"""
+    (1,4,1)/6，角点（corner 为真，或边界上只属于一个面的顶点）不动。
+    sharp 是折痕边 (k,2)：折痕上的顶点按边界处理（只看折痕线上的两个邻点），
+    折痕边数不等于 2 的顶点不动。"""
     n = len(v)
     out = v.copy()
     if len(quads) == 0:
         return out
     bkeys, _, _ = _boundary_and_nonmanifold(quads, np.zeros((0, 3), np.int64), n)
+    if sharp is not None and len(sharp):
+        bkeys = np.unique(np.concatenate([bkeys, _edge_keys(sharp[:, 0], sharp[:, 1], n)]))
     isb = np.zeros(n, bool)
     bn = np.zeros((n, 3))
     bdeg = np.zeros(n, int)
@@ -606,6 +662,7 @@ def limit_positions(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarra
         bd &= ~corner
     bd &= val > 1                       # 只属于一个面的边界顶点是角
     out[bd] = (4.0 * v[bd] + bn[bd]) / 6.0
+    out[isb & ~bd] = v[isb & ~bd]       # 角点、折痕端点与交汇点
     return out
 
 
@@ -678,7 +735,7 @@ def fit_limit_to_surface(mesh: Mesh, iterations: int = 10, damping: float = 0.8)
     ecnt = np.maximum(np.bincount(np.concatenate([ea, eb]), minlength=n), 1)
     reach = 0.5 * esum / ecnt
     for it in range(iterations):
-        lim = limit_positions(v, mesh.quads, mesh.fixed | mesh.feature)
+        lim = limit_positions(v, mesh.quads, mesh.fixed | mesh.feature, mesh.crease)
         if it and it % 3 == 0:          # 目标随极限位置重新投影，沿切向滑到最近处
             for i in range(len(v)):
                 if len(local[i]):
@@ -697,6 +754,11 @@ def subdivide_cc(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] 
                  parent: Optional[np.ndarray] = None):
     """一次 Catmull–Clark 细分（纯四边网格）。边界按三次 B 样条，角点不动。
     返回 (新顶点, 新四边面, 每个新面的来源面编号, 新的角点掩码)。"""
+    return _subdivide(v, quads, corner, parent, None)[:4]
+
+
+def _subdivide(v, quads, corner, parent, sharp):
+    """subdivide_cc 的带折痕版本：sharp 是折痕边 (k,2)，按边界规则细分；多返回新的折痕边。"""
     n, m = len(v), len(quads)
     if parent is None:
         parent = np.arange(m)
@@ -710,6 +772,10 @@ def subdivide_cc(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] 
     for k in range(4):
         np.add.at(fsum, inv[:, k], fp)
     interior_e = cnt == 2
+    is_sharp = np.zeros(len(uk), bool)
+    if sharp is not None and len(sharp):
+        is_sharp = np.isin(uk, _edge_keys(sharp[:, 0], sharp[:, 1], n))
+        interior_e &= ~is_sharp
     ep = mid.copy()
     ep[interior_e] = 0.5 * mid[interior_e] + 0.25 * fsum[interior_e]
     val_f = np.bincount(quads.ravel(), minlength=n).astype(np.float64)
@@ -736,6 +802,7 @@ def subdivide_cc(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] 
     if corner is not None:
         bd &= ~corner
     nv[bd] = 0.75 * v[bd] + 0.125 * bsum[bd]
+    nv[isb & ~bd] = v[isb & ~bd]
     newv = np.concatenate([nv, ep, fp])
     eoff, foff = n, n + len(uk)
     fi = np.arange(m)
@@ -747,7 +814,12 @@ def subdivide_cc(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] 
     if corner is not None:
         newcorner = np.zeros(len(newv), bool)
         newcorner[:n] = corner
-    return newv, newq, newparent, newcorner
+    newsharp = None
+    if is_sharp.any():
+        ei = np.nonzero(is_sharp)[0]
+        newsharp = np.sort(np.concatenate([np.stack([ea[ei], eoff + ei], 1),
+                                           np.stack([eb[ei], eoff + ei], 1)]), 1)
+    return newv, newq, newparent, newcorner, newsharp
 
 
 def residual_to_original(mesh: Mesh, levels: int = 2) -> Dict[str, float]:
@@ -757,8 +829,9 @@ def residual_to_original(mesh: Mesh, levels: int = 2) -> Dict[str, float]:
     if len(mesh.quads) == 0:
         return {"median_mm": 0.0, "p95_mm": 0.0, "max_mm": 0.0, "n": 0}
     sv, sq, par, cr = mesh.v, mesh.quads, None, (mesh.fixed | mesh.feature)
+    sh = mesh.crease if mesh.crease is not None and len(mesh.crease) else None
     for _ in range(levels):
-        sv, sq, par, cr = subdivide_cc(sv, sq, cr, par)
+        sv, sq, par, cr, sh = _subdivide(sv, sq, cr, par, sh)
     order = np.argsort(par, kind="stable")
     ps = par[order]
     starts = np.searchsorted(ps, np.arange(len(mesh.quads)))
@@ -782,6 +855,51 @@ def residual_to_original(mesh: Mesh, levels: int = 2) -> Dict[str, float]:
     d = np.array(d) * 1000.0 if d else np.zeros(1)
     return {"median_mm": float(np.median(d)), "p95_mm": float(np.percentile(d, 95)),
             "max_mm": float(d.max()), "n": int(len(d))}
+
+
+def detect_creases(orig_v: np.ndarray, orig_t: np.ndarray, angle_deg: float = 50.0,
+                   min_chain: int = 3) -> np.ndarray:
+    """从三角网格里找折痕边：两侧三角形法线夹角不小于 angle_deg 的流形内部边，
+    并且连成的折痕线至少有 min_chain 条边（零星的尖边不算）。返回 (k,2) 顶点编号。"""
+    v = np.asarray(orig_v, np.float64)
+    t = np.asarray(orig_t, np.int64).reshape(-1, 3)
+    n = len(v)
+    if len(t) == 0:
+        return np.zeros((0, 2), np.int64)
+    nrm = np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]])
+    ln = np.linalg.norm(nrm, axis=1)
+    good = ln > 1e-18
+    nrm[good] /= ln[good, None]
+    e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    f = np.tile(np.arange(len(t)), 3)
+    key = _edge_keys(e[:, 0], e[:, 1], n)
+    o = np.argsort(key, kind="stable")
+    key, f = key[o], f[o]
+    uk, start, cnt = np.unique(key, return_index=True, return_counts=True)
+    two = cnt == 2
+    a, b = f[start[two]], f[start[two] + 1]
+    cs = (nrm[a] * nrm[b]).sum(1)
+    sharp = good[a] & good[b] & (cs <= np.cos(np.radians(angle_deg)))
+    ck = uk[two][sharp]
+    if len(ck) == 0:
+        return np.zeros((0, 2), np.int64)
+    ed = np.stack([ck // n, ck % n], 1)
+    # 连通的折痕线（按公共顶点连通）至少 min_chain 条边
+    parent = np.arange(n)
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for x, y in ed.tolist():
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[rx] = ry
+    root = np.array([find(int(x)) for x in ed[:, 0]])
+    ur, inv, c = np.unique(root, return_inverse=True, return_counts=True)
+    return ed[c[inv] >= int(min_chain)]
 
 
 def mesh_stats(mesh: Mesh) -> Dict[str, float]:

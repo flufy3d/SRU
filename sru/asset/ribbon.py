@@ -61,8 +61,10 @@ class Ribbon:
         return np.asarray(v)[self.grid[m]]
 
 
-def pair_quads(v: np.ndarray, t: np.ndarray):
-    """贪心最大权配对（质量分从高到低，每个三角形只用一次）。"""
+def pair_quads(v: np.ndarray, t: np.ndarray, forbid=None):
+    """贪心最大权配对（质量分从高到低，每个三角形只用一次）。
+
+    forbid 是不许被配对消掉的边 (k,2)（折痕边）：公共边在其中的两个三角形不配成四边面。"""
     v = np.asarray(v, dtype=np.float64)
     t = np.asarray(t, dtype=np.int64).reshape(-1, 3)
     if t.shape[0] == 0:
@@ -77,9 +79,13 @@ def pair_quads(v: np.ndarray, t: np.ndarray):
     ln = np.linalg.norm(normals, axis=1)
     ln[ln < 1e-18] = 1.0
     normals = normals / ln[:, None]
+    banned = set()
+    if forbid is not None and len(forbid):
+        for x, y in np.asarray(forbid, dtype=np.int64).reshape(-1, 2).tolist():
+            banned.add((x, y) if x < y else (y, x))
     cand = []
     for key, fl in emap.items():
-        if len(fl) != 2:
+        if len(fl) != 2 or key in banned:
             continue
         t1, t2 = fl
         u, w = key

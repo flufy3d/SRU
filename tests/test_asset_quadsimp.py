@@ -198,3 +198,66 @@ def test_group_stops_at_max_tau():
     b = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
     qs.simplify_group([b], 8)
     assert tau <= 1e-4 and capped > qs.mesh_stats(b)["vertices"]
+
+
+def _roof(nx=12, ny=10):
+    """一张沿 x = 0.06 这条线折成 90° 的网格（屋脊）。"""
+    def fold(v):
+        x = v[:, 0]
+        z = np.where(x > 0.06, x - 0.06, 0.0)
+        xx = np.where(x > 0.06, 0.06, x)
+        return np.stack([xx, v[:, 1], z], 1)
+    return _grid(nx, ny, fn=fold)
+
+
+def test_detect_creases_finds_the_fold_only():
+    v, q, t = _roof()
+    cr = qs.detect_creases(v, t, angle_deg=50.0)
+    assert len(cr) == 10                              # 屋脊上的 10 条边
+    assert np.allclose(v[cr.ravel()][:, 0], 0.06) and np.allclose(v[cr.ravel()][:, 2], 0.0)
+    flat_v, _, flat_t = _grid(6, 6)
+    assert len(qs.detect_creases(flat_v, flat_t)) == 0
+
+
+def test_crease_line_survives_simplification_and_stays_sharp():
+    v, q, t = _roof()
+    cr = qs.detect_creases(v, t)
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int), crease=cr)
+    qs.simplify(m, 20)
+    qs.fit_limit_to_surface(m)
+    st = qs.mesh_stats(m)
+    assert st["vertices"] <= 24 and st["euler"] == 1
+    # 折痕还在，仍是网格的边，并且从一头连到另一头
+    assert len(m.crease) >= 1
+    n = len(m.v)
+    edges = set(map(tuple, np.sort(np.stack([m.quads, np.roll(m.quads, -1, 1)], 2).reshape(-1, 2), 1).tolist()))
+    assert all(tuple(e) in edges for e in m.crease.tolist())
+    on = np.unique(m.crease)
+    assert np.allclose(m.v[on][:, 0], 0.06, atol=1e-9) and np.allclose(m.v[on][:, 2], 0.0, atol=1e-9)
+    assert np.isclose(m.v[on][:, 1].min(), 0.0) and np.isclose(m.v[on][:, 1].max(), 0.10)
+    # 折痕两侧各是一张平面：有折痕时曲面贴着原网格，没有折痕时屋脊被抹圆
+    r_sharp = qs.residual_to_original(m)
+    m2 = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    qs.simplify(m2, 20)
+    qs.fit_limit_to_surface(m2)
+    r_round = qs.residual_to_original(m2)
+    assert r_sharp["max_mm"] < 0.05, r_sharp
+    assert r_round["max_mm"] > 10 * max(r_sharp["max_mm"], 0.01), (r_round, r_sharp)
+
+
+def test_parallel_creases_are_not_glued():
+    # 一条窄台阶：两条平行折痕之间只有一格宽，不能被抽成一条
+    def step(v):
+        x = v[:, 0]
+        z = np.clip(x - 0.05, 0.0, 0.01)
+        xx = np.where(x > 0.06, x - 0.01, np.where(x > 0.05, 0.05, x))
+        return np.stack([xx, v[:, 1], z], 1)
+    v, q, t = _grid(11, 8, fn=step)
+    cr = qs.detect_creases(v, t)
+    assert len(cr) == 16
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int), crease=cr)
+    qs.simplify(m, 12)
+    on = np.unique(m.crease)
+    z = np.round(m.v[on][:, 2], 6)
+    assert set(z.tolist()) == {0.0, 0.01}             # 上下两条折痕都还在
+    assert qs.residual_to_original(m)["max_mm"] < 0.05
