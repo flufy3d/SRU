@@ -31,6 +31,7 @@ class CageUnit:
     pin_boundary: bool = False
     no_fit: bool = False
     double_sided: bool = True
+    crease_edges: np.ndarray | None = None
 
 
 def resolve_root(budget: int, root: Path | None = None) -> Path:
@@ -82,9 +83,12 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
                 ot = np.zeros((0, 3), dtype=np.int64)
         ds = (bool(int(d["double_sided"])) if "double_sided" in d.files
               else bool(row.get("double_sided", 1)))
+        ce = (np.asarray(d["crease_edges"], np.int64).reshape(-1, 2)
+              if "crease_edges" in d.files else None)
         out.append(CageUnit(name, row.get("category", ""), row.get("group", ""),
                             v, q, ov, ot, int(row.get("target", 0)), src,
-                            cage_comp, orig_comp, pin_boundary, no_fit, ds))
+                            cage_comp, orig_comp, pin_boundary, no_fit, ds,
+                            ce))
     return out
 
 

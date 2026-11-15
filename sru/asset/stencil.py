@@ -72,6 +72,15 @@ class CageTopology:
     boundary_edges: set
     valence: np.ndarray
     boundary: np.ndarray
+    crease_edges: set = None
+    crease_deg: np.ndarray = None
+
+    def is_sharp(self, v: int) -> bool:
+        return self.crease_deg is not None and int(self.crease_deg[v]) > 0
+
+    def is_corner(self, v: int) -> bool:
+        """折痕角点：折痕边数不是 2（端点、交汇点）。位置冻结、角控制点等于笼顶点。"""
+        return self.crease_deg is not None and int(self.crease_deg[v]) not in (0, 2)
 
     @property
     def num_vertices(self) -> int:
@@ -82,7 +91,7 @@ class CageTopology:
         return int(self.quads.shape[0])
 
 
-def build_topology(vertices: np.ndarray, quads: np.ndarray) -> CageTopology:
+def build_topology(vertices: np.ndarray, quads: np.ndarray, crease=None) -> CageTopology:
     v = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
     q = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
     edge_faces: Dict[Tuple[int, int], List[Tuple[int, int, int]]] = defaultdict(list)
@@ -108,8 +117,21 @@ def build_topology(vertices: np.ndarray, quads: np.ndarray) -> CageTopology:
     for a, b in boundary_edges:
         boundary[a] = True
         boundary[b] = True
+    crease_edges = set()
+    crease_deg = np.zeros(v.shape[0], dtype=np.int64)
+    if crease is not None and len(np.asarray(crease).reshape(-1, 2)):
+        for a, b in np.asarray(crease, np.int64).reshape(-1, 2).tolist():
+            a, b = int(a), int(b)
+            if a == b:
+                continue
+            k = (a, b) if a < b else (b, a)
+            if k not in crease_edges:
+                crease_edges.add(k)
+                crease_deg[a] += 1
+                crease_deg[b] += 1
     return CageTopology(v, q, dict(edge_faces), dict(vertex_faces),
-                        dict(vertex_edges), boundary_edges, valence, boundary)
+                        dict(vertex_edges), boundary_edges, valence, boundary,
+                        crease_edges, crease_deg)
 
 
 def _other_face_vertices(topo: CageTopology, edge: Tuple[int, int], face: int):
@@ -134,6 +156,20 @@ def _face_other(f, a, b):
 
 def _corner_row(topo: CageTopology, v: int) -> Dict[int, Fraction]:
     n = int(topo.valence[v])
+    if topo.crease_deg is not None and int(topo.crease_deg[v]) > 0:
+        if int(topo.crease_deg[v]) != 2:
+            # 折痕角点（端点、≥3 条折痕交汇）：位置冻结，角控制点就是笼顶点
+            return {v: Fraction(1)}
+        # 普通折痕点：与网格边界同一套三次 B 样条规则（4V + 两个折痕邻点)/6
+        nb = []
+        for a, b in topo.vertex_edges[v]:
+            k = (a, b) if a < b else (b, a)
+            if k in topo.crease_edges:
+                nb.append(int(b if a == v else a))
+        nb = sorted(set(nb))
+        if len(nb) >= 2:
+            return {v: Fraction(4, 6), nb[0]: Fraction(1, 6), nb[1]: Fraction(1, 6)}
+        return {v: Fraction(1)}
     if topo.boundary[v]:
         # 边界顶点：相邻边界边
         bneigh = []
@@ -168,7 +204,8 @@ def _corner_row(topo: CageTopology, v: int) -> Dict[int, Fraction]:
 
 def _interior_row(topo: CageTopology, v: int, e1: int, e2: int, d: int) -> Dict[int, Fraction]:
     n = int(topo.valence[v])
-    if topo.boundary[v]:
+    if topo.boundary[v] or topo.is_sharp(v):
+        # 折痕顶点跨折痕方向不做切向连续：按「带边界的内部点」推，两侧各算各的
         # 边界顶点被 k 个四边面包含；n = 2k（论文 Appendix A）
         k = len({fi for fi in topo.vertex_faces.get(v, [])})
         if k <= 1:
@@ -186,7 +223,8 @@ def _interior_row(topo: CageTopology, v: int, e1: int, e2: int, d: int) -> Dict[
 def _edge_row(topo: CageTopology, v: int, w: int, face: int) -> Dict[int, Fraction]:
     """边 V->W 上、离 V 1/3 处的 Bézier 边控制点。"""
     edge = (v, w) if v < w else (w, v)
-    if edge in topo.boundary_edges:
+    if edge in topo.boundary_edges or (topo.crease_edges and edge in topo.crease_edges):
+        # 折痕边与网格边界一样：只由该边两个端点决定（两侧逐位相同、公共边不裂缝）
         return {v: Fraction(2, 3), w: Fraction(1, 3)}
     n = int(topo.valence[v])
     if topo.boundary[v]:
@@ -287,8 +325,9 @@ class StencilMesh:
         return len(self.row_template_weights) if self.row_template_weights is not None else 0
 
 
-def build_stencils(vertices: np.ndarray, quads: np.ndarray, frac_bits: int = WEIGHT_FRAC_BITS) -> StencilMesh:
-    topo = build_topology(vertices, quads)
+def build_stencils(vertices: np.ndarray, quads: np.ndarray, frac_bits: int = WEIGHT_FRAC_BITS,
+                   crease=None) -> StencilMesh:
+    topo = build_topology(vertices, quads, crease=crease)
     rows_all = build_patch_rows(topo)
     patch_neighbors = []
     patch_template = np.zeros(topo.num_faces, dtype=np.int64)
@@ -629,7 +668,7 @@ def control_net_area(C: np.ndarray) -> np.ndarray:
 
 
 def catmull_clark_limit_positions(vertices: np.ndarray, quads: np.ndarray,
-                                  return_affine: bool = False):
+                                  return_affine: bool = False, crease=None):
     """Catmull–Clark 极限位置规则，直接由拓扑算（不经过模板行）。
 
     极限位置规则的前提是「角点 mask 权重和为 1」。面上出现非流形捏点
@@ -637,7 +676,7 @@ def catmull_clark_limit_positions(vertices: np.ndarray, quads: np.ndarray,
     Σ权重 > 1，规则不再成立；`return_affine=True` 时同时返回每个顶点
     是否满足该前提，供自检把「非流形」和「角色配错」分开。
     """
-    topo = build_topology(vertices, quads)
+    topo = build_topology(vertices, quads, crease=crease)
     v = np.asarray(vertices, dtype=np.float64)
     out = np.zeros_like(v)
     affine = np.ones(topo.num_vertices, dtype=bool)
@@ -647,6 +686,17 @@ def catmull_clark_limit_positions(vertices: np.ndarray, quads: np.ndarray,
         faces = topo.vertex_faces.get(vi, [])
         if n == 0 or not faces:
             out[vi] = v[vi]
+            continue
+        if topo.is_sharp(vi):
+            # 折痕：普通折痕点走边界三次 B 样条 (4V + 两邻点)/6；角点不动
+            if int(topo.crease_deg[vi]) == 2:
+                nb = [int(b if a == vi else a) for a, b in edges
+                      if ((a, b) if a < b else (b, a)) in topo.crease_edges]
+                nb = sorted(set(nb))
+                out[vi] = ((4.0 * v[vi] + v[nb[0]] + v[nb[1]]) / 6.0
+                           if len(nb) >= 2 else v[vi])
+            else:
+                out[vi] = v[vi]
             continue
         if topo.boundary[vi]:
             bneigh = []
@@ -699,7 +749,10 @@ def check_patch_geometry(vertices: np.ndarray, quads: np.ndarray,
     if st is None:
         st = build_stencils(v, q)
     C = patch_control_points(v, st)
-    limit, affine = catmull_clark_limit_positions(v, q, return_affine=True)
+    limit, affine = catmull_clark_limit_positions(
+        v, q, return_affine=True,
+        crease=(np.asarray(sorted(st.topo.crease_edges), np.int64)
+                if st is not None and st.topo.crease_edges else None))
     P = q.shape[0]
 
     corners = np.stack([C[:, 0, 0], C[:, 0, 3], C[:, 3, 3], C[:, 3, 0]], axis=1)

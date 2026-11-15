@@ -117,18 +117,22 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
     model = None
     if not units:
         raise SystemExit(f"没有找到 budget {budget} 的控制笼")
-    vs, qs, patch_unit = [], [], []
+    vs, qs, patch_unit, crease = [], [], [], []
     off = 0
     for i, u in enumerate(units):
         vs.append(u.vertices)
         qs.append(u.quads + off)
         patch_unit.append(np.full(u.quads.shape[0], i, dtype=np.int64))
+        ce = getattr(u, "crease_edges", None)
+        if ce is not None and len(ce):
+            crease.append(np.asarray(ce, np.int64) + off)
         off += u.vertices.shape[0]
     V = np.concatenate(vs, axis=0)
     Q = np.concatenate(qs, axis=0).astype(np.int64)
     patch_unit = np.concatenate(patch_unit)
+    CR = np.concatenate(crease, axis=0) if crease else None
 
-    st = build_stencils(V, Q)
+    st = build_stencils(V, Q, crease=CR)
     # 模板自检：塌陷的面片直接失败（打印单元名与面片号），避免静默产出。
     report = check_patch_geometry(V, Q, st, patch_unit=patch_unit,
                                   unit_names=[u.safe_name for u in units])

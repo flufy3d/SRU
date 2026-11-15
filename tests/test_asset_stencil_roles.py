@@ -276,7 +276,7 @@ def test_compile_rejects_collapsed_patches(tmp_path, monkeypatch):
                     v.copy(), np.zeros((0, 3), dtype=np.int64))
     monkeypatch.setattr(comp, "load_units", lambda budget: [unit])
 
-    def fake_build(vertices, quads):
+    def fake_build(vertices, quads, crease=None):
         return _fake_stencil_all_rows_same_patch(vertices, quads)
 
     monkeypatch.setattr(comp, "build_stencils", fake_build)
