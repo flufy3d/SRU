@@ -163,7 +163,7 @@ class Prepared:
                  "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal",
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
                  "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
-                 "qcull")
+                 "qcull", "qbucket")
 
 
 def _sample_attr_q16(attr_map, vpatch, vu, vv):
@@ -564,6 +564,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             # 两路剔除合成一路标量：裁剪距离先二值化，alpha 差值直接取 min
             prep.va = np.minimum(np.sign(prep.va).astype(np.int64), av)
     prep.qcull = None
+    prep.qbucket = None
     prep.vulocal = np.concatenate(vulocal_l) if vulocal_l else np.zeros(0, dtype=np.int64)
     prep.vvlocal = np.concatenate(vvlocal_l) if vvlocal_l else np.zeros(0, dtype=np.int64)
     prep.q0 = np.concatenate(q0_l) if q0_l else np.zeros(0, dtype=np.int64)
@@ -1140,16 +1141,107 @@ def _resolve(writes, W, H, rule):
             emit, int(n), seam_flat.reshape(H, W))
 
 
-def _block_max_depth(depth, block):
-    """块最大深度表（只统计已覆盖像素；整块未覆盖记 +inf = 不能剔除）。"""
-    H, W = depth.shape
-    bh, bw = H // block, W // block
-    if bh == 0 or bw == 0:
+def _block_max_depth(depth, block, full_only: bool = False):
+    """块最大深度表（整数）。
+
+    画面不是块大小的整数倍时（例如 600 = 9×64 + 24），余数行/列必须**单独成块**，
+    不能折到最后一个整块上——M1.9 的 244 个像素就是折块造成的（块值取自另一片区域，
+    于是「整块都比它近」被错误满足）。这里把深度补成 ceil(H/b)×ceil(W/b) 的整块：
+    缺失像素记 -1（未覆盖），块的「已覆盖」判定只数画面内的像素。
+
+    full_only=True 时只有「整块全部被覆盖」的块才有效（增量模式的硬件定义：
+    块的最大值要等整块写满才知道）；否则只要块里有已覆盖像素就有效（预言式模式，
+    max 只统计已覆盖像素，未覆盖像素是 +inf，同样保守）。
+    """
+    d = np.asarray(depth, dtype=np.int64)
+    H, W = d.shape
+    b = int(block)
+    bh = (H + b - 1) // b
+    bw = (W + b - 1) // b
+    if b <= 0 or bh == 0 or bw == 0:
         return None, 0, 0
-    d = depth[:bh * block, :bw * block].reshape(bh, block, bw, block)
-    cov = (d != -1).any(axis=(1, 3))
-    mx = np.where(cov, np.where(d == -1, -1, d).max(axis=(1, 3)), 1 << 62)
+    pad = np.full((bh * b, bw * b), -1, dtype=np.int64)
+    pad[:H, :W] = d
+    blk = pad.reshape(bh, b, bw, b)
+    cov = (blk != -1).any(axis=(1, 3))
+    mx = np.where(blk == -1, -1, blk).max(axis=(1, 3))
+    if full_only:
+        # 只数画面内的像素：画面的余数块要求「画面内部分全部覆盖」
+        inb = np.zeros((bh * b, bw * b), dtype=bool)
+        inb[:H, :W] = True
+        inb = inb.reshape(bh, b, bw, b)
+        full = (blk != -1) | (~inb)
+        valid = full.all(axis=(1, 3))
+    else:
+        valid = cov
+    mx = np.where(valid, mx, 1 << 62)
     return mx, bh, bw
+
+
+def patch_geom(prep, pad: int = 2):
+    """每片的保守屏幕包围盒与最近深度（Q4→像素；深度 Q16）。
+
+    按该片的**所有四边形**（含缝合扇形）的四个角聚合——扇形的顶点来自相邻子片，
+    只用本片的顶点会漏（M1.8 子片级的教训）。包围盒外扩 `pad` 像素，覆盖
+    `_expand_pixels` 的候选像素与缝合的 `qpad` 外扩带。
+    """
+    qpat = np.asarray(prep.qpat if hasattr(prep, "qpat") else prep.qpatch, dtype=np.int64)
+    npat = int(qpat.max()) + 1 if qpat.size else 0
+    if npat == 0:
+        return None
+    x = np.stack([prep.vx[prep.q0] // _Q4, prep.vx[prep.q1] // _Q4,
+                  prep.vx[prep.q2] // _Q4, prep.vx[prep.q3] // _Q4], axis=1)
+    y = np.stack([prep.vy[prep.q0] // _Q4, prep.vy[prep.q1] // _Q4,
+                  prep.vy[prep.q2] // _Q4, prep.vy[prep.q3] // _Q4], axis=1)
+    d = np.stack([prep.vd[prep.q0], prep.vd[prep.q1],
+                  prep.vd[prep.q2], prep.vd[prep.q3]], axis=1)
+    pr = np.repeat(qpat, 4)
+    x0 = np.full(npat, 1 << 62, dtype=np.int64)
+    y0 = np.full(npat, 1 << 62, dtype=np.int64)
+    x1 = np.full(npat, -(1 << 62), dtype=np.int64)
+    y1 = np.full(npat, -(1 << 62), dtype=np.int64)
+    dmin = np.full(npat, 1 << 62, dtype=np.int64)
+    np.minimum.at(x0, pr, x.ravel() - int(pad))
+    np.minimum.at(y0, pr, y.ravel() - int(pad))
+    np.maximum.at(x1, pr, x.ravel() + int(pad))
+    np.maximum.at(y1, pr, y.ravel() + int(pad))
+    np.minimum.at(dmin, pr, d.ravel())
+    return dict(x0=x0, y0=y0, x1=x1, y1=y1, dmin=dmin, npat=npat)
+
+
+def bucket_of_patch(prep, buckets: int = 64):
+    """每片的深度桶（片内最近深度按等宽桶量化）。与 golden.depth_bucket_order 同一定义。"""
+    g = patch_geom(prep)
+    if g is None:
+        return np.zeros(0, dtype=np.int64)
+    dmin = g["dmin"].copy()
+    dmin[dmin >= (1 << 62)] = 1
+    lo = int(dmin.min())
+    hi = max(int(dmin.max()), lo + 1)
+    nb = max(int(buckets), 1)
+    step = max((hi - lo + nb - 1) // nb, 1)
+    return (dmin - lo) // step
+
+
+def _patch_cull_table(prep, g, mx, bh, bw, block):
+    """片级判定：包围盒覆盖的块全部有效且块最大深度 < 片最近深度 → 剔。"""
+    b = int(block)
+    H, W = int(prep.height), int(prep.width)
+    inb = (g["x1"] >= 0) & (g["x0"] < W) & (g["y1"] >= 0) & (g["y0"] < H)
+    x0 = np.clip(g["x0"], 0, bw * b - 1)
+    x1 = np.clip(g["x1"], 0, bw * b - 1)
+    y0 = np.clip(g["y0"], 0, bh * b - 1)
+    y1 = np.clip(g["y1"], 0, bh * b - 1)
+    bx0, bx1 = x0 // b, x1 // b
+    by0, by1 = y0 // b, y1 // b
+    wide = ((bx1 - bx0) > 3) | ((by1 - by0) > 3)
+    blk = np.full(g["npat"], -(1 << 62), dtype=np.int64)
+    for dy in range(4):
+        yy = np.minimum(by0 + dy, by1)
+        for dx in range(4):
+            xx = np.minimum(bx0 + dx, bx1)
+            blk = np.maximum(blk, mx[yy, xx])
+    return inb & (~wide) & (blk < g["dmin"])
 
 
 def hiz_cull(prep, depth, block: int = 8, two_level: bool = False,
@@ -1283,18 +1375,200 @@ def hiz_cull(prep, depth, block: int = 8, two_level: bool = False,
     return cull, stats
 
 
+def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
+                seam_mask, rule, normal_mode, dilate_q4):
+    """把解析后的缓冲打包成 MicroQuadFrame（G-buffer + 着色 + 统计）。
+
+    render_prepared 与单遍增量模式共用这一段，保证两种模式的 G-buffer 逐位相同。
+    """
+    H, W = int(prep.height), int(prep.width)
+    covered = depth != -1
+    n_cov = int(covered.sum())
+    stats = dict(prep.stats)
+    stats["rule"] = rule
+    stats["normal_mode"] = normal_mode
+    stats["dilate_q4"] = int(dilate_q4)
+    stats["writes"] = int(nwrites)
+    stats["emitted"] = int(nwrites)
+    stats["covered_pixels"] = n_cov
+    stats["fills_per_covered_pixel_x100"] = (nwrites * 100) // n_cov if n_cov else 0
+    stats["vertices_per_covered_pixel_x100"] = ((prep.n_vertices * 100) // n_cov) if n_cov else 0
+    stats["seam_pixels"] = int((covered & seam_mask).sum())
+    stats["seam_quads"] = int(prep.qseam.sum()) if getattr(prep, "qseam", None) is not None else 0
+    depth_flat = depth.reshape(-1)
+    u16 = np.asarray(u_q16, dtype=np.int64).reshape(-1)
+    v16 = np.asarray(v_q16, dtype=np.int64).reshape(-1)
+    nflat = np.asarray(nrm, dtype=np.int64).reshape(-1, 3)
+    u8 = np.clip((u16 * 256 + (1 << 15)) >> 16, 0, 255)
+    v8 = np.clip((v16 * 256 + (1 << 15)) >> 16, 0, 255)
+    gbuf = golden._pack_gbuffer(depth_flat, nflat, np.asarray(patch_id).reshape(-1),
+                                u8, v8, H, W)
+    color = golden._shade_flat(nflat, H, W, covered.reshape(-1))
+    frame = MicroQuadFrame(depth, patch_id, np.asarray(u_q16).reshape(H, W),
+                           np.asarray(v_q16).reshape(H, W), nrm, sub_id, W, H,
+                           stats, gbuf.reshape(H, W),
+                           color.reshape(H, W, 3).astype(np.uint8), seam_mask)
+    frame.emit_pixels = emit
+    return frame
+
+
+def _merge_into(buf, depth_buf, new_depth, new_vals):
+    """把一批写入合并进运行缓冲：深度严格更小者胜（相等保留先到的）。"""
+    better = (new_depth != -1) & ((depth_buf == -1) | (new_depth < depth_buf))
+    idx = np.nonzero(better)[0]
+    if idx.size:
+        depth_buf[idx] = new_depth[idx]
+        buf[idx] = new_vals[idx]
+    return int(idx.size)
+
+
+def _quad_cull_mask(prep, mx, bh, bw, block):
+    """四边形级保守剔除掩码（与 hiz_cull 的四边形判据相同，表由调用方给）。"""
+    b = int(block)
+    x = np.stack([prep.vx[prep.q0] // _Q4, prep.vx[prep.q1] // _Q4,
+                  prep.vx[prep.q2] // _Q4, prep.vx[prep.q3] // _Q4], axis=1)
+    y = np.stack([prep.vy[prep.q0] // _Q4, prep.vy[prep.q1] // _Q4,
+                  prep.vy[prep.q2] // _Q4, prep.vy[prep.q3] // _Q4], axis=1)
+    d = np.stack([prep.vd[prep.q0], prep.vd[prep.q1],
+                  prep.vd[prep.q2], prep.vd[prep.q3]], axis=1)
+    x0 = np.clip(x.min(1) - 2, 0, bw * b - 1)
+    x1 = np.clip(x.max(1) + 2, 0, bw * b - 1)
+    y0 = np.clip(y.min(1) - 2, 0, bh * b - 1)
+    y1 = np.clip(y.max(1) + 2, 0, bh * b - 1)
+    bx0, bx1 = x0 // b, x1 // b
+    by0, by1 = y0 // b, y1 // b
+    wide = ((bx1 - bx0) > 1) | ((by1 - by0) > 1)
+    blk = np.maximum(mx[by0, bx0], mx[by0, bx1])
+    blk = np.maximum(blk, mx[by1, bx0])
+    blk = np.maximum(blk, mx[by1, bx1])
+    return (~wide) & (blk < d.min(1))
+
+
+def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
+                        grazing_ratio_q8, silhouette_q4, band_cos_q8, clip,
+                        block, level, buckets):
+    """单遍增量 Hi-Z（硬件可实现的定义，见 m1_9 结果文档 M1.10 节）。
+
+    流程：按深度桶从小到大（由前到后）处理；每一桶
+      1. 用**上一桶结束时**的块最大深度表做片级判定（level="patch"）；
+      2. 用同一张表做四边形级判定，填剩下的四边形与它们的缝合扇形；
+      3. 解析这一桶的写入并合并进运行深度缓冲（深度严格更小者胜，相等先到者胜）；
+      4. 用**已经写入**的深度重建块表（块 8×8，整块全部覆盖才有效）。
+    因为判据只用「已经写入的、且只会变近的」深度，剔除永远不会改变画面。
+    """
+    W, H = int(prep.width), int(prep.height)
+    n = W * H
+    depth_buf = np.full(n, -1, dtype=np.int64)
+    patch_buf = np.full(n, -1, dtype=np.int64)
+    u_buf = np.zeros(n, dtype=np.int64)
+    v_buf = np.zeros(n, dtype=np.int64)
+    sub_buf = np.full(n, -1, dtype=np.int64)
+    nrm_buf = np.zeros((n, 3), dtype=np.int64)
+    seam_mask = np.zeros(n, dtype=bool)
+    n_writes = 0
+    n_quads = 0
+    n_culled_patches = 0
+    n_culled_quads = 0
+    emits = []
+    g = patch_geom(prep, pad=2)
+    bk = None   # 提交顺序就是 prepare 的顺序；下面按观测顺序切成等长的连续块
+    qpat = np.asarray(prep.qpatch, dtype=np.int64)
+    mx = None
+    bh = bw = 0
+    nq = int(prep.n_quads)
+    nb = max(int(buckets), 1)
+    edges = [(i * nq + nb // 2) // nb for i in range(nb + 1)]
+    for bi in range(nb):
+        lo, hi = edges[bi], edges[bi + 1]
+        if hi <= lo:
+            continue
+        qmask = np.zeros(nq, dtype=bool)
+        qmask[lo:hi] = True
+        chunk = qmask.copy()
+        if mx is not None:
+            if level == "patch" and g is not None:
+                pcull = _patch_cull_table(prep, g, mx, bh, bw, block)
+                n_culled_patches += int(pcull.sum())
+                qmask &= ~pcull[np.clip(qpat, 0, g["npat"] - 1)]
+            qcull = _quad_cull_mask(prep, mx, bh, bw, block)
+            qmask &= ~qcull
+        if not bool(qmask.any()):
+            mx, bh, bw = _block_max_depth(depth_buf.reshape(H, W), block, full_only=True)
+            continue
+        n_culled_quads += int((chunk & ~qmask).sum())
+        prep.qcull = ~qmask
+        try:
+            w = _fill_quads(prep, rule, dilate_q4, normal_mode,
+                            grazing_q4=grazing_q4,
+                            grazing_ratio_q8=grazing_ratio_q8,
+                            silhouette_q4=silhouette_q4,
+                            band_cos_q8=band_cos_q8, clip=clip)
+        finally:
+            prep.qcull = None
+        if w is None:
+            continue
+        if w is None or not w["pixel"]:
+            continue
+        d, p_, u_, v_, nrm, sub, emit, nw, seam = _resolve(w, W, H, rule)
+        n_writes += int(nw)
+        n_quads += int(sum(a.size for a in w["pixel"]))
+        flat = d.reshape(-1)
+        # 深度严格更小者胜；相等时保留**先到**的（也就是之前桶里的）——所以掩码必须在
+        # 更新 depth_buf 之前算，否则同行把它当成「相等也更新」，属性会来自错误的片。
+        better = (flat != -1) & ((depth_buf == -1) | (flat < depth_buf))
+        if bool(better.any()):
+            depth_buf[better] = flat[better]
+            patch_buf[better] = p_.reshape(-1)[better]
+            u_buf[better] = u_.reshape(-1)[better]
+            v_buf[better] = v_.reshape(-1)[better]
+            sub_buf[better] = sub.reshape(-1)[better]
+            nrm_buf[better] = nrm.reshape(-1, 3)[better]
+        seam_mask |= np.asarray(seam).reshape(-1) & better
+        emits.append(np.asarray(emit, dtype=np.int64))
+        mx, bh, bw = _block_max_depth(depth_buf.reshape(H, W), block, full_only=True)
+        if mx is None:
+            break
+    emit_all = (np.concatenate(emits) if emits else np.zeros(0, dtype=np.int64))
+    frame = _pack_frame(prep, depth_buf.reshape(H, W), patch_buf.reshape(H, W),
+                        u_buf, v_buf, nrm_buf.reshape(H, W, 3), sub_buf.reshape(H, W),
+                        emit_all, n_writes, seam_mask.reshape(H, W), rule,
+                        normal_mode, dilate_q4)
+    frame.stats.update({
+        "hiz_mode": "incremental", "hiz_level": str(level),
+        "hiz_block": int(block), "hiz_buckets": int(buckets),
+        "hiz_culled_patches": int(n_culled_patches),
+        "hiz_culled_quads": int(n_culled_quads),
+        "hiz_filled_quads": int(int(prep.n_quads) + int(prep.qseam.sum())
+                                - int(n_culled_quads)),
+    })
+    return frame
+
+
 def render_prepared(prep: Prepared, rule: str = "exact_interp",
                     normal_mode: str = "interp",
                     dilate_q4: int = 0, grazing_q4: int = 0,
                     grazing_ratio_q8: int = 0,
                     silhouette_q4: int = 0, band_cos_q8: int = 0,
-                    clip: bool = False, hiz_block: int = 0) -> MicroQuadFrame:
-    """在 prepare() 的结果上运行一种填充规则。"""
+                    clip: bool = False, hiz_block: int = 0,
+                    hiz_mode: str = "oracle", hiz_level: str = "quad",
+                    hiz_buckets: int = 64) -> MicroQuadFrame:
+    """在 prepare() 的结果上运行一种填充规则。
+
+    hiz_block > 0 且 hiz_mode="oracle"：两遍预言式（第一遍的**最终**深度建块表）。
+    这是**分析模式**——硬件单遍做不到，周期数偏乐观（见 m1_9 结果文档 M1.10 节）。
+    hiz_mode="incremental"：单遍增量（按深度桶由前到后提交，批边界用**已经写入**的
+    深度重建块表，整块全部覆盖才有效）。hiz_level="patch" 时先做片级判定。
+    """
     if rule not in RULES:
         raise ValueError("未知填充规则 %r" % (rule,))
     W, H = prep.width, prep.height
 
     hiz_stats = {}
+    if rule != "point" and hiz_mode == "incremental" and hiz_block:
+        return _render_incremental(prep, rule, normal_mode, int(dilate_q4),
+                                   int(grazing_q4), int(grazing_ratio_q8),
+                                   int(silhouette_q4), int(band_cos_q8), clip,
+                                   int(hiz_block), hiz_level, int(hiz_buckets))
     if rule == "point":
         writes = _fill_points(prep, clip=clip)
     else:
@@ -1333,36 +1607,12 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
     else:
         depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites, seam_mask = _resolve(
             writes, W, H, rule)
-        stats_extra = writes.get("others", {})
-        covered = depth != -1
-        n_cov = int(covered.sum())
-        stats = dict(prep.stats)
-        stats["rule"] = rule
-        stats["normal_mode"] = normal_mode
-        stats["dilate_q4"] = int(dilate_q4)
-        stats["writes"] = int(nwrites)
-        stats["emitted"] = int(nwrites)
-        stats["covered_pixels"] = n_cov
-        stats["fills_per_covered_pixel_x100"] = (nwrites * 100) // n_cov if n_cov else 0
-        stats["vertices_per_covered_pixel_x100"] = ((prep.n_vertices * 100) // n_cov) if n_cov else 0
-        stats["seam_pixels"] = int((covered & seam_mask).sum())
-        stats["seam_quads"] = int(prep.qseam.sum()) if getattr(prep, "qseam", None) is not None else 0
-        stats.update(stats_extra)
+        frame = _pack_frame(prep, depth, patch_id, u_q16.reshape(-1),
+                            v_q16.reshape(-1), nrm, sub_id, emit, nwrites,
+                            seam_mask, rule, normal_mode, int(dilate_q4))
+        frame.stats.update(writes.get("others", {}))
         if hiz_stats:
-            stats.update(hiz_stats)
-
-        # G-buffer 与延迟着色（复用 golden 的打包/着色）
-        depth_flat = depth.reshape(-1)
-        u8 = np.clip((u_q16.reshape(-1) * 256 + (1 << 15)) >> 16, 0, 255)
-        v8 = np.clip((v_q16.reshape(-1) * 256 + (1 << 15)) >> 16, 0, 255)
-        gbuf = golden._pack_gbuffer(depth_flat, nrm.reshape(-1, 3),
-                                    patch_id.reshape(-1), u8, v8, H, W)
-        color = golden._shade_flat(nrm.reshape(-1, 3), H, W, covered.reshape(-1))
-        frame = MicroQuadFrame(depth, patch_id, u_q16, v_q16, nrm, sub_id,
-                              W, H, stats, gbuf.reshape(H, W),
-                              color.reshape(H, W, 3).astype(np.uint8),
-                              seam_mask)
-        frame.emit_pixels = emit
+            frame.stats.update(hiz_stats)
 
     return frame
 

@@ -542,3 +542,39 @@ def test_cycle_model_and_g5_budget():
     assert c_mid == c4 + 2 * f4.stats.get("hiz_culled_quads", 0)
     f5b = golden.render(ctrl_q, index, basis, cam_q, g_px=5.0)
     assert np.array_equal(f5.depth, f5b.depth)
+
+
+def test_incremental_hiz_depth_identical():
+    """M1.10：单遍增量 Hi-Z 的深度图与不剔除逐位相同（小分辨率）。"""
+    scene = teapot()
+    cam = Camera(width=128, height=96, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    a = golden.render(ctrl_q, index, basis, cam_q, g_px=4.0, cull_hiz=False)
+    b = golden.render(ctrl_q, index, basis, cam_q, g_px=4.0, cull_hiz=True,
+                      hiz_mode="incremental", hiz_level="patch")
+    assert np.array_equal(a.depth, b.depth)
+    assert b.stats["writes"] <= a.stats["writes"]
+    assert b.stats["hiz_culled_quads"] >= 0
+
+
+def test_incremental_hiz_culls_hidden_patch():
+    """两片平行的平面：后面那一整片被片级判据剔掉（包围盒里所有块都比它近）。"""
+    xs = np.linspace(-1.0, 1.0, 4)
+    ctrl = []
+    for z in (-2.0, -3.0):
+        for y in xs:
+            for x in xs:
+                ctrl.append([x, y, z])
+    ctrl = np.array(ctrl, dtype=np.float64)
+    index = np.array([[[j * 4 + i for i in range(4)] for j in range(4)],
+                      [[16 + j * 4 + i for i in range(4)] for j in range(4)]])
+    scene = PatchScene(ctrl=ctrl, index=index, basis="bezier")
+    cam = Camera(width=128, height=128, view=look_at((0.0, 0.0, 0.0), (0, 0, -1.0)))
+    ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    a = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0, cull_hiz=False)
+    b = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0, cull_hiz=True,
+                      hiz_mode="incremental", hiz_level="patch", hiz_buckets=2)
+    assert np.array_equal(a.depth, b.depth)
+    assert b.stats["writes"] < a.stats["writes"]

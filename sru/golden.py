@@ -582,6 +582,7 @@ def choose_k(ctrl_view_q, index, cam, max_k=MAX_K):
 
 def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_cap=None, split_max_depth=None, density_mode=None, density_safety=None,
                     cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
+                    hiz_mode="oracle", hiz_level="quad", hiz_buckets=64,
                     double_sided=None, flip=None, visibility=None, g_px=None,
                     dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                     fill_stitch=True, attr_map=None, disp_map=None,
@@ -632,7 +633,8 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             alpha_map=alpha_map, alpha_threshold=alpha_threshold,
             normal_after_disp=normal_after_disp,
             cull_backface=cull_backface, cull_hiz=cull_hiz,
-            hiz_block=hiz_block, hiz_batch=hiz_batch)
+            hiz_block=hiz_block, hiz_batch=hiz_batch,
+            hiz_mode=hiz_mode, hiz_level=hiz_level, hiz_buckets=hiz_buckets)
 
     import gc as _gc
     _gc.collect()
@@ -1440,6 +1442,22 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
     )
 
 
+def depth_bucket_ids(ctrl_table, patch_index, camera, buckets: int = 64):
+    """每片的深度桶（最近深度 = 控制点最大 -z 的等宽量化）。与 depth_bucket_order 同源。"""
+    ctrl = np.asarray(ctrl_table, dtype=np.int64)
+    idx = np.asarray(patch_index)
+    view = view_transform(ctrl, np.asarray(camera.view))
+    z = -view[idx].reshape(idx.shape[0], -1, 3)[..., 2]
+    if z.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    dmin = z.max(axis=1)
+    lo = max(int(dmin.min()), 1)
+    hi = max(int(dmin.max()), lo + 1)
+    nb = max(int(buckets), 1)
+    step = max((hi - lo + nb - 1) // nb, 1)
+    return ((dmin - lo) // step).astype(np.int64)
+
+
 def depth_bucket_order(ctrl_table, patch_index, camera, buckets: int = 64):
     """按（最近深度桶, 面片号）排序的面片提交顺序（M1.8，整数、确定）。
 
@@ -1486,7 +1504,8 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       chord_px=None, cull_backface=False, cull_hiz=False,
                       hiz_block=8, hiz_batch=32, disp_map=None,
                       disp_step_q16=None, disp_zero=128, alpha_map=None,
-                      alpha_threshold=128, normal_after_disp="keep"):
+                      alpha_threshold=128, normal_after_disp="keep",
+                      hiz_mode="oracle", hiz_level="quad", hiz_buckets=64):
     """可见性一级 = 微四边形填充 + 缝合（M1.8）。
 
     g_px 目标切分间距（像素，默认 4）；dilate_q4 整体外扩（Q4，默认 0）；
@@ -1530,7 +1549,9 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                                   grazing_q4=int(graze_q4),
                                   grazing_ratio_q8=int(graze_ratio_q8),
                                   clip=(attr_map is not None or alpha_map is not None),
-                                  hiz_block=(int(hiz_block) if cull_hiz else 0))
+                                  hiz_block=(int(hiz_block) if cull_hiz else 0),
+                                  hiz_mode=str(hiz_mode), hiz_level=str(hiz_level),
+                                  hiz_buckets=int(hiz_buckets))
     h, w = int(camera.height), int(camera.width)
     stats = dict(frame.stats)
     stats.update({
