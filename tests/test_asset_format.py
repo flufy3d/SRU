@@ -195,7 +195,7 @@ def test_version_mismatch(tmp_path):
     write_sru(path, asset)
     data = bytearray(path.read_bytes())
     # change version field (bytes 4..8)
-    data[4:8] = struct.pack("<I", 0x00030000)
+    data[4:8] = struct.pack("<I", 0x00040000)
     path.write_bytes(data)
     with pytest.raises(SruFormatError):
         read_sru(path)

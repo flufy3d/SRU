@@ -584,7 +584,9 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
                     cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
                     double_sided=None, flip=None, visibility=None, g_px=None,
                     dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
-                    fill_stitch=True, attr_map=None, **kwargs):
+                    fill_stitch=True, attr_map=None, disp_map=None,
+                    disp_step_q16=None, disp_zero=128, alpha_map=None,
+                    alpha_threshold=128, normal_after_disp="keep", **kwargs):
     # 别名与 cull 选项解析
     if "cull" in kwargs and kwargs["cull"] is not None:
         c = kwargs["cull"]
@@ -625,7 +627,10 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             ctrl_table, patch_index, basis, camera, g_px=g_px,
             dilate_q4=dilate_q4, graze_q4=graze_q4,
             graze_ratio_q8=graze_ratio_q8, fill_stitch=fill_stitch,
-            order=order, attr_map=attr_map,
+            order=order, attr_map=attr_map, disp_map=disp_map,
+            disp_step_q16=disp_step_q16, disp_zero=disp_zero,
+            alpha_map=alpha_map, alpha_threshold=alpha_threshold,
+            normal_after_disp=normal_after_disp,
             cull_backface=cull_backface, cull_hiz=cull_hiz,
             hiz_block=hiz_block, hiz_batch=hiz_batch)
 
@@ -1463,7 +1468,9 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                       fill_stitch=True, order=None, attr_map=None,
                       chord_px=None, cull_backface=False, cull_hiz=False,
-                      hiz_block=8, hiz_batch=32):
+                      hiz_block=8, hiz_batch=32, disp_map=None,
+                      disp_step_q16=None, disp_zero=128, alpha_map=None,
+                      alpha_threshold=128, normal_after_disp="keep"):
     """可见性一级 = 微四边形填充 + 缝合（M1.8）。
 
     g_px 目标切分间距（像素，默认 4）；dilate_q4 整体外扩（Q4，默认 0）；
@@ -1493,7 +1500,11 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
         chord_q4 = int(round(chord_px * 16)) if not isinstance(chord_px, int) else chord_px * 16
     prep = _fill.prepare(ctrl_table, patch_index, basis, camera,
                          _fill.density_from_g(g_q4, chord_q4), order=order,
-                         attr_map=attr_map)
+                         attr_map=attr_map, disp_map=disp_map,
+                         disp_step_q16=disp_step_q16, disp_zero=int(disp_zero),
+                         alpha_map=alpha_map,
+                         alpha_threshold=int(alpha_threshold),
+                         normal_after_disp=normal_after_disp)
     stitch_info = {}
     if fill_stitch:
         stitch_info = _fill.stitch_prepared(prep)
@@ -1502,7 +1513,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                                   dilate_q4=int(dilate_q4),
                                   grazing_q4=int(graze_q4),
                                   grazing_ratio_q8=int(graze_ratio_q8),
-                                  clip=attr_map is not None,
+                                  clip=(attr_map is not None or alpha_map is not None),
                                   hiz_block=(int(hiz_block) if cull_hiz else 0))
     h, w = int(camera.height), int(camera.width)
     stats = dict(frame.stats)
@@ -1565,7 +1576,9 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
           cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
           double_sided=None, flip=None, visibility=None, g_px=None,
           dilate_q4=None, graze_q4=None, graze_ratio_q8=None, fill_stitch=True,
-          attr_map=None, chord_px=None, **kwargs):
+          attr_map=None, chord_px=None, disp_map=None, disp_step_q16=None,
+          disp_zero=128, alpha_map=None, alpha_threshold=128,
+          normal_after_disp="keep", **kwargs):
     return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth,
                            density_mode=density_mode, density_safety=density_safety,
                            cull_backface=cull_backface, cull_hiz=cull_hiz, hiz_block=hiz_block, hiz_batch=hiz_batch,
@@ -1573,7 +1586,10 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
                            visibility=visibility, g_px=g_px, dilate_q4=dilate_q4,
                            graze_q4=graze_q4, graze_ratio_q8=graze_ratio_q8,
                            fill_stitch=fill_stitch, attr_map=attr_map,
-                           chord_px=chord_px, **kwargs)
+                           chord_px=chord_px, disp_map=disp_map,
+                           disp_step_q16=disp_step_q16, disp_zero=disp_zero,
+                           alpha_map=alpha_map, alpha_threshold=alpha_threshold,
+                           normal_after_disp=normal_after_disp, **kwargs)
 # ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
 
 def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
@@ -1624,7 +1640,10 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                    cull_backface=False, cull_hiz=None, hiz_block=8, hiz_batch=32,
                    double_sided=None, flip=None, visibility=None, g_px=None,
                    dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
-                   fill_stitch=True, attr_map=None, chord_px=None, **kwargs):
+                   fill_stitch=True, attr_map=None, chord_px=None,
+                   disp_map=None, disp_step_q16=None, disp_zero=128,
+                   alpha_map=None, alpha_threshold=128,
+                   normal_after_disp="keep", **kwargs):
     """M2.4：模板设置 -> 现有的拆分/切分/投影/z-buffer/法线/G-buffer。"""
     term_idx, term_w, Kmax = build_stencil_terms(
         patch_neighbors, patch_row_template, patch_row_local, stencil_weights)
@@ -1640,7 +1659,10 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                             visibility=visibility, g_px=g_px, dilate_q4=dilate_q4,
                             graze_q4=graze_q4, graze_ratio_q8=graze_ratio_q8,
                             fill_stitch=fill_stitch, attr_map=attr_map,
-                           chord_px=chord_px, **kwargs)
+                           chord_px=chord_px, disp_map=disp_map,
+                           disp_step_q16=disp_step_q16, disp_zero=disp_zero,
+                           alpha_map=alpha_map, alpha_threshold=alpha_threshold,
+                           normal_after_disp=normal_after_disp, **kwargs)
     macs = int(np.count_nonzero(term_w)) * 3  # 每个 Bézier 控制点 3 个坐标
     frame.stats["stencil_macs"] = int(np.count_nonzero(term_w)) * 3
     frame.stats["stencil_terms"] = int(np.count_nonzero(term_w))
@@ -1752,3 +1774,92 @@ def shade(normals, light_dir=None, ambient=24, diffuse=231, two_sided=True):
 shade_lambert = shade
 delayed_shade = shade
 lambert_shade = shade
+
+
+# ---- M2.5 延迟着色：按 G-buffer 的面片号 + u8/v8 读位移/颜色/alpha 贴图 ----
+
+def sample_patch_map_q8(map_arr, patch_id, u8, v8):
+    """整数双线性采样 (P,S,S)。
+
+    u8/v8 是 G-buffer 里的 8 位参数；S 为 2 的幂时每个纹素对应 256/S 个刻度，
+    亚纹素权重取 `(u8 * S) & 255`。边界钳制。patch_id < 0（未覆盖）返回 0。
+    """
+    m = np.asarray(map_arr, dtype=np.int64)
+    pid = np.asarray(patch_id, dtype=np.int64)
+    S = int(m.shape[1])
+    if m.ndim != 3 or S < 2 or int(m.shape[2]) != S:
+        raise ValueError("map_arr 必须是 (P,S,S)")
+    pu = np.clip(np.asarray(u8, dtype=np.int64), 0, 255) * S
+    pv = np.clip(np.asarray(v8, dtype=np.int64), 0, 255) * S
+    iu0 = np.clip(pu >> 8, 0, S - 1)
+    iv0 = np.clip(pv >> 8, 0, S - 1)
+    fu = pu & 255
+    fv = pv & 255
+    iu1 = np.clip(iu0 + 1, 0, S - 1)
+    iv1 = np.clip(iv0 + 1, 0, S - 1)
+    pp = np.clip(pid, 0, m.shape[0] - 1)
+    a00 = m[pp, iv0, iu0]
+    a10 = m[pp, iv0, iu1]
+    a01 = m[pp, iv1, iu0]
+    a11 = m[pp, iv1, iu1]
+    top = a00 * (256 - fu) + a10 * fu
+    bot = a01 * (256 - fu) + a11 * fu
+    out = (top * (256 - fv) + bot * fv) >> 16
+    return np.where(pid >= 0, out, 0)
+
+
+def unpack_rgb565(vals):
+    """RGB565 -> (…,3) uint8。"""
+    v = np.asarray(vals, dtype=np.int64)
+    r = (v >> 11) & 31
+    g = (v >> 5) & 63
+    b = v & 31
+    return np.stack([(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)],
+                    axis=-1).astype(np.uint8)
+
+
+def deferred_color(frame, color_map=None, alpha_map=None, alpha_threshold=128,
+                   light_dir=None, ambient=24, diffuse=231, two_sided=True):
+    """延迟着色：G-buffer -> 颜色。
+
+    color_map 为 (P,S,S) 的 RGB565 整数；None 时用 Lambert 灰阶。
+    alpha_map 给定时按像素 (u8,v8) 读 alpha，`< alpha_threshold` 的像素丢弃
+    （返回的 keep 为 False）。这是「逐像素读」的对照做法；「逐顶点读后插值」
+    由 fill 的裁剪标量接口实现（逐顶点 alpha 进填充单元）。
+    返回 (rgb (H,W,3) uint8, keep (H,W) bool)。
+    """
+    pid = np.asarray(frame.patch_id, dtype=np.int64)
+    depth = np.asarray(frame.depth, dtype=np.int64)
+    h, w = pid.shape
+    cov = (depth != -1) & (pid >= 0)
+    gb = np.asarray(frame.gbuffer, dtype=np.uint64)
+    d = unpack_gbuffer(gb)
+    u8 = np.asarray(d["u"], dtype=np.int64)
+    v8 = np.asarray(d["v"], dtype=np.int64)
+    # 法线 Lambert 项（与 shade() 同一公式）
+    normals = np.asarray(frame.normal, dtype=np.int64)
+    flat = normals.reshape(-1, 3).copy()
+    if two_sided:
+        flip = flat[:, 2] < 0
+        flat[flip] = -flat[flip]
+    if light_dir is None:
+        light_dir = (0, 0, 1 << 14)
+    ld = tuple(int(x) for x in light_dir)
+    dot = flat[:, 0] * ld[0] + flat[:, 1] * ld[1] + flat[:, 2] * ld[2]
+    dot = np.clip(dot, 0, None)
+    lam = ambient + (diffuse * dot) // (1 << 28)
+    lam = np.clip(lam, 0, 255).astype(np.int64).reshape(h, w)
+    if color_map is not None:
+        vals = sample_patch_map_q8(color_map, pid, u8, v8)
+        rgb = unpack_rgb565(vals).astype(np.int64)
+        rgb = (rgb * lam[..., None]) // 255
+    else:
+        rgb = np.repeat(lam[..., None], 3, axis=2)
+    keep = cov.copy()
+    if alpha_map is not None:
+        av = sample_patch_map_q8(alpha_map, pid, u8, v8)
+        keep &= av >= int(alpha_threshold)
+    out = np.zeros((h, w, 3), dtype=np.uint8)
+    out[keep] = np.clip(rgb[keep], 0, 255).astype(np.uint8)
+    return out, keep
+

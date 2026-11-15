@@ -15,6 +15,10 @@ v0.2.1（M2.6）：
 v0.2.3（M2.4e）：
   - 新增 TRIM chunk：每片面片的 8 位 N×N 裁剪距离场（只存需要裁剪的片，
     其余由 all_keep 标记），格式 `<BBfII>` + tau + 标记 + 数据。
+
+v0.3.0（M2.5）：
+  - 新增 BAKE chunk：每片的位移（8 位）+ 颜色（RGB565）+ alpha（8 位），
+    每片独立的分辨率等级（1/2/4/8/16/32/64）；位移每片一个 Q16 步长。
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00020003
+FORMAT_VERSION = 0x00030000
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -48,6 +52,7 @@ CHUNK_SPRING = 7
 CHUNK_META = 8
 CHUNK_STENCIL = 9
 CHUNK_TRIM = 10
+CHUNK_BAKE = 11
 
 
 class SruFormatError(Exception):
@@ -105,6 +110,12 @@ class SruAsset:
     trim_tau_mm: float = 0.0
     trim_all_keep: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
     trim_data: np.ndarray = field(default_factory=lambda: np.zeros((0, 0, 0), dtype=np.uint8))
+    # M2.5：位移/颜色/alpha 烘焙贴图（每片独立等级）。
+    bake_level_log2: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    bake_disp_step_q16: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
+    bake_disp: List[np.ndarray] = field(default_factory=list)
+    bake_color: List[np.ndarray] = field(default_factory=list)
+    bake_alpha: List[np.ndarray] = field(default_factory=list)
 
     @property
     def num_control_points(self) -> int:
@@ -137,8 +148,9 @@ def _validate(asset: SruAsset) -> None:
                 raise SruFormatError("行模板权重和必须等于 2^frac_bits")
     elif np.asarray(asset.patch_indices).shape != (P, 4, 4):
         raise SruFormatError("patch_indices 必须是 (P,4,4)")
+    basis_ok = True if asset.stencil_mode else None
     for name, arr in (
-        ("patch_basis", asset.patch_basis),
+        ("patch_basis", asset.patch_basis) if not asset.stencil_mode else ("patch_basis", np.zeros(P, dtype=np.int8)),
         ("patch_material", asset.patch_material),
         ("patch_double_sided", asset.patch_double_sided),
         ("patch_flip", asset.patch_flip),
@@ -344,6 +356,25 @@ def write_sru(path, asset: SruAsset) -> None:
                        data[need].tobytes()]
             _write_chunk(f, CHUNK_TRIM, b"".join(payload))
 
+        # BAKE chunk (M2.5)：每片位移 + 颜色 + alpha，独立等级
+        if asset.bake_disp:
+            P = int(asset.num_patches)
+            lv = np.asarray(asset.bake_level_log2, dtype=np.int64).reshape(P)
+            if len(asset.bake_disp) != P or len(asset.bake_color) != P or len(asset.bake_alpha) != P:
+                raise SruFormatError("BAKE 数组长度必须等于面片数")
+            step = np.asarray(asset.bake_disp_step_q16, dtype=np.int64).reshape(P)
+            parts = [struct.pack("<BBBB", 1, 8, 1, 8), struct.pack("<I", P),
+                     lv.astype(np.uint8).tobytes(), step.astype("<i4").tobytes()]
+            for p in range(P):
+                L = int(1 << int(lv[p]))
+                d = np.asarray(asset.bake_disp[p], dtype=np.uint8).reshape(L, L)
+                c = np.asarray(asset.bake_color[p], dtype=np.uint16).reshape(L, L)
+                a = np.asarray(asset.bake_alpha[p], dtype=np.uint8).reshape(L, L)
+                parts.append(d.tobytes())
+                parts.append(c.astype("<u2").tobytes())
+                parts.append(a.tobytes())
+            _write_chunk(f, CHUNK_BAKE, b"".join(parts))
+
 
 def _write_chunk(f, ctype, payload):
     f.write(struct.pack("<II", ctype, len(payload)))
@@ -360,7 +391,8 @@ def read_sru(path) -> SruAsset:
     if data[:4] != MAGIC:
         raise SruFormatError(f"魔数不符: {data[:4]!r}")
     version = struct.unpack("<I", data[4:8])[0]
-    if (version >> 8) != (FORMAT_VERSION >> 8):
+    # 0.3.0 起仍读 0.2.x 的旧文件（PATCH mode=0/1/2、STENCIL、TRIM 布局未变）。
+    if version != FORMAT_VERSION and (version >> 8) not in (0x200, 0x300):
         raise SruFormatError(f"格式版本不符: {version:#x} != {FORMAT_VERSION:#x}")
     # 同 major.minor 的补丁版本可以互读（0.2.1 的 mode=1 文件仍能读）。
     ctrl_frac_bits, ctrl_coord_bits, skin_weight_frac, reserved = struct.unpack("<BBBB", data[8:12])
@@ -401,6 +433,8 @@ def read_sru(path) -> SruAsset:
             chunks[CHUNK_STENCIL] = payload
         elif ctype == CHUNK_TRIM:
             chunks[CHUNK_TRIM] = payload
+        elif ctype == CHUNK_BAKE:
+            chunks[CHUNK_BAKE] = payload
         elif ctype == CHUNK_TEXTURE:
             texture_raw = payload
         else:
@@ -616,6 +650,35 @@ def read_sru(path) -> SruAsset:
             raise SruFormatError("TRIM 片数与标记不一致")
         trim_data[need] = raw.reshape(-1, N, N)
 
+    # BAKE（M2.5）
+    bake_lv = np.zeros(0, dtype=np.uint8)
+    bake_step = np.zeros(0, dtype=np.int32)
+    bake_disp, bake_color, bake_alpha = [], [], []
+    if CHUNK_BAKE in chunks:
+        b = chunks[CHUNK_BAKE]
+        if len(b) < 12:
+            raise SruFormatError("BAKE chunk 过短")
+        ver, dbits, cfmt, abits = struct.unpack("<BBBB", b[:4])
+        Pb = struct.unpack("<I", b[4:8])[0]
+        if ver != 1 or dbits != 8 or cfmt != 1 or abits != 8:
+            raise SruFormatError(f"未知 BAKE 版本/格式 {ver}/{dbits}/{cfmt}/{abits}")
+        oo = 8
+        if oo + Pb + 4 * Pb > len(b):
+            raise SruFormatError("BAKE 头数据不足")
+        bake_lv = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
+        bake_step = np.frombuffer(b[oo:oo + 4 * Pb], dtype="<i4").copy(); oo += 4 * Pb
+        for p in range(Pb):
+            L = int(1 << int(bake_lv[p]))
+            nbytes = L * L
+            if oo + nbytes * 4 > len(b):
+                raise SruFormatError("BAKE 数据不足")
+            bake_disp.append(np.frombuffer(b[oo:oo + nbytes], dtype=np.uint8)
+                             .copy().reshape(L, L)); oo += nbytes
+            bake_color.append(np.frombuffer(b[oo:oo + nbytes * 2], dtype="<u2")
+                              .copy().reshape(L, L)); oo += nbytes * 2
+            bake_alpha.append(np.frombuffer(b[oo:oo + nbytes], dtype=np.uint8)
+                              .copy().reshape(L, L)); oo += nbytes
+
     asset = SruAsset(
         ctrl_frac_bits=int(ctrl_frac_bits),
         ctrl_coord_bits=int(ctrl_coord_bits),
@@ -655,6 +718,11 @@ def read_sru(path) -> SruAsset:
         trim_tau_mm=trim_tau,
         trim_all_keep=trim_keep,
         trim_data=trim_data,
+        bake_level_log2=bake_lv,
+        bake_disp_step_q16=bake_step,
+        bake_disp=bake_disp,
+        bake_color=bake_color,
+        bake_alpha=bake_alpha,
     )
     return asset
 

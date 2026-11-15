@@ -1,0 +1,550 @@
+"""M2.5 离线烘焙：从面片表面沿法线对原网格求交，烘焙标量位移、颜色与 alpha。
+
+本模块是离线资产工具（允许浮点与 scipy）。运行时（`sru/fill.py`、`sru/golden.py`）
+只读量化后的整数贴图。
+
+约定
+----
+- 每片面片在自己的参数域 (u,v) 上烘焙一张 N×N 的贴图，格点取 u = i/(N-1)，
+  u=0/1 的格点正好落在面片边界上，公共边两侧可以逐点配对。
+- 位移：8 位，`d_m = (q - 128) * step_m`，`step_m` 每片一个（Q16 米，整数）。
+- 颜色：RGB565。alpha：8 位。
+- 只对「本部件」的原网格求交；有 orig_comp 时再限定到该片角点所属的分量。
+
+公共边：同一笼边上的两个面片，格点按边参数配对（同向 i↔i，反向 i↔N-1-i），
+位移与 alpha 取两侧平均（四舍五入）。
+
+用法（由 `sru.asset.compile` 调用）::
+
+    res = bake_asset(units, C_all, patch_unit, model)
+"""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+import numpy as np
+from PIL import Image
+from scipy.spatial import cKDTree
+
+# 与 scripts/m2_5_eval.py 共用的验收镜头（胸像 = 主验收镜头）
+PRESETS = {
+    "full": ((0.0, 0.90, 3.40), (0.0, 0.90, 0.0), 30.0),
+    "upper": ((0.0, 1.40, 1.75), (0.0, 1.40, 0.0), 30.0),
+    "face": ((0.0, 1.50, 0.55), (0.0, 1.50, 0.0), 25.0),
+}
+
+N_MAX = 64
+LEVELS = (1, 2, 4, 8, 16, 32, 64)
+DISP_CAP_MM = 4.0           # 射线距离上限（每方向）
+PILOT_N = 16                # 先按 16×16 试点，估计位移方差
+COLOR_FORMAT = "RGB565+A8"
+DISP_BITS = 8
+
+
+@dataclass
+class BakeResult:
+    levels: np.ndarray            # (P,) int64，每片贴图边长（1..64）
+    disp: List[np.ndarray]        # 每片 (L,L) uint8，128 = 0
+    color: List[np.ndarray]       # 每片 (L,L) uint16 RGB565
+    alpha: List[np.ndarray]       # 每片 (L,L) uint8
+    step_q16: np.ndarray          # (P,) int32，位移每级 Q16 米
+    max_disp_mm: np.ndarray       # (P,) float32
+    stats: dict = field(default_factory=dict)
+
+    @property
+    def num_patches(self) -> int:
+        return int(self.levels.shape[0])
+
+    def bytes_by_patch(self) -> np.ndarray:
+        return (self.levels.astype(np.int64) ** 2) * 4
+
+    def total_bytes(self) -> int:
+        return int(self.bytes_by_patch().sum())
+
+    def bytes_full64(self) -> int:
+        return int(self.num_patches * N_MAX * N_MAX * 4)
+
+    def dense(self, stride: int = N_MAX):
+        """把每片贴图最近邻放大到 stride×stride，供金模型按 (P,S,S) 采样。"""
+        P = self.num_patches
+        dm = np.zeros((P, stride, stride), dtype=np.int64)
+        cm = np.zeros((P, stride, stride), dtype=np.int64)
+        am = np.zeros((P, stride, stride), dtype=np.int64)
+        for p in range(P):
+            L = int(self.levels[p])
+            li = (np.arange(stride, dtype=np.int64) * L) // stride
+            dm[p] = self.disp[p][li][:, li].astype(np.int64)
+            cm[p] = self.color[p][li][:, li].astype(np.int64)
+            am[p] = self.alpha[p][li][:, li].astype(np.int64)
+        return dm, cm, am
+
+
+# ---------------------------------------------------------------- 几何
+
+_MB = np.array([[1.0, 0.0, 0.0, 0.0],
+                [-3.0, 3.0, 0.0, 0.0],
+                [3.0, -6.0, 3.0, 0.0],
+                [-1.0, 3.0, -3.0, 1.0]], dtype=np.float64)
+_MBD = np.array([[0.0, 0.0, 0.0, 0.0],
+                 [3.0, 0.0, 0.0, 0.0],
+                 [-6.0, 6.0, 0.0, 0.0],
+                 [3.0, -6.0, 3.0, 0.0]], dtype=np.float64)
+
+
+def patch_grid(C, n):
+    """参数域格点上的 (S, du, dv)，各 (n,n,3)；C 是 (4,4,3)，C[v,u]。"""
+    t = np.linspace(0.0, 1.0, int(n))
+    bu = np.stack([t ** i for i in range(4)], axis=-1) @ _MB
+    bv = bu
+    # d/dt 的基：对幂基求导后再乘 Bernstein 矩阵
+    bud = np.stack([np.zeros_like(t), np.ones_like(t), 2.0 * t, 3.0 * t * t],
+                   axis=-1) @ _MB
+    bvd = bud
+    # C[v,u]（与 stencil 的 k = 4v + u 一致）
+    C = np.asarray(C, dtype=np.float64)
+    S = np.einsum("vb,ua,bac->vuc", bv, bu, C)
+    du = np.einsum("vb,ua,bac->vuc", bv, bud, C)
+    dv = np.einsum("vb,ua,bac->vuc", bvd, bu, C)
+    return S, du, dv
+
+
+def _unit_normals(du, dv):
+    n = np.cross(du, dv)
+    ln = np.linalg.norm(n, axis=-1, keepdims=True)
+    return n / np.maximum(ln, 1e-30)
+
+
+def ray_triangles(orig, dirs, tris):
+    """Möller–Trumbore 向量化。返回 (t (R,T), bary (R,T,3), hit (R,T))。"""
+    v0 = tris[None, :, 0, :]
+    e1 = tris[None, :, 1, :] - v0
+    e2 = tris[None, :, 2, :] - v0
+    pv = np.cross(dirs[:, None, :], e2)
+    det = np.einsum("rtc,rtc->rt", pv, e1)
+    ok = np.abs(det) > 1e-12
+    inv = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+    tv = orig[:, None, :] - v0
+    uu = np.einsum("rtc,rtc->rt", tv, pv) * inv
+    qv = np.cross(tv, e1)
+    vv = np.einsum("rtc,rtc->rt", dirs[:, None, :], qv) * inv
+    tt = np.einsum("rtc,rtc->rt", e2, qv) * inv
+    hit = ok & (uu >= -1e-7) & (vv >= -1e-7) & (uu + vv <= 1 + 1e-7) & (tt > -1e-6)
+    bary = np.stack([1.0 - uu - vv, uu, vv], axis=-1)
+    return tt, bary, hit
+
+
+def _pos_key(p):
+    return tuple(np.round(np.asarray(p, dtype=np.float64) * 1e6).astype(np.int64).tolist())
+
+
+def rgb_to_565(rgb):
+    r = (np.asarray(rgb[:, 0], dtype=np.int64) >> 3) & 31
+    g = (np.asarray(rgb[:, 1], dtype=np.int64) >> 2) & 63
+    b = (np.asarray(rgb[:, 2], dtype=np.int64) >> 3) & 31
+    return (r << 11) | (g << 5) | b
+
+
+def _sample_tex(tex, uv):
+    """REPEAT 双线性采样。uv (K,2)，返回 rgb (K,3) uint8, a (K,) uint8。"""
+    rgb, a = tex
+    if rgb is None:
+        return np.full((uv.shape[0], 3), 255, np.uint8), np.full(uv.shape[0], 255, np.uint8)
+    h, w = rgb.shape[:2]
+    x = (uv[:, 0] % 1.0) * w - 0.5
+    y = (uv[:, 1] % 1.0) * h - 0.5
+    x0 = np.floor(x).astype(np.int64)
+    y0 = np.floor(y).astype(np.int64)
+    fx = (x - x0)[:, None]
+    fy = (y - y0)[:, None]
+    x0 %= w
+    x1 = (x0 + 1) % w
+    y0 %= h
+    y1 = (y0 + 1) % h
+    c00 = rgb[y0, x0].astype(np.float64)
+    c10 = rgb[y0, x1].astype(np.float64)
+    c01 = rgb[y1, x0].astype(np.float64)
+    c11 = rgb[y1, x1].astype(np.float64)
+    out = ((c00 * (1 - fx) + c10 * fx) * (1 - fy) + (c01 * (1 - fx) + c11 * fx) * fy)
+    a00 = a[y0, x0].astype(np.float64)
+    a10 = a[y0, x1].astype(np.float64)
+    a01 = a[y1, x0].astype(np.float64)
+    a11 = a[y1, x1].astype(np.float64)
+    ao = ((a00 * (1 - fx[:, 0]) + a10 * fx[:, 0]) * (1 - fy[:, 0])
+          + (a01 * (1 - fx[:, 0]) + a11 * fx[:, 0]) * fy[:, 0])
+    return (np.clip(out + 0.5, 0, 255).astype(np.uint8),
+            np.clip(ao + 0.5, 0, 255).astype(np.uint8))
+
+
+# ---------------------------------------------------------------- 原网格上下文
+
+def _image_rgba(model, image_index):
+    im = model.images[int(image_index)]
+    if im.buffer_view is None:
+        return None, None
+    bv = model.gltf["bufferViews"][int(im.buffer_view)]
+    off = int(bv.get("byteOffset", 0))
+    ln = int(bv["byteLength"])
+    try:
+        pil = Image.open(io.BytesIO(model.bin_data[off:off + ln])).convert("RGBA")
+    except Exception:
+        return None, None
+    arr = np.asarray(pil)
+    return arr[:, :, :3].astype(np.uint8), arr[:, :, 3].astype(np.uint8)
+
+
+def _material_texture(model, mat_index, cache):
+    if mat_index is None or not (0 <= int(mat_index) < len(model.materials)):
+        return (None, None)
+    mat = model.materials[int(mat_index)]
+    if mat.base_color_texture is None:
+        return (None, None)
+    ti = int(mat.base_color_texture)
+    if ti >= len(model.textures) or model.textures[ti].source_image is None:
+        return (None, None)
+    img = int(model.textures[ti].source_image)
+    if img not in cache:
+        cache[img] = _image_rgba(model, img)
+    return cache[img]
+
+
+def unit_name_table(model):
+    """safe_name -> (mesh_name, node_name, prim_index, material)，来自 parts 的命名。"""
+    from .parts import build_unit_set
+    tab = {}
+    try:
+        us = build_unit_set(model).units
+    except Exception:
+        us = []
+    for u in us:
+        tab[u.safe_name] = (u.mesh_name, u.node_name, int(u.prim_index), None)
+    return tab
+
+
+def _prim_uv_tris(model, mesh_name, node_name, prim_index, unit_pos, unit_tris):
+    """单元原三角形 -> 原 primitive 的 UV（角点顺序与单元三角形一致）。"""
+    T = int(unit_tris.shape[0])
+    tri_uv = np.zeros((T, 3, 2), dtype=np.float64)
+    matched = np.zeros(T, dtype=bool)
+    mi = next((i for i, m in enumerate(model.meshes) if m.name == mesh_name), None)
+    if mi is None or prim_index >= len(model.meshes[mi].primitives):
+        return tri_uv, matched
+    prim = model.meshes[mi].primitives[int(prim_index)]
+    if prim.uvs is None or prim.indices is None:
+        return tri_uv, matched
+    node = next((n for n in model.nodes if n.name == node_name and n.mesh == mi), None)
+    world = node.world_matrix if node is not None else np.eye(4, dtype=np.float64)
+    pos = np.asarray(prim.positions, dtype=np.float64)
+    pos = np.concatenate([pos, np.ones((pos.shape[0], 1))], axis=1) @ np.asarray(world).T
+    pos = pos[:, :3]
+    uv = np.asarray(prim.uvs, dtype=np.float64)
+    tris = np.asarray(prim.indices, dtype=np.int64).reshape(-1, 3)
+    tri_map = {}
+    for t in tris:
+        keys = [_pos_key(pos[c]) for c in t]
+        tri_map.setdefault(tuple(sorted(keys)), []).append((keys, uv[t]))
+    for i, t in enumerate(unit_tris):
+        keys = [_pos_key(unit_pos[c]) for c in t]
+        ent = tri_map.get(tuple(sorted(keys)))
+        if not ent:
+            continue
+        kk, uvs = ent[0]
+        for a in range(3):
+            tri_uv[i, a] = uvs[kk.index(keys[a])]
+        matched[i] = True
+    if (~matched).any() and tris.size:
+        cent = pos[tris].mean(axis=1)
+        tree = cKDTree(cent)
+        pc = unit_pos[unit_tris[~matched]].mean(axis=1)
+        _, j = tree.query(pc, k=1)
+        tri_uv[~matched] = uv[tris[j]][:, None, :].repeat(3, axis=1)
+    return tri_uv, matched
+
+
+def _fill_invalid(a, valid):
+    """无效格点用最近有效值外推（迭代膨胀）。"""
+    a = np.asarray(a, dtype=np.float64).copy()
+    v = np.asarray(valid, dtype=bool).copy()
+    if v.all() or not v.any():
+        return a
+    for _ in range(128):
+        a_pad = np.pad(a, 1, mode="edge")
+        v_pad = np.pad(v, 1, mode="constant", constant_values=False)
+        acc = np.zeros_like(a)
+        cnt = np.zeros_like(a)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                acc += np.where(v_pad[1 + dy:1 + dy + a.shape[0],
+                                      1 + dx:1 + dx + a.shape[1]],
+                                a_pad[1 + dy:1 + dy + a.shape[0],
+                                      1 + dx:1 + dx + a.shape[1]], 0.0)
+                cnt += v_pad[1 + dy:1 + dy + a.shape[0], 1 + dx:1 + dx + a.shape[1]]
+        grow = (~v) & (cnt > 0)
+        a[grow] = acc[grow] / cnt[grow]
+        v = v | grow
+        if v.all():
+            break
+    return a
+
+
+# ---------------------------------------------------------------- 单面片
+
+def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
+               cap_mm=DISP_CAP_MM, tree=None):
+    """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。"""
+    S, du, dv = patch_grid(C, n)
+    nrm = _unit_normals(du, dv)
+    pts = S.reshape(-1, 3)
+    dirs = nrm.reshape(-1, 3)
+    if tris.size == 0:
+        return (np.zeros((n, n)), np.zeros((n, n, 3), np.uint8),
+                np.zeros((n, n), np.uint8), np.zeros((n, n), bool))
+    cap = cap_mm * 1e-3
+    if tree is None:
+        tree = cKDTree(tris.mean(axis=1))
+    center = ctrl_pts.reshape(-1, 3).mean(axis=0)
+    radius = float(np.linalg.norm(ctrl_pts.reshape(-1, 3).max(axis=0)
+                                  - ctrl_pts.reshape(-1, 3).min(axis=0))) * 0.5 + cap
+    idx = np.asarray(tree.query_ball_point(center, radius), dtype=np.int64)
+    if comp_ids is not None and comps is not None and idx.size:
+        idx = idx[np.isin(comp_ids[idx], comps)]
+    if idx.size < 4:
+        idx = np.asarray(tree.query_ball_point(center, radius * 3.0), dtype=np.int64)
+        if comp_ids is not None and comps is not None and idx.size:
+            idx = idx[np.isin(comp_ids[idx], comps)]
+    if idx.size == 0:
+        idx = np.arange(tris.shape[0], dtype=np.int64)
+    sub = tris[idx]
+    best_abs = np.full(pts.shape[0], np.inf)
+    best_t = np.zeros(pts.shape[0])
+    best_tri = np.full(pts.shape[0], -1, dtype=np.int64)
+    best_bary = np.zeros((pts.shape[0], 3))
+    fn = np.cross(sub[:, 1] - sub[:, 0], sub[:, 2] - sub[:, 0])
+    fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-30)
+    chunk = max(1, int(2_000_000 // max(sub.shape[0], 1)))
+    for s in range(0, pts.shape[0], chunk):
+        e = min(s + chunk, pts.shape[0])
+        o = pts[s:e]
+        d = dirs[s:e]
+        t1, b1, h1 = ray_triangles(o, d, sub)
+        t2, b2, h2 = ray_triangles(o, -d, sub)
+        align = np.abs(np.einsum("rc,tc->rt", d, fn))
+        t1 = np.where(h1 & (t1 >= -1e-6) & (t1 <= cap) & (align > 0.2), t1, np.inf)
+        t2 = np.where(h2 & (t2 >= -1e-6) & (t2 <= cap) & (align > 0.2), -t2, np.inf)
+        both = np.concatenate([t1, t2], axis=1)
+        pick = np.argmin(np.abs(both), axis=1)
+        tt = both[np.arange(both.shape[0]), pick]
+        tri_pick = np.where(pick < t1.shape[1], pick, pick - t1.shape[1])
+        bary_pick = np.where((pick < t1.shape[1])[:, None],
+                             b1[np.arange(b1.shape[0]), tri_pick],
+                             b2[np.arange(b2.shape[0]), tri_pick])
+        upd = np.abs(tt) < best_abs[s:e]
+        best_abs[s:e] = np.where(upd, np.abs(tt), best_abs[s:e])
+        best_t[s:e] = np.where(upd, tt, best_t[s:e])
+        best_tri[s:e] = np.where(upd, idx[tri_pick], best_tri[s:e])
+        best_bary[s:e] = np.where(upd[:, None], bary_pick, best_bary[s:e])
+    hit = np.isfinite(best_abs) & (best_tri >= 0)
+    disp = np.where(hit, best_t, 0.0)
+    rgb = np.full((pts.shape[0], 3), 255, np.uint8)
+    alpha = np.where(hit, np.uint8(255), np.uint8(0))
+    if hit.any():
+        ti = best_tri[hit]
+        uvh = np.einsum("kc,kcl->kl", best_bary[hit], tri_uv[ti])
+        rgbs, alphas = _sample_tex(tex, uvh)
+        rgb[hit] = rgbs
+        alpha[hit] = alphas
+    return (disp.reshape(n, n), rgb.reshape(n, n, 3),
+            alpha.reshape(n, n), hit.reshape(n, n))
+
+
+# ---------------------------------------------------------------- 公共边
+
+def _edge_index_pairs(n):
+    # 格点数组索引是 (v 索引, u 索引)
+    i = np.arange(n)
+    z = np.zeros(n, dtype=np.int64)
+    m = np.full(n, n - 1, dtype=np.int64)
+    return {"u0": (i, z), "u1": (i, m), "v0": (z, i), "v1": (m, i)}
+
+
+def _edge_corners(q):
+    c = [int(x) for x in q]
+    return {"u0": (c[0], c[3]), "u1": (c[1], c[2]),
+            "v0": (c[0], c[1]), "v1": (c[3], c[2])}
+
+
+def _average_seams(res: BakeResult, units, patch_unit, patch_offsets):
+    pairs = []
+    for ui, u in enumerate(units):
+        qs = np.asarray(u.quads, dtype=np.int64)
+        m = {}
+        for li, q in enumerate(qs):
+            p = int(patch_offsets[ui] + li)
+            for side, (a, b) in _edge_corners(q).items():
+                m.setdefault((min(a, b), max(a, b)), []).append((p, side, a < b))
+        for _key, lst in m.items():
+            if len(lst) == 2:
+                pairs.append((lst[0], lst[1]))
+    n_ok = 0
+    P = int(res.levels.shape[0])
+    for (p1, s1, f1), (p2, s2, f2) in pairs:
+        if p1 >= P or p2 >= P:
+            continue
+        if res.levels[p1] != res.levels[p2]:
+            continue
+        n = int(res.levels[p1])
+        i0, j0 = _edge_index_pairs(n)[s1]
+        i1, j1 = _edge_index_pairs(n)[s2]
+        idx0 = np.stack([i0, j0], axis=-1)
+        idx1 = np.stack([i1, j1], axis=-1)
+        if f1 != f2:
+            idx1 = idx1[::-1]
+        a = res.disp[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
+        b = res.disp[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
+        avg = ((a + b + 1) // 2).astype(np.uint8)
+        res.disp[p1][idx0[:, 0], idx0[:, 1]] = avg
+        res.disp[p2][idx1[:, 0], idx1[:, 1]] = avg
+        aa = res.alpha[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
+        bb = res.alpha[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
+        avga = ((aa + bb + 1) // 2).astype(np.uint8)
+        res.alpha[p1][idx0[:, 0], idx0[:, 1]] = avga
+        res.alpha[p2][idx1[:, 0], idx1[:, 1]] = avga
+        n_ok += 1
+    res.stats["seam_pairs"] = n_ok
+
+
+# ---------------------------------------------------------------- 主入口
+
+def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
+               verbose=True) -> BakeResult:
+    P = int(C_all.shape[0])
+    names = unit_name_table(model)
+    offsets = np.cumsum([0] + [len(u.quads) for u in units])
+    tex_cache = {}
+    ctx = {}
+    for ui, u in enumerate(units):
+        tris = np.asarray(u.orig_tris, dtype=np.int64).reshape(-1, 3)
+        ov = np.asarray(u.orig_vertices, dtype=np.float64)
+        info = names.get(u.safe_name)
+        if info is None:
+            mesh_name = next((m.name for m in model.meshes if m.name in u.safe_name), "")
+            node_name = ""
+            prim_i = 0
+        else:
+            mesh_name, node_name, prim_i, _ = info
+        mat = None
+        mi = next((i for i, m in enumerate(model.meshes) if m.name == mesh_name), None)
+        if mi is not None and prim_i < len(model.meshes[mi].primitives):
+            mat = model.meshes[mi].primitives[prim_i].material
+        tex = _material_texture(model, mat, tex_cache)
+        alpha_mode = ("OPAQUE")
+        if mat is not None and 0 <= int(mat) < len(model.materials):
+            alpha_mode = model.materials[int(mat)].alpha_mode
+        tri_uv, matched = _prim_uv_tris(model, mesh_name, node_name, prim_i, ov, tris) \
+            if tris.size else (np.zeros((0, 3, 2)), np.zeros(0, bool))
+        tri_pos = ov[tris] if tris.size else np.zeros((0, 3, 3))
+        if tris.size:
+            tree = cKDTree(tri_pos.mean(axis=1))
+        else:
+            tree = cKDTree(np.zeros((1, 3)))
+        comp_ids = np.asarray(u.orig_comp, dtype=np.int64) if u.orig_comp is not None else None
+        tri_comp = comp_ids[tris[:, 0]] if (comp_ids is not None and tris.size) else None
+        ctx[ui] = dict(tris=tri_pos, tree=tree, tri_uv=tri_uv, tex=tex,
+                       tri_comp=tri_comp, uv_matched=matched,
+                       opaque=(alpha_mode == "OPAQUE"))
+
+    # 试点 16×16，估计位移方差
+    pilot = np.zeros(P, dtype=np.float64)
+    for p in range(P):
+        ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
+        q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
+        comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
+                 if u.cage_comp is not None else None)
+        d, _, _, _ = bake_patch(C_all[p], PILOT_N, np.asarray(u.vertices)[q], c["tris"],
+                                c["tri_uv"], c["tex"], c["tri_comp"], comps,
+                                cap_mm=cap_mm, tree=c["tree"])
+        pilot[p] = float(np.std(d)) * 1000.0
+        if verbose and (p + 1) % 500 == 0:
+            print(f"[bake] pilot {p + 1}/{P}")
+
+    area = screen_area_all(C_all)
+    log2 = np.ceil(np.log2(np.maximum(np.sqrt(np.maximum(area, 0.0)), 1.0))).astype(np.int64)
+    log2 = np.clip(log2, 0, 6)
+    log2 = np.maximum(log2, np.where(pilot > 0.75, 4, 0))
+    log2 = np.maximum(log2, np.where(pilot > 2.0, 5, 0))
+    levels = (1 << log2).astype(np.int64)
+
+    disp_l: List[np.ndarray] = []
+    color_l: List[np.ndarray] = []
+    alpha_l: List[np.ndarray] = []
+    step_q16 = np.zeros(P, dtype=np.int64)
+    max_disp = np.zeros(P, dtype=np.float64)
+    for p in range(P):
+        L = int(levels[p])
+        ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
+        q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
+        comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
+                 if u.cage_comp is not None else None)
+        d, rgb, al, hit = bake_patch(C_all[p], L, np.asarray(u.vertices)[q], c["tris"],
+                                     c["tri_uv"], c["tex"], c["tri_comp"], comps,
+                                     cap_mm=cap_mm, tree=c["tree"])
+        d = _fill_invalid(d, hit)
+        max_disp[p] = float(np.max(np.abs(d))) * 1000.0
+        step_q = max(1, int(np.ceil(max_disp[p] * 1e-3 * 65536.0 / 127.0)))
+        step_q16[p] = step_q
+        qv = np.clip(np.rint(d * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
+        disp_l.append(qv.astype(np.uint8))
+        color_l.append(rgb_to_565(rgb.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
+        if c.get("opaque", True):
+            # alphaMode = OPAQUE 的部件：alpha 恒为 255；「无交点」只影响位移外推
+            alpha_l.append(np.full((L, L), 255, np.uint8))
+        else:
+            alpha_l.append(np.where(hit, al, 0).astype(np.uint8))
+        if verbose and (p + 1) % 250 == 0:
+            print(f"[bake] {p + 1}/{P} level {L}")
+    res = BakeResult(levels=levels, disp=disp_l, color=color_l, alpha=alpha_l,
+                     step_q16=step_q16.astype(np.int32), max_disp_mm=max_disp.astype(np.float32))
+    _average_seams(res, units, patch_unit, offsets)
+    res.stats.update({
+        "patches": P,
+        "level_hist": {int(L): int((levels == L).sum()) for L in LEVELS},
+        "bytes_total": res.total_bytes(),
+        "bytes_full64": res.bytes_full64(),
+        "disp_cap_mm": float(cap_mm),
+        "quant": {"disp_bits": DISP_BITS, "color": COLOR_FORMAT},
+        "max_disp_mm": float(max_disp.max()) if P else 0.0,
+        "p95_disp_mm": float(np.percentile(max_disp, 95)) if P else 0.0,
+        "pilot_std_mm_median": float(np.median(pilot)) if P else 0.0,
+        "uv_matched_ratio": float(np.mean([float(c["uv_matched"].mean())
+                                           if c["uv_matched"].size else 0.0
+                                           for c in ctx.values()])),
+    })
+    return res
+
+
+# ---------------------------------------------------------------- 屏幕面积
+
+def screen_area_all(C_all, presets=PRESETS, w=800, h=600):
+    """三个镜头下每片控制点包围盒的像素面积，取最大。"""
+    from ..raster import look_at
+
+    P = int(C_all.shape[0])
+    best = np.zeros(P, dtype=np.float64)
+    pts = np.asarray(C_all, dtype=np.float64).reshape(P, -1, 3)
+    for _name, (eye, target, fov) in presets.items():
+        view = np.asarray(look_at(eye, target), dtype=np.float64)
+        focal = 0.5 * h / np.tan(np.radians(fov) * 0.5)
+        vh = np.concatenate([pts, np.ones((P, 16, 1))], axis=2) @ view.T
+        d = -vh[..., 2]
+        safe = np.where(d > 1e-6, d, 1e-6)
+        x = w / 2.0 + focal * vh[..., 0] / safe
+        y = h / 2.0 - focal * vh[..., 1] / safe
+        front = (d > 1e-6).any(axis=1)
+        bw = np.clip(x.max(axis=1) - x.min(axis=1), 0, w)
+        bh = np.clip(y.max(axis=1) - y.min(axis=1), 0, h)
+        best = np.maximum(best, np.where(front, bw * bh, 0.0))
+    return best

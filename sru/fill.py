@@ -201,7 +201,9 @@ def _sample_attr_q16(attr_map, vpatch, vu, vv):
 def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             k_cap: int = golden.K_CAP, split_max_depth: int = golden.SPLIT_MAX_DEPTH,
             max_k: int = None, order=None, force_ks=None,
-            attr_map=None) -> Prepared:
+            attr_map=None, disp_map=None, disp_step_q16=None, disp_zero: int = 128,
+            alpha_map=None, alpha_threshold: int = 128,
+            normal_after_disp: str = "keep") -> Prepared:
     """面片设置 + 自适应拆分 + 切分 + 投影 + 法线，返回全部顶点与四边形。
 
     force_ks: 仅实验/测试用，{原始面片号: (ku,kv)} 强制该片的目标幂次（子片继承
@@ -441,12 +443,52 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         vs = np.arange(nv1, dtype=np.int64)
         u_num = iu_g[:, None] * nu + us[None, :]
         u_den = (np.left_shift(np.ones_like(su_g), su_g) * nu)[:, None]
-        u_q16 = (u_num * (1 << 16) + (u_den // 2)) // u_den
+        u_q16_b = (u_num * (1 << 16) + (u_den // 2)) // u_den
         v_num = iv_g[:, None] * nv + vs[None, :]
         v_den = (np.left_shift(np.ones_like(sv_g), sv_g) * nv)[:, None]
-        v_q16 = (v_num * (1 << 16) + (v_den // 2)) // v_den
-        u_q16 = np.broadcast_to(u_q16[:, None, :], (M, nv1, nu1)).copy()
-        v_q16 = np.broadcast_to(v_q16[:, :, None], (M, nv1, nu1)).copy()
+        v_q16_b = (v_num * (1 << 16) + (v_den // 2)) // v_den
+        u_q16 = np.broadcast_to(u_q16_b[:, None, :], (M, nv1, nu1)).copy()
+        v_q16 = np.broadcast_to(v_q16_b[:, :, None], (M, nv1, nu1)).copy()
+
+        # ---- M2.5：位移（全整数）----
+        if disp_map is not None:
+            pv = np.repeat(patch_g, spp)
+            vu = u_q16.reshape(-1)
+            vv = v_q16.reshape(-1)
+            a = _sample_attr_q16(disp_map, pv, vu, vv)
+            step = np.asarray(disp_step_q16, dtype=np.int64).reshape(-1)[pv]
+            dq = (a - int(disp_zero)) * step            # Q16 米
+            nx = nrm.reshape(-1)
+            # 沿法线位移：x += d*n（法线 Q1.14）
+            x_q = x_q.reshape(-1) + golden.round_div(dq * nx[0::3], 1 << 14)
+            y_q = y_q.reshape(-1) + golden.round_div(dq * nx[1::3], 1 << 14)
+            d_q = d_q.reshape(-1) + golden.round_div(dq * nx[2::3], 1 << 14)
+            d_q = d_q.reshape(M, nv1, nu1)
+            xx = x_q.reshape(M, nv1, nu1)
+            yy = y_q.reshape(M, nv1, nu1)
+            px_sub, py_sub, valid = golden.project(xx, yy, d_q, cam)
+            px_sub = np.asarray(px_sub, dtype=np.int64)
+            py_sub = np.asarray(py_sub, dtype=np.int64)
+            valid = np.asarray(valid, dtype=bool)
+            if normal_after_disp == "diff":
+                # 位移后用相邻顶点差分重估法线（前向差分，末列/末行复用前一个差分）
+                ex = np.concatenate([xx[:, :, 1:] - xx[:, :, :-1],
+                                     xx[:, :, -1:] - xx[:, :, -2:-1]], axis=2)
+                ey = np.concatenate([yy[:, :, 1:] - yy[:, :, :-1],
+                                     yy[:, :, -1:] - yy[:, :, -2:-1]], axis=2)
+                ez = np.concatenate([d_q[:, :, 1:] - d_q[:, :, :-1],
+                                     d_q[:, :, -1:] - d_q[:, :, -2:-1]], axis=2)
+                fx = np.concatenate([xx[:, 1:, :] - xx[:, :-1, :],
+                                     xx[:, -1:, :] - xx[:, -2:-1, :]], axis=1)
+                fy = np.concatenate([yy[:, 1:, :] - yy[:, :-1, :],
+                                     yy[:, -1:, :] - yy[:, -2:-1, :]], axis=1)
+                fz = np.concatenate([d_q[:, 1:, :] - d_q[:, :-1, :],
+                                     d_q[:, -1:, :] - d_q[:, -2:-1, :]], axis=1)
+                # 视图空间 z = -depth，所以差分向量的 z 分量取负；
+                # 归一化复用 M1.4 的整数法线单元（块浮点 + 除法）。
+                ndu = np.stack([ex, ey, -ez], axis=-1)
+                ndv = np.stack([fx, fy, -fz], axis=-1)
+                nrm = normal.normal_from_tangents(ndu, ndv)
 
         vx_l.append(px_sub.reshape(-1))
         vy_l.append(py_sub.reshape(-1))
@@ -500,6 +542,13 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 可选：逐顶点有符号标量（裁剪距离）。attr_map 是每个原始面片在参数域上的
     # (S,S) 整数场，顶点处按双线性取值；M1.8 只提供接口与合成测试，不接资产。
     prep.va = _sample_attr_q16(attr_map, prep.vpatch, prep.vu, prep.vv)
+    if alpha_map is not None:
+        av = _sample_attr_q16(alpha_map, prep.vpatch, prep.vu, prep.vv) - int(alpha_threshold)
+        if prep.va is None:
+            prep.va = av
+        else:
+            # 两路剔除合成一路标量：裁剪距离先二值化，alpha 差值直接取 min
+            prep.va = np.minimum(np.sign(prep.va).astype(np.int64), av)
     prep.qcull = None
     prep.vulocal = np.concatenate(vulocal_l) if vulocal_l else np.zeros(0, dtype=np.int64)
     prep.vvlocal = np.concatenate(vvlocal_l) if vvlocal_l else np.zeros(0, dtype=np.int64)

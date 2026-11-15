@@ -65,8 +65,9 @@ def load_fitted_units(budget: int, fit: bool = True):
 
 def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
-                  verbose: bool = False) -> SruAsset:
+                  verbose: bool = False, bake: bool = True) -> SruAsset:
     units = load_fitted_units(budget, fit=fit)
+    model = None
     if not units:
         raise SystemExit(f"没有找到 budget {budget} 的控制笼")
     vs, qs, patch_unit = [], [], []
@@ -141,14 +142,33 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         from .rig import build_rig
         from .vrm import load_vrm
 
-        mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
-        if not mp.exists():
-            raise SystemExit(f"找不到模型 {mp}；可用 --no-rig 只编译静态面片")
-        model = load_vrm(mp)
+        if model is None:
+            mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
+            if not mp.exists():
+                raise SystemExit(f"找不到模型 {mp}；可用 --no-rig 只编译静态面片")
+            model = load_vrm(mp)
         rig_obj = build_rig(model, units, verbose=verbose)
         rig_meta = dict(rig_obj.metadata)
         if rig_obj.cp_bone_indices.shape[0] != V.shape[0]:
             raise RuntimeError("绑定转移的控制点数与笼顶点数不一致")
+
+    # M2.5：位移/颜色/alpha 烘焙（离线；不增加控制点）
+    bake_res = None
+    bake_meta = {}
+    if bake:
+        from .bake import bake_asset
+        from .stencil import patch_control_points
+        if model is None:
+            from .vrm import load_vrm
+            mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
+            if not mp.exists():
+                raise SystemExit(f"找不到模型 {mp}；可用 --no-bake 只编译几何")
+            model = load_vrm(mp)
+        C_all = patch_control_points(V, st)
+        bake_res = bake_asset(units, C_all, patch_unit, model, verbose=verbose)
+        bake_meta = dict(bake_res.stats)
+        print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
+              f"{bake_res.bytes_full64()} B），等级 {bake_meta['level_hist']}")
 
     P = st.num_patches
     asset = SruAsset(
@@ -189,6 +209,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                 "cropped_fraction_mean": round(trim_crop, 4),
             },
             "rig": rig_meta,
+            "bake": bake_meta,
         },
         stencil_mode=True,
         patch_neighbors=st.patch_neighbors,
@@ -203,6 +224,14 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         trim_all_keep=trim_all_keep,
         trim_data=trim_data,
     )
+    if bake_res is not None:
+        asset.bake_level_log2 = np.log2(bake_res.levels).astype(np.uint8)
+        asset.bake_disp_step_q16 = np.asarray(bake_res.step_q16, dtype=np.int32)
+        asset.bake_disp = list(bake_res.disp)
+        asset.bake_color = list(bake_res.color)
+        asset.bake_alpha = list(bake_res.alpha)
+        asset.patch_max_displacement = np.rint(
+            np.asarray(bake_res.max_disp_mm, dtype=np.float64) * 1e-3 * 4096).astype(np.int32)
     if rig_obj is not None:
         asset.bone_names = list(rig_obj.bone_names)
         asset.bone_parents = np.asarray(rig_obj.bone_parents, dtype=np.int32)
@@ -253,13 +282,15 @@ def main(argv=None):
     ap.add_argument("--budget", type=int, default=5000)
     ap.add_argument("--no-fit", action="store_true", help="使用未拟合的控制笼")
     ap.add_argument("--no-rig", action="store_true", help="不写蒙皮/表情/摇摆骨骼块")
+    ap.add_argument("--no-bake", action="store_true", help="不烘焙位移/颜色/alpha 贴图")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
     out = a.out or (REPO / "tmp" / f"mingyue_{a.budget}.sru")
     asset = compile_asset(a.budget, fit=not a.no_fit, out=out, rig=not a.no_rig,
-                          model_path=a.model, verbose=a.verbose)
+                          model_path=a.model, verbose=a.verbose,
+                          bake=not a.no_bake)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     print(json.dumps({
