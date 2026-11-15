@@ -595,44 +595,6 @@ VIS_WEIGHT = {
 BOUNDARY_FIT_UNITS = ("",)   # 这些单元的开放边界做极限曲线贴回原边界
 
 
-def _fit_open_boundary(v, q, orig_v, orig_t, iters=12):
-    """开放边界的极限曲线贴回原网格的边界折线（只移动边界顶点）。
-
-    边界上的极限位置是 (4V + N1 + N2)/6，比控制笼往里缩；宽片（刘海）的下缘因此整体退一截。
-    这里反复把每个边界顶点沿「目标点 - 极限位置」移动，目标点是极限位置在原边界折线上的最近点。
-    边界邻点不是 2 个的顶点（拆片的捏点）不动。
-    """
-    v = np.array(v, np.float64)
-    qe = np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]], q[:, [2, 3]], q[:, [3, 0]]]), 1)
-    qe = qe[qe[:, 0] != qe[:, 1]]
-    ue, cnt = np.unique(qe, axis=0, return_counts=True)
-    be = ue[cnt == 1]
-    oe = np.sort(np.concatenate([orig_t[:, [0, 1]], orig_t[:, [1, 2]], orig_t[:, [2, 0]]]), 1)
-    uo, co = np.unique(oe, axis=0, return_counts=True)
-    ob = uo[co == 1]
-    if len(be) == 0 or len(ob) == 0:
-        return v
-    nb = {}
-    for a_, b_ in be:
-        nb.setdefault(int(a_), []).append(int(b_))
-        nb.setdefault(int(b_), []).append(int(a_))
-    idx = np.array([i for i, n in nb.items() if len(n) == 2], np.int64)
-    if len(idx) == 0:
-        return v
-    n1 = np.array([nb[int(i)][0] for i in idx]); n2 = np.array([nb[int(i)][1] for i in idx])
-    A, B = orig_v[ob[:, 0]], orig_v[ob[:, 1]]
-    AB = B - A
-    den = np.maximum((AB * AB).sum(1), 1e-18)
-    for _ in range(iters):
-        L = (4 * v[idx] + v[n1] + v[n2]) / 6
-        t = np.clip(((L[:, None, :] - A[None]) * AB[None]).sum(2) / den[None], 0, 1)
-        P = A[None] + t[..., None] * AB[None]
-        d = ((P - L[:, None, :]) ** 2).sum(2)
-        T = P[np.arange(len(idx)), d.argmin(1)]
-        v[idx] += T - L
-    return v
-
-
 def _category_weight(category):
     return float(VIS_WEIGHT.get(category, 1.0))
 
@@ -775,7 +737,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         v = m.v[used]
         q = remap[qq]
         if name.startswith(BOUNDARY_FIT_UNITS):
-            v = _fit_open_boundary(v, q, m.orig_v, m.orig_t)
+            v = gc.fit_open_boundary(v, q, m.orig_v, m.orig_t)
         # 弦收缩的四边面只保证环绕顺序（ribbon.pair_quads 的 [p,u,q,w]），绕向可能反过来。
         # 用原网格的最近点法线统一：与参考法线反向的片翻成 [a,d,c,b]。
         q = gc.orient_quads_each(v, q, m.orig_v, m.orig_t)

@@ -1846,3 +1846,59 @@ def ring_grid(v: np.ndarray, t: np.ndarray, target: int,
     qs = np.asarray(qs, dtype=np.int64)
     return GridResult(vs, qs, "ring", n_pts, n_rows, True, n_rows + 1,
                       f"{n_rows + 1} rings")
+
+
+def fit_open_boundary(v, q, orig_v, orig_t, iters=24):
+    """开放边界的极限曲线贴回原网格的边界折线（只移动边界顶点）。
+
+    边界上的极限位置是 (4V + N1 + N2)/6，比控制笼往里缩；宽片（刘海）的下缘因此整体退一截。
+    这里反复把每个边界顶点沿「目标点 - 极限位置」移动，目标点是极限位置在原边界折线上的最近点。
+    边界邻点不是 2 个的顶点（拆片的捏点）不动。
+    """
+    v = np.array(v, np.float64)
+    qe = np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]], q[:, [2, 3]], q[:, [3, 0]]]), 1)
+    qe = qe[qe[:, 0] != qe[:, 1]]
+    ue, cnt = np.unique(qe, axis=0, return_counts=True)
+    be = ue[cnt == 1]
+    oe = np.sort(np.concatenate([orig_t[:, [0, 1]], orig_t[:, [1, 2]], orig_t[:, [2, 0]]]), 1)
+    uo, co = np.unique(oe, axis=0, return_counts=True)
+    ob = uo[co == 1]
+    if len(be) == 0 or len(ob) == 0:
+        return v
+    nb = {}
+    for a_, b_ in be:
+        nb.setdefault(int(a_), []).append(int(b_))
+        nb.setdefault(int(b_), []).append(int(a_))
+    idx = np.array([i for i, n in nb.items() if len(n) == 2], np.int64)
+    if len(idx) == 0:
+        return v
+    n1 = np.array([nb[int(i)][0] for i in idx]); n2 = np.array([nb[int(i)][1] for i in idx])
+    A, B = orig_v[ob[:, 0]], orig_v[ob[:, 1]]
+    AB = B - A
+    den = np.maximum((AB * AB).sum(1), 1e-18)
+    def nearest(X):
+        t = np.clip(((X[:, None, :] - A[None]) * AB[None]).sum(2) / den[None], 0, 1)
+        P = A[None] + t[..., None] * AB[None]
+        d = ((P - X[:, None, :]) ** 2).sum(2)
+        return P[np.arange(len(X)), d.argmin(1)]
+
+    # 边界边 (a, b) 的段中点在极限曲线上是 (Pa' + 23 Pa + 23 Pb + Pb')/48，Pa'、Pb' 是两端各自的另一个邻点。
+    ok = set(int(i) for i in idx)
+    seg = np.array([(a_, b_) for a_, b_ in be.tolist() if a_ in ok and b_ in ok], np.int64).reshape(-1, 2)
+    if len(seg):
+        pa = np.array([[x for x in nb[int(a_)] if x != int(b_)][0] for a_, b_ in seg])
+        pb = np.array([[x for x in nb[int(b_)] if x != int(a_)][0] for a_, b_ in seg])
+    for _ in range(iters):
+        L = (4 * v[idx] + v[n1] + v[n2]) / 6
+        step = np.zeros_like(v)
+        wsum = np.zeros(len(v))
+        np.add.at(step, idx, nearest(L) - L)
+        np.add.at(wsum, idx, 1.0)
+        if len(seg):
+            M = (v[pa] + 23 * v[seg[:, 0]] + 23 * v[seg[:, 1]] + v[pb]) / 48
+            r = nearest(M) - M
+            for k in (0, 1):
+                np.add.at(step, seg[:, k], r)
+                np.add.at(wsum, seg[:, k], 1.0)
+        v[idx] += step[idx] / np.maximum(wsum[idx], 1.0)[:, None]
+    return v
