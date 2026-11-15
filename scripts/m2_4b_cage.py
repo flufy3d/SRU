@@ -592,6 +592,7 @@ VIS_WEIGHT = {
 }
 
 
+BOUNDARY_FIT_OTHER = True
 BOUNDARY_FIT_UNITS = ("",)   # 这些单元的开放边界做极限曲线贴回原边界
 
 
@@ -1035,6 +1036,9 @@ def main():
             v, q, cid, ov, ot, oc, rows, no_fit = built
             # 拓扑清理：拆非流形捏点、删退化四边面（在建笼之后、拟合之前）
             v, q, cstats = gc.clean_cage_topology(v, q)
+            # 模板、规则网格这些路线同样有开放边界内缩的问题（睫毛、高光、眉毛）
+            if BOUNDARY_FIT_OTHER:
+                v = gc.fit_open_boundary(v, q, ov, ot)
             from scipy.spatial import cKDTree
             _, j = cKDTree(ov).query(v, k=1)
             cid = oc[j]
