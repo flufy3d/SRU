@@ -139,13 +139,17 @@ def plane_scene():
 
 def test_displacement_moves_depth_by_exact_q16(plane_scene):
     ctrl_q, idx, basis, cam_q = plane_scene
-    base = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=16)
+    base = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=4)
     step = 100
     disp = np.full((1, 8, 8), 110, dtype=np.int64)  # (110-128)*100 = -1800 Q16
-    moved = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=16,
+    moved = golden.render(ctrl_q, idx, basis, cam_q, visibility="microquad", g_px=4,
                           disp_map=disp, disp_step_q16=np.array([step]))
-    b = np.asarray(base.depth)[np.asarray(base.depth) != -1]
-    m = np.asarray(moved.depth)[np.asarray(moved.depth) != -1]
+    # 边界顶点的位移按规范恒为 0，只比较参数域内部的像素
+    ut = np.asarray(base.u_true, dtype=np.float64) / 65536.0
+    vt = np.asarray(base.v_true, dtype=np.float64) / 65536.0
+    inner = (np.asarray(base.depth) != -1) & (ut > 0.25) & (ut < 0.75) & (vt > 0.25) & (vt < 0.75)
+    b = np.asarray(base.depth)[inner]
+    m = np.asarray(moved.depth)[inner]
     diff = np.median(m) - np.median(b)
     # 沿 +z（朝相机）位移 -1800 Q16 -> 深度增加 1800（Q16 距离）
     assert abs(float(diff) - 1800.0) <= 1.5
@@ -196,3 +200,58 @@ def test_golden_and_fill_no_float_no_true_div(path):
                 a = node.args[0]
                 if isinstance(a, ast.Constant) and isinstance(a.value, str) and "float" in a.value:
                     raise AssertionError(f"{path.name} astype(float) line {node.lineno}")
+
+
+def _two_patch_seam():
+    """两片共享一条边，法线在两侧不同；共享边控制点逐位相同。"""
+    xs = np.array([-1.0, -2.0 / 3.0, -1.0 / 3.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0])
+    ys = np.array([-1.0, -1.0 / 3.0, 1.0 / 3.0, 1.0])
+    ctrl = []
+    for x in xs:
+        for y in ys:
+            ctrl.append([x, y, 0.35 * abs(x)])
+    ctrl = np.asarray(ctrl, dtype=np.float64)
+    idx = np.array([[[a * 4 + b for b in range(4)] for a in range(4)],
+                    [[(a + 3) * 4 + b for b in range(4)] for a in range(4)]])
+    return PatchScene(ctrl=ctrl, index=idx, basis="bezier")
+
+
+def test_displacement_boundary_watertight_two_patches():
+    """法线不同、位移贴图不同：边界位移为 0，公共边逐位相同、覆盖不变。"""
+    from sru import fill
+
+    scene = _two_patch_seam()
+    ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    cam = Camera(width=200, height=150, view=look_at((0.0, 0.4, 4.2), (0, 0, 0)))
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    disp = np.full((2, 8, 8), 128, dtype=np.int64)
+    disp[:, 1:-1, 1:-1] = 104  # 内部有位移，边界一律 128
+    disp[1, 1:-1, 1:-1] = 152
+    step = np.array([200, 200])
+
+    def run(use, fk=None):
+        prep = fill.prepare(ctrl_q, idx, basis, cam_q, fill.density_from_g(16),
+                            force_ks=fk,
+                            disp_map=disp if use else None,
+                            disp_step_q16=step if use else None)
+        st = fill.stitch_prepared(prep)
+        f = fill.render_prepared(prep, rule="exact_interp")
+        return st, f
+
+    # 同幂次：位移打开后公共边逐位相同
+    st0s, _ = run(False, fk={0: (2, 2), 1: (2, 2)})
+    st1s, _ = run(True, fk={0: (2, 2), 1: (2, 2)})
+    assert st1s["interfaces"] >= 1
+    assert st1s["common_dev_max_q4"] == 0
+    assert st1s["endpoint_mismatch"] == 0
+    # 不同幂次：位移不增加任何额外偏差（差值来自拆分舍入，与位移无关）
+    st0, f0 = run(False, fk={0: (2, 1), 1: (2, 3)})
+    st1, f1 = run(True, fk={0: (2, 1), 1: (2, 3)})
+    assert st1["interfaces"] >= 1
+    assert st1["common_dev_max_q4"] == st0["common_dev_max_q4"] <= 2
+    assert st1["endpoint_mismatch"] == st0["endpoint_mismatch"]
+    # 覆盖逐像素相同（边界未动，缝合与未位移时一致）
+    assert np.array_equal(np.asarray(f0.depth) != -1, np.asarray(f1.depth) != -1)
+    # 内部确实被位移了（深度有变化）
+    m = np.asarray(f0.depth) != -1
+    assert int((np.asarray(f1.depth)[m] != np.asarray(f0.depth)[m]).sum()) > 10

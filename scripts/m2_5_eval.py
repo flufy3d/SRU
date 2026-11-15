@@ -252,8 +252,50 @@ def _stored_bytes(asset):
     return int((nd + 2 * nc + na).sum())
 
 
-def render(asset, cam, disp_map=None, steps=None, alpha_map=None, normal_mode="keep"):
-    cam_q = quantize.quantize_camera(cam, rate=1.0)
+def seam_metrics(frame):
+    """接缝带孔：公共边两侧 2 像素带内、8 邻域多数被覆盖而自己没被覆盖的像素。"""
+    depth = np.asarray(frame.depth, dtype=np.int64)
+    pid = np.asarray(frame.patch_id, dtype=np.int64)
+    cov = depth != -1
+    band = np.zeros_like(cov)
+    h, w = cov.shape
+    for dy in (-2, -1, 1, 2):
+        for dx in (-2, -1, 1, 2):
+            sp = np.zeros_like(pid)
+            sc = np.zeros_like(cov)
+            ys = slice(max(0, dy), h + min(0, dy))
+            xs = slice(max(0, dx), w + min(0, dx))
+            yd = slice(max(0, -dy), h + min(0, -dy))
+            xd = slice(max(0, -dx), w + min(0, -dx))
+            sp[ys, xs] = pid[yd, xd]
+            sc[ys, xs] = cov[yd, xd]
+            band |= cov & sc & (sp != pid) & (pid >= 0) & (sp >= 0)
+    # 8 邻域覆盖计数
+    cnt = np.zeros((h, w), dtype=np.int64)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            ys = slice(max(0, dy), h + min(0, dy))
+            xs = slice(max(0, dx), w + min(0, dx))
+            yd = slice(max(0, -dy), h + min(0, -dy))
+            xd = slice(max(0, -dx), w + min(0, -dx))
+            cnt[ys, xs] += cov[yd, xd]
+    hole = (~cov) & (cnt >= 6)
+    band2 = band.copy()
+    for _ in range(2):
+        b = band2.copy()
+        b[1:, :] |= band2[:-1, :]; b[:-1, :] |= band2[1:, :]
+        b[:, 1:] |= band2[:, :-1]; b[:, :-1] |= band2[:, 1:]
+        band2 = b
+    return {"seam_band_px": int(band.sum()),
+            "seam_holes": int((hole & band2).sum()),
+            "interior_holes": int(hole.sum())}
+
+
+def render(asset, cam, disp_map=None, steps=None, alpha_map=None,
+           normal_mode="keep", rate=1.0):
+    cam_q = quantize.quantize_camera(cam, rate=rate)
     return golden.render_stencil(
         np.asarray(asset.control_points, dtype=np.int64),
         asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
@@ -338,6 +380,11 @@ def main(argv=None):
                 m["keep_pixels"] = int(keep.sum())
             else:
                 imgs[name] = recolor_material(frame, asset)
+            m.update(seam_metrics(frame))
+            hf = render(asset, cam, disp_map=dm if use_disp else None,
+                        normal_mode=a.normal_mode, alpha_map=None, rate=2.0)
+            hi = np.asarray(hf.depth) != -1
+            m["hole_rate_vs_rate2"] = float((hi & ~gmask).sum() / max(int(hi.sum()), 1))
             m["render_s"] = round(time.time() - t0, 3)
             m["samples"] = int(frame.stats.get("samples", 0))
             m["subpatches"] = int(frame.stats.get("subpatches", 0))

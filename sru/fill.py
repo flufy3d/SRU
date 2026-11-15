@@ -456,6 +456,9 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             vu = u_q16.reshape(-1)
             vv = v_q16.reshape(-1)
             a = _sample_attr_q16(disp_map, pv, vu, vv)
+            # 面片边界（参数 u 或 v 落在边上）的位移恒为 0：公共边水密性由构造保证
+            edge = ((vu <= 0) | (vu >= 65535) | (vv <= 0) | (vv >= 65535))
+            a = np.where(edge, int(disp_zero), a)
             step = np.asarray(disp_step_q16, dtype=np.int64).reshape(-1)[pv]
             dq = (a - int(disp_zero)) * step            # Q16 米
             nx = nrm.reshape(-1)

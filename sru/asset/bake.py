@@ -538,6 +538,79 @@ def _median3(a, valid, tol):
     return out
 
 
+def _coons_subtract(d):
+    """d <- d - Coons 边界插值，使位移在四条边上恒为 0。返回 (d2, 边界原始位移)。"""
+    n = d.shape[0]
+    t = np.linspace(0.0, 1.0, n)
+    E0 = d[0, :]
+    E1 = d[-1, :]
+    F0 = d[:, 0]
+    F1 = d[:, -1]
+    u = t[None, :]
+    v = t[:, None]
+    d00 = d[0, 0]; d10 = d[0, -1]; d01 = d[-1, 0]; d11 = d[-1, -1]
+    B = ((1.0 - v) * E0[None, :] + v * E1[None, :]
+         + (1.0 - u) * F0[:, None] + u * F1[:, None]
+         - ((1.0 - u) * (1.0 - v) * d00 + u * (1.0 - v) * d10
+            + (1.0 - u) * v * d01 + u * v * d11))
+    out = d - B
+    out[0, :] = 0.0
+    out[-1, :] = 0.0
+    out[:, 0] = 0.0
+    out[:, -1] = 0.0
+    edges = np.concatenate([E0, E1, F0, F1])
+    return out, edges
+
+
+def _downsample(a, f):
+    """2^m 倍面积的箱式平均（保持 (L,L) 形状）。"""
+    f = int(f)
+    if f <= 1:
+        return a
+    h, w = a.shape[:2]
+    if a.ndim == 2:
+        return a.reshape(h // f, f, w // f, f).mean(axis=(1, 3))
+    return a.reshape(h // f, f, w // f, f, a.shape[2]).mean(axis=(1, 3))
+
+
+def _smooth_levels(levels, units, patch_unit, offsets):
+    """相邻面片等级差不超过一级（只升不降）。返回 (levels, diff_hist_before)。"""
+    P = int(levels.shape[0])
+    pairs = []
+    for ui, u in enumerate(units):
+        qs = np.asarray(u.quads, dtype=np.int64)
+        m = {}
+        for li, q in enumerate(qs):
+            p = int(offsets[ui] + li)
+            for a, b in ((q[0], q[3]), (q[1], q[2]), (q[0], q[1]), (q[3], q[2])):
+                m.setdefault((min(int(a), int(b)), max(int(a), int(b))), []).append(p)
+        for _k, lst in m.items():
+            if len(lst) == 2 and max(lst) < int(levels.shape[0]):
+                pairs.append((lst[0], lst[1]))
+    before = {}
+    for p1, p2 in pairs:
+        r = int(abs(np.log2(levels[p1] / levels[p2])))
+        before[r] = before.get(r, 0) + 1
+    lv = np.array(levels, dtype=np.int64)
+    for _ in range(8):
+        changed = 0
+        for p1, p2 in pairs:
+            a, b = int(lv[p1]), int(lv[p2])
+            if a > 2 * b:
+                lv[p2] = a // 2
+                changed += 1
+            elif b > 2 * a:
+                lv[p1] = b // 2
+                changed += 1
+        if not changed:
+            break
+    after = {}
+    for p1, p2 in pairs:
+        r = int(abs(np.log2(lv[p1] / lv[p2])))
+        after[r] = after.get(r, 0) + 1
+    return lv, before, after
+
+
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True) -> BakeResult:
     P = int(C_all.shape[0])
@@ -608,6 +681,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         log2 = np.ceil(np.log2(np.maximum(np.sqrt(np.maximum(area, 0.0)), 1.0))).astype(np.int64)
         levels = (1 << np.clip(log2, 0, 6)).astype(np.int64)
     levels = np.clip(np.asarray(levels, dtype=np.int64), 1, N_MAX)
+    levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit, offsets)
 
     disp_const = p2p < 0.05
     color_const = cstd < 2.0
@@ -618,41 +692,53 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     alpha_l: List[np.ndarray] = []
     step_q16 = np.zeros(P, dtype=np.int64)
     max_disp = np.zeros(P, dtype=np.float64)
+    edge_vals = {}
     for p in range(P):
         L = int(levels[p])
+        src = int(min(N_MAX, max(L, PILOT_N)))
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
         q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
         comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
                  if u.cage_comp is not None else None)
-        d, rgb, al, hit = bake_patch(C_all[p], L, np.asarray(u.vertices)[q], c["tris"],
-                                     c["tri_uv"], c["tex"], c["tri_comp"], comps,
-                                     cap_mm=c["cap_mm"], tree=c["tree"])
+        d, rgb, al, hit = bake_patch(C_all[p], src, np.asarray(u.vertices)[q],
+                                     c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
+                                     comps, cap_mm=c["cap_mm"], tree=c["tree"])
         d = _median3(d, hit, 0.3e-3)
-        if disp_const[p]:
-            d = np.full_like(d, float(d[hit].mean()) if hit.any() else 0.0)
-        else:
+        if hit.any():
             d = _fill_invalid(d, hit)
+        else:
+            d = np.zeros_like(d)
+        # 边界为零：减去 Coons 边界插值（被减掉的量应由控制笼承担）
+        d, edges = _coons_subtract(d)
+        edge_vals.setdefault(u.safe_name, []).append(edges)
+        if disp_const[p]:
+            d = np.zeros_like(d)
         max_disp[p] = float(np.max(np.abs(d))) * 1000.0
         step_q = max(1, int(np.ceil(max_disp[p] * 1e-3 * 65536.0 / 127.0)))
         step_q16[p] = step_q
-        qv = np.clip(np.rint(d * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
+        dL = _downsample(d, src // L)
+        qv = np.clip(np.rint(dL * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
+        qv[0, :] = 128; qv[-1, :] = 128; qv[:, 0] = 128; qv[:, -1] = 128
         disp_l.append(qv.astype(np.uint8))
-        # 颜色与位移脱钩：取每个格点到本分量原网格最近点的 UV 颜色，
-        # 这样笼伸到网格外也有正确颜色（不是白色），也不受错误射线影响。
-        Sg, _du, _dv = patch_grid(C_all[p], L)
-        uvc = closest_uv(Sg.reshape(-1, 3), c["tris"], c["tri_uv"], c["tree"], k=6)
-        rgbn, _al2 = _sample_tex(c["tex"], uvc)
-        rgbf = rgbn.astype(np.float64) * c["factor"][None, :]
+        # 颜色：命中三角形 UV（与位移同一交点）；无交点用相邻命中格点外推；
+        # 整片无命中用该部件贴图均色。多级由高一级做面积平均。
+        rgbf = rgb.astype(np.float64) * c["factor"][None, :]
         if color_const[p]:
             rgbc = np.full_like(rgbf, rgbf.reshape(-1, 3).mean(axis=0))
+        elif hit.any():
+            rgbc = np.zeros_like(rgbf)
+            for ch in range(3):
+                rgbc[..., ch] = _fill_invalid(rgbf[..., ch], hit)
         else:
-            rgbc = rgbf
-        rgb8 = np.clip(np.rint(rgbc), 0, 255).astype(np.uint8)
+            rgbc = np.full_like(rgbf, c["mean_rgb"][None, :])
+        rgbL = _downsample(rgbc, src // L)
+        rgb8 = np.clip(np.rint(rgbL), 0, 255).astype(np.uint8)
         color_l.append(rgb_to_565(rgb8.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
         if c["opaque"]:
             alpha_l.append(np.full((L, L), 255, np.uint8))
         else:
-            alpha_l.append(np.where(hit, al, 0).astype(np.uint8))
+            aL = _downsample(al.astype(np.float64), src // L)
+            alpha_l.append(np.clip(np.rint(aL), 0, 255).astype(np.uint8))
             alpha_const[p] = False
         if verbose and (p + 1) % 500 == 0:
             print(f"[bake] {p + 1}/{P} level {L}")
@@ -685,6 +771,13 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         "nohit_frac_mean": float(nohit.mean()) if P else 0.0,
         "nohit_entries": int((nohit > 0.5).sum()),
         "by_unit": by_unit,
+        "level_diff_before": {str(k): int(v) for k, v in sorted(ldiff_before.items())},
+        "level_diff_after": {str(k): int(v) for k, v in sorted(ldiff_after.items())},
+        "edge_disp_by_unit": {
+            name: {"median_mm": float(np.median(np.abs(np.concatenate(v)))) * 1000.0,
+                   "p95_mm": float(np.percentile(np.abs(np.concatenate(v)), 95)) * 1000.0}
+            for name, v in edge_vals.items() if v
+        },
         "uv_matched_ratio": float(np.mean([float(c["uv_matched"].mean())
                                            if c["uv_matched"].size else 1.0
                                            for c in ctx.values()])),
