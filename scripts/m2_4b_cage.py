@@ -150,7 +150,7 @@ _FACE_QS = ("口内-唇", "眼睛-眼白")
 _QA_KEEP["face_skin_Head_p0"] = 1393
 _QA_KEEP["body_skin_Body_p3"] = 250
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
-              "qs_groups": [(_HAIR, 2760), (_REST, 600), (_SKIRT, 710), (_TOP, 900),
+              "qs_groups": [(_HAIR, 6000), (_REST, 1200), (_SKIRT, 1500), (_TOP, 1800),
                             (("口内-唇",), 36), (("眼睛-眼白",), 110)]}
 TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
 TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
@@ -513,16 +513,16 @@ FACET_MAX_VERTS = 60
 FACET_RATIO = 0.70
 _NO_CREASE_CATEGORIES = ("头发-主发块", "头发-摇摆束")
 import os as _os
-RUFFLE_DIV = int(_os.environ.get('SRU_RUFFLE_DIV', 7))    # 荷叶边带状网格：原顶点数 / 这个数 = 目标点数
-RUFFLE_MAX = int(_os.environ.get('SRU_RUFFLE_MAX', 420))
+RUFFLE_DIV = int(_os.environ.get('SRU_RUFFLE_DIV', 4))    # 荷叶边带状网格：原顶点数 / 这个数 = 目标点数
+RUFFLE_MAX = int(_os.environ.get('SRU_RUFFLE_MAX', 700))
 RUFFLE_MIN_VERTS = 400     # 只对大片做荷叶边判定
 RUFFLE_TRIAL_FRAC = 0.12   # 试收缩的目标比例
 RUFFLE_STALL = 1.8         # 试收缩结果超过目标这么多倍就当荷叶边处理
 SMALL_PART_DIAG = 0.06     # 米
 SMALL_PART_MAX = 24
 SMALL_PART_TARGET = 12
-RIM_DIV = 10               # 环形褶带（袖口花边、肩带花边）：原顶点数 / RIM_DIV 个控制点
-QS_MAX_TAU = 1.5e-2        # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
+RIM_DIV = 6                # 环形褶带（袖口花边、肩带花边）：原顶点数 / RIM_DIV 个控制点
+QS_MAX_TAU = 5e-3          # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
 
 
 RUFFLE_DIHEDRAL = 25.0     # 原网格内部边的平均二面角（度，按边长加权）高于它就是荷叶边
