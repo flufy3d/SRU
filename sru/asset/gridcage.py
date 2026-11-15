@@ -1534,16 +1534,35 @@ def sheet_grid(v: np.ndarray, t: np.ndarray, target: int,
     ok = cnt > 0
     grid = np.zeros((rows, cols, 3))
     grid[ok] = acc[ok] / cnt[ok][:, None]
+    # 空格子不能直接复制相邻格的位置：那样会出现零面积的面，随后被拓扑清理删掉，
+    # 留下大片空洞（M2.25 实测上衣袖口、肩带花边丢了一半到七成的面）。
+    # 一行里有两个以上有效格时，把整行的列均匀铺在有效范围内（按列号线性插值）；
+    # 不足两个有效格的行由相邻的完整行按行号线性插值。
+    good = np.zeros(rows, dtype=bool)
     for j in range(rows):
-        if ok[j].any():
-            xs = np.nonzero(ok[j])[0]
-            for i in range(cols):
-                if not ok[j, i]:
-                    k = int(np.argmin(np.abs(xs - i)))
-                    grid[j, i] = grid[j, xs[k]]
+        xs = np.nonzero(ok[j])[0]
+        if xs.size >= 2:
+            pos = np.linspace(float(xs[0]), float(xs[-1]), cols)
+            row = grid[j, xs]
+            grid[j] = np.stack([np.interp(pos, xs.astype(np.float64), row[:, a])
+                                for a in range(3)], axis=1)
+            good[j] = True
+    gj = np.nonzero(good)[0]
+    if gj.size == 0:
+        return None
+    for j in range(rows):
+        if good[j]:
+            continue
+        if gj.size == 1 or j < gj[0] or j > gj[-1]:
+            near = int(gj[np.argmin(np.abs(gj - j))])
+            shift = np.zeros(3)
+            if ok[j].any():
+                shift = (acc[j][ok[j]].sum(axis=0) / cnt[j][ok[j]].sum()) - grid[near].mean(axis=0)
+            grid[j] = grid[near] + shift
         else:
-            near = int(np.argmin(np.abs(np.arange(rows) - j)))
-            grid[j] = grid[near]
+            a = int(gj[gj < j].max()); b = int(gj[gj > j].min())
+            w = (j - a) / float(b - a)
+            grid[j] = (1.0 - w) * grid[a] + w * grid[b]
     # 轻度平滑（保边界行），去掉分箱带来的抖动
     if rows >= 3 and cols >= 3:
         g2 = grid.copy()
@@ -1679,6 +1698,161 @@ def tube_grid(v: np.ndarray, t: np.ndarray, target: int,
                           (j + 1) * n_cols + i2, (j + 1) * n_cols + i])
     qs = np.asarray(quads, dtype=np.int64)
     return GridResult(verts, qs, "tube", n_cols, m_cells, True, rows, "ring-sweep")
+
+
+def _simplify_closed_polyline(p: np.ndarray, count: int) -> np.ndarray:
+    """闭合折线抽点到 count 个：每次去掉「与两个邻点围成的三角形面积最小」的点，
+    褶子的峰和谷（面积大）会留下来。返回保留点的序号（升序）。"""
+    n = int(p.shape[0])
+    keep = list(range(n))
+    while len(keep) > max(int(count), 3):
+        q = p[keep]
+        a = 0.5 * np.linalg.norm(np.cross(q - np.roll(q, 1, axis=0),
+                                          np.roll(q, -1, axis=0) - q), axis=1)
+        keep.pop(int(np.argmin(a)))
+    return np.asarray(keep, dtype=np.int64)
+
+
+def _loop_follow(lab: np.ndarray, own: np.ndarray):
+    """一圈点各自带一个环上的参数 lab∈[0,1)（有噪声、有平台），整理成沿这圈严格递增、
+    正好绕一周的参数。返回 (u, sign)：sign=-1 表示这圈的走向与参数方向相反。"""
+    n = len(lab)
+    u = np.unwrap(2.0 * np.pi * lab) / (2.0 * np.pi)
+    sign = 1.0
+    if u[-1] < u[0]:
+        sign = -1.0
+        u = np.unwrap(-2.0 * np.pi * lab) / (2.0 * np.pi)
+    u = np.maximum.accumulate(u)
+    span = max(float(u[-1] - u[0]), 1e-9)
+    u = u[0] + 0.7 * (u - u[0]) / span * (1.0 - 1.0 / n) + 0.3 * own
+    return u, sign
+
+
+def _loop_points(loop_v: np.ndarray, s: np.ndarray, param: np.ndarray) -> np.ndarray:
+    xp = np.concatenate([s, [1.0]])
+    fp = np.vstack([loop_v, loop_v[:1]])
+    q = np.mod(param, 1.0)
+    return np.stack([np.interp(q, xp, fp[:, a]) for a in range(3)], axis=1)
+
+
+def rim_grid(v: np.ndarray, t: np.ndarray, target: int) -> Optional[GridResult]:
+    """两圈边界的环形褶带（袖口花边、肩带花边）：内圈—外缘折线—内圈，共 3 行。
+
+    这种零件在原模型里是正反两层：两圈边界都在根部，两层在外缘（褶子最深的地方）
+    相接。按极角分扇区求平均（tube_grid）对它不适用：对称轴不是主轴，褶子还会折返，
+    大半扇区是空的。做法：
+    - 沿网格边分别算到两圈边界的距离 dA、dB，dA = dB 的等值线就是外缘折线；
+    - 外缘折线抽点成 n 列（保住褶子的峰谷），并做一次三次样条反解，让折痕曲线
+      经过这些点（否则峰谷会被样条削掉约三分之一）；
+    - 每个外缘点在两圈边界上的对应点由「最近的边界顶点的弧长参数」决定。
+    中间一行（外缘）标成折痕，两层在那里尖锐相接。返回的 crease 是折痕边。
+    """
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import dijkstra
+    v = np.asarray(v, dtype=np.float64)
+    t = np.asarray(t, dtype=np.int64).reshape(-1, 3)
+    loops, _ = boundary_loops(t)
+    if len(loops) < 2:
+        return None
+
+    def _length(l):
+        return float(np.linalg.norm(np.diff(np.vstack([v[l], v[l][:1]]), axis=0), axis=1).sum())
+    loops = sorted(loops, key=_length, reverse=True)
+    A, B = np.asarray(loops[0], np.int64), np.asarray(loops[1], np.int64)
+    if len(A) < 4 or len(B) < 4:
+        return None
+    e = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    w = np.linalg.norm(v[e[:, 0]] - v[e[:, 1]], axis=1) + 1e-12
+    g = coo_matrix((w, (e[:, 0], e[:, 1])), shape=(len(v), len(v))).tocsr()
+
+    def _field(L):
+        d, _p, src = dijkstra(g, directed=False, indices=L, min_only=True,
+                              return_predecessors=True)
+        seg = np.linalg.norm(np.diff(np.vstack([v[L], v[L][:1]]), axis=0), axis=1)
+        s = np.concatenate([[0.0], np.cumsum(seg)[:-1]]) / max(float(seg.sum()), 1e-12)
+        pos = -np.ones(len(v), np.int64)
+        pos[L] = np.arange(len(L))
+        lab = np.where(src >= 0, s[pos[np.maximum(src, 0)]], 0.0)
+        return d, lab, s
+    dA, labA, sA = _field(A)
+    dB, labB, sB = _field(B)
+    if not (np.isfinite(dA).all() and np.isfinite(dB).all()):
+        return None
+    phi = dA - dB                       # 外缘折线：phi = 0
+    # 等值线：每个跨过 0 的三角形给一段，按边连成环
+    pts: Dict[Tuple[int, int], int] = {}
+    P, LA, LB = [], [], []
+
+    def _pt(i, j):
+        k = (i, j) if i < j else (j, i)
+        if k not in pts:
+            a = phi[i] / (phi[i] - phi[j])
+            pts[k] = len(P)
+            P.append((1.0 - a) * v[i] + a * v[j])
+            near_a, near_b = (i, j) if phi[i] < phi[j] else (j, i)
+            LA.append(labA[near_a])
+            LB.append(labB[near_b])
+        return pts[k]
+    nbr: Dict[int, List[int]] = {}
+    sgn = phi >= 0
+    for tri in t:
+        cross = [(int(tri[k]), int(tri[(k + 1) % 3])) for k in range(3)
+                 if sgn[tri[k]] != sgn[tri[(k + 1) % 3]]]
+        if len(cross) == 2:
+            a, b = _pt(*cross[0]), _pt(*cross[1])
+            nbr.setdefault(a, []).append(b)
+            nbr.setdefault(b, []).append(a)
+    if not P:
+        return None
+    best: List[int] = []
+    seen = set()
+    for s0 in list(nbr.keys()):
+        if s0 in seen:
+            continue
+        chain = [s0]
+        seen.add(s0)
+        cur, prev = s0, -1
+        while True:
+            nx = [x for x in nbr.get(cur, []) if x != prev and x not in seen]
+            if not nx:
+                break
+            prev, cur = cur, nx[0]
+            chain.append(cur)
+            seen.add(cur)
+        if len(chain) > len(best):
+            best = chain
+    if len(best) < 8:
+        return None
+    F = np.asarray(P)[best]
+    fa = np.asarray(LA)[best]
+    fb = np.asarray(LB)[best]
+    n_cols = int(min(max(int(target) // 3, 4), len(F)))
+    keep = _simplify_closed_polyline(F, n_cols)
+    n_cols = int(len(keep))
+    segF = np.linalg.norm(np.diff(np.vstack([F, F[:1]]), axis=0), axis=1)
+    own = np.concatenate([[0.0], np.cumsum(segF)[:-1]]) / max(float(segF.sum()), 1e-12)
+    ua, sa = _loop_follow(fa, own)
+    ub, sb = _loop_follow(fb, own)
+    rowA = _loop_points(v[A], sA, sa * ua[keep])
+    rowB = _loop_points(v[B], sB, sb * ub[keep])
+    rowF = F[keep]
+    # 折痕曲线是闭合三次 B 样条，极限点 = (P[i-1] + 4 P[i] + P[i+1]) / 6；反解让它经过 rowF
+    M = np.zeros((n_cols, n_cols))
+    ii = np.arange(n_cols)
+    M[ii, ii] = 4.0 / 6.0
+    M[ii, (ii - 1) % n_cols] += 1.0 / 6.0
+    M[ii, (ii + 1) % n_cols] += 1.0 / 6.0
+    rowF = np.linalg.solve(M, rowF)
+    verts = np.concatenate([rowA, rowF, rowB], axis=0)
+    quads = []
+    for r in range(2):
+        for i in range(n_cols):
+            i2 = (i + 1) % n_cols
+            quads.append([r * n_cols + i, r * n_cols + i2, (r + 1) * n_cols + i2, (r + 1) * n_cols + i])
+    res = GridResult(verts, np.asarray(quads, dtype=np.int64), "tube", n_cols, 2, True, 3, "rim")
+    res.crease = np.asarray([[n_cols + i, n_cols + (i + 1) % n_cols] for i in range(n_cols)],
+                            dtype=np.int64)
+    return res
 
 
 def tube_like(v: np.ndarray, t: np.ndarray) -> bool:

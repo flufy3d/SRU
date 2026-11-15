@@ -40,6 +40,7 @@ PRESETS = {
 
 N_MAX = 64
 LEVELS = (1, 2, 4, 8, 16, 32, 64)
+COLOR_BY_COMPONENT = True
 DISP_CAP_MM = 4.0           # 射线距离上限（每方向）
 PILOT_N = 16                # 先按 16×16 试点，估计位移方差
 COLOR_FORMAT = "RGB565+A8"
@@ -677,12 +678,15 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                 col_tree = cKDTree(col_tris.mean(axis=1))
         comp_ids = np.asarray(u.orig_comp, dtype=np.int64) if u.orig_comp is not None else None
         tri_comp = comp_ids[tris[:, 0]] if (comp_ids is not None and tris.size) else None
+        col_comp = tri_comp if col_tris is tri_pos else None
         ctx[ui] = dict(tris=tri_pos, tree=tree, tri_uv=tri_uv, tex=tex,
                        tri_comp=tri_comp, uv_matched=matched,
                        opaque=(alpha_mode == "OPAQUE"),
                        col_tris=col_tris, col_uv=col_uv, col_tree=col_tree,
+                       col_comp=col_comp,
                        cap_mm=caps.get(u.safe_name, cap_mm))
 
+    comp_cache = {}
     # 试点 16x16：位移（后续放大到各等级）、无交点比例
     d16 = np.zeros((P, PILOT_N, PILOT_N))
     hit16 = np.zeros((P, PILOT_N, PILOT_N), dtype=bool)
@@ -748,7 +752,20 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             continue
         # 颜色：每个纹素在正确三角形上找最近点的 UV（限制在本分量/本材质）
         S, _du, _dv = patch_grid(C_all[p], L)
-        uv = closest_uv(S.reshape(-1, 3), c["col_tris"], c["col_uv"], c["col_tree"], k=8)
+        # 取色限定在本片所属的原分量内：纽扣、蝴蝶结这类小件的面片离底下的衣服很近，
+        # 不限定时最近的三角形常常是衣服的。只在取色三角形就是单元自己的三角形时才有分量信息。
+        ct, cu, ctree = c["col_tris"], c["col_uv"], c["col_tree"]
+        if COLOR_BY_COMPONENT and c["col_comp"] is not None and u.cage_comp is not None:
+            pc = tuple(np.unique(np.asarray(u.cage_comp, dtype=np.int64)[
+                np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]]).tolist())
+            key = (ui, pc)
+            if key not in comp_cache:
+                msk = np.isin(c["col_comp"], pc)
+                comp_cache[key] = ((ct[msk], cu[msk], cKDTree(ct[msk].mean(axis=1)))
+                                   if int(msk.sum()) >= 1 else None)
+            if comp_cache[key] is not None:
+                ct, cu, ctree = comp_cache[key]
+        uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8)
         rgb, _a = _sample_tex(c["tex"], uv)
         rgbf = rgb.astype(np.float64)
         sd = float(np.max(rgbf.reshape(-1, 3).std(axis=0))) if rgb.size else 0.0

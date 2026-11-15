@@ -150,7 +150,7 @@ _FACE_QS = ("口内-唇", "眼睛-眼白")
 _QA_KEEP["face_skin_Head_p0"] = 1393
 _QA_KEEP["body_skin_Body_p3"] = 250
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
-              "qs_groups": [(_HAIR, 2760), (_REST, 600), (_SKIRT, 760), (_TOP, 900),
+              "qs_groups": [(_HAIR, 2760), (_REST, 600), (_SKIRT, 710), (_TOP, 900),
                             (("口内-唇",), 36), (("眼睛-眼白",), 110)]}
 TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
 TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
@@ -521,6 +521,7 @@ RUFFLE_STALL = 1.8         # 试收缩结果超过目标这么多倍就当荷叶
 SMALL_PART_DIAG = 0.06     # 米
 SMALL_PART_MAX = 24
 SMALL_PART_TARGET = 12
+RIM_DIV = 10               # 环形褶带（袖口花边、肩带花边）：原顶点数 / RIM_DIV 个控制点
 QS_MAX_TAU = 1.5e-2        # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
 
 
@@ -686,10 +687,18 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                 face_group = u.category in _FACE_QS
                 if not u.category.startswith("头发") and not face_group and _is_ruffle(mesh):
                     tgt = int(np.clip(pv.shape[0] // RUFFLE_DIV, 60, RUFFLE_MAX))
-                    g = (gc.tube_grid(pv, pt, tgt) if _two_rims(pv, pt) else None)                         or gc.sheet_grid(pv, pt, tgt)
+                    # 环形褶带是三行（两层根部 + 外缘），按原顶点数的 1/RIM_DIV 给点
+                    g = (gc.rim_grid(pv, pt, int(np.clip(pv.shape[0] // RIM_DIV, 60, RUFFLE_MAX)))
+                         if _two_rims(pv, pt) else None) or gc.sheet_grid(pv, pt, tgt)
                     if g is not None and g.quads.shape[0] > 0:
-                        ruffles.append((u.safe_name, int(c.index), np.asarray(g.vertices, np.float64),
-                                        np.asarray(g.quads, np.int64), pv, pt, "sheet(ruffle)"))
+                        gv = np.asarray(g.vertices, np.float64)
+                        gq = np.asarray(g.quads, np.int64)
+                        if g.note == "rim":
+                            # 边界样条会把褶子的峰谷削平，按原边界折线补回去
+                            gv = gc.fit_open_boundary(gv, gq, pv, pt)
+                        ruffles.append((u.safe_name, int(c.index), gv, gq, pv, pt,
+                                        "rim(ruffle)" if g.note == "rim" else "sheet(ruffle)",
+                                        getattr(g, "crease", None)))
                         split_info["patches"] += 1
                         split_info["verts_after"] += int(pv.shape[0])
                         continue
@@ -786,8 +795,9 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         if len(ce):
             ent[5].append(ce + ent[4])
         ent[4] += len(v)
-    for name, ci, v, q, pv, pt, rlabel in ruffles:
+    for name, ci, v, q, pv, pt, rlabel, *extra in ruffles:
         q = gc.orient_quads_each(v, q, pv, pt)
+        rce = extra[0] if extra and extra[0] is not None else None
         d = np.sqrt(((quadsimp.limit_positions(v, q)[:, None, :] - pv[None, :, :]) ** 2).sum(2)).min(1) * 1000.0
         rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
                      "quads": int(len(q)), "route": rlabel,
@@ -798,6 +808,8 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         ent[1].append(q + ent[4])
         ent[2].append(np.full(len(v), ci, np.int32))
         ent[3].append(rows[-1])
+        if rce is not None and len(rce):
+            ent[5].append(np.asarray(rce, np.int64) + ent[4])
         ent[4] += len(v)
     built = {k: (np.concatenate(e[0]), np.concatenate(e[1]).astype(np.int32),
                  np.concatenate(e[2]), e[3],
@@ -1024,12 +1036,29 @@ def main():
             oc = np.concatenate([np.full(c.positions.shape[0], c.index, np.int32)
                                  for c in u.components])
             no_fit = True
-            n0 = v.shape[0]
+            v_before = v.copy()
             v, q, cstats = gc.clean_cage_topology(v, q)
-            # 清理只会在末尾追加拆出来的顶点；新增顶点的分量取最近的旧顶点
+            # 清理会追加拆出来的顶点，也会去掉没人用的顶点（序号整体前移），所以分量和
+            # 折痕都按位置对回清理前的顶点，不能按序号对。
             from scipy.spatial import cKDTree
-            _, j = cKDTree(v[:n0]).query(v, k=1)
+            tree_b = cKDTree(v_before)
+            _, j = tree_b.query(v, k=1)
             cid = cid0[j]
+            if len(crease_edges):
+                # 同一位置可能有多个顶点（清理拆出来的）：一条折痕边的两端各取所有同位置的新顶点
+                tree_a = cKDTree(v)
+                qe = np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]], q[:, [2, 3]],
+                                             q[:, [3, 0]]]), axis=1)
+                eset = set(map(tuple, qe.tolist()))
+                new_ce = set()
+                for a, b in np.asarray(crease_edges, np.int64):
+                    for x in tree_a.query_ball_point(v_before[a], 1e-9):
+                        for y in tree_a.query_ball_point(v_before[b], 1e-9):
+                            key = (x, y) if x < y else (y, x)
+                            if key in eset:
+                                new_ce.add(key)
+                crease_edges = (np.array(sorted(new_ce), np.int64).reshape(-1, 2)
+                                if new_ce else np.zeros((0, 2), np.int64))
         else:
             built = build_unit_cage(u, tgt, route_hint)
             if built is None:
