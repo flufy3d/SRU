@@ -235,10 +235,21 @@ def dense_maps(asset, stride=64):
     for p in range(P):
         L = int(levels[p])
         li = (np.arange(stride) * L) // stride
-        dm[p] = np.asarray(asset.bake_disp[p])[li][:, li]
-        cm[p] = np.asarray(asset.bake_color[p])[li][:, li]
-        am[p] = np.asarray(asset.bake_alpha[p])[li][:, li]
+        dm[p] = np.asarray(asset.bake_disp[p]).reshape(L, L)[li][:, li]
+        cm[p] = np.asarray(asset.bake_color[p]).reshape(L, L)[li][:, li]
+        am[p] = np.asarray(asset.bake_alpha[p]).reshape(L, L)[li][:, li]
     return dm, cm, am
+
+
+def _stored_bytes(asset):
+    lv = (1 << np.asarray(asset.bake_level_log2, dtype=np.int64)).reshape(-1)
+    L2 = lv ** 2
+    f = (np.asarray(asset.bake_flags, dtype=np.int64).reshape(-1)
+         if np.asarray(asset.bake_flags).size else np.zeros(L2.size, np.int64))
+    nd = np.where(f & 1, 1, L2)
+    nc = np.where(f & 2, 1, L2)
+    na = np.where(f & 4, 0, L2)
+    return int((nd + 2 * nc + na).sum())
 
 
 def render(asset, cam, disp_map=None, steps=None, alpha_map=None, normal_mode="keep"):
@@ -278,7 +289,13 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     res = {"budget": a.budget, "control_points": int(asset.num_control_points),
            "patches": int(asset.num_patches),
-           "bake_bytes": int(sum(int(np.asarray(d).size) for d in asset.bake_disp) * 4),
+           "bake_bytes": int(_stored_bytes(asset)),
+           "level_hist": {int(v): int((np.asarray(asset.bake_level_log2) == v).sum())
+                          for v in range(7)},
+           "disp_const": int((np.asarray(asset.bake_flags, dtype=int) & 1).sum())
+           if np.asarray(asset.bake_flags).size else 0,
+           "color_const": int((np.asarray(asset.bake_flags, dtype=int) & 2).sum())
+           if np.asarray(asset.bake_flags).size else 0,
            "shots": {}}
     for preset in a.shots:
         cam = make_camera(preset)
@@ -299,12 +316,24 @@ def main(argv=None):
             gcat = golden_cat(frame, asset, cats)
             m = metrics(gmask, gcat, gdepth, rmask, rcat, rdepth, cats)
             if use_color:
+                # 两边都无光照：金模型 ambient=255/diffuse=0，参考是原贴图颜色
                 rgb, keep = golden.deferred_color(frame, color_map=cm,
-                                                  alpha_map=None)
+                                                  alpha_map=None,
+                                                  ambient=255, diffuse=0)
+                bothc = keep & rmask & (gcat == rcat)
                 m["color_mae"] = float(np.abs(
-                    rgb[keep & rmask & (gcat == rcat)].astype(np.float64)
-                    - rrgb[keep & rmask & (gcat == rcat)].astype(np.float64)).mean()) \
-                    if (keep & rmask).any() else 0.0
+                    rgb[bothc].astype(np.float64)
+                    - rrgb[bothc].astype(np.float64)).mean()) if bothc.any() else 0.0
+                per = {}
+                for i, cname in enumerate(cats):
+                    mm = bothc & (rcat == i)
+                    if int(mm.sum()) < 50:
+                        continue
+                    per[cname] = {"pixels": int(mm.sum()),
+                                  "color_mae": float(np.abs(
+                                      rgb[mm].astype(np.float64)
+                                      - rrgb[mm].astype(np.float64)).mean())}
+                m["color_by_category"] = per
                 imgs["dispcolor"] = rgb
                 m["keep_pixels"] = int(keep.sum())
             else:
@@ -345,6 +374,10 @@ def main(argv=None):
         res["category_split_upper"] = res["shots"]["upper"]["dispcolor"]["category_split"]
     out = REPO / "tmp" / f"m2_5_eval_{a.budget}.json"
     out.write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"bake storage {res['bake_bytes']} B "
+          f"({res['bake_bytes'] * 8 / 1e6:.2f} Mb, {res['bake_bytes'] / 1e6:.2f} MB), "
+          f"levels {res['level_hist']}, const disp {res['disp_const']} / "
+          f"color {res['color_const']}")
     print("wrote", out)
 
 

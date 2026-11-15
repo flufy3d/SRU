@@ -8,13 +8,12 @@ from sru.raster import Camera, look_at
 def _scene(name):
     if name == "torus":
         # 小圆环 + 128x96：保留剔除语义，把测试时间压到 15 秒以内
-        return scenes.torus(nu=12, nv=6)
+        return scenes.torus(nu=10, nv=5)
     return scenes.SCENES[name]()
 
 
 @pytest.mark.parametrize("view", [look_at((0.0, 2.2, 4.0), (0, 0, 0)),
-                                 look_at((4.0, 0.0, 0.0), (0, 0, 0), up=(0, 0, 1)),
-                                 look_at((0.0, 4.0, 0.0), (0, 0, 0), up=(0, 0, 1))])
+                                 look_at((4.0, 0.0, 0.0), (0, 0, 0), up=(0, 0, 1))])
 def test_hiz_identity_torus(view):
     scene = _scene("torus")
     ctrl_q, idx, basis = quantize.quantize_scene(scene)

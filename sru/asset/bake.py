@@ -22,7 +22,9 @@
 from __future__ import annotations
 
 import io
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -52,6 +54,10 @@ class BakeResult:
     alpha: List[np.ndarray]       # 每片 (L,L) uint8
     step_q16: np.ndarray          # (P,) int32，位移每级 Q16 米
     max_disp_mm: np.ndarray       # (P,) float32
+    disp_const: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    color_const: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    alpha_const: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    nohit: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     stats: dict = field(default_factory=dict)
 
     @property
@@ -59,7 +65,19 @@ class BakeResult:
         return int(self.levels.shape[0])
 
     def bytes_by_patch(self) -> np.ndarray:
-        return (self.levels.astype(np.int64) ** 2) * 4
+        L2 = self.levels.astype(np.int64) ** 2
+        dc = np.asarray(self.disp_const, dtype=bool)
+        cc = np.asarray(self.color_const, dtype=bool)
+        if dc.size != L2.size:
+            dc = np.zeros(L2.size, bool)
+        if cc.size != L2.size:
+            cc = np.zeros(L2.size, bool)
+        ac = np.asarray(self.alpha_const, dtype=bool)
+        if ac.size != L2.size:
+            ac = np.ones(L2.size, bool)
+        return (np.where(dc, 1, L2)          # 位移 1 B/纹素，常数片 1 B
+                + np.where(cc, 2, L2 * 2)    # 颜色 2 B/纹素
+                + np.where(ac, 1, L2))       # alpha 8 位，常数片 1 B
 
     def total_bytes(self) -> int:
         return int(self.bytes_by_patch().sum())
@@ -263,6 +281,69 @@ def _prim_uv_tris(model, mesh_name, node_name, prim_index, unit_pos, unit_tris):
     return tri_uv, matched
 
 
+def _closest_bary(p, a, b, c):
+    """点到三角形的最近点重心坐标（向量化）。"""
+    ab = b - a
+    ac = c - a
+    n = np.cross(ab, ac)
+    nn = np.maximum((n * n).sum(-1, keepdims=True), 1e-30)
+    w = p - a
+    proj = w - n * ((w * n).sum(-1, keepdims=True) / nn)
+    d00 = (ab * ab).sum(-1)
+    d01 = (ab * ac).sum(-1)
+    d11 = (ac * ac).sum(-1)
+    d20 = (proj * ab).sum(-1)
+    d21 = (proj * ac).sum(-1)
+    den = np.maximum(d00 * d11 - d01 * d01, 1e-30)
+    v = (d11 * d20 - d01 * d21) / den
+    ww = (d00 * d21 - d01 * d20) / den
+    u = 1.0 - v - ww
+    best = np.stack([u, v, ww], axis=-1).copy()
+    inside = (u >= 0) & (v >= 0) & (ww >= 0)
+    for e0, e1, k0, k1 in ((a, b, 0, 1), (a, c, 0, 2), (b, c, 1, 2)):
+        e = e1 - e0
+        ee = np.maximum((e * e).sum(-1), 1e-30)
+        t = np.clip(((p - e0) * e).sum(-1) / ee, 0.0, 1.0)
+        bary = np.zeros_like(best)
+        bary[..., k0] = 1.0 - t
+        bary[..., k1] = t
+        cand = bary[..., 0:1] * a + bary[..., 1:2] * b + bary[..., 2:3] * c
+        dd = ((p - cand) ** 2).sum(-1)
+        cur = best[..., 0:1] * a + best[..., 1:2] * b + best[..., 2:3] * c
+        curd = ((p - cur) ** 2).sum(-1)
+        take = (~inside) & (dd < curd)
+        best[take] = bary[take]
+    return best
+
+
+def closest_uv(points, tri_pos, tri_uv, tree, k: int = 6, chunk: int = 2048):
+    """每个点到原网格的最近点 UV（用单元原网格三角形与其 primitive UV）。"""
+    n = int(points.shape[0])
+    out = np.zeros((n, 2), dtype=np.float64)
+    if n == 0 or tri_pos.shape[0] == 0:
+        return out
+    k = int(min(max(k, 1), tri_pos.shape[0]))
+    for s in range(0, n, chunk):
+        e = min(s + chunk, n)
+        p = points[s:e]
+        _d, idx = tree.query(p, k=k)
+        if k == 1:
+            idx = np.asarray(idx)[:, None]
+        idx = np.asarray(idx, dtype=np.int64)
+        tp = tri_pos[idx]
+        a = tp[:, :, 0, :]; b = tp[:, :, 1, :]; c = tp[:, :, 2, :]
+        pb = p[:, None, :]
+        bary = _closest_bary(pb, a, b, c)
+        q = bary[..., 0:1] * a + bary[..., 1:2] * b + bary[..., 2:3] * c
+        d2 = ((q - pb) ** 2).sum(-1)
+        pick = d2.argmin(axis=1)
+        rows = np.arange(p.shape[0])
+        bb = bary[rows, pick]
+        tt = tri_uv[idx[rows, pick]]
+        out[s:e] = np.einsum("nc,ncd->nd", bb, tt)
+    return out
+
+
 def _fill_invalid(a, valid):
     """无效格点用最近有效值外推（迭代膨胀）。"""
     a = np.asarray(a, dtype=np.float64).copy()
@@ -332,9 +413,10 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
         d = dirs[s:e]
         t1, b1, h1 = ray_triangles(o, d, sub)
         t2, b2, h2 = ray_triangles(o, -d, sub)
+        # 命中面法线与曲面法线夹角 < 60 度（|dot| > 0.5），排除打到侧壁/别的层
         align = np.abs(np.einsum("rc,tc->rt", d, fn))
-        t1 = np.where(h1 & (t1 >= -1e-6) & (t1 <= cap) & (align > 0.2), t1, np.inf)
-        t2 = np.where(h2 & (t2 >= -1e-6) & (t2 <= cap) & (align > 0.2), -t2, np.inf)
+        t1 = np.where(h1 & (t1 >= -1e-6) & (t1 <= cap) & (align > 0.5), t1, np.inf)
+        t2 = np.where(h2 & (t2 >= -1e-6) & (t2 <= cap) & (align > 0.5), -t2, np.inf)
         both = np.concatenate([t1, t2], axis=1)
         pick = np.argmin(np.abs(both), axis=1)
         tt = both[np.arange(both.shape[0]), pick]
@@ -419,10 +501,48 @@ def _average_seams(res: BakeResult, units, patch_unit, patch_offsets):
 
 # ---------------------------------------------------------------- 主入口
 
+def _fit_caps(budget: int = 5000):
+    """每单元位移上限 = clamp(3 x 拟合中位误差, 0.5, 8) mm。"""
+    root = Path(__file__).resolve().parents[2] / "tmp" / "fit" / str(budget)
+    out = {}
+    p = root / "_summary.json"
+    if p.exists():
+        d = json.loads(p.read_text(encoding="utf-8"))
+        for r in d.get("units", []):
+            med = float(r.get("forward_median_mm", 1.0))
+            out[r["safe_name"]] = min(8.0, max(0.5, 3.0 * med))
+    return out
+
+
+def _median3(a, valid, tol):
+    """3x3 中值滤波：只替换 |a - median| > tol 的有效点（去孤立尖刺）。"""
+    h, w = a.shape
+    if h < 2 or w < 2:
+        return a
+    pa = np.pad(a, 1, mode="edge")
+    pv = np.pad(valid, 1, constant_values=False)
+    stack = []
+    mask = []
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            stack.append(pa[1 + dy:1 + dy + h, 1 + dx:1 + dx + w])
+            mask.append(pv[1 + dy:1 + dy + h, 1 + dx:1 + dx + w])
+    vals = np.where(np.stack(mask, 0), np.stack(stack, 0), np.nan)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        med = np.nanmedian(vals, axis=0)
+    bad = valid & np.isfinite(med) & (np.abs(a - med) > tol)
+    out = a.copy()
+    out[bad] = med[bad]
+    return out
+
+
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
-               verbose=True) -> BakeResult:
+               levels=None, budget: int = 5000, verbose=True) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
+    caps = _fit_caps(budget)
     offsets = np.cumsum([0] + [len(u.quads) for u in units])
     tex_cache = {}
     ctx = {}
@@ -441,42 +561,57 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         if mi is not None and prim_i < len(model.meshes[mi].primitives):
             mat = model.meshes[mi].primitives[prim_i].material
         tex = _material_texture(model, mat, tex_cache)
-        alpha_mode = ("OPAQUE")
+        alpha_mode = "OPAQUE"
+        factor = np.ones(3)
         if mat is not None and 0 <= int(mat) < len(model.materials):
-            alpha_mode = model.materials[int(mat)].alpha_mode
+            m = model.materials[int(mat)]
+            alpha_mode = m.alpha_mode
+            factor = np.asarray(m.base_color_factor[:3], dtype=np.float64)
+        if tex[0] is not None:
+            mean_rgb = tex[0].reshape(-1, 3).mean(axis=0) * factor
+        else:
+            mean_rgb = np.asarray([200.0, 200.0, 200.0]) * factor
         tri_uv, matched = _prim_uv_tris(model, mesh_name, node_name, prim_i, ov, tris) \
             if tris.size else (np.zeros((0, 3, 2)), np.zeros(0, bool))
         tri_pos = ov[tris] if tris.size else np.zeros((0, 3, 3))
-        if tris.size:
-            tree = cKDTree(tri_pos.mean(axis=1))
-        else:
-            tree = cKDTree(np.zeros((1, 3)))
+        tree = cKDTree(tri_pos.mean(axis=1)) if tris.size else cKDTree(np.zeros((1, 3)))
         comp_ids = np.asarray(u.orig_comp, dtype=np.int64) if u.orig_comp is not None else None
         tri_comp = comp_ids[tris[:, 0]] if (comp_ids is not None and tris.size) else None
         ctx[ui] = dict(tris=tri_pos, tree=tree, tri_uv=tri_uv, tex=tex,
                        tri_comp=tri_comp, uv_matched=matched,
-                       opaque=(alpha_mode == "OPAQUE"))
+                       opaque=(alpha_mode == "OPAQUE"), factor=factor,
+                       mean_rgb=np.clip(mean_rgb, 0, 255),
+                       cap_mm=caps.get(u.safe_name, cap_mm))
 
-    # 试点 16×16，估计位移方差
-    pilot = np.zeros(P, dtype=np.float64)
+    # 试点 16x16：位移峰峰值、颜色方差、无交点比例
+    p2p = np.zeros(P)
+    cstd = np.zeros(P)
+    nohit = np.zeros(P)
     for p in range(P):
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
         q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
         comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
                  if u.cage_comp is not None else None)
-        d, _, _, _ = bake_patch(C_all[p], PILOT_N, np.asarray(u.vertices)[q], c["tris"],
-                                c["tri_uv"], c["tex"], c["tri_comp"], comps,
-                                cap_mm=cap_mm, tree=c["tree"])
-        pilot[p] = float(np.std(d)) * 1000.0
-        if verbose and (p + 1) % 500 == 0:
+        d, rgb, _al, hit = bake_patch(C_all[p], PILOT_N, np.asarray(u.vertices)[q],
+                                      c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
+                                      comps, cap_mm=c["cap_mm"], tree=c["tree"])
+        vals = d[hit]
+        p2p[p] = (float(vals.max() - vals.min()) * 1000.0) if vals.size else 0.0
+        if hit.any():
+            cstd[p] = float(np.max(rgb[hit].astype(np.float64).std(axis=0)))
+        nohit[p] = 1.0 - float(hit.mean())
+        if verbose and (p + 1) % 1000 == 0:
             print(f"[bake] pilot {p + 1}/{P}")
 
-    area = screen_area_all(C_all)
-    log2 = np.ceil(np.log2(np.maximum(np.sqrt(np.maximum(area, 0.0)), 1.0))).astype(np.int64)
-    log2 = np.clip(log2, 0, 6)
-    log2 = np.maximum(log2, np.where(pilot > 0.75, 4, 0))
-    log2 = np.maximum(log2, np.where(pilot > 2.0, 5, 0))
-    levels = (1 << log2).astype(np.int64)
+    if levels is None:
+        area = screen_area_all(C_all)
+        log2 = np.ceil(np.log2(np.maximum(np.sqrt(np.maximum(area, 0.0)), 1.0))).astype(np.int64)
+        levels = (1 << np.clip(log2, 0, 6)).astype(np.int64)
+    levels = np.clip(np.asarray(levels, dtype=np.int64), 1, N_MAX)
+
+    disp_const = p2p < 0.05
+    color_const = cstd < 2.0
+    alpha_const = np.ones(P, dtype=bool)  # OPAQUE -> alpha 恒 255
 
     disp_l: List[np.ndarray] = []
     color_l: List[np.ndarray] = []
@@ -491,24 +626,51 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                  if u.cage_comp is not None else None)
         d, rgb, al, hit = bake_patch(C_all[p], L, np.asarray(u.vertices)[q], c["tris"],
                                      c["tri_uv"], c["tex"], c["tri_comp"], comps,
-                                     cap_mm=cap_mm, tree=c["tree"])
-        d = _fill_invalid(d, hit)
+                                     cap_mm=c["cap_mm"], tree=c["tree"])
+        d = _median3(d, hit, 0.3e-3)
+        if disp_const[p]:
+            d = np.full_like(d, float(d[hit].mean()) if hit.any() else 0.0)
+        else:
+            d = _fill_invalid(d, hit)
         max_disp[p] = float(np.max(np.abs(d))) * 1000.0
         step_q = max(1, int(np.ceil(max_disp[p] * 1e-3 * 65536.0 / 127.0)))
         step_q16[p] = step_q
         qv = np.clip(np.rint(d * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
         disp_l.append(qv.astype(np.uint8))
-        color_l.append(rgb_to_565(rgb.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
-        if c.get("opaque", True):
-            # alphaMode = OPAQUE 的部件：alpha 恒为 255；「无交点」只影响位移外推
+        # 颜色与位移脱钩：取每个格点到本分量原网格最近点的 UV 颜色，
+        # 这样笼伸到网格外也有正确颜色（不是白色），也不受错误射线影响。
+        Sg, _du, _dv = patch_grid(C_all[p], L)
+        uvc = closest_uv(Sg.reshape(-1, 3), c["tris"], c["tri_uv"], c["tree"], k=6)
+        rgbn, _al2 = _sample_tex(c["tex"], uvc)
+        rgbf = rgbn.astype(np.float64) * c["factor"][None, :]
+        if color_const[p]:
+            rgbc = np.full_like(rgbf, rgbf.reshape(-1, 3).mean(axis=0))
+        else:
+            rgbc = rgbf
+        rgb8 = np.clip(np.rint(rgbc), 0, 255).astype(np.uint8)
+        color_l.append(rgb_to_565(rgb8.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
+        if c["opaque"]:
             alpha_l.append(np.full((L, L), 255, np.uint8))
         else:
             alpha_l.append(np.where(hit, al, 0).astype(np.uint8))
-        if verbose and (p + 1) % 250 == 0:
+            alpha_const[p] = False
+        if verbose and (p + 1) % 500 == 0:
             print(f"[bake] {p + 1}/{P} level {L}")
     res = BakeResult(levels=levels, disp=disp_l, color=color_l, alpha=alpha_l,
-                     step_q16=step_q16.astype(np.int32), max_disp_mm=max_disp.astype(np.float32))
+                     step_q16=step_q16.astype(np.int32),
+                     max_disp_mm=max_disp.astype(np.float32),
+                     disp_const=disp_const, color_const=color_const,
+                     alpha_const=alpha_const, nohit=nohit.astype(np.float32))
     _average_seams(res, units, patch_unit, offsets)
+    by_unit = {}
+    for ui, u in enumerate(units):
+        sel = np.asarray(patch_unit) == ui
+        by_unit[u.safe_name] = {
+            "patches": int(sel.sum()),
+            "nohit_mean": float(nohit[sel].mean()) if sel.any() else 0.0,
+            "bytes": int(res.bytes_by_patch()[sel].sum()) if sel.any() else 0,
+            "category": u.category,
+        }
     res.stats.update({
         "patches": P,
         "level_hist": {int(L): int((levels == L).sum()) for L in LEVELS},
@@ -518,9 +680,13 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         "quant": {"disp_bits": DISP_BITS, "color": COLOR_FORMAT},
         "max_disp_mm": float(max_disp.max()) if P else 0.0,
         "p95_disp_mm": float(np.percentile(max_disp, 95)) if P else 0.0,
-        "pilot_std_mm_median": float(np.median(pilot)) if P else 0.0,
+        "disp_const_patches": int(disp_const.sum()),
+        "color_const_patches": int(color_const.sum()),
+        "nohit_frac_mean": float(nohit.mean()) if P else 0.0,
+        "nohit_entries": int((nohit > 0.5).sum()),
+        "by_unit": by_unit,
         "uv_matched_ratio": float(np.mean([float(c["uv_matched"].mean())
-                                           if c["uv_matched"].size else 0.0
+                                           if c["uv_matched"].size else 1.0
                                            for c in ctx.values()])),
     })
     return res

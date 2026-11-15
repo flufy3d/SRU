@@ -50,6 +50,51 @@ CATEGORY_COLOR = {
 }
 
 
+def visible_levels(asset, margin: int = 2, min_level: int = 1):
+    """按胸像与脸部两个镜头的 G-buffer 可见像素包围盒定每片贴图等级。
+
+    边长上限 = 该片在两镜头里可见像素包围盒的最大边长 x margin，向上取 2 的幂，
+    夹在 [1, 64]。完全不可见的片给 1（常数色/零位移）。
+    """
+    import numpy as np
+    from .. import golden, quantize
+    from ..raster import Camera, look_at
+    from .bake import PRESETS
+
+    P = int(asset.num_patches)
+    ctrl = np.asarray(asset.control_points, dtype=np.int64)
+    hi = np.zeros(P, dtype=np.int64)
+    for preset in ("upper", "face"):
+        eye, target, fov = PRESETS[preset]
+        cam = Camera(width=800, height=600, fov_y_deg=fov, view=look_at(eye, target))
+        cam_q = quantize.quantize_camera(cam, rate=1.0)
+        f = golden.render_stencil(
+            ctrl, asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
+            asset.stencil_weights, cam_q, stencil_frac_bits=int(asset.stencil_frac_bits),
+            double_sided=np.asarray(asset.patch_double_sided),
+            flip=np.asarray(asset.patch_flip), visibility="microquad")
+        pid = np.asarray(f.patch_id, dtype=np.int64)
+        cov = np.asarray(f.depth) != -1
+        ys, xs = np.nonzero(cov)
+        ids = pid[ys, xs]
+        minx = np.full(P, 1 << 30, dtype=np.int64)
+        maxx = np.full(P, -1, dtype=np.int64)
+        miny = np.full(P, 1 << 30, dtype=np.int64)
+        maxy = np.full(P, -1, dtype=np.int64)
+        np.minimum.at(minx, ids, xs)
+        np.maximum.at(maxx, ids, xs)
+        np.minimum.at(miny, ids, ys)
+        np.maximum.at(maxy, ids, ys)
+        edge = np.maximum(maxx - minx + 1, maxy - miny + 1)
+        edge = np.where(maxx >= 0, edge, 0)
+        hi = np.maximum(hi, edge)
+    need = np.maximum(hi * int(margin), 1)
+    log2 = np.zeros(P, dtype=np.int64)
+    for b in range(6):
+        log2 = np.where(need > (1 << log2), log2 + 1, log2)
+    return (1 << np.clip(log2, 0, 6)).astype(np.int64)
+
+
 def load_fitted_units(budget: int, fit: bool = True):
     units = load_units(budget)
     if not fit:
@@ -152,23 +197,14 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         if rig_obj.cp_bone_indices.shape[0] != V.shape[0]:
             raise RuntimeError("绑定转移的控制点数与笼顶点数不一致")
 
-    # M2.5：位移/颜色/alpha 烘焙（离线；不增加控制点）
     bake_res = None
     bake_meta = {}
-    if bake:
-        from .bake import bake_asset
-        from .stencil import patch_control_points
-        if model is None:
-            from .vrm import load_vrm
-            mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
-            if not mp.exists():
-                raise SystemExit(f"找不到模型 {mp}；可用 --no-bake 只编译几何")
-            model = load_vrm(mp)
-        C_all = patch_control_points(V, st)
-        bake_res = bake_asset(units, C_all, patch_unit, model, verbose=verbose)
-        bake_meta = dict(bake_res.stats)
-        print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
-              f"{bake_res.bytes_full64()} B），等级 {bake_meta['level_hist']}")
+    if bake and model is None:
+        from .vrm import load_vrm
+        mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
+        if not mp.exists():
+            raise SystemExit(f"找不到模型 {mp}；可用 --no-bake 只编译几何")
+        model = load_vrm(mp)
 
     P = st.num_patches
     asset = SruAsset(
@@ -224,12 +260,30 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         trim_all_keep=trim_all_keep,
         trim_data=trim_data,
     )
+    if bake:
+        from .bake import bake_asset
+        from .stencil import patch_control_points
+        levels = visible_levels(asset)
+        C_all = patch_control_points(V, st)
+        bake_res = bake_asset(units, C_all, patch_unit, model, levels=levels,
+                             budget=budget, verbose=verbose)
+        bake_meta = dict(bake_res.stats)
+        asset.metadata["bake"] = bake_meta
+        print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
+              f"{bake_res.bytes_full64()} B），等级 {bake_meta['level_hist']}，"
+              f"常数片 disp {bake_meta['disp_const_patches']} / "
+              f"color {bake_meta['color_const_patches']}，"
+              f"无交点 {bake_meta['nohit_frac_mean']:.3f}")
     if bake_res is not None:
         asset.bake_level_log2 = np.log2(bake_res.levels).astype(np.uint8)
         asset.bake_disp_step_q16 = np.asarray(bake_res.step_q16, dtype=np.int32)
         asset.bake_disp = list(bake_res.disp)
         asset.bake_color = list(bake_res.color)
         asset.bake_alpha = list(bake_res.alpha)
+        flags = (np.asarray(bake_res.disp_const, dtype=np.uint8)
+                 | (np.asarray(bake_res.color_const, dtype=np.uint8) << 1)
+                 | (np.asarray(bake_res.alpha_const, dtype=np.uint8) << 2))
+        asset.bake_flags = flags.astype(np.uint8)
         asset.patch_max_displacement = np.rint(
             np.asarray(bake_res.max_disp_mm, dtype=np.float64) * 1e-3 * 4096).astype(np.int32)
     if rig_obj is not None:

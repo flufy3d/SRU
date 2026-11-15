@@ -116,6 +116,7 @@ class SruAsset:
     bake_disp: List[np.ndarray] = field(default_factory=list)
     bake_color: List[np.ndarray] = field(default_factory=list)
     bake_alpha: List[np.ndarray] = field(default_factory=list)
+    bake_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
 
     @property
     def num_control_points(self) -> int:
@@ -363,16 +364,22 @@ def write_sru(path, asset: SruAsset) -> None:
             if len(asset.bake_disp) != P or len(asset.bake_color) != P or len(asset.bake_alpha) != P:
                 raise SruFormatError("BAKE 数组长度必须等于面片数")
             step = np.asarray(asset.bake_disp_step_q16, dtype=np.int64).reshape(P)
-            parts = [struct.pack("<BBBB", 1, 8, 1, 8), struct.pack("<I", P),
-                     lv.astype(np.uint8).tobytes(), step.astype("<i4").tobytes()]
+            flags = (np.asarray(asset.bake_flags, dtype=np.int64).reshape(P)
+                     if np.asarray(asset.bake_flags).size else np.zeros(P, dtype=np.int64))
+            parts = [struct.pack("<BBBB", 2, 8, 1, 8), struct.pack("<I", P),
+                     lv.astype(np.uint8).tobytes(), step.astype("<i4").tobytes(),
+                     flags.astype(np.uint8).tobytes()]
             for p in range(P):
                 L = int(1 << int(lv[p]))
                 d = np.asarray(asset.bake_disp[p], dtype=np.uint8).reshape(L, L)
                 c = np.asarray(asset.bake_color[p], dtype=np.uint16).reshape(L, L)
                 a = np.asarray(asset.bake_alpha[p], dtype=np.uint8).reshape(L, L)
-                parts.append(d.tobytes())
-                parts.append(c.astype("<u2").tobytes())
-                parts.append(a.tobytes())
+                fl = int(flags[p])
+                parts.append(d.reshape(-1)[:1].tobytes() if (fl & 1) else d.tobytes())
+                parts.append(c.reshape(-1)[:1].astype("<u2").tobytes() if (fl & 2)
+                             else c.astype("<u2").tobytes())
+                if not (fl & 4):
+                    parts.append(a.tobytes())
             _write_chunk(f, CHUNK_BAKE, b"".join(parts))
 
 
@@ -654,30 +661,38 @@ def read_sru(path) -> SruAsset:
     bake_lv = np.zeros(0, dtype=np.uint8)
     bake_step = np.zeros(0, dtype=np.int32)
     bake_disp, bake_color, bake_alpha = [], [], []
+    bake_flags = np.zeros(0, dtype=np.uint8)
     if CHUNK_BAKE in chunks:
         b = chunks[CHUNK_BAKE]
         if len(b) < 12:
             raise SruFormatError("BAKE chunk 过短")
         ver, dbits, cfmt, abits = struct.unpack("<BBBB", b[:4])
         Pb = struct.unpack("<I", b[4:8])[0]
-        if ver != 1 or dbits != 8 or cfmt != 1 or abits != 8:
+        if ver not in (1, 2) or dbits != 8 or cfmt != 1 or abits != 8:
             raise SruFormatError(f"未知 BAKE 版本/格式 {ver}/{dbits}/{cfmt}/{abits}")
         oo = 8
-        if oo + Pb + 4 * Pb > len(b):
+        need = Pb + 4 * Pb + (Pb if ver == 2 else 0)
+        if oo + need > len(b):
             raise SruFormatError("BAKE 头数据不足")
         bake_lv = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
         bake_step = np.frombuffer(b[oo:oo + 4 * Pb], dtype="<i4").copy(); oo += 4 * Pb
+        if ver == 2:
+            bake_flags = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
         for p in range(Pb):
             L = int(1 << int(bake_lv[p]))
-            nbytes = L * L
-            if oo + nbytes * 4 > len(b):
+            f = int(bake_flags[p]) if ver == 2 else 0
+            nd = 1 if (f & 1) else L * L
+            nc = 1 if (f & 2) else L * L
+            na = 0 if (f & 4) else L * L
+            if oo + nd + nc * 2 + na > len(b):
                 raise SruFormatError("BAKE 数据不足")
-            bake_disp.append(np.frombuffer(b[oo:oo + nbytes], dtype=np.uint8)
-                             .copy().reshape(L, L)); oo += nbytes
-            bake_color.append(np.frombuffer(b[oo:oo + nbytes * 2], dtype="<u2")
-                              .copy().reshape(L, L)); oo += nbytes * 2
-            bake_alpha.append(np.frombuffer(b[oo:oo + nbytes], dtype=np.uint8)
-                              .copy().reshape(L, L)); oo += nbytes
+            d = np.frombuffer(b[oo:oo + nd], dtype=np.uint8).copy(); oo += nd
+            c = np.frombuffer(b[oo:oo + nc * 2], dtype="<u2").copy(); oo += nc * 2
+            a = (np.frombuffer(b[oo:oo + na], dtype=np.uint8).copy()
+                 if na else np.full(L * L, 255, np.uint8)); oo += na
+            bake_disp.append((np.full(L * L, d[0], np.uint8) if (f & 1) else d).reshape(L, L))
+            bake_color.append((np.full(L * L, c[0], np.uint16) if (f & 2) else c).reshape(L, L))
+            bake_alpha.append(a.reshape(L, L))
 
     asset = SruAsset(
         ctrl_frac_bits=int(ctrl_frac_bits),
@@ -723,6 +738,7 @@ def read_sru(path) -> SruAsset:
         bake_disp=bake_disp,
         bake_color=bake_color,
         bake_alpha=bake_alpha,
+        bake_flags=bake_flags,
     )
     return asset
 

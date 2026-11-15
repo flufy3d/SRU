@@ -471,20 +471,31 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             py_sub = np.asarray(py_sub, dtype=np.int64)
             valid = np.asarray(valid, dtype=bool)
             if normal_after_disp == "diff":
-                # 位移后用相邻顶点差分重估法线（前向差分，末列/末行复用前一个差分）
-                ex = np.concatenate([xx[:, :, 1:] - xx[:, :, :-1],
-                                     xx[:, :, -1:] - xx[:, :, -2:-1]], axis=2)
-                ey = np.concatenate([yy[:, :, 1:] - yy[:, :, :-1],
-                                     yy[:, :, -1:] - yy[:, :, -2:-1]], axis=2)
-                ez = np.concatenate([d_q[:, :, 1:] - d_q[:, :, :-1],
-                                     d_q[:, :, -1:] - d_q[:, :, -2:-1]], axis=2)
-                fx = np.concatenate([xx[:, 1:, :] - xx[:, :-1, :],
-                                     xx[:, -1:, :] - xx[:, -2:-1, :]], axis=1)
-                fy = np.concatenate([yy[:, 1:, :] - yy[:, :-1, :],
-                                     yy[:, -1:, :] - yy[:, -2:-1, :]], axis=1)
-                fz = np.concatenate([d_q[:, 1:, :] - d_q[:, :-1, :],
-                                     d_q[:, -1:, :] - d_q[:, -2:-1, :]], axis=1)
-                # 视图空间 z = -depth，所以差分向量的 z 分量取负；
+                # 位移后用中心差分重估法线（边界用加倍的单边差分，避免偏置）
+                def _diff(arr, axis):
+                    n = arr.shape[axis]
+                    if n < 2:
+                        return np.zeros_like(arr)
+                    if n == 2:
+                        d = np.diff(arr, axis=axis)
+                        return np.concatenate([d, d], axis=axis)
+                    if axis == 2:
+                        c = arr[:, :, 2:] - arr[:, :, :-2]
+                        first = 2 * (arr[:, :, 1:2] - arr[:, :, 0:1])
+                        last = 2 * (arr[:, :, -1:] - arr[:, :, -2:-1])
+                    else:
+                        c = arr[:, 2:, :] - arr[:, :-2, :]
+                        first = 2 * (arr[:, 1:2, :] - arr[:, 0:1, :])
+                        last = 2 * (arr[:, -1:, :] - arr[:, -2:-1, :])
+                    return np.concatenate([first, c, last], axis=axis)
+
+                ex = _diff(xx, 2)
+                ey = _diff(yy, 2)
+                ez = _diff(d_q, 2)
+                fx = _diff(xx, 1)
+                fy = _diff(yy, 1)
+                fz = _diff(d_q, 1)
+                # 视图空间 z = -depth，差分向量的 z 分量取负；
                 # 归一化复用 M1.4 的整数法线单元（块浮点 + 除法）。
                 ndu = np.stack([ex, ey, -ez], axis=-1)
                 ndv = np.stack([fx, fy, -fz], axis=-1)
