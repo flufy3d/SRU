@@ -36,6 +36,7 @@ from sru.asset import meshpatch  # noqa: E402
 from sru.asset import ribbon  # noqa: E402
 from sru.asset import quadsimp  # noqa: E402
 from sru.asset.cage import CageUnit  # noqa: E402
+from sru.asset import blobcage  # noqa: E402
 from sru.asset.parts import build_unit_set, hard_edges_for_mesh, load_model  # noqa: E402
 from sru.asset.purequad import (  # noqa: E402
     _minimal_triangle, cc_linear_subdivide, closest_points_and_normals,
@@ -502,6 +503,10 @@ QUADSIMP_CATEGORIES = ("头发-主发块", "头发-摇摆束")
 CREASE_ANGLE = 50.0
 CREASE_MIN_RATIO = 0.30
 CREASE_MAX_VERTS = 150
+BLOB_DIAG = 0.045          # 米：小壳走方球网格的尺寸上限
+BLOB_TINY_DIAG = 0.015
+BLOB_MIN_VERTS = 20
+BLOB_MAX_OPEN = 16         # 开放边不超过这么多才算接近封闭
 FACET_ANGLE = 10.0
 FACET_MAX_VERTS = 60
 FACET_RATIO = 0.70
@@ -639,6 +644,19 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                     split_info["patches"] += 1
                     split_info["verts_after"] += int(pv.shape[0])
                     continue
+                # 封闭或接近封闭的小壳（纽扣、小蝴蝶结的花瓣与结，不到 4.5 厘米）：弦收缩抽不动、
+                # 带状网格会压成平片，改用贴到表面的方球网格（26 点；不到 1.5 厘米的 8 点）。
+                diag_p = float(np.linalg.norm(pv.max(0) - pv.min(0)))
+                if (not u.category.startswith("头发") and u.category not in _FACE_QS
+                        and diag_p < BLOB_DIAG and pv.shape[0] >= BLOB_MIN_VERTS):
+                    ee = np.sort(np.concatenate([pt[:, [0, 1]], pt[:, [1, 2]], pt[:, [2, 0]]]), 1)
+                    n_open = int((np.unique(ee, axis=0, return_counts=True)[1] == 1).sum())
+                    if n_open <= BLOB_MAX_OPEN:
+                        bv, bq = blobcage.blob_cage(pv, pt, 1 if diag_p < BLOB_TINY_DIAG else 2)
+                        ruffles.append((u.safe_name, int(c.index), bv, bq, pv, pt, "blob"))
+                        split_info["patches"] += 1
+                        split_info["verts_after"] += int(pv.shape[0])
+                        continue
                 # 其余片：原模型顶点法线判定的硬边（美术标的硬边）作为折痕；
                 # 没有法线硬边时退回「二面角 50° + 占比 ≥30% + ≤150 顶点」的小件规则。
                 cr = np.zeros((0, 2), np.int64)
