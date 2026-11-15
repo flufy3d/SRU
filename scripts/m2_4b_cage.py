@@ -143,13 +143,14 @@ _QA_KEEP = {k: v for k, v in FACE_KEEP.items()
 # 配置的降档，用来报告点数与指标的关系。
 _HAIR = ("头发-主发块", "头发-摇摆束")
 # 「头部-后脑皮肤」这个单元实际是头饰的褶边发带（部件分类按材质归到了头部）
-_REST = ("衣服-裙摆", "配饰-鲸尾", "配饰-丝带", "衣服-下身", "配饰", "头部-后脑皮肤")
+_REST = ("配饰-鲸尾", "配饰-丝带", "衣服-下身", "配饰", "头部-后脑皮肤")
+_SKIRT = ("衣服-裙摆",)
 _TOP = ("衣服-上身",)
 _FACE_QS = ("口内-唇", "眼睛-眼白")
 _QA_KEEP["face_skin_Head_p0"] = 1393
 _QA_KEEP["body_skin_Body_p3"] = 250
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
-              "qs_groups": [(_HAIR, 2760), (_REST, 1060), (_TOP, 900),
+              "qs_groups": [(_HAIR, 2760), (_REST, 600), (_SKIRT, 760), (_TOP, 900),
                             (("口内-唇",), 36), (("眼睛-眼白",), 110)]}
 TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
 TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
@@ -512,7 +513,7 @@ FACET_MAX_VERTS = 60
 FACET_RATIO = 0.70
 _NO_CREASE_CATEGORIES = ("头发-主发块", "头发-摇摆束")
 import os as _os
-RUFFLE_DIV = int(_os.environ.get('SRU_RUFFLE_DIV', 6))    # 荷叶边带状网格：原顶点数 / 这个数 = 目标点数
+RUFFLE_DIV = int(_os.environ.get('SRU_RUFFLE_DIV', 7))    # 荷叶边带状网格：原顶点数 / 这个数 = 目标点数
 RUFFLE_MAX = int(_os.environ.get('SRU_RUFFLE_MAX', 420))
 RUFFLE_MIN_VERTS = 400     # 只对大片做荷叶边判定
 RUFFLE_TRIAL_FRAC = 0.12   # 试收缩的目标比例
