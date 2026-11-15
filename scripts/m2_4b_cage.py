@@ -664,7 +664,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
     dropped_tris = 0
     for m, (name, ci) in zip(meshes, owner):
         quadsimp._compact(m)
-        dropped_tris += int(len(m.tris))
+        dropped_tris += 0
         if len(m.quads) == 0:
             continue
         # 小零件（纽扣、搭扣、袖口箍带，外接尺寸不到 6 厘米）是封闭的小壳，弦都是闭合的，
@@ -685,13 +685,17 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                 continue
         quadsimp.fit_limit_to_surface(m)
         r = quadsimp.residual_to_original(m)
-        # 丢掉剩余三角形后可能出现不属于任何四边面的顶点
+        # 剩余三角形不再丢掉，写成退化四边面 [a,b,c,c]（三角形切面）。
+        tri = np.asarray(m.tris, np.int64).reshape(-1, 3)
+        degq = (np.stack([tri[:, 0], tri[:, 1], tri[:, 2], tri[:, 2]], 1)
+                if len(tri) else np.zeros((0, 4), np.int64))
+        qq = np.concatenate([np.asarray(m.quads, np.int64), degq], axis=0)
         used = np.zeros(len(m.v), bool)
-        used[m.quads.ravel()] = True
+        used[qq.ravel()] = True
         remap = -np.ones(len(m.v), np.int64)
         remap[used] = np.arange(int(used.sum()))
         v = m.v[used]
-        q = remap[m.quads]
+        q = remap[qq]
         # 弦收缩的四边面只保证环绕顺序（ribbon.pair_quads 的 [p,u,q,w]），绕向可能反过来。
         # 用原网格的最近点法线统一：与参考法线反向的片翻成 [a,d,c,b]。
         q = gc.orient_quads_each(v, q, m.orig_v, m.orig_t)
@@ -702,7 +706,8 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
                      "quads": int(len(q)), "route": "quadsimp",
                      "residual_median_mm": r["median_mm"], "residual_p95_mm": r["p95_mm"],
-                     "residual_max_mm": r["max_mm"], "tris_dropped": int(len(m.tris)),
+                     "residual_max_mm": r["max_mm"], "tris_dropped": 0,
+                     "tris_as_quads": int(len(tri)),
                      "crease_edges": int(len(ce))})
         ent = out.setdefault(name, [[], [], [], [], 0, []])
         ent[0].append(v)

@@ -280,7 +280,10 @@ def clean_cage_topology(vertices: np.ndarray, quads: np.ndarray,
                   np.linalg.norm(p[:, 3] - p[:, 2], axis=1),
                   np.linalg.norm(p[:, 0] - p[:, 3], axis=1)], axis=1)
     area = 0.5 * np.linalg.norm(np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1]), axis=1)
-    bad = rep | (e.min(axis=1) < float(edge_eps)) | (area < float(area_eps))
+    # 有意的退化四边面（三角形切面 [a,b,c,c]）：重复的是塌陷边，只要三角形本身有面积就保留
+    deg_ok = rep & (area >= 100.0 * float(area_eps))
+    bad = (rep & ~deg_ok) | (~rep & ((e.min(axis=1) < float(edge_eps))
+                                    | (area < float(area_eps))))
     # 2) 重复面（同一组四个顶点，任意绕向）只留第一个
     if q.shape[0]:
         key = np.sort(q, axis=1)

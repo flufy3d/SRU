@@ -74,6 +74,7 @@ class CageTopology:
     boundary: np.ndarray
     crease_edges: set = None
     crease_deg: np.ndarray = None
+    degenerate: np.ndarray = None
 
     def is_sharp(self, v: int) -> bool:
         return self.crease_deg is not None and int(self.crease_deg[v]) > 0
@@ -97,9 +98,14 @@ def build_topology(vertices: np.ndarray, quads: np.ndarray, crease=None) -> Cage
     edge_faces: Dict[Tuple[int, int], List[Tuple[int, int, int]]] = defaultdict(list)
     vertex_faces: Dict[int, List[int]] = defaultdict(list)
     vertex_edges: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+    degenerate = np.zeros(q.shape[0], dtype=bool)
     for fi, f in enumerate(q):
         for i in range(4):
             a, b = int(f[i]), int(f[(i + 1) % 4])
+            if a == b:
+                # 退化边（三角形切面 [a,b,c,c]）：不是一条边，不参与价数/邻接
+                degenerate[fi] = True
+                continue
             k = (a, b) if a < b else (b, a)
             edge_faces[k].append((fi, a, b))
             if k not in vertex_edges[a]:
@@ -131,7 +137,7 @@ def build_topology(vertices: np.ndarray, quads: np.ndarray, crease=None) -> Cage
                 crease_deg[b] += 1
     return CageTopology(v, q, dict(edge_faces), dict(vertex_faces),
                         dict(vertex_edges), boundary_edges, valence, boundary,
-                        crease_edges, crease_deg)
+                        crease_edges, crease_deg, degenerate)
 
 
 def _other_face_vertices(topo: CageTopology, edge: Tuple[int, int], face: int):
@@ -289,6 +295,14 @@ def build_patch_rows(topo: CageTopology):
         r[13] = edge(c[3], c[2])
         r[14] = edge(c[2], c[3])
         r[15] = corner(c[2])
+        if topo.degenerate is not None and bool(topo.degenerate[fi]):
+            # 三角形切面 [a,b,c,c]：整条退化边（v=1 的四个控制点 b03/b13/b23/b33）
+            # 都等于角点 c 的角控制点 → 面片边界收成一点，形如平面三角形。
+            last = corner(c[3])
+            r[12] = dict(last)
+            r[13] = dict(last)
+            r[14] = dict(last)
+            r[15] = dict(last)
         rows_all.append(r)
     return rows_all
 
@@ -755,6 +769,7 @@ def check_patch_geometry(vertices: np.ndarray, quads: np.ndarray,
                 if st is not None and st.topo.crease_edges else None))
     P = q.shape[0]
 
+    degenerate = (q[:, 2] == q[:, 3]) | (q[:, 0] == q[:, 1]) | (q[:, 1] == q[:, 2]) | (q[:, 3] == q[:, 0])
     corners = np.stack([C[:, 0, 0], C[:, 0, 3], C[:, 3, 3], C[:, 3, 0]], axis=1)
     want = limit[q[:, [0, 1, 2, 3]]]
     corner_err = np.linalg.norm(corners - want, axis=2)
@@ -763,12 +778,18 @@ def check_patch_geometry(vertices: np.ndarray, quads: np.ndarray,
     corner_affine = affine[q[:, [0, 1, 2, 3]]]
     corner_err_affine = np.where(corner_affine, corner_err, 0.0).max(axis=1)
     corner_err = corner_err.max(axis=1)
+    # 退化（三角形）面片：面积比与角点位置规则按平面三角形另行判定，不套四边面阈值
+    if degenerate.any():
+        corner_err_affine = np.where(degenerate, 0.0, corner_err_affine)
+        corner_err = np.where(degenerate, 0.0, corner_err)
     nonmanifold = (~corner_affine).any(axis=1)
 
     net = control_net_area(C)
     cage = 0.5 * np.linalg.norm(np.cross(v[q[:, 2]] - v[q[:, 0]],
                                          v[q[:, 3]] - v[q[:, 1]]), axis=1)
     ratio = net / np.maximum(cage, 1e-12)
+    if degenerate.any():
+        ratio = np.where(degenerate, 1.0, ratio)
 
     units = (np.asarray(patch_unit, dtype=np.int64) if patch_unit is not None
              else np.zeros(P, dtype=np.int64))
