@@ -37,7 +37,7 @@ from sru.asset.format import read_sru  # noqa: E402
 from sru.raster import Camera, look_at  # noqa: E402
 import m3_1_dims as S  # noqa: E402
 
-DEFAULT_ASSET = REPO / "tmp" / "m3_1_mingyue.sru"
+DEFAULT_ASSET = REPO / "tmp" / "mingyue_5000.sru"
 BUST_CAM = ((0.0, 1.35, 1.45), (0.0, 1.30, 0.0), 30.0)
 SIZE = (400, 300)
 WARMUP = 120

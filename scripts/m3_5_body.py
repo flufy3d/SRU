@@ -26,7 +26,7 @@ from sru.raster import Camera, look_at
 import m3_1_dims as S1
 import m3_2_spring as S2
 
-ASSET = REPO / "tmp" / "m3_1_mingyue.sru"
+ASSET = REPO / "tmp" / "mingyue_5000.sru"
 CLIP = REPO / "sru" / "data" / "clips" / "body_wave.motion.json"
 SIZE = (400, 500)
 FRAMES = [0, 20, 40, 60, 80, 100]

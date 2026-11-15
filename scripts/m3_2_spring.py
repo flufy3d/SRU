@@ -33,7 +33,7 @@ from sru.raster import Camera, look_at  # noqa: E402
 sys.path.insert(0, str(REPO / "scripts"))
 import m3_1_dims as S  # noqa: E402  参考光栅与金模型渲染复用 M3.1 的口径
 
-DEFAULT_ASSET = REPO / "tmp" / "m3_1_mingyue.sru"
+DEFAULT_ASSET = REPO / "tmp" / "mingyue_5000.sru"
 DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 
 # 胸像镜头，能同时看到头、前发、胸前和裙腰。

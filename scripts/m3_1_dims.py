@@ -37,7 +37,7 @@ from sru.asset.parts import build_unit_set  # noqa: E402
 from sru.asset.vrm import load_vrm  # noqa: E402
 from sru.raster import Camera, look_at  # noqa: E402
 
-DEFAULT_ASSET = REPO / "tmp" / "m3_1_mingyue.sru"
+DEFAULT_ASSET = REPO / "tmp" / "mingyue_5000.sru"
 DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 
 # 16:9? 不。竖幅头肩，够看到脸、眼、嘴和一部分头发/衣服。

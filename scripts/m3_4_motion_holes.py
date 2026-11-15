@@ -32,7 +32,7 @@ from sru.raster import Camera, look_at
 import m3_2_spring as S2
 import m3_1_dims as S1
 
-ASSET = REPO / "tmp" / "m3_1_mingyue.sru"
+ASSET = REPO / "tmp" / "mingyue_5000.sru"
 SIZE = (400, 300)
 CAMS = {
     "bust": ((0.0, 1.35, 1.45), (0.0, 1.30, 0.0), 30.0),
