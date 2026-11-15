@@ -246,3 +246,8 @@ iFacialMocap 的 `_L/_R` 后缀由 `_arkit_key` 转成 ARKit 的 `Left/Right` �
    `frame`。建议在 `vrm-motion-bridge-v0.md` 第 5 节把 `name`、`frame` 等可选字段写清。
 5. **`vrm-viewer/public/samples/` 的两段现成片段是 24 fps、120 帧**，但 `motion` 的数组没有和
    `dims` 做一致性校验；本轮 `sru.clips.read_clip` 校验了 18 维，建议查看器也加。
+
+## 2026-11-16 在 16399 点资产上重跑
+
+`python scripts/m3_3_render_clip.py --frames 12 --no-video`：12 帧跑完，控制点更新每帧 7.6 毫秒，金模型渲染每帧约 9.3 秒
+（旧资产约 3 秒一帧；面片数从约 4000 涨到 12973）。
