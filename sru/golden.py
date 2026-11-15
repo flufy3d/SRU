@@ -1464,6 +1464,22 @@ def depth_bucket_order(ctrl_table, patch_index, camera, buckets: int = 64):
     return np.lexsort((np.arange(n, dtype=np.int64), b)).astype(np.int64)
 
 
+def frame_cycles(stats, normal_mode: str = "interp", culled_quad_cost: int = 0):
+    """一帧的周期模型（M1.9 定稿；整数）。
+
+    周期 = 顶点 × 1 + (四边形 + 缝合四边形) × 12 + 写入 × (2 或 1)
+    被 Hi-Z 剔除的四边形按 `culled_quad_cost` 计（默认 0 = 完全免费；保守建议 2 拍：
+    包围盒/深度比较的流水线占用，见 m1_9 结果文档第 2d 节）。
+    normal_mode="flat" 时写入按 1 拍/像素（法线取最近角点，不做插值+归一化）。
+    """
+    v = int(stats.get("samples", stats.get("vertices", 0)))
+    q = int(stats.get("quads", 0)) + int(stats.get("seam_quads", 0))
+    w = int(stats.get("writes", 0))
+    pix = 1 if normal_mode == "flat" else 2
+    culled = int(stats.get("hiz_culled_quads", 0))
+    return int(v + 12 * q + pix * w + int(culled_quad_cost) * culled)
+
+
 def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                       fill_stitch=True, order=None, attr_map=None,

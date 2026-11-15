@@ -35,8 +35,8 @@ def scene_case(name):
     return ref3.scene_case(name)
 
 
-def mingyue_cases(presets):
-    return ref3.mingyue_cases(presets)
+def mingyue_cases(presets, asset_path=None):
+    return ref3.mingyue_cases(presets, asset_path=asset_path)
 
 
 def split_holes(holes, rc):
@@ -152,6 +152,8 @@ def main(argv=None):
     ap.add_argument("--scenes", nargs="*", default=None)
     ap.add_argument("--g", nargs="*", type=float, default=[2.0, 3.0, 4.0])
     ap.add_argument("--json", type=Path, default=OUT_JSON)
+    ap.add_argument("--asset", default=None,
+                    help="溟月资产路径（默认 tmp/m1_7_mingyue_5000.sru）")
     args = ap.parse_args(argv)
     wanted = args.scenes
     cases = []
@@ -163,7 +165,7 @@ def main(argv=None):
         presets = ["full", "upper", "face"]
         if wanted is not None:
             presets = [s.split("_", 1)[1] for s in wanted if s.startswith("mingyue")]
-        cases.extend(mingyue_cases(presets))
+        cases.extend(mingyue_cases(presets, asset_path=args.asset))
     rows = []
     payload = {"budget": BUDGET, "ref": "pixel-center (M1.7 round 3)", "rows": [],
                "scene_info": {}}

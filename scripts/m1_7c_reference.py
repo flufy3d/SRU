@@ -69,8 +69,11 @@ def scene_case(name):
                      base.REF_STEPS[name])
 
 
-def mingyue_cases(preset_names):
-    path = ROOT / "tmp" / "m1_7_mingyue_5000.sru"
+def mingyue_cases(preset_names, asset_path=None):
+    """溟月三个镜头。asset_path 默认用冻结的旧资产（已有文档/测试的数字依赖它）。"""
+    path = ROOT / "tmp" / "m1_7_mingyue_5000.sru" if asset_path is None else Path(asset_path)
+    if not path.is_absolute():
+        path = ROOT / path
     if not path.exists():
         print("跳过溟月：%s 不存在" % path)
         return []
@@ -637,6 +640,8 @@ def main(argv=None):
     ap.add_argument("--no-images", action="store_true")
     ap.add_argument("--no-thin", action="store_true", help="不做细窄四边形外扩的附加实验")
     ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--asset", default=None,
+                    help="溟月资产路径（默认 tmp/m1_7_mingyue_5000.sru）")
     ap.add_argument("--json", type=Path, default=OUT_JSON)
     args = ap.parse_args(argv)
     g_list = [int(round(g * 16)) for g in args.g]
@@ -663,7 +668,7 @@ def main(argv=None):
         presets = ["full", "upper", "face"]
         if wanted is not None:
             presets = [s.split("_", 1)[1] for s in wanted if s.startswith("mingyue")]
-        cases.extend(mingyue_cases(presets))
+        cases.extend(mingyue_cases(presets, asset_path=args.asset))
 
     all_rows = []
     refstats = []

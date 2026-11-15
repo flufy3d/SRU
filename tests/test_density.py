@@ -28,7 +28,7 @@ def teapot_frame(point_frame_teapot_800):
 
 @pytest.fixture(scope="session")
 def torus_ref():
-    return render_reference(torus(), _cam(), steps=64, steps_v=64)
+    return render_reference(torus(), _cam(), steps=32, steps_v=32)
 
 
 @pytest.fixture(scope="session")

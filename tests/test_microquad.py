@@ -521,3 +521,24 @@ def test_hiz_identity_regression_microquad():
     assert np.array_equal(a.depth, b.depth)
     assert np.array_equal(a.gbuffer, b.gbuffer)
     assert b.stats["writes"] <= a.stats["writes"]
+
+
+def test_cycle_model_and_g5_budget():
+    """M1.9：周期模型的公式，以及 g=5 比 g=4 便宜且确定（只验证逻辑，小分辨率）。"""
+    scene = teapot()
+    cam = Camera(width=128, height=96, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    f4 = golden.render(ctrl_q, index, basis, cam_q, g_px=4.0)
+    f5 = golden.render(ctrl_q, index, basis, cam_q, g_px=5.0)
+    c4 = golden.frame_cycles(f4.stats)
+    c5 = golden.frame_cycles(f5.stats)
+    assert c4 == (f4.stats["samples"] + 12 * (f4.stats["quads"] + f4.stats["seam_quads"])
+                  + 2 * f4.stats["writes"])
+    assert c5 < c4
+    assert golden.frame_cycles(f4.stats, "flat") < c4
+    # 被剔除的四边形按 culled_quad_cost 计入
+    c_mid = golden.frame_cycles(f4.stats, culled_quad_cost=2)
+    assert c_mid == c4 + 2 * f4.stats.get("hiz_culled_quads", 0)
+    f5b = golden.render(ctrl_q, index, basis, cam_q, g_px=5.0)
+    assert np.array_equal(f5.depth, f5b.depth)

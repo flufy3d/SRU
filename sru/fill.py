@@ -1152,7 +1152,8 @@ def _block_max_depth(depth, block):
     return mx, bh, bw
 
 
-def hiz_cull(prep, depth, block: int = 8, two_level: bool = False):
+def hiz_cull(prep, depth, block: int = 8, two_level: bool = False,
+             level: str = "quad"):
     """保守的 Hi-Z 剔除：返回 (qcull, stats)。
 
     **只用四边形一级。** 子片一级（`two_level=True`）在分层几何上实测会丢覆盖
@@ -1239,6 +1240,46 @@ def hiz_cull(prep, depth, block: int = 8, two_level: bool = False):
         if bool(scull.any()):
             cull = cull | scull[np.clip(qsub, 0, nsub - 1)]
             stats["hiz_culled_quads"] = int(cull.sum())
+    if level == "patch":
+        # 片级：包围盒与最近深度按该片的**所有四边形**（含缝合扇形）聚合。
+        # 判据与四边形级相同（块最大深度 < 片内最小角点深度），所以同样保守。
+        qpat = np.asarray(prep.qpatch, dtype=np.int64)
+        npat = int(qpat.max()) + 1 if qpat.size else 0
+        if npat:
+            px0 = np.full(npat, 1 << 62, dtype=np.int64)
+            py0 = np.full(npat, 1 << 62, dtype=np.int64)
+            px1 = np.full(npat, -(1 << 62), dtype=np.int64)
+            py1 = np.full(npat, -(1 << 62), dtype=np.int64)
+            pmin = np.full(npat, 1 << 62, dtype=np.int64)
+            pr = np.repeat(qpat, 4)
+            np.minimum.at(px0, pr, x.ravel() - 2)
+            np.minimum.at(py0, pr, y.ravel() - 2)
+            np.maximum.at(px1, pr, x.ravel() + 2)
+            np.maximum.at(py1, pr, y.ravel() + 2)
+            np.minimum.at(pmin, pr, d.ravel())
+            mx3, bh3, bw3 = _block_max_depth(np.asarray(depth), int(block) * 8)
+            if mx3 is not None:
+                b3 = int(block) * 8
+                h, w = int(prep.height), int(prep.width)
+                inb = (px1 >= 0) & (px0 < w) & (py1 >= 0) & (py0 < h)
+                px0 = np.clip(px0, 0, bw3 * b3 - 1)
+                px1 = np.clip(px1, 0, bw3 * b3 - 1)
+                py0 = np.clip(py0, 0, bh3 * b3 - 1)
+                py1 = np.clip(py1, 0, bh3 * b3 - 1)
+                bx0, bx1 = px0 // b3, px1 // b3
+                by0, by1 = py0 // b3, py1 // b3
+                wide3 = ((bx1 - bx0) > 4) | ((by1 - by0) > 4)
+                blk3 = np.full(npat, -(1 << 62), dtype=np.int64)
+                for dy in range(5):
+                    yy = np.minimum(by0 + dy, by1)
+                    for dx in range(5):
+                        xx = np.minimum(bx0 + dx, bx1)
+                        blk3 = np.maximum(blk3, mx3[yy, xx])
+                pcull = inb & (~wide3) & (blk3 < pmin)
+                stats["hiz_culled_patches"] = int(pcull.sum())
+                if bool(pcull.any()):
+                    cull = cull | pcull[np.clip(qpat, 0, npat - 1)]
+                    stats["hiz_culled_quads"] = int(cull.sum())
     return cull, stats
 
 
