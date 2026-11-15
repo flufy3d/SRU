@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO))
 
 from sru.asset import gridcage as gc  # noqa: E402
 from sru.asset import ribbon  # noqa: E402
+from sru.asset import quadsimp  # noqa: E402
 from sru.asset.cage import CageUnit  # noqa: E402
 from sru.asset.parts import build_unit_set, load_model  # noqa: E402
 from sru.asset.purequad import (  # noqa: E402
@@ -453,6 +454,70 @@ def build_unit_cage(u, comp_targets, route_hint):
 
 
 # --------------------------------------------------------------------------- #
+# 保结构减面路线（四边网格弦收缩）
+# --------------------------------------------------------------------------- #
+
+QUADSIMP_CATEGORIES = ("头发-主发块", "头发-摇摆束")
+
+
+def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, min_tris=4,
+                         verbose=True):
+    """对指定类别的全部分量做三角配对 + 弦收缩，所有分量共用一份控制点预算。
+
+    返回 {safe_name: (vertices, quads, cage_comp, rows)} 与汇总信息。笼顶点位置已经
+    按「极限位置落在原曲面上」修正过，不再走 fit.py 的最近点拟合。
+    """
+    sel = [u for u in units if u.category in categories]
+    meshes, owner = [], []
+    for u in sel:
+        for c in u.components:
+            if c.triangles.shape[0] < min_tris:
+                continue
+            q, t, _ = ribbon.pair_quads(c.positions, c.triangles)
+            meshes.append(quadsimp.build_mesh(c.positions, c.triangles, q, t))
+            owner.append((u.safe_name, int(c.index)))
+    before = sum(len(m.v) for m in meshes)
+    hist = []
+    tau = quadsimp.simplify_group(meshes, int(total_target), history=hist)
+    out, rows = {}, []
+    dropped_tris = 0
+    for m, (name, ci) in zip(meshes, owner):
+        quadsimp._compact(m)
+        dropped_tris += int(len(m.tris))
+        if len(m.quads) == 0:
+            continue
+        quadsimp.fit_limit_to_surface(m)
+        r = quadsimp.residual_to_original(m)
+        # 丢掉剩余三角形后可能出现不属于任何四边面的顶点
+        used = np.zeros(len(m.v), bool)
+        used[m.quads.ravel()] = True
+        remap = -np.ones(len(m.v), np.int64)
+        remap[used] = np.arange(int(used.sum()))
+        v = m.v[used]
+        q = remap[m.quads]
+        rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
+                     "quads": int(len(q)), "route": "quadsimp",
+                     "residual_median_mm": r["median_mm"], "residual_p95_mm": r["p95_mm"],
+                     "residual_max_mm": r["max_mm"], "tris_dropped": int(len(m.tris))})
+        ent = out.setdefault(name, [[], [], [], [], 0])
+        ent[0].append(v)
+        ent[1].append(q + ent[4])
+        ent[2].append(np.full(len(v), ci, np.int32))
+        ent[3].append(rows[-1])
+        ent[4] += len(v)
+    built = {k: (np.concatenate(e[0]), np.concatenate(e[1]).astype(np.int32),
+                 np.concatenate(e[2]), e[3]) for k, e in out.items()}
+    info = {"categories": list(categories), "original_vertices": int(before),
+            "control_points": int(sum(len(b[0]) for b in built.values())),
+            "tau": float(tau), "tris_dropped": int(dropped_tris),
+            "history": [(float(a), int(b)) for a, b, _ in hist]}
+    if verbose:
+        print(f"quadsimp: {len(meshes)} components {before} -> {info['control_points']} points, "
+              f"tris dropped {dropped_tris}")
+    return built, info
+
+
+# --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
 
@@ -463,6 +528,8 @@ def main():
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--out-root", type=Path, default=REPO / "tmp" / "cage_grid")
     ap.add_argument("--topo-only", action="store_true")
+    ap.add_argument("--hair-quadsimp", type=int, default=0,
+                    help="头发改用保结构减面（弦收缩），数值是头发的控制点总数；0 表示不用")
     a = ap.parse_args()
     budget = int(a.budget)
     out_dir = a.out_root / str(budget)
@@ -492,6 +559,9 @@ def main():
 
     targets, routes = allocate(units, budget)
     manifest = {"budget": budget, "units": []}
+    qs_built, qs_info = ({}, None)
+    if a.hair_quadsimp > 0:
+        qs_built, qs_info = build_quadsimp_cages(units, a.hair_quadsimp)
     rows_all = []
     clean_rows = []
     total_pts = 0
@@ -556,15 +626,31 @@ def main():
             print(f"  [{ui+1}/{len(units)}] {u.safe_name:42s} keep+pin V={v.shape[0]:4d} Q={q.shape[0]:4d}")
             continue
 
-        built = build_unit_cage(u, tgt, route_hint)
-        if built is None:
-            continue
-        v, q, cid, ov, ot, oc, rows, no_fit = built
-        # 拓扑清理：拆非流形捏点、删退化四边面（在建笼之后、拟合之前）
-        v, q, cstats = gc.clean_cage_topology(v, q)
-        from scipy.spatial import cKDTree
-        _, j = cKDTree(ov).query(v, k=1)
-        cid = oc[j]
+        if u.safe_name in qs_built:
+            v, q, cid0, rows = qs_built[u.safe_name]
+            ov = np.concatenate([np.asarray(c.positions, np.float64) for c in u.components])
+            ot = np.concatenate([np.asarray(c.triangles, np.int64) + sum(
+                x.positions.shape[0] for x in u.components[:k])
+                for k, c in enumerate(u.components)])
+            oc = np.concatenate([np.full(c.positions.shape[0], c.index, np.int32)
+                                 for c in u.components])
+            no_fit = True
+            n0 = v.shape[0]
+            v, q, cstats = gc.clean_cage_topology(v, q)
+            # 清理只会在末尾追加拆出来的顶点；新增顶点的分量取最近的旧顶点
+            from scipy.spatial import cKDTree
+            _, j = cKDTree(v[:n0]).query(v, k=1)
+            cid = cid0[j]
+        else:
+            built = build_unit_cage(u, tgt, route_hint)
+            if built is None:
+                continue
+            v, q, cid, ov, ot, oc, rows, no_fit = built
+            # 拓扑清理：拆非流形捏点、删退化四边面（在建笼之后、拟合之前）
+            v, q, cstats = gc.clean_cage_topology(v, q)
+            from scipy.spatial import cKDTree
+            _, j = cKDTree(ov).query(v, k=1)
+            cid = oc[j]
         clean_rows.append({"unit": u.safe_name, **cstats})
         # 重建的单元不做边界吸附：网格顶点本来就在原表面上（钉住反而把
         # 共享边拉歪）。只有保留旧笼的脸部小件需要消除锯齿。
@@ -601,6 +687,7 @@ def main():
         "components": rows_all,
         "route_counts": dict(Counter(r["route"] for r in rows_all)),
         "topology_clean": clean_rows,
+        "quadsimp": qs_info,
         "topology_clean_totals": {
             k: int(sum(int(r.get(k, 0)) for r in clean_rows))
             for k in ("pinch_vertices_split", "verts_added", "pinch_sectors",

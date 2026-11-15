@@ -1,769 +1,843 @@
-"""M2.4h 四边网格弦收缩（polychord collapse，离线工具，允许浮点）。
+"""四边网格的保结构减面：弦收缩（polychord collapse）。离线工具，可用浮点。
 
-输入 pair_quads 的四边形网格（+ 剩余三角形）。每条「弦」横穿一串四边面；把弦上
-所有横档收缩成一个点，弦上的面消失，网格少一行/列，其余面仍是四边面。缺口、孔、
-边界、分层由「禁止把两个边界粘到一起 / 禁止退化面」保护，不做任何最近点搜索。
+输入是「三角配对」之后的网格（四边面为主，夹少量三角形），输出纯四边的控制笼。
+原网格自带的行列结构、缺口、孔、边界、分层全部保留：每次抽掉一整列或一整行
+四边面（一条弦），其余面保持四边。
 
-输出纯四边控制笼；每个笼顶点带一组「代表的原顶点」，位置修正只用自己的对应关系。
+术语
+----
+弦      从一个四边面的一条边穿到对边，进入对边另一侧的四边面，如此继续，直到边界、
+        三角形、非流形边或回到起点。弦 = 一串四边面 + 被它横穿的边（横档）。
+收缩    把一条弦的每条横档收成一个点。弦上的四边面消失；弦的端头若抵着一个三角形，
+        该三角形也随之退化消失——这就是消除三角形的办法。
+
+代价用二次误差度量（QEM）：每个原顶点累加其相邻原三角形所在平面的二次型（按面积
+加权），边界边另加一张垂直于面的约束平面。合并后的顶点继承二次型之和，代价是新位置
+到这些平面的加权均方根距离（米），与分量大小无关，可以跨分量比较。
+
+不做任何最近点搜索：每个笼顶点记着它代表哪些原顶点，位置修正只在这些原顶点相邻的
+原三角形上投影，多层重叠的发片之间互不干扰。
 """
-
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import gridcage as gc
-from .stencil import catmull_clark_limit_positions
+__all__ = [
+    "Mesh", "build_mesh", "simplify", "limit_positions", "fit_limit_to_surface",
+    "residual_to_original", "mesh_stats",
+]
+
+BOUNDARY_WEIGHT = 30.0      # 边界约束平面相对面平面的权重
+TIP_DEG = 60.0              # 边界内角小于这个角度的顶点是尖端，位置冻结
+SOFT_DEG = 135.0            # 边界内角小于这个角度的顶点是软角点：合并时优先保留它的位置
+FLIP_DOT = 0.2              # 收缩前后面法线点积低于此值视为翻面
 
 
-def weld_quads(v, quads, tris=None):
-    """按坐标焊接、去重复面。返回 (v, quads, tris, remap)。"""
-    v = np.asarray(v, dtype=np.float64).reshape(-1, 3)
-    q = np.asarray(quads, dtype=np.int64).reshape(-1, 4)
-    t = np.asarray(tris, dtype=np.int64).reshape(-1, 3) if tris is not None else np.zeros((0, 3), np.int64)
-    if v.shape[0] == 0:
-        return v, q, t, np.zeros(0, np.int64)
-    keys = np.round(v / 1e-6).astype(np.int64)
-    uniq, first, inv = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-    inv = np.asarray(inv).reshape(-1)
-    v2 = v[first]
-    q2 = inv[q]
-    t2 = inv[t] if t.size else t
-    # 去重复面（排序后唯一）
-    if q2.shape[0]:
-        s = np.sort(q2, axis=1)
-        _, idx = np.unique(s, axis=0, return_index=True)
-        q2 = q2[np.sort(idx)]
-    if t2.shape[0]:
-        s = np.sort(t2, axis=1)
-        _, idx = np.unique(s, axis=0, return_index=True)
-        t2 = t2[np.sort(idx)]
-    return v2, q2, t2, inv
+# --------------------------------------------------------------------------- #
+# 数据结构
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Mesh:
+    v: np.ndarray                       # (n,3) 当前顶点位置
+    quads: np.ndarray                   # (m,4) 环绕顺序
+    tris: np.ndarray                    # (k,3)
+    quadric: np.ndarray                 # (n,4,4) 每个顶点累计的二次型
+    fixed: np.ndarray                   # (n,) bool 尖端/非流形顶点，位置不动
+    soft: np.ndarray                    # (n,) bool 软角点
+    feature: np.ndarray                 # (n,) bool 非流形边/边界捏点上的顶点：可沿特征线合并，不许离开
+    reps: List[np.ndarray]              # 每个顶点代表的原顶点编号
+    orig_v: np.ndarray                  # 原顶点
+    orig_t: np.ndarray                  # 原三角形
+    weight: np.ndarray = field(default=None)   # (n,) 重要性权重（乘在代价上）
+
+    @property
+    def n_vertices(self) -> int:
+        return int(len(self.v))
 
 
-def _edge(a, b):
-    return (a, b) if a < b else (b, a)
+def _fix_quad_order(v: np.ndarray, quads: np.ndarray) -> np.ndarray:
+    """保证四个顶点是环绕顺序（周长最小的那种排列）。"""
+    if len(quads) == 0:
+        return quads.reshape(0, 4)
+    q = quads.copy()
+    p = v[q]
+    def perim(o):
+        a = p[:, o]
+        return np.linalg.norm(a - np.roll(a, -1, axis=1), axis=2).sum(1)
+    orders = [(0, 1, 2, 3), (0, 1, 3, 2), (0, 2, 1, 3)]
+    per = np.stack([perim(list(o)) for o in orders], 1)
+    best = per.argmin(1)
+    for k, o in enumerate(orders):
+        m = best == k
+        q[m] = quads[m][:, list(o)]
+    return q
 
 
-def _edge_face_maps(q):
-    ef: Dict[Tuple[int, int], List[int]] = {}
-    vf: Dict[int, List[int]] = {}
-    for fi, f in enumerate(q):
+def _edge_keys(a: np.ndarray, b: np.ndarray, n: int) -> np.ndarray:
+    lo = np.minimum(a, b).astype(np.int64)
+    hi = np.maximum(a, b).astype(np.int64)
+    return lo * n + hi
+
+
+def _all_edges(quads: np.ndarray, tris: np.ndarray, n: int) -> np.ndarray:
+    parts = []
+    if len(quads):
+        parts.append(_edge_keys(quads, np.roll(quads, -1, axis=1), n).ravel())
+    if len(tris):
+        parts.append(_edge_keys(tris, np.roll(tris, -1, axis=1), n).ravel())
+    if not parts:
+        return np.zeros(0, np.int64)
+    return np.concatenate(parts)
+
+
+def _boundary_and_nonmanifold(quads, tris, n):
+    keys = _all_edges(quads, tris, n)
+    uk, cnt = np.unique(keys, return_counts=True)
+    return uk[cnt == 1], uk[cnt > 2], uk
+
+
+def _vertex_quadrics(orig_v: np.ndarray, orig_t: np.ndarray) -> np.ndarray:
+    n = len(orig_v)
+    Q = np.zeros((n, 4, 4))
+    if len(orig_t) == 0:
+        return Q
+    p0, p1, p2 = orig_v[orig_t[:, 0]], orig_v[orig_t[:, 1]], orig_v[orig_t[:, 2]]
+    cr = np.cross(p1 - p0, p2 - p0)
+    area2 = np.linalg.norm(cr, axis=1)
+    ok = area2 > 1e-14
+    nrm = np.zeros_like(cr)
+    nrm[ok] = cr[ok] / area2[ok, None]
+    d = -(nrm * p0).sum(1)
+    pl = np.concatenate([nrm, d[:, None]], 1)                    # (T,4)
+    K = pl[:, :, None] * pl[:, None, :] * (0.5 * area2)[:, None, None]
+    for c in range(3):
+        np.add.at(Q, orig_t[:, c], K)
+    # 边界约束：过边界边、垂直于所在三角形的平面
+    e = np.concatenate([orig_t[:, [0, 1]], orig_t[:, [1, 2]], orig_t[:, [2, 0]]])
+    tri_of = np.concatenate([np.arange(len(orig_t))] * 3)
+    keys = _edge_keys(e[:, 0], e[:, 1], n)
+    uk, inv, cnt = np.unique(keys, return_inverse=True, return_counts=True)
+    bm = cnt[inv] == 1
+    if bm.any():
+        eb, tb = e[bm], tri_of[bm]
+        ev = orig_v[eb[:, 1]] - orig_v[eb[:, 0]]
+        m = np.cross(ev, nrm[tb])
+        ml = np.linalg.norm(m, axis=1)
+        good = ml > 1e-14
+        m[good] /= ml[good, None]
+        dd = -(m * orig_v[eb[:, 0]]).sum(1)
+        plb = np.concatenate([m, dd[:, None]], 1)
+        w = BOUNDARY_WEIGHT * (ev * ev).sum(1)
+        Kb = plb[:, :, None] * plb[:, None, :] * w[:, None, None]
+        Kb[~good] = 0
+        np.add.at(Q, eb[:, 0], Kb)
+        np.add.at(Q, eb[:, 1], Kb)
+    return Q
+
+
+def _corner_mask(v, quads, tris):
+    """返回 (fixed, soft, feature)。fixed：边界尖端，位置冻结，两个尖端不能合并。
+    feature：非流形边上的顶点与边界捏点，可以互相合并（位置取其中之一），不许被拉离。
+    soft：边界上的一般折角，合并时优先保留它的位置，但两个软角点可以合并。"""
+    n = len(v)
+    bkeys, nmkeys, _ = _boundary_and_nonmanifold(quads, tris, n)
+    fixed = np.zeros(n, bool)
+    soft = np.zeros(n, bool)
+    feature = np.zeros(n, bool)
+    if len(nmkeys):
+        feature[nmkeys // n] = True
+        feature[nmkeys % n] = True
+    if len(bkeys) == 0:
+        return fixed, soft, feature
+    a, b = bkeys // n, bkeys % n
+    nb: Dict[int, List[int]] = {}
+    for x, y in zip(a.tolist(), b.tolist()):
+        nb.setdefault(x, []).append(y)
+        nb.setdefault(y, []).append(x)
+    cos_tip = np.cos(np.radians(TIP_DEG))
+    cos_soft = np.cos(np.radians(SOFT_DEG))
+    for x, ys in nb.items():
+        if len(ys) != 2:
+            feature[x] = True          # 捏点：两条边界在此相遇
+            continue
+        d0 = v[ys[0]] - v[x]
+        d1 = v[ys[1]] - v[x]
+        l0, l1 = np.linalg.norm(d0), np.linalg.norm(d1)
+        if l0 < 1e-12 or l1 < 1e-12:
+            continue
+        cs = float(d0 @ d1) / (l0 * l1)             # 边界内角的余弦
+        if cs > cos_tip:
+            fixed[x] = True
+        elif cs > cos_soft:
+            soft[x] = True
+    return fixed, soft, feature
+
+
+def build_mesh(orig_v: np.ndarray, orig_t: np.ndarray, quads: np.ndarray,
+               tris: np.ndarray, weight: Optional[np.ndarray] = None) -> Mesh:
+    """由原网格（三角形）和它的配对结果（四边面 + 剩余三角形，同一套顶点编号）建网格。"""
+    orig_v = np.asarray(orig_v, np.float64)
+    orig_t = np.asarray(orig_t, np.int64).reshape(-1, 3)
+    quads = _fix_quad_order(orig_v, np.asarray(quads, np.int64).reshape(-1, 4))
+    tris = np.asarray(tris, np.int64).reshape(-1, 3)
+    n = len(orig_v)
+    used = np.zeros(n, bool)
+    if len(quads):
+        used[quads.ravel()] = True
+    if len(tris):
+        used[tris.ravel()] = True
+    remap = -np.ones(n, np.int64)
+    remap[used] = np.arange(int(used.sum()))
+    ids = np.nonzero(used)[0]
+    v = orig_v[ids].copy()
+    q = remap[quads] if len(quads) else quads
+    t = remap[tris] if len(tris) else tris
+    Q = _vertex_quadrics(orig_v, orig_t)[ids]
+    fixed, soft, feature = _corner_mask(v, q, t)
+    reps = [np.array([i], np.int64) for i in ids]
+    w = np.ones(len(v)) if weight is None else np.asarray(weight, np.float64)[ids]
+    return Mesh(v=v, quads=q, tris=t, quadric=Q, fixed=fixed, soft=soft, feature=feature, reps=reps,
+                orig_v=orig_v, orig_t=orig_t, weight=w)
+
+
+# --------------------------------------------------------------------------- #
+# 弦追踪
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Chord:
+    faces: List[int]                    # 经过的四边面
+    rungs: List[Tuple[int, int]]        # 横档（顶点对）
+    closed: bool
+    self_cross: bool
+    touches_tri: bool
+
+
+def _trace_chords(quads: np.ndarray, tris: np.ndarray, n: int) -> List[Chord]:
+    m = len(quads)
+    ql = quads.tolist()
+    edge_q: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    for f, q in enumerate(ql):
         for k in range(4):
-            a, b = int(f[k]), int(f[(k + 1) % 4])
-            ef.setdefault(_edge(a, b), []).append(fi)
-        for x in f:
-            vf.setdefault(int(x), []).append(fi)
-    return ef, vf
+            a, b = q[k], q[(k + 1) & 3]
+            key = (a, b) if a < b else (b, a)
+            edge_q.setdefault(key, []).append((f, k))
+    edge_t: Dict[Tuple[int, int], int] = {}
+    for t in tris.tolist():
+        for k in range(3):
+            a, b = t[k], t[(k + 1) % 3]
+            key = (a, b) if a < b else (b, a)
+            edge_t[key] = edge_t.get(key, 0) + 1
 
+    def ekey(f, k):
+        a, b = ql[f][k], ql[f][(k + 1) & 3]
+        return (a, b) if a < b else (b, a)
 
-def _boundary_info(q):
-    ef, _ = _edge_face_maps(q)
-    bedges = {k for k, fl in ef.items() if len(fl) == 1}
-    bverts = set()
-    for a, b in bedges:
-        bverts.add(a)
-        bverts.add(b)
-    # 边界顶点角度：相邻边界边夹角，<140° 视为角点
-    corner = set()
-    for v in bverts:
-        nb = []
-        for a, b in bedges:
-            if a == v:
-                nb.append(b)
-            elif b == v:
-                nb.append(a)
-        if len(nb) < 2:
-            corner.add(int(v))
-            continue
-        for i in range(len(nb)):
-            for j in range(i + 1, len(nb)):
-                ang = _corner_angle(v, nb[i], nb[j], q, ef)
-                if ang < 140.0:
-                    corner.add(int(v))
-    return bedges, bverts, corner
-
-
-def _corner_angle(v, a, b, q, ef):
-    # 用与 v 相连的任意一条边方向估计；真实顶点坐标在调用处不可得，
-    # 这里改为通过面顶点顺序算边界折线夹角，见 boundary_angles()。
-    return 180.0
-
-
-def boundary_angles(v, q):
-    """边界折线在顶点处的夹角（度）。返回 {vid: angle}。"""
-    ef, _ = _edge_face_maps(q)
-    bedges = [k for k, fl in ef.items() if len(fl) == 1]
-    adj: Dict[int, List[int]] = {}
-    for a, b in bedges:
-        adj.setdefault(a, []).append(b)
-        adj.setdefault(b, []).append(a)
-    out = {}
-    for vid, nb in adj.items():
-        if len(nb) != 2:
-            out[int(vid)] = 0.0
-            continue
-        p = np.asarray(v)[vid]
-        u = np.asarray(v)[nb[0]] - p
-        w = np.asarray(v)[nb[1]] - p
-        lu, lw = np.linalg.norm(u), np.linalg.norm(w)
-        if lu < 1e-12 or lw < 1e-12:
-            out[int(vid)] = 0.0
-            continue
-        c = np.clip(np.dot(u, w) / (lu * lw), -1, 1)
-        out[int(vid)] = float(np.degrees(np.arccos(c)))
-    return out
-
-
-def find_chord(q, ef, start_face, entry):
-    """从 start_face 的 entry 边出发，返回 (faces, rungs)。"""
-    faces = []
-    rungs = [entry]
-    cur = start_face
-    e = entry
-    seen = set()
-    for _ in range(len(q) + 2):
-        if cur in seen:
-            break
-        seen.add(cur)
-        f = q[cur]
-        ks = [k for k in range(4) if _edge(int(f[k]), int(f[(k + 1) % 4])) == e]
-        if not ks:
-            break
-        k = ks[0]
-        out = _edge(int(f[(k + 2) % 4]), int(f[(k + 3) % 4]))
-        faces.append(cur)
-        rungs.append(out)
-        fl = ef.get(out, [])
-        if len(fl) != 2:
-            break
-        nxt = fl[0] if fl[1] == cur else fl[1]
-        if nxt == cur:
-            break
-        cur = nxt
-        e = out
-    return faces, rungs
-
-
-def full_chord(q, ef, fi, k):
-    """从面 fi 的第 k 条边方向取完整弦（向两侧都追到边界）。"""
-    f = q[fi]
-    e1 = _edge(int(f[k]), int(f[(k + 1) % 4]))
-    e2 = _edge(int(f[(k + 2) % 4]), int(f[(k + 3) % 4]))
-    f1, r1 = find_chord(q, ef, fi, e1)
-    f2, r2 = find_chord(q, ef, fi, e2)
-    faces = list(reversed(f2)) + f1
-    rungs = list(reversed(r2)) + r1
-    # 去重相邻重复
-    ff = []
-    for x in faces:
-        if not ff or ff[-1] != x:
-            ff.append(x)
-    rr = []
-    for x in rungs:
-        if not rr or rr[-1] != x:
-            rr.append(x)
-    return ff, rr
-
-
-def all_chords(q):
-    ef, _ = _edge_face_maps(q)
-    seen = set()
-    out = []
-    for fi, f in enumerate(q):
-        for k in (0, 1):
-            faces, rungs = full_chord(q, ef, fi, k)
-            if not faces:
+    visited = np.zeros((m, 2), bool)
+    chords: List[Chord] = []
+    for f0 in range(m):
+        for d in (0, 1):
+            if visited[f0, d]:
                 continue
-            key = tuple(sorted(rungs))
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append((faces, rungs))
-    return out
+            visited[f0, d] = True
+            faces = [f0]
+            rungs = [ekey(f0, d), ekey(f0, d + 2)]
+            closed = False
+            touches = False
+            for side in (d, d + 2):
+                cur, e = f0, side
+                while True:
+                    key = ekey(cur, e)
+                    if key in edge_t:
+                        touches = True
+                        break
+                    inc = edge_q[key]
+                    if len(inc) != 2:
+                        break
+                    nf, nk = inc[0] if inc[0][0] != cur else inc[1]
+                    if nf == cur:               # 同一个面的两条边重合（退化）
+                        break
+                    if visited[nf, nk & 1]:
+                        if nf == f0 and (nk & 1) == d:
+                            closed = True
+                        break
+                    visited[nf, nk & 1] = True
+                    faces.append(nf)
+                    e = (nk + 2) & 3
+                    rungs.append(ekey(nf, e))
+                    cur = nf
+                if closed:
+                    break
+            uniq = list(dict.fromkeys(rungs))
+            chords.append(Chord(faces=faces, rungs=uniq, closed=closed,
+                                self_cross=len(set(faces)) != len(faces),
+                                touches_tri=touches))
+    # 只属于三角形的边（两侧都没有四边面）：收缩它可以直接消掉三角形
+    for key in edge_t:
+        if key not in edge_q:
+            chords.append(Chord(faces=[], rungs=[key], closed=False,
+                                self_cross=False, touches_tri=True))
+    return chords
 
 
-def _group_rungs(rungs):
-    """横档端点并查集。返回 root->[vid] 与 vid->root。"""
+# --------------------------------------------------------------------------- #
+# 收缩一条弦
+# --------------------------------------------------------------------------- #
+
+def _groups(rungs: Sequence[Tuple[int, int]]) -> List[List[int]]:
     parent: Dict[int, int] = {}
 
-    def find(a):
-        parent.setdefault(a, a)
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
 
     for a, b in rungs:
         ra, rb = find(a), find(b)
         if ra != rb:
-            parent[rb] = ra
-    groups: Dict[int, List[int]] = {}
-    for vid in list(parent):
-        groups.setdefault(find(vid), []).append(int(vid))
-    return groups, parent
+            parent[ra] = rb
+    g: Dict[int, List[int]] = {}
+    for x in list(parent):
+        g.setdefault(find(x), []).append(x)
+    return list(g.values())
 
 
-def _face_normal(v, f):
-    p = np.asarray(v)[list(f)]
-    n = np.cross(p[2] - p[0], p[3] - p[1])
-    ln = np.linalg.norm(n)
-    return n / ln if ln > 1e-18 else n
+def _qerr(A: np.ndarray, p: np.ndarray) -> float:
+    h = np.array([p[0], p[1], p[2], 1.0])
+    return float(h @ A @ h)
 
 
-def try_collapse(v, q, chord, reps, bedges, bangle, weight=1.0, debug=False, ignore_bad=None):
-    """检查并返回收缩结果 (ok, v2, q2, reps2, cost)。"""
-    faces, rungs = chord
-    chord_faces = set(int(x) for x in faces)
-    groups, parent = _group_rungs(rungs)
-    if not groups:
-        return False, None, None, None, None
-
-    def root(x):
-        while parent.get(x, x) != x:
-            x = parent[x]
-        return x
-
-    # 边界粘连：横档两端都在边界、横档本身不是边界边 -> 会把缺口粘死
-    for a, b in rungs:
-        if a in bangle and b in bangle and _edge(a, b) not in bedges:
-            if debug: print('reject glue', a, b)
-            return False, None, None, None, None
-    # 新位置
-    newpos = {}
-    for r, vids in groups.items():
-        onb = [x for x in vids if x in bangle]
-        if onb:
-            corners = [x for x in onb if bangle.get(x, 180.0) < 140.0]
-            if corners:
-                newpos[r] = np.asarray(v)[corners[0]].copy()
-            else:
-                newpos[r] = np.asarray(v)[onb].mean(axis=0)
-        else:
-            newpos[r] = np.asarray(v)[vids].mean(axis=0)
-    # 一个新顶点 / 合并组
-    remap = -np.ones(len(v), dtype=np.int64)
-    out_v = []
-    out_reps = []
-    root_of = {}
-    for vid in range(len(v)):
-        r = root(vid) if vid in parent else None
-        if r is None:
-            remap[vid] = len(out_v)
-            out_v.append(np.asarray(v)[vid].copy())
-            out_reps.append(set(reps[vid]))
-            continue
-        if r not in root_of:
-            root_of[r] = len(out_v)
-            out_v.append(newpos[r])
-            s0 = set()
-            for x in groups[r]:
-                s0 |= reps[x]
-            out_reps.append(s0)
-        remap[vid] = root_of[r]
-    out_v = np.asarray(out_v)
-    q2 = remap[q]
-    # 只允许弦上的面消失；其它面必须仍是四边
-    alive = []
-    for fi, row in enumerate(q2):
-        uniq = len(set(map(int, row)))
-        if uniq == 4:
-            alive.append(row)
-        elif fi not in chord_faces:
-            if debug: print('reject tri', fi, row)
-            return False, None, None, None, None
-    q2 = np.asarray(alive, dtype=np.int64)
-    if q2.shape[0] == 0:
-        return False, None, None, None, None
-    s = np.sort(q2, axis=1)
-    if np.unique(s, axis=0).shape[0] != s.shape[0]:
-        if debug: print('reject dup')
-        return False, None, None, None, None
-    ef2, _ = _edge_face_maps(q2)
-    bad_new = [k for k, fl in ef2.items() if len(fl) > 2 and (ignore_bad is None or k not in ignore_bad)]
-    if bad_new:
-        if debug:
-            bad = [(k, len(fl)) for k, fl in ef2.items() if len(fl) > 2]
-            print('reject nonmanifold', bad_new[:3])
-        return False, None, None, None, None
-    # 法线翻转（用映射后的面键匹配旧面）
-    old_n = {}
-    for fi, f in enumerate(q):
-        if fi in chord_faces:
-            continue
-        key = tuple(sorted(remap[f].tolist()))
-        old_n[key] = _face_normal(v, f)
-    for f2 in q2:
-        key = tuple(sorted(f2.tolist()))
-        n0 = old_n.get(key)
-        if n0 is not None and float(np.dot(n0, _face_normal(out_v, f2))) < 0.0:
-            if debug: print('reject flip', f2)
-            return False, None, None, None, None
+def _plan(mesh: Mesh, chord: Chord, bmask: np.ndarray, bedges=None):
+    """为一条弦算出各合并组的新位置与代价；不可行返回 None。"""
     cost = 0.0
-    for r, vids in groups.items():
-        p = newpos[r]
-        for vid in vids:
-            cost = max(cost, float(np.linalg.norm(np.asarray(v)[vid] - p)))
-    return True, out_v, q2, out_reps, float(cost * weight)
-
-
-def simplify(v, quads, tris, target: int, weight_fn=None, max_steps: int = 4000):
-    """弦收缩到目标顶点数。返回 (v, quads, reps, stats)。"""
-    v, q, t, inv = weld_quads(v, quads, tris)
-    # 剩余三角形拆成 3 个四边面（保留面积，纯四边输出）
-    tri_split = 0
-    if t.shape[0]:
-        add_v = []
-        add_q = []
-        nv = len(v)
-        for tri in t:
-            a, b, c = map(int, tri)
-            pa, pb, pc = v[a], v[b], v[c]
-            if tri_split >= 100000:
-                break
-            cen = nv
-            nv += 1
-            add_v.append((pa + pb + pc) / 3.0)
-            mab = nv
-            nv += 1
-            add_v.append(0.5 * (pa + pb))
-            mbc = nv
-            nv += 1
-            add_v.append(0.5 * (pb + pc))
-            mac = nv
-            nv += 1
-            add_v.append(0.5 * (pa + pc))
-            add_q.append([a, mab, cen, mac])
-            add_q.append([mab, b, mbc, cen])
-            add_q.append([mac, cen, mbc, c])
-            tri_split += 1
-        if add_v:
-            v = np.vstack([v, np.asarray(add_v)])
-            q = np.vstack([q, np.asarray(add_q, dtype=np.int64)])
-    reps = [set([i]) for i in range(len(v))]
-    ef0, _ = _edge_face_maps(q)
-    bad0 = {k for k, fl in ef0.items() if len(fl) > 2}
-    stats = {"start_verts": int(len(v)), "start_quads": int(q.shape[0]),
-             "triangle_splits": int(tri_split), "collapses": 0, "blocked": 0}
-    steps = 0
-    while len(v) > target and steps < max_steps:
-        steps += 1
-        bedges, bverts, _ = _boundary_info(q)
-        bangle = boundary_angles(v, q)
-        chords = all_chords(q)
-        if not chords:
-            break
-        best = None
-        for ch in chords:
-            w = 1.0
-            if weight_fn is not None:
-                # 用弦中心位置估可见性
-                c = np.mean([np.asarray(v)[list(f)].mean(axis=0) for f in q[ch[0]]], axis=0)
-                w = weight_fn(c)
-            ok, nv, nq, nreps, cost = try_collapse(v, q, ch, reps, bedges, bangle, w, ignore_bad=bad0)
-            if not ok:
-                continue
-            # 顶点数减少量
-            red = len(v) - len(nv)
-            score = cost / max(red, 1)
-            if best is None or score < best[0]:
-                best = (score, nv, nq, nreps)
-        if best is None:
-            stats["blocked"] += 1
-            break
-        v = best[1]
-        q = best[2]
-        reps = best[3]
-        stats["collapses"] += 1
-    stats["verts"] = int(len(v))
-    stats["quads"] = int(q.shape[0])
-    return v, q, reps, stats
-
-
-def correct_positions(v, q, reps, orig_v, iterations: int = 8):
-    """P += (target - 极限位置(P))，目标用代表集中离当前点最近的原顶点。"""
-    P = np.asarray(v, dtype=np.float64).copy()
-    targets = np.zeros_like(P)
-    for i, s in enumerate(reps):
-        ids = np.asarray(sorted(s), dtype=np.int64)
-        ids = ids[ids < len(orig_v)]
-        if ids.size == 0:
-            targets[i] = P[i]
-            continue
-        d = np.linalg.norm(np.asarray(orig_v)[ids] - P[i], axis=1)
-        targets[i] = np.asarray(orig_v)[ids[int(np.argmin(d))]]
-    # 边界角点（缺口折角、发梢尖端）冻结，避免极限位置修正把它们拉走
-    ang = boundary_angles(P, q)
-    frozen = np.array([ang.get(i, 180.0) < 140.0 for i in range(len(P))])
-    for _ in range(int(iterations)):
-        lim = catmull_clark_limit_positions(P, q)
-        step = targets - lim
-        step[frozen] = 0.0
-        P = P + step
-    return P, targets
-
-
-def residual(v, q, reps, orig_v):
-    from .purequad import closest_points_and_normals
-
-    tris = gc.quads_to_tris(q)
-    allp, allr = [], []
-    for i, s in enumerate(reps):
-        ids = np.asarray(sorted(s), dtype=np.int64)
-        allp.append(np.asarray(orig_v)[ids])
-        allr.append(np.full(len(ids), i, dtype=np.int64))
-    if not allp:
-        return {"median_mm": 0.0, "p95_mm": 0.0, "max_mm": 0.0}
-    pts = np.concatenate(allp)
-    cp, _ = closest_points_and_normals(pts, v, tris, k=8)
-    d = np.linalg.norm(pts - cp, axis=1) * 1000.0
-    return {"median_mm": float(np.median(d)), "p95_mm": float(np.percentile(d, 95)),
-            "max_mm": float(d.max()), "samples": int(d.size)}
-
-
-# --------------------------------------------------------------------------- #
-# 批量弦收缩（M2.4i）：便宜代价 + 局部验证
-# --------------------------------------------------------------------------- #
-
-
-def _forced_pair_tris(tris, v):
-    """把剩余三角形按共享边强制配对成四边面；孤立三角形丢弃并统计面积。"""
-    t = np.asarray(tris, dtype=np.int64).reshape(-1, 3)
-    if t.shape[0] == 0:
-        return np.zeros((0, 4), np.int64), 0, 0.0
-    emap: Dict[Tuple[int, int], List[int]] = {}
-    for ti, tri in enumerate(t):
-        for k in range(3):
-            a, b = int(tri[k]), int(tri[(k + 1) % 3])
-            emap.setdefault(_edge(a, b), []).append(ti)
-    used = np.zeros(t.shape[0], bool)
-    quads = []
-    for key, fl in sorted(emap.items(), key=lambda kv: -np.linalg.norm(v[kv[0][0]] - v[kv[0][1]])):
-        if len(fl) != 2:
-            continue
-        t1, t2 = fl
-        if used[t1] or used[t2]:
-            continue
-        u, w = key
-        p = [int(x) for x in t[t1] if int(x) not in (u, w)]
-        q = [int(x) for x in t[t2] if int(x) not in (u, w)]
-        if not p or not q:
-            continue
-        used[t1] = used[t2] = True
-        quads.append([p[0], u, q[0], w])
-    area_drop = float(gc.face_areas(v, t[~used]).sum())
-    return (np.asarray(quads, np.int64) if quads else np.zeros((0, 4), np.int64),
-            int((~used).sum()), area_drop)
-
-
-def _visibility_weight(p):
-    x, y, z = p
-    if y < 0.95 or y > 1.85 or abs(x) > 0.55 or z > 0.5 or z < -0.2:
-        return 0.3
-    return 1.0
-
-
-def _round_tables(v, q):
-    ef: Dict[Tuple[int, int], List[int]] = {}
-    vf: Dict[int, List[int]] = {}
-    for fi, f in enumerate(q):
-        for k in range(4):
-            a, b = int(f[k]), int(f[(k + 1) % 4])
-            ef.setdefault(_edge(a, b), []).append(fi)
-        for x in f:
-            vf.setdefault(int(x), []).append(fi)
-    normals = np.zeros((q.shape[0], 3))
-    for fi, f in enumerate(q):
-        normals[fi] = _face_normal(v, f)
-    return ef, vf, normals
-
-
-def _chord_cost(v, q, ch, ef, normals, rep_err):
-    faces, rungs = ch
-    bend = 1.0
-    length = 0.0
-    for a, b in rungs:
-        length = max(length, float(np.linalg.norm(v[a] - v[b])))
-        fl = ef.get(_edge(a, b), [])
-        if len(fl) == 2:
-            dot = float(np.dot(normals[fl[0]], normals[fl[1]]))
-            bend = max(bend, 1.0 + 2.0 * (1.0 - min(1.0, max(-1.0, dot))))
-    groups, _ = _group_rungs(rungs)
-    rep = 0.0
-    for r, vids in groups.items():
-        onb = [x for x in vids if _is_boundary(x, ef)]
-        if onb:
-            p = np.asarray(v)[onb].mean(axis=0)
+    out = []
+    if bedges is not None:
+        # 横档两端都在边界上而横档本身不是边界边：收缩它会把两条边界粘到一起
+        # （发片之间的缺口被粘死，或一格宽的细发带被压成一条线）。禁止。
+        for a, b in chord.rungs:
+            if bmask[a] and bmask[b] and ((a, b) if a < b else (b, a)) not in bedges:
+                return None
+    for g in _groups(chord.rungs):
+        gi = np.array(g, np.int64)
+        fx = gi[mesh.fixed[gi]]
+        if len(fx) > 1:
+            return None
+        A = mesh.quadric[gi].sum(0)
+        if len(fx) == 1:
+            p = mesh.v[fx[0]]
+            e = _qerr(A, p)
         else:
-            p = np.asarray(v)[vids].mean(axis=0)
-        for vid in vids:
-            rep = max(rep, float(rep_err[vid]) + float(np.linalg.norm(np.asarray(v)[vid] - p)))
-    c = np.mean([np.asarray(v)[q[f]].mean(axis=0) for f in faces], axis=0)
-    return (length * bend + rep) * _visibility_weight(c)
+            ft = gi[mesh.feature[gi]]
+            sf = gi[mesh.soft[gi]]
+            bd = gi[bmask[gi]]
+            if len(ft):
+                cands = [mesh.v[i] for i in ft]
+            elif len(sf):
+                cands = [mesh.v[i] for i in sf]
+            else:
+                src = bd if len(bd) else gi
+                cands = [mesh.v[src].mean(0)] + [mesh.v[i] for i in src]
+            errs = [_qerr(A, c) for c in cands]
+            k = int(np.argmin(errs))
+            p, e = cands[k], errs[k]
+        # 均方根偏差（米）：平方距离之和除以权重之和再开方，与分量的面积大小无关，
+        # 所以细小发束与大片发壳之间可以公平比较。一条弦取各合并组里最大的那个。
+        wsum = float(A[0, 0] + A[1, 1] + A[2, 2])
+        rms = (max(e, 0.0) / wsum) ** 0.5 if wsum > 0 else 0.0
+        cost = max(cost, rms * float(mesh.weight[gi].max()))
+        out.append((gi, p, A))
+    return cost, out
 
 
-def _is_boundary(vid, ef):
-    # 只用与顶点相连的边判断（调用点传的是全局 ef，线性扫描太慢，改用缓存）
-    return vid in _BOUNDARY_VERTS
+def _topology_signature(quads, tris, n):
+    keys = _all_edges(quads, tris, n)
+    if len(keys) == 0:
+        return 0, 0, 0, 0
+    uk, cnt = np.unique(keys, return_counts=True)
+    nb = int((cnt == 1).sum())
+    nm = int((cnt > 2).sum())
+    used = np.zeros(n, bool)
+    if len(quads):
+        used[quads.ravel()] = True
+    if len(tris):
+        used[tris.ravel()] = True
+    euler = int(used.sum()) - len(uk) + len(quads) + len(tris)
+    # 边界上的捏点：一个顶点连着多于两条边界边
+    bk = uk[cnt == 1]
+    deg = np.bincount(np.concatenate([bk // n, bk % n]), minlength=n) if len(bk) else np.zeros(n, int)
+    pinch = int((deg > 2).sum())
+    return euler, nm, pinch, nb
 
 
-_BOUNDARY_VERTS = set()
-_REJ = {}
+def _face_normals(v, faces):
+    if len(faces) == 0:
+        return np.zeros((0, 3))
+    p = v[faces]
+    if faces.shape[1] == 4:
+        nrm = np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1])
+    else:
+        nrm = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    l = np.linalg.norm(nrm, axis=1, keepdims=True)
+    return nrm / np.maximum(l, 1e-20)
 
 
-def _apply_fast(v, q, ch, rep_err, bangle, ignore_bad):
-    """收缩一条弦（全网格验证版，仅对批内被选中的弦调用）。"""
-    faces, rungs = ch
-    chord_faces = set(int(x) for x in faces)
-    ef, vf, _ = _round_tables(v, q)
-    # 边界粘连
-    for a, b in rungs:
-        if a in _BOUNDARY_VERTS and b in _BOUNDARY_VERTS and _edge(a, b) not in _BOUNDARY_EDGES:
-            return False, None, None, None
-    groups, parent = _group_rungs(rungs)
-
-    def root(x):
-        while parent.get(x, x) != x:
-            x = parent[x]
-        return x
-
+def _apply(mesh: Mesh, chord: Chord, plan, sig, alive: np.ndarray) -> bool:
+    """尝试收缩；成功则就地更新 mesh 并返回 True。一轮之内面表的行号不变：
+    消失的四边面只在 alive 里标记，由调用者在轮末统一删除。"""
+    n = len(mesh.v)
+    vmap = np.arange(n)
     newpos = {}
-    newerr = {}
-    for r, vids in groups.items():
-        onb = [x for x in vids if x in _BOUNDARY_VERTS]
-        if onb:
-            corners = [x for x in onb if bangle.get(x, 180.0) < 140.0]
-            p = np.asarray(v)[corners[0]] if corners else np.asarray(v)[onb].mean(axis=0)
-        else:
-            p = np.asarray(v)[vids].mean(axis=0)
-        newpos[r] = p
-        newerr[r] = max(rep_err[x] + float(np.linalg.norm(np.asarray(v)[x] - p)) for x in vids)
-    remap = -np.ones(len(v), np.int64)
-    out_v = []
-    out_rep = []
-    root_of = {}
-    for vid in range(len(v)):
-        r = root(vid) if vid in parent else None
-        if r is None:
-            remap[vid] = len(out_v)
-            out_v.append(np.asarray(v)[vid].copy())
-            out_rep.append(rep_err[vid])
-        else:
-            if r not in root_of:
-                root_of[r] = len(out_v)
-                out_v.append(newpos[r])
-                out_rep.append(newerr[r])
-            remap[vid] = root_of[r]
-    out_v = np.asarray(out_v)
-    q2 = remap[q]
-    alive = []
-    for fi, row in enumerate(q2):
-        u = len(set(map(int, row)))
-        if u == 4:
-            alive.append(row)
-        elif fi not in chord_faces:
-            return False, None, None, None
-    if not alive:
-        return False, None, None, None
-    q2 = np.asarray(alive, np.int64)
-    s = np.sort(q2, axis=1)
-    if np.unique(s, axis=0).shape[0] != s.shape[0]:
-        return False, None, None, None
-    ef2, _, _ = _round_tables(out_v, q2)
-    if any(len(fl) > 2 and k not in ignore_bad for k, fl in ef2.items()):
-        return False, None, None, None
-    old_n = {}
-    for fi, f in enumerate(q):
-        if fi in chord_faces:
-            continue
-        old_n[tuple(sorted(remap[f].tolist()))] = _face_normal(v, f)
-    for f2 in q2:
-        n0 = old_n.get(tuple(sorted(f2.tolist())))
-        if n0 is not None and float(np.dot(n0, _face_normal(out_v, f2))) < 0.0:
-            return False, None, None, None
-    return True, out_v, q2, np.asarray(out_rep)
-
-
-def simplify_batched(v, quads, tris, target: int, max_rounds: int = 200, verbose=False):
-    """分批弦收缩：每轮追一次弦、按便宜代价选互不冲突的一批，再逐条原地收缩。"""
-    global _BOUNDARY_VERTS, _BOUNDARY_EDGES
-    total_area = float(gc.face_areas(np.asarray(v), np.asarray(quads)).sum()
-                      + gc.face_areas(np.asarray(v), np.asarray(tris)).sum())
-    v, q, t, inv = weld_quads(v, quads, tris)
-    rep_err = np.zeros(len(v))
-    fq, drop_tris, drop_area = (_forced_pair_tris(t, v) if t.shape[0]
-                                else (np.zeros((0, 4), np.int64), 0, 0.0))
-    if fq.shape[0]:
-        q = np.vstack([q, fq])
-    ef0, _, _ = _round_tables(v, q)
-    bad0 = {k for k, fl in ef0.items() if len(fl) > 2}
-    stats = {"start_verts": int(len(v)), "start_quads": int(q.shape[0]),
-             "triangle_splits": 0, "discarded_tris": int(drop_tris),
-             "discarded_area_ratio": float(drop_area / max(total_area, 1e-30)),
-             "collapses": 0, "rounds": 0, "blocked": 0}
-    for rnd in range(max_rounds):
-        if len(v) <= target:
-            break
-        ef, vf, normals = _round_tables(v, q)
-        bedges = {k for k, fl in ef.items() if len(fl) == 1}
-        bverts = set()
-        for a, b in bedges:
-            bverts.add(a)
-            bverts.add(b)
-        _BOUNDARY_VERTS = bverts
-        _BOUNDARY_EDGES = bedges
-        bangle = boundary_angles(v, q)
-        chords = all_chords(q)
-        if not chords:
-            stats["blocked"] += 1
-            break
-        costs = np.asarray([_chord_cost(v, q, ch, ef, normals, rep_err) for ch in chords])
-        order = np.argsort(costs)
-        med = float(np.median(costs))
-        remain = len(v) - target
-        lim = max(1, int(0.13 * len(chords)))
-        if remain < 4 * lim:
-            lim = max(1, remain // 2)
-        if remain <= 8:
-            lim = 1
-        occupied = set()
-        picked = []
-        for k in order:
-            if len(picked) >= lim:
-                break
-            if float(costs[k]) > med * 1.001:
-                break
-            ch = chords[int(k)]
-            fs = set(int(x) for x in ch[0])
-            touch = set(fs)
-            for f in ch[0]:
-                for vid in q[f]:
-                    touch |= set(vf.get(int(vid), []))
-            if touch & occupied:
-                continue
-            picked.append(ch)
-            occupied |= touch
-        if not picked:
-            stats["blocked"] += 1
-            break
-        vpos = np.asarray(v, np.float64).copy()
-        vmap = np.arange(len(vpos), dtype=np.int64)
-        alive = np.ones(len(q), dtype=bool)
-        applied = 0
-        for ch in picked:
-            if _apply_inplace(vpos, vmap, q, alive, rep_err, ch, bangle, bad0):
-                applied += 1
-                if int(alive.sum()) * 4 and int(np.count_nonzero(vmap == np.arange(len(vmap)))) <= target:
-                    pass
-        # 压缩顶点与面
-        roots = sorted({_find(vmap, int(x)) for x in q[alive].reshape(-1)})
-        newidx = -np.ones(len(vpos), dtype=np.int64)
-        newidx[roots] = np.arange(len(roots))
-        v2 = vpos[roots]
-        e2 = rep_err[roots]
-        q2 = newidx[vmap[q[alive]]]
-        v, q, rep_err = v2, q2, e2
-        stats["rounds"] += 1
-        stats["collapses"] += applied
-        if verbose:
-            print(f"  round {rnd}: picked {len(picked)} applied {applied} V {len(v)} Q {len(q)}", flush=True)
-        if applied == 0:
-            # 本批全被局部检查拒绝：按代价顺序全量兜底，找第一条能收缩的弦
-            for k in order:
-                if _apply_inplace(vpos, vmap, q, alive, rep_err, chords[int(k)], bangle, bad0):
-                    applied = 1
-                    break
-            if applied:
-                roots = sorted({_find(vmap, int(x)) for x in q[alive].reshape(-1)})
-                newidx = -np.ones(len(vpos), dtype=np.int64)
-                newidx[roots] = np.arange(len(roots))
-                v = vpos[roots]
-                rep_err = rep_err[roots]
-                q = newidx[vmap[q[alive]]]
-        if applied == 0:
-            stats["blocked"] += 1
-            break
-    stats["verts"] = int(len(v))
-    stats["quads"] = int(q.shape[0])
-    reps = [{i} for i in range(len(v))]
-    return v, q, reps, stats
-
-
-def _find(vmap, x):
-    while vmap[x] != x:
-        vmap[x] = vmap[vmap[x]]
-        x = vmap[x]
-    return x
-
-
-def _apply_inplace(vpos, vmap, q, alive, rep_err, ch, bangle, bad0):
-    faces, rungs = ch
-    if any(not alive[fi] for fi in faces):
-        return False
-    chord_faces = set(int(x) for x in faces)
-    rungs2 = [(_find(vmap, a), _find(vmap, b)) for a, b in rungs]
-    for a, b in rungs2:
-        if a == b:
-            continue
-        if a in _BOUNDARY_VERTS and b in _BOUNDARY_VERTS and _edge(a, b) not in _BOUNDARY_EDGES:
+    for gi, p, A in plan:
+        r = int(gi.min())
+        vmap[gi] = r
+        newpos[r] = (p, A, gi)
+    q, t = mesh.quads, mesh.tris
+    keep = alive.copy()
+    if chord.faces:
+        keep[np.array(chord.faces)] = False
+    q2 = vmap[q[keep]]
+    # 弦外的四边面不得退化
+    if len(q2):
+        s = np.sort(q2, 1)
+        if (s[:, 1:] == s[:, :-1]).any():
             return False
-    groups, parent = _group_rungs(rungs2)
-    newpos, newerr = {}, {}
-    for r, vids in groups.items():
-        onb = [x for x in vids if x in _BOUNDARY_VERTS]
-        if onb:
-            corners = [x for x in onb if bangle.get(x, 180.0) < 140.0]
-            p = vpos[corners[0]] if corners else vpos[onb].mean(axis=0)
-        else:
-            p = vpos[vids].mean(axis=0)
-        newpos[r] = p
-        newerr[r] = max(rep_err[x] + float(np.linalg.norm(vpos[x] - p)) for x in vids)
-
-    def fail(reason):
-        global _REJ
-        _REJ[reason] = _REJ.get(reason, 0) + 1
-        vmap[:] = old_map
+        if len(np.unique(s, axis=0)) != len(s):
+            return False
+    t2 = vmap[t] if len(t) else t
+    if len(t2):
+        st = np.sort(t2, 1)
+        t2 = t2[~(st[:, 1:] == st[:, :-1]).any(1)]
+        if len(t2):
+            st = np.sort(t2, 1)
+            if len(np.unique(st, axis=0)) != len(st):
+                return False
+    # 拓扑不变量：欧拉示性数不变，非流形边与边界捏点不增加，边界不被粘死
+    euler, nm, pinch, nb = _topology_signature(q2, t2, n)
+    if euler != sig[0] or nm > sig[1] or pinch > sig[2]:
         return False
-
-    alive2 = alive.copy()
-    for fi in chord_faces:
-        alive2[fi] = False
-    old_map = vmap.copy()
-    for r, vids in groups.items():
-        for x in vids:
-            if x != r:
-                vmap[x] = r
-    q2 = vmap[q]
-    for fi in range(len(q)):
-        if alive2[fi] and len(set(map(int, q2[fi]))) != 4:
-            return fail("tri")
-    s = np.sort(q2[alive2], axis=1)
-    if np.unique(s, axis=0).shape[0] != s.shape[0]:
-        return fail("dup")
-    touched = set()
-    for vids in groups.values():
-        touched.update(vids)
-    ecount = {}
-    for fi in np.nonzero(alive2)[0]:
-        if not (set(map(int, q2[fi])) & touched):
-            continue
-        for k in range(4):
-            e = _edge(int(q2[fi, k]), int(q2[fi, (k + 1) % 4]))
-            ecount[e] = ecount.get(e, 0) + 1
-    if any(c > 2 and e not in bad0 for e, c in ecount.items()):
-        return fail("nm")
-    for fi in range(len(q)):
-        if not alive2[fi] or fi in chord_faces:
-            continue
-        if not (set(map(int, q2[fi])) & touched):
-            continue
-        if float(np.dot(_face_normal(vpos, q[fi]), _face_normal(vpos, q2[fi]))) < 0.0:
-            return fail("flip")
-    for r, p in newpos.items():
-        vpos[r] = p
-        rep_err[r] = newerr[r]
-    alive[:] = alive2
-    q[:] = q2
+    # 法线不翻转
+    v2 = mesh.v.copy()
+    for r, (p, _, _) in newpos.items():
+        v2[r] = p
+    moved = np.zeros(n, bool)
+    moved[list(newpos)] = True
+    if len(q2):
+        aff = moved[q2].any(1)
+        if aff.any():
+            before = _face_normals(mesh.v, q[keep][aff])
+            after = _face_normals(v2, q2[aff])
+            if ((before * after).sum(1) < FLIP_DOT).any():
+                return False
+    # 提交
+    for r, (p, A, gi) in newpos.items():
+        mesh.v[r] = p
+        mesh.quadric[r] = A
+        mesh.fixed[r] = bool(mesh.fixed[gi].any())
+        mesh.soft[r] = bool(mesh.soft[gi].any())
+        mesh.feature[r] = bool(mesh.feature[gi].any())
+        mesh.weight[r] = float(mesh.weight[gi].max())
+        mesh.reps[r] = np.concatenate([mesh.reps[i] for i in gi])
+    mesh.quads = vmap[q]
+    alive[:] = keep
+    mesh.tris = t2
     return True
+
+
+def _compact(mesh: Mesh) -> None:
+    n = len(mesh.v)
+    used = np.zeros(n, bool)
+    if len(mesh.quads):
+        used[mesh.quads.ravel()] = True
+    if len(mesh.tris):
+        used[mesh.tris.ravel()] = True
+    ids = np.nonzero(used)[0]
+    remap = -np.ones(n, np.int64)
+    remap[ids] = np.arange(len(ids))
+    mesh.v = mesh.v[ids]
+    mesh.quadric = mesh.quadric[ids]
+    mesh.fixed = mesh.fixed[ids]
+    mesh.soft = mesh.soft[ids]
+    mesh.feature = mesh.feature[ids]
+    mesh.weight = mesh.weight[ids]
+    mesh.reps = [mesh.reps[i] for i in ids]
+    mesh.quads = remap[mesh.quads] if len(mesh.quads) else mesh.quads
+    mesh.tris = remap[mesh.tris] if len(mesh.tris) else mesh.tris
+
+
+def _live_vertices(mesh: Mesh) -> int:
+    used = np.zeros(len(mesh.v), bool)
+    if len(mesh.quads):
+        used[mesh.quads.ravel()] = True
+    if len(mesh.tris):
+        used[mesh.tris.ravel()] = True
+    return int(used.sum())
+
+
+def simplify(mesh: Mesh, target: int, max_cost: Optional[float] = None,
+             batch_frac: float = 0.08, remove_tris: bool = True,
+             history: Optional[list] = None, verbose: bool = False) -> Mesh:
+    """收缩到不多于 target 个顶点（或代价超过 max_cost）为止。
+
+    先消三角形（只收缩抵着三角形的弦），再做一般收缩。每轮重新追一次弦，按代价从小到大
+    取一批互不相邻的弦收缩。history 若给出，每轮追加 (顶点数, 本轮最大代价)。
+    """
+    phase_tri = remove_tris and len(mesh.tris) > 0
+    stall = 0
+    while True:
+        nlive = _live_vertices(mesh)
+        if not phase_tri and nlive <= target:
+            break
+        n = len(mesh.v)
+        chords = _trace_chords(mesh.quads, mesh.tris, n)
+        if phase_tri:
+            chords = [c for c in chords if c.touches_tri]
+        chords = [c for c in chords if not c.self_cross]
+        bkeys, _, _ = _boundary_and_nonmanifold(mesh.quads, mesh.tris, n)
+        bmask = np.zeros(n, bool)
+        if len(bkeys):
+            bmask[bkeys // n] = True
+            bmask[bkeys % n] = True
+        bedges = set(zip((bkeys // n).tolist(), (bkeys % n).tolist()))
+        scored = []
+        for c in chords:
+            pl = _plan(mesh, c, bmask, bedges)
+            if pl is not None:
+                scored.append((pl[0], c, pl[1]))
+        if not scored:
+            if phase_tri:
+                phase_tri = False
+                continue
+            break
+        scored.sort(key=lambda x: x[0])
+        budget = max(1, int(len(scored) * batch_frac))
+        touched = np.zeros(n, bool)
+        alive = np.ones(len(mesh.quads), bool)
+        done = 0
+        worst = 0.0
+        for cost, c, pl in scored:
+            if done >= budget:
+                break
+            if max_cost is not None and cost > max_cost and not phase_tri:
+                break
+            if not phase_tri and nlive <= target:
+                break
+            vs = set()
+            for a, b in c.rungs:
+                vs.add(a); vs.add(b)
+            ring = np.fromiter(vs, np.int64)
+            if touched[ring].any():
+                continue
+            removed = sum(len(g[0]) - 1 for g in pl)
+            if not phase_tri and nlive - removed < target * 0.97 and done > 0:
+                continue                      # 接近目标时不要一步迈过头
+            qa = mesh.quads[alive]
+            sig = _topology_signature(qa, mesh.tris, n)
+            # 记下这条弦的一环邻域，批内其它弦不得再碰
+            nbr = np.zeros(n, bool)
+            nbr[ring] = True
+            if len(qa):
+                nbr[qa[nbr[qa].any(1)].ravel()] = True
+            if len(mesh.tris):
+                nbr[mesh.tris[nbr[mesh.tris].any(1)].ravel()] = True
+            if _apply(mesh, c, pl, sig, alive):
+                touched |= nbr
+                done += 1
+                nlive -= removed
+                worst = max(worst, cost)
+        mesh.quads = mesh.quads[alive]
+        if history is not None:
+            history.append((_live_vertices(mesh), worst))
+        if verbose:
+            print(f"  round: verts {_live_vertices(mesh)} quads {len(mesh.quads)} "
+                  f"tris {len(mesh.tris)} applied {done} worst {worst:.3e}")
+        if done == 0:
+            stall += 1
+            if phase_tri:
+                phase_tri = False
+                stall = 0
+            elif stall >= 2 or batch_frac >= 1.0:
+                break
+            else:
+                batch_frac = 1.0             # 放开批量上限再试一轮
+        else:
+            stall = 0
+        if phase_tri and len(mesh.tris) == 0:
+            phase_tri = False
+    _compact(mesh)
+    return mesh
+
+
+# --------------------------------------------------------------------------- #
+# 极限位置与位置修正
+# --------------------------------------------------------------------------- #
+
+def limit_positions(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] = None) -> np.ndarray:
+    """Catmull–Clark 极限位置。内部顶点用价 n 的极限模板，边界顶点用三次 B 样条的
+    (1,4,1)/6，角点（corner 为真，或边界上只属于一个面的顶点）不动。"""
+    n = len(v)
+    out = v.copy()
+    if len(quads) == 0:
+        return out
+    bkeys, _, _ = _boundary_and_nonmanifold(quads, np.zeros((0, 3), np.int64), n)
+    isb = np.zeros(n, bool)
+    bn = np.zeros((n, 3))
+    bdeg = np.zeros(n, int)
+    if len(bkeys):
+        a, b = bkeys // n, bkeys % n
+        isb[a] = True; isb[b] = True
+        np.add.at(bn, a, v[b]); np.add.at(bn, b, v[a])
+        np.add.at(bdeg, a, 1); np.add.at(bdeg, b, 1)
+    val = np.bincount(quads.ravel(), minlength=n)
+    # 边邻点之和（每条边一次）与对角点之和（每个面一次）
+    ek = np.unique(_edge_keys(quads, np.roll(quads, -1, axis=1), n).ravel())
+    ea, eb = ek // n, ek % n
+    esum = np.zeros((n, 3))
+    np.add.at(esum, ea, v[eb]); np.add.at(esum, eb, v[ea])
+    ecnt = np.bincount(np.concatenate([ea, eb]), minlength=n)
+    fsum = np.zeros((n, 3))
+    for k in range(4):
+        np.add.at(fsum, quads[:, k], v[quads[:, (k + 2) & 3]])
+    inner = (~isb) & (val > 0)
+    nn = ecnt[inner].astype(np.float64)
+    out[inner] = (nn[:, None] ** 2 * v[inner] + 4.0 * esum[inner] + fsum[inner]) / (nn * (nn + 5.0))[:, None]
+    bd = isb & (bdeg == 2)
+    if corner is not None:
+        bd &= ~corner
+    bd &= val > 1                       # 只属于一个面的边界顶点是角
+    out[bd] = (4.0 * v[bd] + bn[bd]) / 6.0
+    return out
+
+
+def _closest_on_triangles(p: np.ndarray, tri_pts: np.ndarray) -> np.ndarray:
+    """点 p 到一组三角形（k,3,3）的最近点。"""
+    a, b, c = tri_pts[:, 0], tri_pts[:, 1], tri_pts[:, 2]
+    ab, ac, ap = b - a, c - a, p - a
+    d1 = (ab * ap).sum(1); d2 = (ac * ap).sum(1)
+    bp = p - b
+    d3 = (ab * bp).sum(1); d4 = (ac * bp).sum(1)
+    cp = p - c
+    d5 = (ab * cp).sum(1); d6 = (ac * cp).sum(1)
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    res = np.empty_like(a)
+    done = np.zeros(len(a), bool)
+
+    def put(mask, val):
+        m = mask & ~done
+        res[m] = val[m]
+        done[m] = True
+
+    put((d1 <= 0) & (d2 <= 0), a)
+    put((d3 >= 0) & (d4 <= d3), b)
+    put((d6 >= 0) & (d5 <= d6), c)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = d1 / (d1 - d3)
+        put((vc <= 0) & (d1 >= 0) & (d3 <= 0), a + t[:, None] * ab)
+        t = d2 / (d2 - d6)
+        put((vb <= 0) & (d2 >= 0) & (d6 <= 0), a + t[:, None] * ac)
+        t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        put((va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0), b + t[:, None] * (c - b))
+        den = va + vb + vc
+        vv = vb / den; ww = vc / den
+        put(np.ones(len(a), bool), a + ab * vv[:, None] + ac * ww[:, None])
+    d = np.linalg.norm(res - p, axis=1)
+    return res[int(np.nanargmin(d))]
+
+
+def _vertex_triangles(orig_t: np.ndarray, n: int) -> List[np.ndarray]:
+    order = np.argsort(orig_t.ravel(), kind="stable")
+    owner = orig_t.ravel()[order]
+    tri = order // 3
+    starts = np.searchsorted(owner, np.arange(n))
+    ends = np.searchsorted(owner, np.arange(n), side="right")
+    return [tri[s:e] for s, e in zip(starts, ends)]
+
+
+def fit_limit_to_surface(mesh: Mesh, iterations: int = 10, damping: float = 0.8) -> np.ndarray:
+    """调整笼顶点，使极限位置落在原曲面上。目标点只在该顶点代表的原顶点的相邻原三角形
+    里找（不跨层）。返回新的笼顶点位置（mesh.v 同步更新）。"""
+    vt = _vertex_triangles(mesh.orig_t, len(mesh.orig_v))
+    local = []
+    for r in mesh.reps:
+        ids = np.unique(np.concatenate([vt[i] for i in r])) if len(r) else np.zeros(0, np.int64)
+        local.append(mesh.orig_v[mesh.orig_t[ids]])
+    v0 = mesh.v.copy()
+    v = v0.copy()
+    target = v.copy()
+    for i in range(len(v)):
+        if len(local[i]):
+            target[i] = _closest_on_triangles(v[i], local[i])
+    # 每个顶点的活动范围：不超过它相邻边平均长度的一半（防止粗网格上迭代过冲出尖刺）
+    n = len(v)
+    ek = np.unique(_edge_keys(mesh.quads, np.roll(mesh.quads, -1, axis=1), n).ravel()) if len(mesh.quads) else np.zeros(0, np.int64)
+    ea, eb = ek // n, ek % n
+    el = np.linalg.norm(v0[ea] - v0[eb], axis=1)
+    esum = np.bincount(np.concatenate([ea, eb]), weights=np.concatenate([el, el]), minlength=n)
+    ecnt = np.maximum(np.bincount(np.concatenate([ea, eb]), minlength=n), 1)
+    reach = 0.5 * esum / ecnt
+    for it in range(iterations):
+        lim = limit_positions(v, mesh.quads, mesh.fixed | mesh.feature)
+        if it and it % 3 == 0:          # 目标随极限位置重新投影，沿切向滑到最近处
+            for i in range(len(v)):
+                if len(local[i]):
+                    target[i] = _closest_on_triangles(lim[i], local[i])
+        v = v + damping * (target - lim)
+        off = v - v0
+        ol = np.linalg.norm(off, axis=1)
+        over = ol > reach
+        if over.any():
+            v[over] = v0[over] + off[over] * (reach[over] / ol[over])[:, None]
+    mesh.v = v
+    return v
+
+
+def subdivide_cc(v: np.ndarray, quads: np.ndarray, corner: Optional[np.ndarray] = None,
+                 parent: Optional[np.ndarray] = None):
+    """一次 Catmull–Clark 细分（纯四边网格）。边界按三次 B 样条，角点不动。
+    返回 (新顶点, 新四边面, 每个新面的来源面编号, 新的角点掩码)。"""
+    n, m = len(v), len(quads)
+    if parent is None:
+        parent = np.arange(m)
+    fp = v[quads].mean(1)
+    ek_all = _edge_keys(quads, np.roll(quads, -1, axis=1), n)            # (m,4)
+    uk, inv, cnt = np.unique(ek_all.ravel(), return_inverse=True, return_counts=True)
+    inv = inv.reshape(m, 4)
+    ea, eb = uk // n, uk % n
+    mid = 0.5 * (v[ea] + v[eb])
+    fsum = np.zeros((len(uk), 3))
+    for k in range(4):
+        np.add.at(fsum, inv[:, k], fp)
+    interior_e = cnt == 2
+    ep = mid.copy()
+    ep[interior_e] = 0.5 * mid[interior_e] + 0.25 * fsum[interior_e]
+    val_f = np.bincount(quads.ravel(), minlength=n).astype(np.float64)
+    F = np.zeros((n, 3))
+    for k in range(4):
+        np.add.at(F, quads[:, k], fp)
+    R = np.zeros((n, 3))
+    ecount = np.zeros(n)
+    np.add.at(R, ea, mid); np.add.at(R, eb, mid)
+    np.add.at(ecount, ea, 1); np.add.at(ecount, eb, 1)
+    isb = np.zeros(n, bool)
+    be = ~interior_e
+    isb[ea[be]] = True; isb[eb[be]] = True
+    bsum = np.zeros((n, 3))
+    bdeg = np.zeros(n, int)
+    np.add.at(bsum, ea[be], v[eb[be]]); np.add.at(bsum, eb[be], v[ea[be]])
+    np.add.at(bdeg, ea[be], 1); np.add.at(bdeg, eb[be], 1)
+    nv = v.copy()
+    inner = (~isb) & (val_f > 0)
+    nn = ecount[inner]
+    nv[inner] = (F[inner] / val_f[inner, None] + 2.0 * R[inner] / nn[:, None]
+                 + (nn[:, None] - 3.0) * v[inner]) / nn[:, None]
+    bd = isb & (bdeg == 2) & (val_f > 1)
+    if corner is not None:
+        bd &= ~corner
+    nv[bd] = 0.75 * v[bd] + 0.125 * bsum[bd]
+    newv = np.concatenate([nv, ep, fp])
+    eoff, foff = n, n + len(uk)
+    fi = np.arange(m)
+    child = [np.stack([quads[:, k], eoff + inv[:, k], foff + fi, eoff + inv[:, (k + 3) & 3]], 1)
+             for k in range(4)]
+    newq = np.concatenate(child)
+    newparent = np.concatenate([parent] * 4)
+    newcorner = None
+    if corner is not None:
+        newcorner = np.zeros(len(newv), bool)
+        newcorner[:n] = corner
+    return newv, newq, newparent, newcorner
+
+
+def residual_to_original(mesh: Mesh, levels: int = 2) -> Dict[str, float]:
+    """每个原顶点到笼的细分曲面的距离（毫米）。曲面取 Catmull–Clark 细分 levels 次的网格
+    （模板面片逼近的就是这张极限曲面）。每个原顶点只在「代表它的笼顶点」相邻的面细分出来
+    的小面里找最近点，不跨层。"""
+    if len(mesh.quads) == 0:
+        return {"median_mm": 0.0, "p95_mm": 0.0, "max_mm": 0.0, "n": 0}
+    sv, sq, par, cr = mesh.v, mesh.quads, None, (mesh.fixed | mesh.feature)
+    for _ in range(levels):
+        sv, sq, par, cr = subdivide_cc(sv, sq, cr, par)
+    order = np.argsort(par, kind="stable")
+    ps = par[order]
+    starts = np.searchsorted(ps, np.arange(len(mesh.quads)))
+    ends = np.searchsorted(ps, np.arange(len(mesh.quads)), side="right")
+    n = len(mesh.v)
+    faces_of: List[List[int]] = [[] for _ in range(n)]
+    for f, q in enumerate(mesh.quads.tolist()):
+        for x in q:
+            faces_of[x].append(f)
+    d = []
+    for i in range(n):
+        fs = faces_of[i]
+        if not fs:
+            continue
+        sub = np.concatenate([order[starts[f]:ends[f]] for f in fs])
+        q = sq[sub]
+        tp = np.concatenate([sv[q[:, [0, 1, 2]]], sv[q[:, [0, 2, 3]]]])
+        for o in mesh.reps[i]:
+            c = _closest_on_triangles(mesh.orig_v[o], tp)
+            d.append(np.linalg.norm(c - mesh.orig_v[o]))
+    d = np.array(d) * 1000.0 if d else np.zeros(1)
+    return {"median_mm": float(np.median(d)), "p95_mm": float(np.percentile(d, 95)),
+            "max_mm": float(d.max()), "n": int(len(d))}
+
+
+def mesh_stats(mesh: Mesh) -> Dict[str, float]:
+    n = len(mesh.v)
+    euler, nm, pinch, nb = _topology_signature(mesh.quads, mesh.tris, n)
+    val = np.bincount(mesh.quads.ravel(), minlength=n) if len(mesh.quads) else np.zeros(n, int)
+    return {"vertices": _live_vertices(mesh), "quads": int(len(mesh.quads)),
+            "tris": int(len(mesh.tris)), "euler": euler, "nonmanifold_edges": nm,
+            "boundary_pinch": pinch, "boundary_edges": nb,
+            "max_valence": int(val.max()) if n else 0}
+
+
+# --------------------------------------------------------------------------- #
+# 多个分量共用一份预算
+# --------------------------------------------------------------------------- #
+
+def simplify_group(meshes: List[Mesh], total_target: int, cost0: float = 2e-5,
+                   growth: float = 1.25, history: Optional[list] = None,
+                   floors: Optional[Sequence[int]] = None, verbose: bool = False) -> float:
+    """把一组分量减到总顶点数不超过 total_target。
+
+    所有分量共用一个代价门槛 τ：每个分量各自收缩到「最便宜的弦也比 τ 贵」为止，然后把 τ
+    放大一档再来。代价是到原曲面的加权平方距离，可以跨分量比较，所以这等价于在所有分量
+    里统一挑最便宜的弦收缩——点数自然流向弯得厉害、细节多的分量。
+    floors[i] 是第 i 个分量的顶点数下限。返回最后用到的 τ。
+    history 若给出，每档追加 (τ, 总顶点数, 各分量顶点数列表)。
+    """
+    tau = cost0
+    floors = list(floors) if floors is not None else [0] * len(meshes)
+    for m in meshes:                      # 先把三角形消掉，这一步不受 τ 约束
+        if len(m.tris):
+            simplify(m, target=10 ** 9, remove_tris=True)
+    while True:
+        total = sum(_live_vertices(m) for m in meshes)
+        if history is not None:
+            history.append((tau, total, [_live_vertices(m) for m in meshes]))
+        if verbose:
+            print(f"  tau {tau:.2e} total {total}")
+        if total <= total_target:
+            return tau
+        before = total
+        over = total - total_target
+        for m, fl in zip(meshes, floors):
+            nv = _live_vertices(m)
+            if nv <= fl:
+                continue
+            # 最后一档只允许减掉还多出来的部分，免得一步迈过头
+            simplify(m, target=max(fl, nv - over), max_cost=tau, remove_tris=False)
+            over = sum(_live_vertices(x) for x in meshes) - total_target
+            if over <= 0:
+                break
+        after = sum(_live_vertices(m) for m in meshes)
+        if after == before and tau > 1.0:
+            return tau                    # 再放大门槛也减不动了
+        tau *= growth

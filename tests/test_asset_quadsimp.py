@@ -1,100 +1,163 @@
-"""M2.4h 四边网格弦收缩：合成网格上的局部收缩与位置修正。"""
-from __future__ import annotations
-
+"""四边网格弦收缩（sru/asset/quadsimp.py）的合成测试。"""
 import numpy as np
 
-from sru.asset import quadsimp
+from sru.asset import quadsimp as qs
 
 
-def _grid(W, H, z=0.0):
-    v = np.array([[i, j, z] for j in range(H + 1) for i in range(W + 1)], float)
-    q = np.array([[j * (W + 1) + i, j * (W + 1) + i + 1,
-                   (j + 1) * (W + 1) + i + 1, (j + 1) * (W + 1) + i]
-                  for j in range(H) for i in range(W)], np.int64)
-    return v, q
+def _grid(nx, ny, fn=None, skip=None):
+    """(nx+1)×(ny+1) 个顶点的规则四边网格；返回顶点、四边面、对应的三角形。"""
+    xs, ys = np.meshgrid(np.arange(nx + 1), np.arange(ny + 1), indexing="ij")
+    v = np.stack([xs.ravel() * 0.01, ys.ravel() * 0.01, np.zeros(xs.size)], 1)
+    if fn is not None:
+        v = fn(v)
+    idx = lambda i, j: i * (ny + 1) + j
+    quads = []
+    for i in range(nx):
+        for j in range(ny):
+            if skip is not None and skip(i, j):
+                continue
+            quads.append([idx(i, j), idx(i + 1, j), idx(i + 1, j + 1), idx(i, j + 1)])
+    quads = np.array(quads)
+    tris = np.concatenate([quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    return v, quads, tris
 
 
-def _reps(n):
-    return [{i} for i in range(n)]
+def _boundary_vertices(quads, n):
+    e = np.sort(np.stack([quads, np.roll(quads, -1, 1)], 2).reshape(-1, 2), 1)
+    k, c = np.unique(e[:, 0] * n + e[:, 1], return_counts=True)
+    b = k[c == 1]
+    return np.unique(np.concatenate([b // n, b % n]))
 
 
-def test_polychord_collapse_keeps_pure_quads_and_corners():
-    v, q = _grid(8, 8)
-    be, bv, _ = quadsimp._boundary_info(q)
-    ba = quadsimp.boundary_angles(v, q)
-    ch = quadsimp.full_chord(q, quadsimp._edge_face_maps(q)[0], 0, 0)
-    ok, v2, q2, r2, cost = quadsimp.try_collapse(v, q, ch, _reps(len(v)), be, ba)
-    assert ok
-    assert q2.shape[1] == 4
-    assert np.all([len(set(map(int, row))) == 4 for row in q2])
-    assert len(v2) < len(v)
-    # 边界矩形范围不变
-    assert np.allclose(v2.min(axis=0)[:2], v.min(axis=0)[:2])
-    assert np.allclose(v2.max(axis=0)[:2], v.max(axis=0)[:2])
+def test_plane_stays_pure_quad_and_keeps_outline():
+    v, q, t = _grid(12, 10)
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    before = qs.mesh_stats(m)
+    qs.simplify(m, 40)
+    st = qs.mesh_stats(m)
+    assert st["tris"] == 0 and st["vertices"] <= 45
+    assert st["euler"] == before["euler"] == 1
+    # 四个角还在，外轮廓仍是原来的矩形
+    for c in ([0, 0], [0.12, 0], [0, 0.10], [0.12, 0.10]):
+        assert np.min(np.linalg.norm(m.v[:, :2] - c, axis=1)) < 1e-9
+    b = _boundary_vertices(m.quads, len(m.v))
+    p = m.v[b]
+    on_edge = (np.isclose(p[:, 0], 0) | np.isclose(p[:, 0], 0.12) |
+               np.isclose(p[:, 1], 0) | np.isclose(p[:, 1], 0.10))
+    assert on_edge.all()
+    assert np.abs(m.v[:, 2]).max() < 1e-9
 
 
 def test_slit_is_not_glued():
-    # 6×4 网格，中间挖掉一列面形成从下边界到中部的缺口
-    v, q = _grid(6, 4)
-    keep = []
-    for fi, f in enumerate(q):
-        # 第 2 列、下半部分的面移除
-        j, i = divmod(fi, 6)
-        if i == 2 and j < 2:
-            continue
-        keep.append(fi)
-    q = q[keep]
-    be0, _, _ = quadsimp._boundary_info(q)
-    v2, q2, reps, st = quadsimp.simplify(v, q, None, target=14, max_steps=60)
-    assert st["collapses"] > 0
-    assert np.all([len(set(map(int, row))) == 4 for row in q2])
-    # 缺口两侧的边界边仍然存在（没有把缺口粘死）
-    be1, _, _ = quadsimp._boundary_info(q2)
-    assert len(be1) >= 2
+    # 中间一列面从底边起缺掉一半：一条缺口
+    v, q, t = _grid(9, 12, skip=lambda i, j: i == 4 and j < 7)
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    before = qs.mesh_stats(m)
+    qs.simplify(m, 40)
+    st = qs.mesh_stats(m)
+    assert st["euler"] == before["euler"]
+    assert st["nonmanifold_edges"] == 0 and st["boundary_pinch"] == 0
+    # 缺口两侧的面仍然不相连：缺口中线上不应出现被面覆盖的点
+    mid_x = 0.045
+    for f in m.quads:
+        p = m.v[f]
+        if p[:, 1].max() < 0.06:
+            assert not (p[:, 0].min() < mid_x - 1e-9 and p[:, 0].max() > mid_x + 1e-9)
 
 
-def test_tapered_tip_kept():
-    # 一条 2 宽、逐渐收成一点的条带；尖端顶点必须保留在同一位置
-    v = []
-    q = []
-    L = 6
-    for j in range(L + 1):
-        w = max(0, 2 - j // 3)
-        if w == 0:
-            v.append([1.0, j, 0.0])
-        else:
-            v.append([0.0, j, 0.0])
-            v.append([1.0, j, 0.0])
-    # 手工建面太绕，这里用三角形收尾的退化格：只检查位置修正不动边界角点
+def test_tapered_curl_keeps_tip_and_stays_close():
+    # 一条卷曲、末端收尖的发带：宽 3 格、长 40 格
+    def shape(v):
+        s = v[:, 1] / 0.40
+        w = (v[:, 0] - 0.015) * (1.0 - 0.95 * s)
+        ang = 2.5 * s
+        r = 0.08
+        return np.stack([w, r * np.sin(ang), r * (1 - np.cos(ang))], 1)
+    v, q, t = _grid(3, 40, fn=shape)
+    tip = v[np.argmax(v[:, 1] * 0 + np.arange(len(v)) % 41 == 40)]
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    qs.simplify(m, 36)
+    qs.fit_limit_to_surface(m)
+    r = qs.residual_to_original(m)
+    assert qs.mesh_stats(m)["tris"] == 0
+    assert r["p95_mm"] < 1.5, r
+    ends = v[[40, 81, 122, 163]]            # 发梢一排四个原顶点
+    for e in ends[[0, -1]]:
+        assert np.min(np.linalg.norm(m.v - e, axis=1)) < 2e-3
+
+
+def test_polar_grid_collapses():
+    rings, spokes = 8, 16
+    v = [[0.0, 0.0, 0.0]]
+    for r in range(1, rings + 1):
+        for s in range(spokes):
+            a = 2 * np.pi * s / spokes
+            v.append([0.01 * r * np.cos(a), 0.01 * r * np.sin(a), -0.0004 * r * r])
     v = np.array(v)
-    v2, q2 = _grid(4, 6)
-    be, bv, _ = quadsimp._boundary_info(q2)
-    ba = quadsimp.boundary_angles(v2, q2)
-    ch = quadsimp.full_chord(q2, quadsimp._edge_face_maps(q2)[0], 0, 0)
-    ok, nv, nq, nr, _ = quadsimp.try_collapse(v2, q2, ch, _reps(len(v2)), be, ba)
-    assert ok
-    P, _ = quadsimp.correct_positions(nv, nq, nr, v2, iterations=6)
-    assert np.allclose(P[0], nv[0])
-    assert np.allclose(P[-1], nv[-1])
+    idx = lambda r, s: 1 + (r - 1) * spokes + s % spokes
+    quads, tris = [], []
+    for s in range(spokes):
+        tris.append([0, idx(1, s), idx(1, s + 1)])
+        for r in range(1, rings):
+            quads.append([idx(r, s), idx(r + 1, s), idx(r + 1, s + 1), idx(r, s + 1)])
+    quads, tris = np.array(quads), np.array(tris)
+    all_t = np.concatenate([tris, quads[:, [0, 1, 2]], quads[:, [0, 2, 3]]])
+    m = qs.build_mesh(v, all_t, quads, tris)
+    before = qs.mesh_stats(m)
+    qs.simplify(m, 40)
+    st = qs.mesh_stats(m)
+    assert st["euler"] == before["euler"]
+    assert st["vertices"] < before["vertices"] // 2
+    assert st["nonmanifold_edges"] == 0
 
 
-def test_correct_positions_reaches_limit():
-    v, q = _grid(4, 4)
-    reps = _reps(len(v))
-    P, targets = quadsimp.correct_positions(v, q, reps, v, iterations=8)
-    lim = quadsimp.catmull_clark_limit_positions(P, q)
-    # 迭代让极限位置尽量靠近目标；边界规则下不保证完全等于原顶点
-    assert np.abs(P - lim).max() < 1.0
+def test_two_overlapping_layers_do_not_interact():
+    v1, q1, t1 = _grid(8, 8)
+    v2, q2, t2 = _grid(8, 8, fn=lambda v: v + [0.003, 0.002, 0.0005])
+    n = len(v1)
+    v = np.concatenate([v1, v2]); q = np.concatenate([q1, q2 + n]); t = np.concatenate([t1, t2 + n])
+    m = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+    qs.simplify(m, 50)
+    qs.fit_limit_to_surface(m)
+    # 每个笼顶点代表的原顶点都来自同一层
+    for r in m.reps:
+        assert (r < n).all() or (r >= n).all()
+    z = m.v[:, 2]
+    assert np.all((np.abs(z) < 1e-6) | (np.abs(z - 0.0005) < 1e-6))
 
 
-def test_two_layers_do_not_interfere():
-    va, qa = _grid(4, 4, z=0.0)
-    vb, qb = _grid(4, 4, z=0.01)
-    _, q2a, _, _ = quadsimp.simplify(va, qa, None, target=9, max_steps=20)
-    _, q2b, _, _ = quadsimp.simplify(vb, qb, None, target=9, max_steps=20)
-    assert q2a.shape[0] == q2b.shape[0]
-    # 合并后仍然两层（z 两个值），没有粘成一层
-    v = np.vstack([va, vb])
-    q = np.vstack([qa, qb + len(va)])
-    _, q2, _, st = quadsimp.simplify(v, q, None, target=18, max_steps=20)
-    assert st["collapses"] >= 1
+def test_triangles_are_removed_through_chords():
+    v, q, t = _grid(8, 8)
+    # 把一个四边面拆回两个三角形，模拟配对失败的零星三角形
+    keep = np.ones(len(q), bool); keep[27] = False
+    left = np.array([q[27][[0, 1, 2]], q[27][[0, 2, 3]]])
+    m = qs.build_mesh(v, t, q[keep], left)
+    qs.simplify(m, 60)
+    st = qs.mesh_stats(m)
+    assert st["tris"] == 0 and st["euler"] == 1
+
+
+def test_group_budget_goes_to_the_curved_part():
+    flat_v, flat_q, flat_t = _grid(10, 10)
+    def bend(v):
+        a = v[:, 1] / 0.10 * 3.0
+        return np.stack([v[:, 0], 0.03 * np.sin(a), 0.03 * (1 - np.cos(a))], 1)
+    cur_v, cur_q, cur_t = _grid(10, 10, fn=bend)
+    a = qs.build_mesh(flat_v, flat_t, flat_q, np.zeros((0, 3), int))
+    b = qs.build_mesh(cur_v, cur_t, cur_q, np.zeros((0, 3), int))
+    hist = []
+    qs.simplify_group([a, b], 80, history=hist)
+    na, nb = qs.mesh_stats(a)["vertices"], qs.mesh_stats(b)["vertices"]
+    assert na + nb <= 80
+    assert nb > na                       # 弯的那片留下更多控制点
+    assert [h[1] for h in hist] == sorted([h[1] for h in hist], reverse=True)
+
+
+def test_deterministic():
+    v, q, t = _grid(10, 9, fn=lambda v: v + np.stack([0 * v[:, 0], 0 * v[:, 0], 0.5 * v[:, 0] ** 2], 1))
+    out = []
+    for _ in range(2):
+        m = qs.build_mesh(v, t, q, np.zeros((0, 3), int))
+        qs.simplify(m, 30)
+        out.append((m.v.copy(), m.quads.copy()))
+    assert np.array_equal(out[0][0], out[1][0]) and np.array_equal(out[0][1], out[1][1])
