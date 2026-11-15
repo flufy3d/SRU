@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00030000
+FORMAT_VERSION = 0x00040000
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -117,6 +117,8 @@ class SruAsset:
     bake_color: List[np.ndarray] = field(default_factory=list)
     bake_alpha: List[np.ndarray] = field(default_factory=list)
     bake_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    # 0 = RGB565 直存；1 = 4x4 块、4 色 + 2 位索引（BC1 式，解码只要移位/加）
+    bake_color_mode: int = 0
 
     @property
     def num_control_points(self) -> int:
@@ -366,7 +368,9 @@ def write_sru(path, asset: SruAsset) -> None:
             step = np.asarray(asset.bake_disp_step_q16, dtype=np.int64).reshape(P)
             flags = (np.asarray(asset.bake_flags, dtype=np.int64).reshape(P)
                      if np.asarray(asset.bake_flags).size else np.zeros(P, dtype=np.int64))
-            parts = [struct.pack("<BBBB", 2, 8, 1, 8), struct.pack("<I", P),
+            cmode = int(getattr(asset, "bake_color_mode", 0))
+            parts = [struct.pack("<BBBB", 3 if cmode else 2, 8, 2 if cmode else 1, 8),
+                     struct.pack("<I", P),
                      lv.astype(np.uint8).tobytes(), step.astype("<i4").tobytes(),
                      flags.astype(np.uint8).tobytes()]
             for p in range(P):
@@ -376,11 +380,76 @@ def write_sru(path, asset: SruAsset) -> None:
                 a = np.asarray(asset.bake_alpha[p], dtype=np.uint8).reshape(L, L)
                 fl = int(flags[p])
                 parts.append(d.reshape(-1)[:1].tobytes() if (fl & 1) else d.tobytes())
-                parts.append(c.reshape(-1)[:1].astype("<u2").tobytes() if (fl & 2)
-                             else c.astype("<u2").tobytes())
+                if fl & 2:
+                    parts.append(c.reshape(-1)[:1].astype("<u2").tobytes())
+                elif cmode:
+                    parts.append(_bc1_encode(c))
+                else:
+                    parts.append(c.astype("<u2").tobytes())
                 if not (fl & 4):
                     parts.append(a.tobytes())
             _write_chunk(f, CHUNK_BAKE, b"".join(parts))
+
+
+def _bc1_encode(c):
+    """(L,L) uint16 RGB565 -> BC1 式块字节（每 4x4 块两个 565 端点 + 2 位索引）。"""
+    c = np.asarray(c, dtype=np.int64)
+    L = c.shape[0]
+    r = ((c >> 11) & 31) << 3
+    g = ((c >> 5) & 63) << 2
+    b = (c & 31) << 3
+    rgb = np.stack([r, g, b], -1)
+    pad = np.zeros(((L + 3) // 4 * 4, (L + 3) // 4 * 4, 3), dtype=np.int64)
+    pad[:L, :L] = rgb
+    nb = (L + 3) // 4
+    out = bytearray()
+    for by in range(nb):
+        for bx in range(nb):
+            blk = pad[by * 4:by * 4 + 4, bx * 4:bx * 4 + 4].reshape(-1, 3)
+            lo = blk.min(0)
+            hi = blk.max(0)
+            if np.all(hi == lo):
+                lo = hi
+            lv = np.stack([lo, hi,
+                           (2 * lo + hi + 1.5) // 3,
+                           (lo + 2 * hi + 1.5) // 3]).astype(np.int64)
+            d = ((blk[:, None, :] - lv[None, :, :]) ** 2).sum(-1)
+            idx = d.argmin(1)
+            c0 = (int(lo[0] >> 3) << 11) | (int(lo[1] >> 2) << 5) | int(lo[2] >> 3)
+            c1 = (int(hi[0] >> 3) << 11) | (int(hi[1] >> 2) << 5) | int(hi[2] >> 3)
+            bits = 0
+            for k, v in enumerate(idx):
+                bits |= int(v) << (2 * k)
+            out += struct.pack("<HHI", c0, c1, bits)
+    return bytes(out)
+
+
+def _bc1_decode(raw, L):
+    """BC1 块字节 -> (L,L) uint16 RGB565（整数、向量化解码）。"""
+    B = (L + 3) // 4
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 8).astype(np.int64)
+    c0 = arr[:, 0] | (arr[:, 1] << 8)
+    c1 = arr[:, 2] | (arr[:, 3] << 8)
+    bits = arr[:, 4] | (arr[:, 5] << 8) | (arr[:, 6] << 16) | (arr[:, 7] << 24)
+
+    def _rgb(c):
+        return np.stack([((c >> 11) & 31) << 3, ((c >> 5) & 63) << 2, (c & 31) << 3], -1)
+
+    a = _rgb(c0)
+    b = _rgb(c1)
+    lv = np.stack([a, b, (2 * a + b + 1) // 3, (a + 2 * b + 1) // 3], axis=1)  # (nb,4,3)
+    nb = lv.shape[0]
+    shifts = (2 * np.arange(16))[None, :]
+    idx = (bits[:, None] >> shifts) & 3                                       # (nb,16)
+    col = lv[np.arange(nb)[:, None], idx]                                     # (nb,16,3)
+    col = col.reshape(nb, 4, 4, 3)
+    side = B
+    grid = col.reshape(side, side, 4, 4, 3).transpose(0, 2, 1, 3, 4).reshape(side * 4, side * 4, 3)
+    r = grid[..., 0] >> 3
+    g = grid[..., 1] >> 2
+    bb = grid[..., 2] >> 3
+    out = (r << 11) | (g << 5) | bb
+    return out[:L, :L].reshape(-1).astype(np.uint16)
 
 
 def _write_chunk(f, ctype, payload):
@@ -662,35 +731,43 @@ def read_sru(path) -> SruAsset:
     bake_step = np.zeros(0, dtype=np.int32)
     bake_disp, bake_color, bake_alpha = [], [], []
     bake_flags = np.zeros(0, dtype=np.uint8)
+    bake_color_mode = 0
     if CHUNK_BAKE in chunks:
         b = chunks[CHUNK_BAKE]
         if len(b) < 12:
             raise SruFormatError("BAKE chunk 过短")
         ver, dbits, cfmt, abits = struct.unpack("<BBBB", b[:4])
         Pb = struct.unpack("<I", b[4:8])[0]
-        if ver not in (1, 2) or dbits != 8 or cfmt != 1 or abits != 8:
+        if ver not in (1, 2, 3) or dbits != 8 or cfmt not in (1, 2) or abits != 8:
             raise SruFormatError(f"未知 BAKE 版本/格式 {ver}/{dbits}/{cfmt}/{abits}")
         oo = 8
-        need = Pb + 4 * Pb + (Pb if ver == 2 else 0)
+        need = Pb + 4 * Pb + (Pb if ver >= 2 else 0)
         if oo + need > len(b):
             raise SruFormatError("BAKE 头数据不足")
         bake_lv = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
         bake_step = np.frombuffer(b[oo:oo + 4 * Pb], dtype="<i4").copy(); oo += 4 * Pb
-        if ver == 2:
+        if ver >= 2:
             bake_flags = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
         for p in range(Pb):
             L = int(1 << int(bake_lv[p]))
-            f = int(bake_flags[p]) if ver == 2 else 0
+            f = int(bake_flags[p]) if ver >= 2 else 0
             nd = 1 if (f & 1) else L * L
-            nc = 1 if (f & 2) else L * L
+            nc = 1 if (f & 2) else (((L + 3) // 4) ** 2 * 8 if cfmt == 2 else L * L)
             na = 0 if (f & 4) else L * L
-            if oo + nd + nc * 2 + na > len(b):
+            nc_bytes = nc if (cfmt == 2 and not (f & 2)) else nc * 2
+            if oo + nd + nc_bytes + na > len(b):
                 raise SruFormatError("BAKE 数据不足")
             d = np.frombuffer(b[oo:oo + nd], dtype=np.uint8).copy(); oo += nd
-            c = np.frombuffer(b[oo:oo + nc * 2], dtype="<u2").copy(); oo += nc * 2
+            if cfmt == 2 and not (f & 2):
+                raw = np.frombuffer(b[oo:oo + nc], dtype=np.uint8).copy(); oo += nc
+                c = _bc1_decode(raw, L)
+            else:
+                c = np.frombuffer(b[oo:oo + nc * 2], dtype="<u2").copy(); oo += nc * 2
             a = (np.frombuffer(b[oo:oo + na], dtype=np.uint8).copy()
                  if na else np.full(L * L, 255, np.uint8)); oo += na
             bake_disp.append((np.full(L * L, d[0], np.uint8) if (f & 1) else d).reshape(L, L))
+            if ver == 3:
+                bake_color_mode = 1
             bake_color.append((np.full(L * L, c[0], np.uint16) if (f & 2) else c).reshape(L, L))
             bake_alpha.append(a.reshape(L, L))
 
@@ -739,6 +816,7 @@ def read_sru(path) -> SruAsset:
         bake_color=bake_color,
         bake_alpha=bake_alpha,
         bake_flags=bake_flags,
+        bake_color_mode=bake_color_mode,
     )
     return asset
 

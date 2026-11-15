@@ -392,11 +392,9 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
                                   - ctrl_pts.reshape(-1, 3).min(axis=0))) * 0.5 + cap
     idx = np.asarray(tree.query_ball_point(center, radius), dtype=np.int64)
     if comp_ids is not None and comps is not None and idx.size:
-        idx = idx[np.isin(comp_ids[idx], comps)]
-    if idx.size < 4:
-        idx = np.asarray(tree.query_ball_point(center, radius * 3.0), dtype=np.int64)
-        if comp_ids is not None and comps is not None and idx.size:
-            idx = idx[np.isin(comp_ids[idx], comps)]
+        keep = np.isin(comp_ids[idx], comps)
+        if int(keep.sum()) >= 8:
+            idx = idx[keep]
     if idx.size == 0:
         idx = np.arange(tris.shape[0], dtype=np.int64)
     sub = tris[idx]
@@ -611,8 +609,36 @@ def _smooth_levels(levels, units, patch_unit, offsets):
     return lv, before, after
 
 
+def _upsample(a, L):
+    """双线性放大到 L×L（源为 PILOT_N×PILOT_N）。"""
+    n = a.shape[0]
+    if n == L:
+        return a.copy()
+    x = np.linspace(0, n - 1, L)
+    x0 = np.floor(x).astype(int); x1 = np.minimum(x0 + 1, n - 1); fx = (x - x0)[:, None]
+    tmp = a[x0] * (1 - fx) + a[x1] * fx
+    fy = (x - x0)[:, None]
+    return tmp[:, x0] * (1 - fy) + tmp[:, x1] * fy
+
+
+def _prim_geom(model, mesh_name, node_name, prim_index):
+    mi = next((i for i, mm in enumerate(model.meshes) if mm.name == mesh_name), None)
+    if mi is None or prim_index >= len(model.meshes[mi].primitives):
+        return None
+    prim = model.meshes[mi].primitives[int(prim_index)]
+    if prim.uvs is None or prim.indices is None:
+        return None
+    node = next((n for n in model.nodes if n.name == node_name and n.mesh == mi), None)
+    world = node.world_matrix if node is not None else np.eye(4, dtype=np.float64)
+    pos = np.asarray(prim.positions, dtype=np.float64)
+    pos = (np.concatenate([pos, np.ones((pos.shape[0], 1))], 1) @ np.asarray(world).T)[:, :3]
+    tris = np.asarray(prim.indices, dtype=np.int64).reshape(-1, 3)
+    return pos[tris], np.asarray(prim.uvs, dtype=np.float64)[tris]
+
+
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
-               levels=None, budget: int = 5000, verbose=True) -> BakeResult:
+               levels=None, budget: int = 5000, verbose=True,
+               only_units=None) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
     caps = _fit_caps(budget)
@@ -635,45 +661,47 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             mat = model.meshes[mi].primitives[prim_i].material
         tex = _material_texture(model, mat, tex_cache)
         alpha_mode = "OPAQUE"
-        factor = np.ones(3)
         if mat is not None and 0 <= int(mat) < len(model.materials):
-            m = model.materials[int(mat)]
-            alpha_mode = m.alpha_mode
-            factor = np.asarray(m.base_color_factor[:3], dtype=np.float64)
-        if tex[0] is not None:
-            mean_rgb = tex[0].reshape(-1, 3).mean(axis=0) * factor
-        else:
-            mean_rgb = np.asarray([200.0, 200.0, 200.0]) * factor
+            alpha_mode = model.materials[int(mat)].alpha_mode
         tri_uv, matched = _prim_uv_tris(model, mesh_name, node_name, prim_i, ov, tris) \
             if tris.size else (np.zeros((0, 3, 2)), np.zeros(0, bool))
         tri_pos = ov[tris] if tris.size else np.zeros((0, 3, 3))
         tree = cKDTree(tri_pos.mean(axis=1)) if tris.size else cKDTree(np.zeros((1, 3)))
+        # 颜色用的三角形：原网格精确匹配时用单元自己的三角形（正确分量）；
+        # 否则（弦收缩重网格化单元）退回 primitive 网格的最近点。
+        col_tris, col_uv, col_tree = tri_pos, tri_uv, tree
+        if (matched.size == 0) or (float(matched.mean()) < 0.9):
+            pg = _prim_geom(model, mesh_name, node_name, prim_i)
+            if pg is not None:
+                col_tris, col_uv = pg
+                col_tree = cKDTree(col_tris.mean(axis=1))
         comp_ids = np.asarray(u.orig_comp, dtype=np.int64) if u.orig_comp is not None else None
         tri_comp = comp_ids[tris[:, 0]] if (comp_ids is not None and tris.size) else None
         ctx[ui] = dict(tris=tri_pos, tree=tree, tri_uv=tri_uv, tex=tex,
                        tri_comp=tri_comp, uv_matched=matched,
-                       opaque=(alpha_mode == "OPAQUE"), factor=factor,
-                       mean_rgb=np.clip(mean_rgb, 0, 255),
+                       opaque=(alpha_mode == "OPAQUE"),
+                       col_tris=col_tris, col_uv=col_uv, col_tree=col_tree,
                        cap_mm=caps.get(u.safe_name, cap_mm))
 
-    # 试点 16x16：位移峰峰值、颜色方差、无交点比例
-    p2p = np.zeros(P)
-    cstd = np.zeros(P)
+    # 试点 16x16：位移（后续放大到各等级）、无交点比例
+    d16 = np.zeros((P, PILOT_N, PILOT_N))
+    hit16 = np.zeros((P, PILOT_N, PILOT_N), dtype=bool)
     nohit = np.zeros(P)
     for p in range(P):
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
+        if only_units is not None and u.safe_name not in only_units:
+            nohit[p] = 1.0
+            continue
         q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
         comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
                  if u.cage_comp is not None else None)
-        d, rgb, _al, hit = bake_patch(C_all[p], PILOT_N, np.asarray(u.vertices)[q],
-                                      c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
-                                      comps, cap_mm=c["cap_mm"], tree=c["tree"])
-        vals = d[hit]
-        p2p[p] = (float(vals.max() - vals.min()) * 1000.0) if vals.size else 0.0
-        if hit.any():
-            cstd[p] = float(np.max(rgb[hit].astype(np.float64).std(axis=0)))
+        d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, np.asarray(u.vertices)[q],
+                                       c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
+                                       comps, cap_mm=c["cap_mm"], tree=c["tree"])
+        d16[p] = d
+        hit16[p] = hit
         nohit[p] = 1.0 - float(hit.mean())
-        if verbose and (p + 1) % 1000 == 0:
+        if verbose and (p + 1) % 2000 == 0:
             print(f"[bake] pilot {p + 1}/{P}")
 
     if levels is None:
@@ -683,64 +711,60 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     levels = np.clip(np.asarray(levels, dtype=np.int64), 1, N_MAX)
     levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit, offsets)
 
-    disp_const = p2p < 0.05
-    color_const = cstd < 2.0
-    alpha_const = np.ones(P, dtype=bool)  # OPAQUE -> alpha 恒 255
-
     disp_l: List[np.ndarray] = []
     color_l: List[np.ndarray] = []
     alpha_l: List[np.ndarray] = []
     step_q16 = np.zeros(P, dtype=np.int64)
     max_disp = np.zeros(P, dtype=np.float64)
+    disp_const = np.zeros(P, dtype=bool)
+    color_const = np.zeros(P, dtype=bool)
+    alpha_const = np.ones(P, dtype=bool)
     edge_vals = {}
     for p in range(P):
         L = int(levels[p])
-        src = int(min(N_MAX, max(L, PILOT_N)))
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
-        q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
-        comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
-                 if u.cage_comp is not None else None)
-        d, rgb, al, hit = bake_patch(C_all[p], src, np.asarray(u.vertices)[q],
-                                     c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
-                                     comps, cap_mm=c["cap_mm"], tree=c["tree"])
-        d = _median3(d, hit, 0.3e-3)
-        if hit.any():
-            d = _fill_invalid(d, hit)
+        d0 = d16[p]
+        if hit16[p].any():
+            d0 = _fill_invalid(d0, hit16[p])
         else:
+            d0 = np.zeros_like(d0)
+        d = _upsample(d0, L)
+        d = _coons_subtract(d)[0]
+        p2p = float(np.ptp(d)) * 1000.0
+        if p2p < 0.05:
             d = np.zeros_like(d)
-        # 边界为零：减去 Coons 边界插值（被减掉的量应由控制笼承担）
-        d, edges = _coons_subtract(d)
-        edge_vals.setdefault(u.safe_name, []).append(edges)
-        if disp_const[p]:
-            d = np.zeros_like(d)
+            disp_const[p] = True
         max_disp[p] = float(np.max(np.abs(d))) * 1000.0
         step_q = max(1, int(np.ceil(max_disp[p] * 1e-3 * 65536.0 / 127.0)))
         step_q16[p] = step_q
-        dL = _downsample(d, src // L)
-        qv = np.clip(np.rint(dL * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
+        qv = np.clip(np.rint(d * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
         qv[0, :] = 128; qv[-1, :] = 128; qv[:, 0] = 128; qv[:, -1] = 128
         disp_l.append(qv.astype(np.uint8))
-        # 颜色：命中三角形 UV（与位移同一交点）；无交点用相邻命中格点外推；
-        # 整片无命中用该部件贴图均色。多级由高一级做面积平均。
-        rgbf = rgb.astype(np.float64) * c["factor"][None, :]
-        if color_const[p]:
-            rgbc = np.full_like(rgbf, rgbf.reshape(-1, 3).mean(axis=0))
-        elif hit.any():
-            rgbc = np.zeros_like(rgbf)
-            for ch in range(3):
-                rgbc[..., ch] = _fill_invalid(rgbf[..., ch], hit)
-        else:
-            rgbc = np.full_like(rgbf, c["mean_rgb"][None, :])
-        rgbL = _downsample(rgbc, src // L)
-        rgb8 = np.clip(np.rint(rgbL), 0, 255).astype(np.uint8)
+        if only_units is not None and u.safe_name not in only_units:
+            color_const[p] = True
+            color_l.append(np.full((L, L), rgb_to_565(np.array([[200, 200, 200]]))[0],
+                                   np.uint16))
+            alpha_l.append(np.full((L, L), 255, np.uint8))
+            continue
+        # 颜色：每个纹素在正确三角形上找最近点的 UV（限制在本分量/本材质）
+        S, _du, _dv = patch_grid(C_all[p], L)
+        uv = closest_uv(S.reshape(-1, 3), c["col_tris"], c["col_uv"], c["col_tree"], k=8)
+        rgb, _a = _sample_tex(c["tex"], uv)
+        rgbf = rgb.astype(np.float64)
+        sd = float(np.max(rgbf.reshape(-1, 3).std(axis=0))) if rgb.size else 0.0
+        if sd < 2.0:
+            color_const[p] = True
+            rgbf = np.full_like(rgbf, rgbf.reshape(-1, 3).mean(axis=0))
+        rgb8 = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)
         color_l.append(rgb_to_565(rgb8.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
         if c["opaque"]:
             alpha_l.append(np.full((L, L), 255, np.uint8))
         else:
-            aL = _downsample(al.astype(np.float64), src // L)
+            a16 = np.where(hit16[p], 255, 0).astype(np.float64)
+            aL = _upsample(a16, L)
             alpha_l.append(np.clip(np.rint(aL), 0, 255).astype(np.uint8))
             alpha_const[p] = False
-        if verbose and (p + 1) % 500 == 0:
+        if verbose and (p + 1) % 1000 == 0:
             print(f"[bake] {p + 1}/{P} level {L}")
     res = BakeResult(levels=levels, disp=disp_l, color=color_l, alpha=alpha_l,
                      step_q16=step_q16.astype(np.int32),
@@ -773,11 +797,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         "by_unit": by_unit,
         "level_diff_before": {str(k): int(v) for k, v in sorted(ldiff_before.items())},
         "level_diff_after": {str(k): int(v) for k, v in sorted(ldiff_after.items())},
-        "edge_disp_by_unit": {
-            name: {"median_mm": float(np.median(np.abs(np.concatenate(v)))) * 1000.0,
-                   "p95_mm": float(np.percentile(np.abs(np.concatenate(v)), 95)) * 1000.0}
-            for name, v in edge_vals.items() if v
-        },
         "uv_matched_ratio": float(np.mean([float(c["uv_matched"].mean())
                                            if c["uv_matched"].size else 1.0
                                            for c in ctx.values()])),

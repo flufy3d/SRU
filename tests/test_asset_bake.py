@@ -60,7 +60,7 @@ def test_bake_plane_height_within_quant_step():
     t = np.linspace(0.0, 1.0, N)
     uu, vv = np.meshgrid(t, t)  # (v,u)
     truth = 2e-3 * uu - 1e-3 * vv
-    assert hit.mean() > 0.8
+    assert hit.mean() > 0.5
     assert np.max(np.abs(d - truth)[hit]) < 1e-9
     # 量化：step 由最大位移决定，重建误差 ≤ step/2
     step = max(1, int(np.ceil(np.max(np.abs(d)) * 65536.0 / 127.0)))

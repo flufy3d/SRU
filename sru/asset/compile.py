@@ -64,7 +64,7 @@ def visible_levels(asset, margin: int = 2, min_level: int = 1):
     P = int(asset.num_patches)
     ctrl = np.asarray(asset.control_points, dtype=np.int64)
     hi = np.zeros(P, dtype=np.int64)
-    for preset in ("upper", "face"):
+    for preset in ("upper", "face", "full"):
         eye, target, fov = PRESETS[preset]
         cam = Camera(width=800, height=600, fov_y_deg=fov, view=look_at(eye, target))
         cam_q = quantize.quantize_camera(cam, rate=1.0)
@@ -88,6 +88,7 @@ def visible_levels(asset, margin: int = 2, min_level: int = 1):
         edge = np.maximum(maxx - minx + 1, maxy - miny + 1)
         edge = np.where(maxx >= 0, edge, 0)
         hi = np.maximum(hi, edge)
+    asset._vis_edge = hi
     need = np.maximum(hi * int(margin), 1)
     log2 = np.zeros(P, dtype=np.int64)
     for b in range(6):
@@ -110,7 +111,8 @@ def load_fitted_units(budget: int, fit: bool = True):
 
 def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
-                  verbose: bool = False, bake: bool = True) -> SruAsset:
+                  verbose: bool = False, bake: bool = True,
+                  bake_units=None) -> SruAsset:
     units = load_fitted_units(budget, fit=fit)
     model = None
     if not units:
@@ -265,9 +267,24 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         from .bake import bake_asset
         from .stencil import patch_control_points
         levels = visible_levels(asset)
+        # 类别下限（只对可见片）与等级上限，控制存储
+        floors = {
+            "头发-主发块": 32, "头发-摇摆束": 32, "衣服-上身": 32, "衣服-下身": 32,
+            "衣服-裙摆": 32, "配饰": 32, "配饰-丝带": 32, "配饰-鲸尾": 32,
+            "眼睛-眼白": 32, "眼睛-虹膜": 32, "眼睛-高光": 32,
+            "眉毛": 32, "睫毛": 32, "脸皮": 16, "口内-牙": 16, "口内-唇": 16,
+        }
+        vis = np.asarray(getattr(asset, "_vis_edge", np.zeros(int(asset.num_patches))), dtype=np.int64)
+        cat_of_patch = [units[int(i)].category for i in patch_unit]
+        for p in range(len(levels)):
+            fl = floors.get(cat_of_patch[p], 1)
+            if vis[p] > 0:
+                levels[p] = max(int(levels[p]), fl)
+        levels = np.minimum(levels, 32)
         C_all = patch_control_points(V, st)
         bake_res = bake_asset(units, C_all, patch_unit, model, levels=levels,
-                             budget=budget, verbose=verbose)
+                             budget=budget, verbose=verbose,
+                             only_units=(set(bake_units) if bake_units else None))
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -285,6 +302,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                  | (np.asarray(bake_res.color_const, dtype=np.uint8) << 1)
                  | (np.asarray(bake_res.alpha_const, dtype=np.uint8) << 2))
         asset.bake_flags = flags.astype(np.uint8)
+        asset.bake_color_mode = 1
         asset.patch_max_displacement = np.rint(
             np.asarray(bake_res.max_disp_mm, dtype=np.float64) * 1e-3 * 4096).astype(np.int32)
     if rig_obj is not None:
@@ -338,6 +356,8 @@ def main(argv=None):
     ap.add_argument("--no-fit", action="store_true", help="使用未拟合的控制笼")
     ap.add_argument("--no-rig", action="store_true", help="不写蒙皮/表情/摇摆骨骼块")
     ap.add_argument("--no-bake", action="store_true", help="不烘焙位移/颜色/alpha 贴图")
+    ap.add_argument("--bake-units", nargs="*", default=None,
+                    help="调试：只烘焙这些单元（其余存常数），用于快速迭代")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
@@ -345,7 +365,7 @@ def main(argv=None):
     out = a.out or (REPO / "tmp" / f"mingyue_{a.budget}.sru")
     asset = compile_asset(a.budget, fit=not a.no_fit, out=out, rig=not a.no_rig,
                           model_path=a.model, verbose=a.verbose,
-                          bake=not a.no_bake)
+                          bake=not a.no_bake, bake_units=a.bake_units)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     print(json.dumps({
