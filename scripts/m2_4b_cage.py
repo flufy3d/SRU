@@ -511,6 +511,9 @@ FACET_ANGLE = 10.0
 FACET_MAX_VERTS = 60
 FACET_RATIO = 0.70
 _NO_CREASE_CATEGORIES = ("头发-主发块", "头发-摇摆束")
+import os as _os
+RUFFLE_DIV = int(_os.environ.get('SRU_RUFFLE_DIV', 6))    # 荷叶边带状网格：原顶点数 / 这个数 = 目标点数
+RUFFLE_MAX = int(_os.environ.get('SRU_RUFFLE_MAX', 420))
 RUFFLE_MIN_VERTS = 400     # 只对大片做荷叶边判定
 RUFFLE_TRIAL_FRAC = 0.12   # 试收缩的目标比例
 RUFFLE_STALL = 1.8         # 试收缩结果超过目标这么多倍就当荷叶边处理
@@ -677,7 +680,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                 # 扫掠网格，只保外形包络，褶子留给位移贴图。
                 face_group = u.category in _FACE_QS
                 if not u.category.startswith("头发") and not face_group and _is_ruffle(mesh):
-                    tgt = int(np.clip(pv.shape[0] // 14, 60, 170))
+                    tgt = int(np.clip(pv.shape[0] // RUFFLE_DIV, 60, RUFFLE_MAX))
                     g = (gc.tube_grid(pv, pt, tgt) if _two_rims(pv, pt) else None)                         or gc.sheet_grid(pv, pt, tgt)
                     if g is not None and g.quads.shape[0] > 0:
                         ruffles.append((u.safe_name, int(c.index), np.asarray(g.vertices, np.float64),
