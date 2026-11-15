@@ -1815,7 +1815,7 @@ lambert_shade = shade
 
 # ---- M2.5 延迟着色：按 G-buffer 的面片号 + u8/v8 读位移/颜色/alpha 贴图 ----
 
-def sample_patch_map_q8(map_arr, patch_id, u8, v8):
+def sample_patch_map_q8(map_arr, patch_id, u8, v8, channels=None):
     """整数双线性采样 (P,S,S)。
 
     u8/v8 是 G-buffer 里的 8 位参数；S 为 2 的幂时每个纹素对应 256/S 个刻度，
@@ -1843,6 +1843,42 @@ def sample_patch_map_q8(map_arr, patch_id, u8, v8):
     bot = a01 * (256 - fu) + a11 * fu
     out = (top * (256 - fv) + bot * fv) >> 16
     return np.where(pid >= 0, out, 0)
+
+
+def sample_patch_map_565(map_arr, patch_id, u8, v8):
+    """RGB565 的小数采样：按通道插值，避免打包整数的进位串色。
+
+    返回 (r5, g6, b5) 三个整数数组（0..31 / 0..63 / 0..31）。
+    """
+    m = np.asarray(map_arr, dtype=np.int64)
+    S = int(m.shape[1])
+    if m.ndim != 3 or S < 2 or int(m.shape[2]) != S:
+        raise ValueError("map_arr 必须是 (P,S,S)")
+    pid = np.asarray(patch_id, dtype=np.int64)
+    pu = np.clip(np.asarray(u8, dtype=np.int64), 0, 255) * S
+    pv = np.clip(np.asarray(v8, dtype=np.int64), 0, 255) * S
+    iu0 = np.clip(pu >> 8, 0, S - 1)
+    iv0 = np.clip(pv >> 8, 0, S - 1)
+    fu = pu & 255
+    fv = pv & 255
+    iu1 = np.clip(iu0 + 1, 0, S - 1)
+    iv1 = np.clip(iv0 + 1, 0, S - 1)
+    pp = np.clip(pid, 0, m.shape[0] - 1)
+    a00 = m[pp, iv0, iu0]
+    a10 = m[pp, iv0, iu1]
+    a01 = m[pp, iv1, iu0]
+    a11 = m[pp, iv1, iu1]
+    out = []
+    for shift, mask in ((11, 31), (5, 63), (0, 31)):
+        c00 = (a00 >> shift) & mask
+        c10 = (a10 >> shift) & mask
+        c01 = (a01 >> shift) & mask
+        c11 = (a11 >> shift) & mask
+        top = c00 * (256 - fu) + c10 * fu
+        bot = c01 * (256 - fu) + c11 * fu
+        c = (top * (256 - fv) + bot * fv) >> 16
+        out.append(np.where(pid >= 0, c, 0))
+    return out[0], out[1], out[2]
 
 
 def unpack_rgb565(vals):
@@ -1887,8 +1923,11 @@ def deferred_color(frame, color_map=None, alpha_map=None, alpha_threshold=128,
     lam = ambient + (diffuse * dot) // (1 << 28)
     lam = np.clip(lam, 0, 255).astype(np.int64).reshape(h, w)
     if color_map is not None:
-        vals = sample_patch_map_q8(color_map, pid, u8, v8)
-        rgb = unpack_rgb565(vals).astype(np.int64)
+        r5, g6, b5 = sample_patch_map_565(color_map, pid, u8, v8)
+        r8 = (r5 << 3) | (r5 >> 2)
+        g8 = (g6 << 2) | (g6 >> 4)
+        b8 = (b5 << 3) | (b5 >> 2)
+        rgb = np.stack([r8, g8, b8], axis=-1).astype(np.int64)
         rgb = (rgb * lam[..., None]) // 255
     else:
         rgb = np.repeat(lam[..., None], 3, axis=2)
