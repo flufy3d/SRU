@@ -163,7 +163,8 @@ class Prepared:
                  "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal",
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
                  "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
-                 "qcull", "qbucket")
+                 "qcull", "qbucket",
+                 "cull_backface_count", "cull_backface_samples")
 
 
 def _sample_attr_q16(attr_map, vpatch, vu, vv):
@@ -198,12 +199,46 @@ def _sample_attr_q16(attr_map, vpatch, vu, vv):
     return (top * (one - fv) + bot * fv) >> 32
 
 
+def _backface_cull(pc, sc, cam, flip_flag: bool, margin_px: int = 2,
+                   disp_px: int = 0) -> bool:
+    """片级保守背面剔除：16 个 Bézier 控制点投影成的 3×3 格，全部同号背向才剔。
+
+    判据（全整数）：把 4×4 控制点逐格投影到屏幕（y 向下），每格两条边向量叉积
+    `cross = eu_x*ev_y - eu_y*ev_x`（单位 px²）。正面朝向时 9 个 cross 同为负（屏幕 y 向下，
+    原网格的逆时针正面在屏幕上顺时针），背面时同为正；`flip` 的片相反。只有 9 个格
+    全部背向、且最小的 |cross| ≥ margin_px² 时才剔除 —— 任何一个格子可能正对相机就不剔。
+
+    带位移时：位移沿法线，不改变朝向；但掠射的片可能被位移推出轮廓。保守条件写成
+    `min|cross| > 4 * disp_px * L`，其中 `disp_px` 是最大位移在屏幕上的像素数、`L` 是
+    该片最长格边的像素长度（移动每个角最多 disp_px，叉积最多变 2*disp_px*L）。
+    """
+    pxg, pyg, validg = golden._project_ctrl_points(np.asarray(pc)[None, ...], sc, cam)
+    if not bool(validg[0].all()):
+        return False
+    pxg = pxg[0]; pyg = pyg[0]
+    crosses = []
+    edge = 1
+    for i in range(3):
+        for j in range(3):
+            eu_x = int(pxg[i + 1, j] - pxg[i, j]); eu_y = int(pyg[i + 1, j] - pyg[i, j])
+            ev_x = int(pxg[i, j + 1] - pxg[i, j]); ev_y = int(pyg[i, j + 1] - pyg[i, j])
+            crosses.append(eu_x * ev_y - eu_y * ev_x)
+            edge = max(edge, abs(eu_x), abs(eu_y), abs(ev_x), abs(ev_y))
+    cr = np.asarray(crosses, dtype=np.int64)
+    need = max(int(margin_px) * int(margin_px), 4 * int(disp_px) * int(edge))
+    if flip_flag:
+        return bool(np.all(cr < 0) and (-cr).min() >= need)
+    return bool(np.all(cr > 0) and cr.min() >= need)
+
+
 def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             k_cap: int = golden.K_CAP, split_max_depth: int = golden.SPLIT_MAX_DEPTH,
             max_k: int = None, order=None, force_ks=None,
             attr_map=None, disp_map=None, disp_step_q16=None, disp_zero: int = 128,
             alpha_map=None, alpha_threshold: int = 128,
-            normal_after_disp: str = "keep") -> Prepared:
+            normal_after_disp: str = "keep",
+            cull_backface: bool = False, double_sided=None, flip=None,
+            cull_margin_px: int = 2, disp_px: int = 0) -> Prepared:
     """面片设置 + 自适应拆分 + 切分 + 投影 + 法线，返回全部顶点与四边形。
 
     force_ks: 仅实验/测试用，{原始面片号: (ku,kv)} 强制该片的目标幂次（子片继承
@@ -250,6 +285,10 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
 
     discarded = 0
     undersampled = 0
+    bf_ds = None if double_sided is None else np.asarray(double_sided).ravel().astype(bool)
+    bf_flip = None if flip is None else np.asarray(flip).ravel().astype(bool)
+    cull_backface_count = 0
+    cull_backface_samples = 0
     bitwidth_splits = 0
     max_bits = 0
     ready = []
@@ -260,6 +299,15 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         if not bool(vis_arr[n]) or bool(cross_arr[n]):
             discarded += 1
             continue
+        if cull_backface:
+            ds_n = True if bf_ds is None or int(n) >= bf_ds.shape[0] else bool(bf_ds[int(n)])
+            if not ds_n:
+                fl_n = False if bf_flip is None or int(n) >= bf_flip.shape[0] else bool(bf_flip[int(n)])
+                if _backface_cull(pc_all[n], sc, cam, fl_n, cull_margin_px, disp_px):
+                    cull_backface_count += 1
+                    cull_backface_samples += (((1 << int(ku_orig[n])) + 1)
+                                              * ((1 << int(kv_orig[n])) + 1))
+                    continue
         pending = [(np.asarray(pc_all[n], dtype=np.int64), 0, 0, 0, 0)]
         patch_undersampled = False
         while pending:
@@ -538,6 +586,8 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         v_offset += M * spp
 
     prep = Prepared()
+    prep.cull_backface_count = 0
+    prep.cull_backface_samples = 0
     prep.width = W
     prep.height = H
     prep.basis = basis
@@ -578,6 +628,8 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     prep.accepted = accepted
     prep.patch_index = patch_index
     prep.pc_all = pc_all
+    prep.cull_backface_count = int(cull_backface_count)
+    prep.cull_backface_samples = int(cull_backface_samples)
     prep.n_vertices = int(prep.vx.shape[0])
     prep.n_quads = int(prep.q0.shape[0])
     prep.subs = [{

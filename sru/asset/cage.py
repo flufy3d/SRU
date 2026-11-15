@@ -30,6 +30,7 @@ class CageUnit:
     orig_comp: np.ndarray | None = None   # 每个原顶点属于哪个分量
     pin_boundary: bool = False
     no_fit: bool = False
+    double_sided: bool = True
 
 
 def resolve_root(budget: int, root: Path | None = None) -> Path:
@@ -79,9 +80,11 @@ def load_units(budget: int, root: Path | None = None) -> List[CageUnit]:
             else:
                 ov = np.zeros((0, 3), dtype=np.float64)
                 ot = np.zeros((0, 3), dtype=np.int64)
+        ds = (bool(int(d["double_sided"])) if "double_sided" in d.files
+              else bool(row.get("double_sided", 1)))
         out.append(CageUnit(name, row.get("category", ""), row.get("group", ""),
                             v, q, ov, ot, int(row.get("target", 0)), src,
-                            cage_comp, orig_comp, pin_boundary, no_fit))
+                            cage_comp, orig_comp, pin_boundary, no_fit, ds))
     return out
 
 

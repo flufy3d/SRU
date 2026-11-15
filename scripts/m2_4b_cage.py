@@ -669,6 +669,9 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         remap[used] = np.arange(int(used.sum()))
         v = m.v[used]
         q = remap[m.quads]
+        # 弦收缩的四边面只保证环绕顺序（ribbon.pair_quads 的 [p,u,q,w]），绕向可能反过来。
+        # 用原网格的最近点法线统一：与参考法线反向的片翻成 [a,d,c,b]。
+        q = gc.orient_quads_each(v, q, m.orig_v, m.orig_t)
         rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
                      "quads": int(len(q)), "route": "quadsimp",
                      "residual_median_mm": r["median_mm"], "residual_p95_mm": r["p95_mm"],
@@ -680,6 +683,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
         ent[3].append(rows[-1])
         ent[4] += len(v)
     for name, ci, v, q, pv, pt, rlabel in ruffles:
+        q = gc.orient_quads_each(v, q, pv, pt)
         d = np.sqrt(((quadsimp.limit_positions(v, q)[:, None, :] - pv[None, :, :]) ** 2).sum(2)).min(1) * 1000.0
         rows.append({"unit": name, "comp": ci, "target": int(len(v)), "actual": int(len(v)),
                      "quads": int(len(q)), "route": rlabel,
@@ -708,6 +712,64 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
+
+
+
+
+def _stamp_orientation_and_double_sided(out_dir: Path, units, model, manifest):
+    """后处理：把每个单元的四边面逐面按原网格法线对齐，并把 double_sided 写进 npz 与 manifest。
+
+    依据：单元所属 VRM 图元的材质的 `doubleSided`。一个单元由多个图元拼成时任一为双面就标双面。
+    朝向一致率（法线同向的四边面占比）修正前后都记进 manifest，供文档用。
+    """
+    ds_by_mesh = {}
+    for mesh in model.meshes:
+        for pi, prim in enumerate(mesh.primitives):
+            mat = prim.material
+            flag = False
+            if mat is not None and 0 <= int(mat) < len(model.materials):
+                flag = bool(getattr(model.materials[int(mat)], "double_sided", False))
+            ds_by_mesh[(mesh.name, int(pi))] = flag
+    flags = {}
+    for u in units:
+        vals = [ds_by_mesh.get((c.source_mesh, int(c.prim_index)), False) for c in u.components]
+        flags[u.safe_name] = bool(any(vals))
+    rows = {r["safe_name"]: r for r in manifest["units"]}
+    for name, flag in flags.items():
+        f = out_dir / f"{name}.npz"
+        op = out_dir / "orig" / f"{name}.npz"
+        if not f.exists():
+            continue
+        d = np.load(f)
+        data = {k: d[k] for k in d.files}
+        if op.exists():
+            o = np.load(op)
+            ov = np.asarray(o["vertices"], np.float64)
+            ot = np.asarray(o["triangles"], np.int64)
+            v = np.asarray(d["vertices"], np.float64)
+            q = np.asarray(d["quads"], np.int64)
+            if len(q) and len(ot):
+                p = v[q]
+                fn = np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1])
+                ln = np.linalg.norm(fn, axis=1)
+                ln[ln < 1e-30] = 1.0
+                fn = fn / ln[:, None]
+                _, rn = gc.closest_points_and_normals(p.mean(axis=1), ov, ot, k=8)
+                dot = np.einsum("ij,ij->i", fn, np.asarray(rn, np.float64))
+                before = float((dot > 0).mean())
+                q2 = gc.orient_quads_each(v, q, ov, ot)
+                p2 = v[q2]
+                fn2 = np.cross(p2[:, 2] - p2[:, 0], p2[:, 3] - p2[:, 1])
+                ln2 = np.linalg.norm(fn2, axis=1)
+                ln2[ln2 < 1e-30] = 1.0
+                fn2 = fn2 / ln2[:, None]
+                after = float((np.einsum("ij,ij->i", fn2, np.asarray(rn, np.float64)) > 0).mean())
+                data["quads"] = q2.astype(np.int32)
+                if name in rows:
+                    rows[name]["orientation_before"] = round(before, 4)
+                    rows[name]["orientation_after"] = round(after, 4)
+        np.savez(f, **data, double_sided=np.int8(flag))
+    return flags
 
 
 def main():
@@ -918,6 +980,7 @@ def main():
             for k in ("pinch_vertices_split", "verts_added", "pinch_sectors",
                       "degenerate_quads_removed", "duplicate_quads_removed")},
     }
+    _stamp_orientation_and_double_sided(out_dir, units, model, manifest)
     (out_dir / "_summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False),
                                            encoding="utf-8")
     (out_dir / "_manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False),

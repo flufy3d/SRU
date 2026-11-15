@@ -29,11 +29,13 @@ from sru.asset.format import read_sru  # noqa: E402
 OUT = ROOT / "tmp" / "m1_9_cycles.json"
 
 
-def patch_table(case, g_px=4.0, hiz=False, order=None, chord_px=None):
+def patch_table(case, g_px=4.0, hiz=False, order=None, chord_px=None,
+                cull_backface=False, double_sided=None, flip=None):
     prep = fill.prepare(case.ctrl_q, case.index, case.basis, case.cam_q,
                         fill.density_from_g(int(g_px * 16),
                                             int(chord_px * 16) if chord_px else 0),
-                        order=order)
+                        order=order, cull_backface=cull_backface,
+                        double_sided=double_sided, flip=flip)
     st = fill.stitch_prepared(prep)
     writes = fill._fill_quads(prep, "exact_interp", 0, "interp")
     frame = fill.render_prepared(prep, rule="exact_interp",
@@ -55,9 +57,11 @@ def patch_table(case, g_px=4.0, hiz=False, order=None, chord_px=None):
     uniq = np.unique(key)
     ncov = np.bincount(uniq // (W * H), minlength=P)
     cyc = nv + 12 * nq + 2 * nw
-    return dict(prep=prep, frame=frame, writes=writes, nv=nv, nq=nq, nw=nw,
+    ncu = int(getattr(prep, "cull_backface_count", 0))
+    cyc_total = int(cyc.sum()) + 4 * ncu    # 背面剔除：每片 4 拍判定成本（假设）
+    return dict(prep=prep, frame=frame, writes=writes, nv=nv, nq=nq, nw=nw, cyc_total=cyc_total,
                 nfin=nfin, ncov=ncov, cyc=cyc, P=P, stitch=st,
-                qseam=np.asarray(prep.qseam, dtype=bool),
+                qseam=np.asarray(prep.qseam, dtype=bool), ncull=ncu,
                 vnz=np.asarray(prep.vnz, dtype=np.int64),
                 vsub=np.asarray(prep.vsub, dtype=np.int64),
                 qsub=np.asarray(prep.qsub, dtype=np.int64))
@@ -93,6 +97,8 @@ def main(argv=None):
     ap.add_argument("--presets", nargs="*", default=["upper", "face", "full"])
     ap.add_argument("--g", type=float, default=4.0)
     ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--cull-backface", action="store_true",
+                    help="单面片做片级保守背面剔除（每片 4 拍判定成本）")
     ap.add_argument("--json", type=Path, default=OUT)
     args = ap.parse_args(argv)
     asset = read_sru(ROOT / args.asset if not Path(args.asset).is_absolute() else args.asset)
@@ -102,8 +108,10 @@ def main(argv=None):
     payload = {"asset": str(args.asset), "g_px": args.g, "presets": {}}
     for preset in args.presets:
         case = ref3.mingyue_cases([preset], asset_path=args.asset)[0]
-        t = patch_table(case, args.g)
-        cyc = int(t["cyc"].sum())
+        t = patch_table(case, args.g, cull_backface=args.cull_backface,
+                        double_sided=np.asarray(asset.patch_double_sided),
+                        flip=np.asarray(asset.patch_flip))
+        cyc = int(t["cyc_total"])
         dec = decompose_writes(t, case)
         nfin = t["nfin"]
         nq = t["nq"]
@@ -149,6 +157,7 @@ def main(argv=None):
             patches=int(t["P"]), vertices=int(t["nv"].sum()),
             quads=int(nq.sum()), seam=int(t["qseam"].sum()),
             writes=int(t["nw"].sum()), cycles=cyc, units=cyc / 2.5e6,
+            culled=int(t["ncull"]),
             decompose=dec, dead=int(dead.sum()),
             dead_cycles=int(t["cyc"][dead].sum()),
             allback=int(allback.sum()), allback_cycles=int(t["cyc"][allback].sum()),

@@ -778,6 +778,27 @@ def orient_quads(v: np.ndarray, q: np.ndarray, ref_v: np.ndarray, ref_t: np.ndar
     return q
 
 
+def orient_quads_each(v: np.ndarray, q: np.ndarray, ref_v: np.ndarray, ref_t: np.ndarray) -> np.ndarray:
+    """逐面翻转绕向，使每个四边面的法线与原网格最近点法线同向（不是整批翻转）。
+
+    `orient_quads` 只按「全部面法线的和」决定整批翻不翻，适用于同一次重网格化出来的
+    规则网格；弦收缩的四边面绕向逐片随机（pair_quads 只保证环绕顺序），必须逐面判。
+    """
+    q = np.asarray(q, dtype=np.int64).reshape(-1, 4).copy()
+    if q.shape[0] == 0 or len(ref_t) == 0:
+        return q
+    v = np.asarray(v, dtype=np.float64)
+    p = v[q]
+    fn = np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1])
+    ln = np.linalg.norm(fn, axis=1)
+    ln[ln < 1e-30] = 1.0
+    fn = fn / ln[:, None]
+    _, rn = closest_points_and_normals(p.mean(axis=1), ref_v, ref_t, k=8)
+    flip = np.einsum("ij,ij->i", fn, np.asarray(rn, np.float64)) < 0
+    q[flip] = q[flip][:, ::-1]
+    return q
+
+
 def closest_points_and_normals(points, vertices, tris, k: int = 16):
     from .purequad import closest_points_and_normals as f
     return f(points, vertices, tris, k=k)
