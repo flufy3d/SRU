@@ -65,3 +65,45 @@ def test_underlap_ignores_boundaries_far_from_other():
     out, moved = gc.underlap_boundary(v, q, other, 0.05, 0.02, 0.01)
     assert moved == 0
     assert np.array_equal(out, v)
+
+
+def _notched_sheet(apex=0.75):
+    """上边界带一个凹口的长片：凹口底部比它内侧那一行还低（嘴唇人中的情形）。"""
+    nx, ny = 7, 4
+    xs = np.linspace(-3.0, 3.0, nx)
+    ys = np.array([0.0, 0.5, 0.8])
+    top = np.array([1.2, 1.2, 1.0, apex, 1.0, 1.2, 1.2])
+    v = []
+    for j in range(ny):
+        for i in range(nx):
+            y = top[i] if j == ny - 1 else ys[j]
+            v.append([xs[i], y, 0.0])
+    v = np.asarray(v, dtype=np.float64)
+    q = []
+    for j in range(ny - 1):
+        for i in range(nx - 1):
+            a = j * nx + i
+            b = a + 1
+            c = a + nx + 1
+            d = a + nx
+            q.append([a, d, c, b])
+    return v, np.asarray(q, dtype=np.int64), nx, ny
+
+
+def test_underlap_at_notch_moves_apex_out_of_the_notch():
+    """凹口底部的内层点比边界点高，外扩方向不能退化成沿边界（把凹口拉宽）。
+
+    上边界的凹口底部（apex）比它内侧那一行只低 0.05，所以「离开非边界邻点平均位置」
+    几乎指向 -y；正确的方向是相邻两条边界边的外法线平均，即离开凹口、朝 +y。
+    """
+    v, q, nx, ny = _notched_sheet(apex=0.75)
+    width, depth, tol = 0.05, 0.0, 0.01
+    other = v[(ny - 1) * nx:(ny - 1) * nx + nx]     # 上边界自己
+    out, moved = gc.underlap_boundary(v, q, other, width, depth, tol)
+    assert moved == nx
+    apex = (ny - 1) * nx + nx // 2
+    d = out[apex] - v[apex]
+    assert d[1] > 0.9 * width, d
+    assert abs(d[0]) < 0.2 * width, d
+    # 凹口两侧的上边界点也向外
+    assert out[(ny - 1) * nx + 2][1] > v[(ny - 1) * nx + 2][1] + 0.9 * width

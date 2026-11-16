@@ -2037,12 +2037,20 @@ def underlap_boundary(v, q, other_boundary_pts, width, depth, tol):
       tol                  只处理离 other_boundary_pts 不超过 tol 的边界顶点（米）。
 
     方向
-      朝外 = (顶点 - 它相邻的非边界顶点平均位置) 在切平面内的分量，归一化。
-             朝外方向落在曲面内（去掉法线分量），边界顶点沿它离开曲面主体。
+      朝外 = 相邻两条边界边在切平面里的外法线平均：每条边界边按四边面的绕向取
+             方向 t，外法线是 t × nhat（nhat 是面积加权法线）。绕向一致时这个叉积
+             统一指向「离开曲面主体」的一侧，尖角/凹口处两条边的法线相加就得到
+             凹口张开的方向。
+             边界邻点不是两条的顶点（捏点）退回「离开非边界邻点平均位置」。
       法线 = 相邻四边面的面积加权法线（cross 的模长正比于面积），归一化后取反。
 
-    离 other_boundary_pts 远的边界顶点（上下唇之间的嘴缝）不动；没有非边界邻点时
-    改用全部邻点的平均位置（凸边界上仍指向圈外），法线退化的顶点不动。全向量化。
+    为什么不用「离开非边界邻点平均位置」定方向：凹口底部的内层控制点可能比边界点
+    还靠外（嘴唇上唇正中的人中凹口就是这样），该做法在凹口底会算成沿边界切向，
+    外扩时把凹口拉宽而不是盖住。
+
+    离 other_boundary_pts 远的边界顶点（上下唇之间的嘴缝）不动；没有可用的边界边时
+    改用全部邻点的平均位置，法线退化的顶点不动。距离与法线部分全向量化，方向按
+    选中的边界顶点（嘴唇外圈 40 个）逐个算两条边的叉积。
 
     返回 (新顶点, 被移动的顶点个数)。宽度与深度都为 0 时原样返回。
     """
@@ -2057,8 +2065,9 @@ def underlap_boundary(v, q, other_boundary_pts, width, depth, tol):
         return v, 0
 
     # 1) 四边面的边：只被一个面使用的边就是开放边界边。
-    qe = np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]],
-                                 q[:, [2, 3]], q[:, [3, 0]]], axis=0), axis=1)
+    qe_dir = np.concatenate([q[:, [0, 1]], q[:, [1, 2]],
+                             q[:, [2, 3]], q[:, [3, 0]]], axis=0)
+    qe = np.sort(qe_dir, axis=1)
     qe = qe[qe[:, 0] != qe[:, 1]]
     ue, cnt = np.unique(qe, axis=0, return_counts=True)
     be = ue[cnt == 1]
@@ -2066,6 +2075,18 @@ def underlap_boundary(v, q, other_boundary_pts, width, depth, tol):
         return v, 0
     bmask = np.zeros(v.shape[0], dtype=bool)
     bmask[be.reshape(-1)] = True
+
+    # 1b) 同上，但保留四边面的绕向：边界边 (a,b) 的方向用于第 5 步的外法线。
+    valid = qe_dir[:, 0] != qe_dir[:, 1]
+    qe_dir = qe_dir[valid]
+    key = np.sort(qe_dir, axis=1)
+    _ukey, first, ucnt = np.unique(key, axis=0, return_index=True,
+                                  return_counts=True)
+    be_dir = qe_dir[first[ucnt == 1]]
+    v_edges: Dict[int, List[int]] = {}
+    for ei, (a_, b_) in enumerate(be_dir):
+        v_edges.setdefault(int(a_), []).append(ei)
+        v_edges.setdefault(int(b_), []).append(ei)
 
     # 2) 邻接：把无向边拆成双向，按顶点累加非边界邻点的位置。
     a = np.concatenate([ue[:, 0], ue[:, 1]])
@@ -2108,21 +2129,49 @@ def underlap_boundary(v, q, other_boundary_pts, width, depth, tol):
         return v, 0
     idx = bidx[take]
 
-    # 5) 朝外方向：离开非边界邻点的平均位置，投影到切平面。
+    # 5) 朝外方向：相邻两条边界边的外法线平均 t × nhat。
     nhat = nacc[idx] / nlen[idx][:, None]
-    has_nb = nb_cnt[idx] > 0.5
-    ref = np.where(has_nb[:, None],
-                   nb_sum[idx] / np.maximum(nb_cnt[idx], 1.0)[:, None],
-                   all_sum[idx] / np.maximum(all_cnt[idx], 1.0)[:, None])
-    outward = v[idx] - ref
-    outward -= (outward * nhat).sum(axis=1)[:, None] * nhat
-    olen = np.linalg.norm(outward, axis=1)
-    ok = olen > 1e-12
-    if not np.any(ok):
-        return v, 0
-    idx = idx[ok]
+    outward = np.zeros_like(v[idx])
+    fallback = np.ones(idx.size, dtype=bool)
+    for k in range(idx.size):
+        es = v_edges.get(int(idx[k]), [])
+        if len(es) != 2:
+            continue
+        acc = np.zeros(3)
+        ok_edges = True
+        for ei in es:
+            a_, b_ = be_dir[ei]
+            t = v[b_] - v[a_]
+            tl = float(np.linalg.norm(t))
+            if tl < 1e-18:
+                ok_edges = False
+                break
+            acc += np.cross(t / tl, nhat[k])
+        ol = float(np.linalg.norm(acc))
+        if ok_edges and ol > 1e-9:
+            outward[k] = acc / ol
+            fallback[k] = False
+    # 退路：离开非边界邻点的平均位置，投影到切平面。
+    if fallback.any():
+        has_nb = nb_cnt[idx] > 0.5
+        ref = np.where(has_nb[:, None],
+                       nb_sum[idx] / np.maximum(nb_cnt[idx], 1.0)[:, None],
+                       all_sum[idx] / np.maximum(all_cnt[idx], 1.0)[:, None])
+        out_old = v[idx] - ref
+        out_old -= (out_old * nhat).sum(axis=1)[:, None] * nhat
+        olen = np.linalg.norm(out_old, axis=1)
+        use = fallback & (olen > 1e-12)
+        if not np.any(use):
+            return v, 0
+        outward[use] = out_old[use] / olen[use][:, None]
+        keep_sel = (~fallback) | use
+    else:
+        keep_sel = ~fallback
+        if not np.any(keep_sel):
+            return v, 0
+    idx = idx[keep_sel]
     out = v.copy()
-    out[idx] += (width / olen[ok])[:, None] * outward[ok] - depth * nhat[ok]
+    out[idx] += width * outward[keep_sel] - depth * nhat[keep_sel]
     return out, int(idx.size)
 
 
