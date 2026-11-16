@@ -166,13 +166,36 @@ def sample_matrix(P: np.ndarray, quads: np.ndarray, n_samples: int = 8,
 
 
 def _correspondence(P: np.ndarray, st: StencilMesh, orig_v: np.ndarray,
-                    orig_t: np.ndarray, n_samples: int = 8):
-    """M2.4 风格的对应：最近点 + 采样法线一致性过滤 + 距离离群剔除。"""
+                    orig_t: np.ndarray, n_samples: int = 8,
+                    orig_comp: Optional[np.ndarray] = None,
+                    cage_comp: Optional[np.ndarray] = None):
+    """M2.4 风格的对应：最近点 + 采样法线一致性过滤 + 距离离群剔除。
+
+    `orig_comp` / `cage_comp` 给出时，每个采样点只在「它所在笼片所属分量」的原三角形里
+    找最近点：两个分量贴得很近时（上下两排牙齿相距约 2 mm）最近点会跨分量，
+    啮合类的表情位移（下颌下移 25 mm）就被搬到静止的一排上（实测 aa 曲面误差
+    中位 6.1 mm、渲染出一条横跨口腔的白块）。单分量单元不受影响。
+    """
     M, S = build_M(st, n_samples=n_samples)
     C = compute_C(P, st)
     nrm = sample_normals(C, n_samples=n_samples)
     pts = np.asarray(M @ P)
     cp, tri, bary = nearest_tri_bary(pts, orig_v, orig_t)
+    if orig_comp is not None and cage_comp is not None:
+        ot = np.asarray(orig_t, dtype=np.int64)
+        tri_comp = np.asarray(orig_comp, dtype=np.int64)[ot[:, 0]]
+        face_comp = np.asarray(cage_comp, dtype=np.int64)[
+            np.asarray(st.quads, dtype=np.int64)[np.arange(pts.shape[0]) // S, 0]]
+        mism = tri_comp[tri] != face_comp
+        for c in np.unique(face_comp[mism]):
+            sel = np.nonzero(mism & (face_comp == c))[0]
+            cand = np.nonzero(tri_comp == c)[0]
+            if not len(cand):
+                continue
+            cp2, tri2, bary2 = nearest_tri_bary(pts[sel], orig_v, ot[cand])
+            cp[sel] = cp2
+            tri[sel] = cand[tri2]
+            bary[sel] = bary2
     dist = np.linalg.norm(pts - cp, axis=1)
     tn = triangle_normals(orig_v, orig_t)[tri]
     keep = np.sum(nrm * tn, axis=1) > 0.15
@@ -482,8 +505,9 @@ def transfer_unit(cage_unit: CageUnit, src: UnitSource, expression_names: Sequen
     P = np.asarray(cage_unit.vertices, dtype=np.float64)
     quads = np.asarray(cage_unit.quads, dtype=np.int64)
     st = build_stencils(P, quads)
-    M, S, pts, cp, tri, bary, keep, dist = _correspondence(P, st, src.ov, src.ot,
-                                                           n_samples=n_samples)
+    M, S, pts, cp, tri, bary, keep, dist = _correspondence(
+        P, st, src.ov, src.ot, n_samples=n_samples,
+        orig_comp=cage_unit.orig_comp, cage_comp=cage_unit.cage_comp)
     V = P.shape[0]
     E = len(expression_names)
     Mk = M[keep]

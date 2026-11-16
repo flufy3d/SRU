@@ -15,6 +15,7 @@ from sru.asset.rig import (
     EXPR_FRAC_BITS,
     SKIN_WEIGHT_FRAC,
     UnitSource,
+    _correspondence,
     _top4,
     expression_control_points,
     lbs_points,
@@ -22,6 +23,7 @@ from sru.asset.rig import (
     quantize_skin_weights,
     transfer_unit,
 )
+from sru.asset.stencil import build_stencils
 
 REPO = Path(__file__).resolve().parents[1]
 MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
@@ -105,6 +107,60 @@ def test_expression_refit_on_synthetic_surface():
     neutral = evaluate_expression_unit(ur, 0, "direct")
     assert ev["surface"]["median_mm"] <= max(0.5, neutral["surface"]["median_mm"] * 3.0)
     assert ev["displacement"]["median_mm"] < 0.5
+
+
+def test_correspondence_respects_component():
+    """两层贴得很近的薄片：每片的采样点只能对到同分量的原三角形。
+
+    上下两排牙齿相距约 2 mm，最近点会跨分量；啮合类表情（下颌下移 25 mm）因此被搬到
+    静止的一排上。这里用两片相距 0.5 mm 的平面复现：笼片属于分量 0，但几何上离分量 1
+    更近，限制分量后必须仍对到分量 0。
+    """
+
+    def sheet(z, n=3, lo=-0.05, hi=0.05):
+        xs = np.linspace(lo, hi, n)
+        X, Y = np.meshgrid(xs, xs)
+        v = np.column_stack([X.ravel(), Y.ravel(), np.full(X.size, z)])
+        t = _tri_grid(n)
+        return v, t
+
+    v0, t0 = sheet(0.0)
+    v1, t1 = sheet(0.0005)
+    n0 = v0.shape[0]
+    ov = np.concatenate([v0, v1])
+    ot = np.concatenate([t0, t1 + n0])
+    orig_comp = np.concatenate([np.zeros(n0, np.int64), np.ones(n0, np.int64)])
+
+    P = np.array([[-0.005, -0.005, 0.0004], [0.005, -0.005, 0.0004],
+                  [0.005, 0.005, 0.0004], [-0.005, 0.005, 0.0004]])
+    quads = np.array([[0, 1, 2, 3]], dtype=np.int64)
+    st = build_stencils(P, quads)
+    M, S, pts, cp, tri, bary, keep, dist = _correspondence(
+        P, st, ov, ot, orig_comp=orig_comp, cage_comp=np.zeros(4, np.int64))
+    assert (ot[tri, 0] < n0).all(), "采样点跨到了另一个分量"
+    # 不限制时确实会跨（否则这个测试没有意义）
+    _, _, pts2, _, tri2, _, _, _ = _correspondence(P, st, ov, ot)
+    assert (ot[tri2, 0] >= n0).any()
+
+    # 端到端：分量 0 的目标位移是 +y 20 mm，分量 1 不动；笼属于分量 0。
+    D = np.zeros_like(ov)
+    D[:n0, 1] = 0.02
+    joints = np.zeros((ov.shape[0], 4), dtype=np.int64)
+    weights = np.zeros((ov.shape[0], 4), dtype=np.float64)
+    weights[:, 0] = 1.0
+    src = UnitSource("two_sheets", ov, ot, joints, weights,
+                     {"__target_0": D}, node_index=0)
+    cu = CageUnit("two_sheets", "口内-牙", "mouth", P, quads, ov, ot, 0, ["two_sheets"],
+                  orig_comp=orig_comp, cage_comp=np.zeros(4, np.int64))
+    ur = transfer_unit(cu, src, ["e"], [[{"node": 0, "index": 0, "weight": 1.0}]],
+                       n_samples=8)
+    fit_y = np.asarray(ur.expr_fit[:, 0, 1])
+    assert np.allclose(fit_y, 0.02, atol=2e-3), f"笼没跟着分量 0 走：{fit_y}"
+    # 去掉分量信息就会跟到分量 1（不动）上
+    cu2 = CageUnit("two_sheets", "口内-牙", "mouth", P, quads, ov, ot, 0, ["two_sheets"])
+    ur2 = transfer_unit(cu2, src, ["e"], [[{"node": 0, "index": 0, "weight": 1.0}]],
+                        n_samples=8)
+    assert np.abs(np.asarray(ur2.expr_fit[:, 0, 1])).max() < 2e-3
 
 
 def test_sparse_quantize_and_roundtrip(tmp_path):
