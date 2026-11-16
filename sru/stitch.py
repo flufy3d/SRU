@@ -167,7 +167,9 @@ def build(prep):
             nums = (int(p["num0"]) + t) << (D - int(p["E"]))
             V = np.asarray(p["V"], dtype=np.int64)
             if p["flip"]:
-                nums = top - nums
+                # 反向后仍要保证 N 与 V 一一对应且 **N 升序**：searchsorted / N[0],N[-1]
+                # 都假设升序。先反转再取补（只反转不取补会让 N 降序，扇形整段被跳过）。
+                nums = top - nums[::-1]
                 V = V[::-1].copy()
             p["N"] = nums
             p["V2"] = V
