@@ -149,7 +149,13 @@ _TOP = ("衣服-上身",)
 # 走弦收缩、但按「脸部小件」对待的类别：不做荷叶边/球/鼓判定，也不做小零件降级
 # （降级会把它们压成 12–24 点的平片）。口内四件都是几毫米到几厘米的开口薄壳，
 # 内壁、牙、舌原来的 template/grid/tube 路线会把开口封死或把细条压扁（M2.36）。
-_FACE_QS = ("口内-唇", "口内-内壁", "口内-牙", "口内-舌", "眼睛-眼白", "脸部-耳朵", "身体皮肤")
+# 睫毛、眉毛（M2.38）：45×11 mm / 50×10 mm 的薄片，sheet 路线在 30 / 45 点上只能
+# 还原包络，外眼角的尖刺（原→我们最大 3.9 mm）和睫毛线厚度都被抹掉；它们同样小于
+# 小零件阈值，必须靠这一组跳过降级才能留在弦收缩里。
+# 脸皮（M2.38）：下眼睑向眼窝内卷的那道折被保留旧笼（1387 点）的光滑面片抹平，
+# 原→我们在下眼睑一带 95 分位 3.5 mm、最大 4.8 mm，折里面偏红的贴图露出来。
+_FACE_QS = ("口内-唇", "口内-内壁", "口内-牙", "口内-舌", "眼睛-眼白", "脸部-耳朵",
+            "身体皮肤", "睫毛", "眉毛", "脸皮")
 _QA_KEEP["face_skin_Head_p0"] = 1393
 _QA_KEEP["body_skin_Body_p3"] = 250
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
@@ -157,7 +163,14 @@ TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
                             (("口内-唇",), 160), (("口内-内壁",), 170),
                             (("口内-牙",), 110), (("口内-舌",), 60),
                             (("眼睛-眼白",), 110),
-                            (("脸部-耳朵",), 250), (("身体皮肤",), 900)]}
+                            (("脸部-耳朵",), 250), (("身体皮肤",), 900),
+                            # M2.38：睫毛 / 眉毛 / 脸皮改走弦收缩，各给单独预算
+                            # （睫毛 30→75 点/侧、眉毛 45→57 点/侧、脸皮 1387→1796 点；
+                            # 并在 1800 点就抽不动了，给再多也不会多花点数）。
+                            (("睫毛",), 160), (("眉毛",), 120), (("脸皮",), 1800)]}
+# 睫毛、眉毛不再走 sheet/template 的 laces / brows 目标表（那两条预算只在 4000/3000 档还有用）。
+TIER[5000].pop("laces")
+TIER[5000].pop("brows")
 TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
 TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
 # 3000 档把脸皮压到 1000 点（M2.6 的 3000 档是 755 点 / 0.408 mm）
@@ -219,11 +232,11 @@ def allocate(units, budget: int):
     for name, total in t["keep"].items():
         one(name, total, "keep")
     # 2) 睫毛 / 牙齿 / 唇（重新做，点数提上去）
-    for name, total in t["laces"].items():
+    for name, total in t.get("laces", {}).items():
         one(name, total, "sheet")
     for name, total in t["eyes"].items():
         one(name, total, "auto")
-    for name, total in t["brows"].items():
+    for name, total in t.get("brows", {}).items():
         one(name, total, "auto")
     for name, total in t["mouth_parts"].items():
         one(name, total, "ring" if "lip" in name else "auto")
