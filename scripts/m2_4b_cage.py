@@ -457,6 +457,19 @@ def pin_unit_boundary(v, q, ov, ot):
         return v, {}
 
 
+def unit_boundary_points(u):
+    """一个单元原网格的全部开放边界顶点坐标 (K,3)（多个分量拼在一起）。"""
+    pts = []
+    for c in u.components:
+        t = np.asarray(c.triangles, dtype=np.int64)
+        if t.shape[0]:
+            bedges, ends, _ = gc.boundary_edges(t)
+            ids = sorted({int(x) for k in bedges for x in ends[k]})
+            if ids:
+                pts.append(np.asarray(c.positions, dtype=np.float64)[np.asarray(ids, np.int64)])
+    return np.concatenate(pts, axis=0) if pts else np.zeros((0, 3))
+
+
 def build_unit_cage(u, comp_targets, route_hint):
     """返回 (vertices, quads, cage_comp, rows)。"""
     # 原网格拼好 + 每个原顶点所属分量
@@ -597,6 +610,17 @@ VIS_WEIGHT = {
 BOUNDARY_FIT_OTHER = True
 BOUNDARY_FIT_KEEP = True
 BOUNDARY_FIT_UNITS = ("",)   # 这些单元的开放边界做极限曲线贴回原边界
+
+# 嘴唇外圈压到脸皮下面，盖住两个单元各自拟合后露出的细缝（单位：毫米）。
+# 外圈沿曲面内、垂直于边界的方向往外扩 LIP_UNDERLAP_MM，再沿曲面法线朝里压
+# LIP_UNDERLAP_DEPTH_MM；只处理离脸皮原网格边界 LIP_UNDERLAP_TOL_MM 以内的嘴唇
+# 边界顶点（上下唇之间的嘴缝离得远，不动）。设 0 表示不做。
+# tol 取 2.0 而不是 0.5：实测嘴唇笼外圈的控制顶点离脸皮原边界 0.14–1.91 mm
+# （控制笼在极限曲线内侧，极限曲线本身才贴合），0.5 mm 只选中 40 个外圈顶点里的
+# 13 个，剩下的缝盖不住；2.0 mm 选中整圈。嘴缝那一圈最近也有 7.5 mm，不受影响。
+LIP_UNDERLAP_MM = float(_os.environ.get("SRU_LIP_UNDERLAP_MM", "1.0"))
+LIP_UNDERLAP_DEPTH_MM = float(_os.environ.get("SRU_LIP_UNDERLAP_DEPTH_MM", "0.3"))
+LIP_UNDERLAP_TOL_MM = float(_os.environ.get("SRU_LIP_UNDERLAP_TOL_MM", "2.0"))
 
 
 def _category_weight(category):
@@ -933,6 +957,14 @@ def main():
     uset = build_unit_set(model)
     units = list(uset.units)
 
+    # 嘴唇外圈压在脸皮下面用到的参考边界点：脸皮原网格的嘴部开口等边界顶点。
+    lip_underlap = (float(LIP_UNDERLAP_MM) != 0.0 or float(LIP_UNDERLAP_DEPTH_MM) != 0.0)
+    lip_other_pts = np.zeros((0, 3))
+    if lip_underlap:
+        fu = next((x for x in units if x.safe_name == "face_skin_Head_p0"), None)
+        if fu is not None:
+            lip_other_pts = unit_boundary_points(fu)
+
     # 全部 84 个单元每个分量的拓扑分类表
     topo_rows = []
     for u in units:
@@ -1065,6 +1097,19 @@ def main():
                                 new_ce.add(key)
                 crease_edges = (np.array(sorted(new_ce), np.int64).reshape(-1, 2)
                                 if new_ce else np.zeros((0, 2), np.int64))
+            if lip_underlap and u.category == "口内-唇" and lip_other_pts.shape[0]:
+                # 嘴唇走 quadsimp 路线（上面 build_quadsimp_cages 里已做 fit_open_boundary）。
+                # 清理拓扑后，把外圈边界往外扩、朝里压，压到脸皮嘴部开口下面盖住细缝。
+                v, n_underlap = gc.underlap_boundary(
+                    v, q, lip_other_pts,
+                    LIP_UNDERLAP_MM * 1e-3, LIP_UNDERLAP_DEPTH_MM * 1e-3,
+                    LIP_UNDERLAP_TOL_MM * 1e-3)
+                for r in rows:
+                    r["underlap_moved"] = int(n_underlap)
+                    r["underlap_width_mm"] = float(LIP_UNDERLAP_MM)
+                    r["underlap_depth_mm"] = float(LIP_UNDERLAP_DEPTH_MM)
+                print(f"  lip underlap: moved {n_underlap} boundary vertices "
+                      f"(+{LIP_UNDERLAP_MM:g} mm out, -{LIP_UNDERLAP_DEPTH_MM:g} mm in)")
         else:
             built = build_unit_cage(u, tgt, route_hint)
             if built is None:

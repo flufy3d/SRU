@@ -42,6 +42,7 @@ PRESETS = {
 N_MAX = 64
 LEVELS = (1, 2, 4, 8, 16, 32, 64)
 COLOR_BY_COMPONENT = True
+COLOR_CONST_RANGE = 3.0  # 片内颜色极差不超过这么多灰度级时存成常数色片
 COLOR_UV_INSET_TEXELS = 1.0  # 取色的 UV 向所在三角形的重心收 1 个纹素（见 closest_uv）
 DISP_CAP_MM = 4.0           # 射线距离上限（每方向）
 PILOT_N = 16                # 先按 16×16 试点，估计位移方差
@@ -909,8 +910,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                         inset=COLOR_UV_INSET_TEXELS / float(tw))
         rgb, _a = _sample_tex(c["tex"], uv)
         rgbf = rgb.astype(np.float64)
-        sd = float(np.max(rgbf.reshape(-1, 3).std(axis=0))) if rgb.size else 0.0
-        if sd < 2.0:
+        # 常数色片：片内每个通道的极差不超过 COLOR_CONST_RANGE 个灰度级。原来按标准差 < 2 判，
+        # 脸颊这类缓慢渐变的片被压成一个颜色，相邻片之间差几级，看上去是一块块菱形色斑。
+        rng_ = float(np.max(np.ptp(rgbf.reshape(-1, 3), axis=0))) if rgb.size else 0.0
+        if rng_ <= COLOR_CONST_RANGE:
             color_const[p] = True
             rgbf = np.full_like(rgbf, rgbf.reshape(-1, 3).mean(axis=0))
         rgb8 = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)

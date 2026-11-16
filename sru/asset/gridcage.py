@@ -2022,6 +2022,110 @@ def ring_grid(v: np.ndarray, t: np.ndarray, target: int,
                       f"{n_rows + 1} rings")
 
 
+def underlap_boundary(v, q, other_boundary_pts, width, depth, tol):
+    """把贴着另一个单元的笼边界顶点往外挪 width、再朝里压 depth，让两片曲面重叠。
+
+    用途：两个单元在原网格里共用一条边界（嘴唇外圈与脸皮嘴部开口）。它们各自拟合成
+    (双)三次面片后，两条边界的极限曲线对同一条折线的逼近不同，沿边会露出细缝。
+    把其中一个单元的边界压到另一个单元下面，缝就被盖住了。
+
+    参数
+      v, q                 笼顶点 (N,3) 与纯四边面 (F,4)。
+      other_boundary_pts   另一个单元原网格的边界顶点坐标 (K,3)。
+      width                沿「曲面内、垂直于边界、朝外」移动的距离（米）。
+      depth                沿曲面法线反方向（朝里）移动的距离（米）。
+      tol                  只处理离 other_boundary_pts 不超过 tol 的边界顶点（米）。
+
+    方向
+      朝外 = (顶点 - 它相邻的非边界顶点平均位置) 在切平面内的分量，归一化。
+             朝外方向落在曲面内（去掉法线分量），边界顶点沿它离开曲面主体。
+      法线 = 相邻四边面的面积加权法线（cross 的模长正比于面积），归一化后取反。
+
+    离 other_boundary_pts 远的边界顶点（上下唇之间的嘴缝）不动；没有非边界邻点时
+    改用全部邻点的平均位置（凸边界上仍指向圈外），法线退化的顶点不动。全向量化。
+
+    返回 (新顶点, 被移动的顶点个数)。宽度与深度都为 0 时原样返回。
+    """
+    v = np.asarray(v, dtype=np.float64).reshape(-1, 3).copy()
+    q = np.asarray(q, dtype=np.int64).reshape(-1, 4)
+    width = float(width)
+    depth = float(depth)
+    if v.shape[0] == 0 or q.shape[0] == 0 or (width == 0.0 and depth == 0.0):
+        return v, 0
+    other = np.asarray(other_boundary_pts, dtype=np.float64).reshape(-1, 3)
+    if other.shape[0] == 0:
+        return v, 0
+
+    # 1) 四边面的边：只被一个面使用的边就是开放边界边。
+    qe = np.sort(np.concatenate([q[:, [0, 1]], q[:, [1, 2]],
+                                 q[:, [2, 3]], q[:, [3, 0]]], axis=0), axis=1)
+    qe = qe[qe[:, 0] != qe[:, 1]]
+    ue, cnt = np.unique(qe, axis=0, return_counts=True)
+    be = ue[cnt == 1]
+    if be.shape[0] == 0:
+        return v, 0
+    bmask = np.zeros(v.shape[0], dtype=bool)
+    bmask[be.reshape(-1)] = True
+
+    # 2) 邻接：把无向边拆成双向，按顶点累加非边界邻点的位置。
+    a = np.concatenate([ue[:, 0], ue[:, 1]])
+    b = np.concatenate([ue[:, 1], ue[:, 0]])
+    nb_sum = np.zeros_like(v)
+    nb_cnt = np.zeros(v.shape[0], dtype=np.float64)
+    keep = ~bmask[b]
+    np.add.at(nb_sum, a[keep], v[b[keep]])
+    np.add.at(nb_cnt, a[keep], 1.0)
+    # 没有非边界邻点的边界顶点（整圈都是边界、或相邻四边面被当退化面删掉）：
+    # 用全部相邻顶点的平均位置代替。凸边界上 p - 邻点均值仍指向圈外。
+    all_sum = np.zeros_like(v)
+    all_cnt = np.zeros(v.shape[0], dtype=np.float64)
+    np.add.at(all_sum, a, v[b])
+    np.add.at(all_cnt, a, 1.0)
+
+    # 3) 面积加权法线：每个面的 cross(p2-p0, p3-p1) 模长 = 2×面积，累加到四个角。
+    p = v[q]
+    fn = np.cross(p[:, 2] - p[:, 0], p[:, 3] - p[:, 1])
+    nacc = np.zeros_like(v)
+    for k in range(4):
+        np.add.at(nacc, q[:, k], fn)
+    nlen = np.linalg.norm(nacc, axis=1)
+
+    # 4) 选出边界顶点里离另一个单元边界足够近的。
+    bidx = np.nonzero(bmask & (all_cnt > 0.5) & (nlen > 1e-18))[0]
+    if bidx.size == 0:
+        return v, 0
+    pts = v[bidx]
+    if cKDTree is not None:
+        dist, _ = cKDTree(other).query(pts, k=1)
+        dist = np.asarray(dist, dtype=np.float64)
+    else:  # pragma: no cover - gridcage 其它部分也依赖 scipy
+        dist = np.empty(pts.shape[0], dtype=np.float64)
+        for s in range(0, pts.shape[0], 256):
+            d = pts[s:s + 256, None, :] - other[None, :, :]
+            dist[s:s + 256] = np.sqrt((d * d).sum(axis=2).min(axis=1))
+    take = dist <= float(tol)
+    if not np.any(take):
+        return v, 0
+    idx = bidx[take]
+
+    # 5) 朝外方向：离开非边界邻点的平均位置，投影到切平面。
+    nhat = nacc[idx] / nlen[idx][:, None]
+    has_nb = nb_cnt[idx] > 0.5
+    ref = np.where(has_nb[:, None],
+                   nb_sum[idx] / np.maximum(nb_cnt[idx], 1.0)[:, None],
+                   all_sum[idx] / np.maximum(all_cnt[idx], 1.0)[:, None])
+    outward = v[idx] - ref
+    outward -= (outward * nhat).sum(axis=1)[:, None] * nhat
+    olen = np.linalg.norm(outward, axis=1)
+    ok = olen > 1e-12
+    if not np.any(ok):
+        return v, 0
+    idx = idx[ok]
+    out = v.copy()
+    out[idx] += (width / olen[ok])[:, None] * outward[ok] - depth * nhat[ok]
+    return out, int(idx.size)
+
+
 def fit_open_boundary(v, q, orig_v, orig_t, iters=24):
     """开放边界的极限曲线贴回原网格的边界折线（只移动边界顶点）。
 
