@@ -546,6 +546,16 @@ SMALL_PART_TARGET = 12
 RIM_DIV = 6                # 环形褶带（袖口花边、肩带花边）：原顶点数 / RIM_DIV 个控制点
 QS_MAX_TAU = 5e-3          # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
 
+# 不走荷叶边路线的褶皱片（上衣分量 6：领口那一圈立起来的百褶领，1723 顶点 / 168 mm）。
+# 它是「两层折回」的立褶：斜率为 0 的褶峰与褶谷在同一个角度上叠在一起。实测这条分量
+# 走荷叶边路线时，带状网格把褶子平均掉（原→我们中位 4.5 mm、p95 16.8 mm），环形网格
+# 只剩一条细边（7.8 mm），管状网格（84 列 × 8 行）虽然中位 0.95 mm，但顶部空扇区被邻居
+# 顶点补齐，在领口上撑出一块盖子。交给弦收缩后它在 832 点卡住（tau 顶到 1.0），
+# 反距离中位 0.31 mm、p95 1.83 mm，褶子和领口开口都在。所以这一片跳过荷叶边判定，
+# 直留在弦收缩组里，并单独收缩（不参与组预算，免得它多吃掉别处的点；
+# 其余分量的点数与修改前一致，见 m2_37_collar.md）。
+QS_KEEP_RUFFLE = {("upper_body_Body_p0", 6)}
+
 
 RUFFLE_DIHEDRAL = 25.0     # 原网格内部边的平均二面角（度，按边长加权）高于它就是荷叶边
 # 实测：袖口 32.5、领口褶边 31.4、围裙花边 29.5、胸前褶边 28.4、胸前蝴蝶结 27.0；
@@ -636,6 +646,18 @@ def _category_weight(category):
     return float(VIS_WEIGHT.get(category, 1.0))
 
 
+def ruffle_route_allowed(unit_name, comp_index, category):
+    """这一片能否走荷叶边路线（带状/环形网格）。
+
+    类别限制：头发、脸部小件（_FACE_QS）不做；另外 QS_KEEP_RUFFLE 里显式列出的片
+    不走（立褶领那种「两层折回、褶子幅度大」的片，带状/环形网格会抹平褶子，
+    只能交给弦收缩）。``_is_ruffle`` 另外还会看面片本身的褶皱程度。
+    """
+    if category.startswith("头发") or category in _FACE_QS:
+        return False
+    return (unit_name, int(comp_index)) not in QS_KEEP_RUFFLE
+
+
 def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, min_tris=4,
                          verbose=True, split_patches=True, use_weight=True, model=None):
     """对指定类别的全部分量做三角配对 + 弦收缩，所有分量共用一份控制点预算。
@@ -649,6 +671,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
     """
     sel = [u for u in units if u.category in categories]
     meshes, owner, floor_list = [], [], []
+    solos = []           # 单独收缩的片（立褶领）：(mesh, unit, comp)
     ruffles = []
     facets = []          # 低面数切面零件：不减面，直接用原网格做笼
     split_info = {"components": 0, "patches": 0, "verts_before": 0, "verts_after": 0,
@@ -737,8 +760,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                 # 荷叶边（头饰、围裙花边）：褶子之间互相连通，亏格几十，弦收缩抽不动
                 # （实测头饰 1822 点卡在 740、围裙花边 2214 点卡在 664）。这种片改走带状
                 # 扫掠网格，只保外形包络，褶子留给位移贴图。
-                face_group = u.category in _FACE_QS
-                if not u.category.startswith("头发") and not face_group and _is_ruffle(mesh):
+                if ruffle_route_allowed(u.safe_name, c.index, u.category) and _is_ruffle(mesh):
                     tgt = int(np.clip(pv.shape[0] // RUFFLE_DIV, 60, RUFFLE_MAX))
                     # 环形褶带是三行（两层根部 + 外缘），按原顶点数的 1/RIM_DIV 给点
                     g = (gc.rim_grid(pv, pt, int(np.clip(pv.shape[0] // RIM_DIV, 60, RUFFLE_MAX)))
@@ -755,15 +777,30 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                         split_info["patches"] += 1
                         split_info["verts_after"] += int(pv.shape[0])
                         continue
-                meshes.append(mesh)
-                owner.append((u.safe_name, int(c.index)))
+                if (u.safe_name, int(c.index)) in QS_KEEP_RUFFLE:
+                    solos.append((mesh, u.safe_name, int(c.index)))
+                else:
+                    meshes.append(mesh)
+                    owner.append((u.safe_name, int(c.index)))
                 split_info["patches"] += 1
                 split_info["verts_after"] += int(pv.shape[0])
-                floor_list.append(4)
-    before = sum(len(m.v) for m in meshes)
+                if (u.safe_name, int(c.index)) not in QS_KEEP_RUFFLE:
+                    floor_list.append(4)
+    before = sum(len(m.v) for m in meshes) + sum(len(s[0].v) for s in solos)
     hist = []
     tau = quadsimp.simplify_group(meshes, int(total_target), history=hist,
                                  floors=floor_list, max_tau=QS_MAX_TAU)
+    # 立褶领这类片单独收缩：拖进组预算会把别处的点挤掉（实测上衣主体 1402 -> 1346），
+    # 而它自己在 832 点卡住、再抽不动，所以给一份独立预算（target 0 = 抽到抽不动为止）。
+    solo_pts = 0
+    for m, name, ci in solos:
+        tau_solo = quadsimp.simplify_group([m], 0, max_tau=QS_MAX_TAU)
+        solo_pts += int(len(m.v))
+        if verbose:
+            print(f"  quadsimp solo: {name} comp {ci} -> {len(m.v)} points "
+                  f"(tau {tau_solo:.2e}，不占组预算)")
+        meshes.append(m)
+        owner.append((name, ci))
     out, rows = {}, []
     dropped_tris = 0
     for m, (name, ci) in zip(meshes, owner):
@@ -870,6 +907,7 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
              for k, e in out.items()}
     info = {"categories": list(categories), "original_vertices": int(before),
             "control_points": int(sum(len(b[0]) for b in built.values())),
+            "solo_points": int(solo_pts),
             "tau": float(tau), "tris_dropped": int(dropped_tris),
             "split_patches": bool(split_patches), "use_weight": bool(use_weight),
             "split": split_info,

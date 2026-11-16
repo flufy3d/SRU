@@ -109,6 +109,23 @@ def load_fitted_units(budget: int, fit: bool = True):
     return units
 
 
+def apply_level_floors(levels, vis_edge, categories, floors, always_floor=()):
+    """把类别烘焙等级下限乘到每片上，返回新等级（int64 数组）。
+
+    - 只在三镜头里可见（可见包围盒边长 > 0）的片才提等级，免得给看不见的片白花存储；
+    - ``always_floor`` 里的类别不受这条限制：它们在三个预设镜头里看不见（闭嘴时被嘴唇
+      挡住），但近景表情里会露出，逐片常数色会变成色块。``口内-舌`` 就是这种（M2.36）。
+    """
+    levels = np.asarray(levels, dtype=np.int64).copy()
+    vis_edge = np.asarray(vis_edge, dtype=np.int64)
+    for p in range(len(levels)):
+        cat = categories[p]
+        fl = floors.get(cat, 1)
+        if vis_edge[p] > 0 or cat in always_floor:
+            levels[p] = max(int(levels[p]), int(fl))
+    return levels
+
+
 def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
                   verbose: bool = False, bake: bool = True,
@@ -277,13 +294,16 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             "衣服-裙摆": 32, "配饰": 32, "配饰-丝带": 32, "配饰-鲸尾": 32,
             "眼睛-眼白": 32, "眼睛-虹膜": 32, "眼睛-高光": 32,
             "眉毛": 32, "睫毛": 32, "脸皮": 16, "口内-牙": 16, "口内-唇": 32,
+            # 舌头表面是逐片常数色时近景有斜向色带（M2.36 第 4 节），和嘴唇一样给 32 级
+            "口内-舌": 32,
         }
         vis = np.asarray(getattr(asset, "_vis_edge", np.zeros(int(asset.num_patches))), dtype=np.int64)
         cat_of_patch = [units[int(i)].category for i in patch_unit]
-        for p in range(len(levels)):
-            fl = floors.get(cat_of_patch[p], 1)
-            if vis[p] > 0:
-                levels[p] = max(int(levels[p]), fl)
+        # 三个预设镜头都看不到、但近景（张嘴表情）会看到的片：下限不受可见性限制。
+        # 口内-舌在闭嘴的预设镜头里可见边长为 0（等级 1 = 整片一个常数色），
+        # 张嘴近景上就成了逐片色块（M2.36 第 4 节的斜向色带）。
+        levels = apply_level_floors(levels, vis, cat_of_patch, floors,
+                                    always_floor=("口内-舌",))
         levels = np.minimum(levels, 32)
         C_all = patch_control_points(V, st)
         bake_res = bake_asset(units, C_all, patch_unit, model, levels=levels,
