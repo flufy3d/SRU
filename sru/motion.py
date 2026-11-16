@@ -270,6 +270,15 @@ EXPRESSION_BINDINGS: dict[str, tuple[tuple[str, float], ...]] = {
     "mouth_close": (("detail_ih", 0.65),),
 }
 
+# 嘴形组：名字以 mouth_ 开头、且在 EXPRESSION_BINDINGS 里有表情目标的维度。
+# 这 6 个 detail_* 表情每个都会移动舌头和牙齿（见 docs/spec/vrm-motion-bridge-v0.md §3.1），
+# 叠加后会把舌头推出下巴；因此这一组的权重合计按 §3.1.1 归一化到 1。
+# mouth_close 也在组内：它对应 detail_ih（增益 0.65），同样参与合计。
+MOUTH_GROUP_DIMS: tuple[str, ...] = tuple(
+    dim for dim in EXPRESSION_BINDINGS if dim.startswith("mouth_")
+)
+MOUTH_GROUP_DIM_SET = frozenset(MOUTH_GROUP_DIMS)
+
 HEAD_LIMITS_DEG = {"head_yaw": 30.0, "head_pitch": 20.0, "head_roll": 20.0}
 GAZE_INPUT_DEG = 90.0
 # DeepSeek-chan 的 lookAt.rangeMap*：inputMaxValue = 90, outputScale = 1。
@@ -295,24 +304,49 @@ def round_half_up(values: np.ndarray) -> np.ndarray:
     return np.floor(np.asarray(values, dtype=np.float64) + 0.5)
 
 
+def _mouth_group_scale(m: np.ndarray) -> float:
+    """嘴形组归一化系数：S = Σ clamp(dim·gain, 0, 1)，S > 1 时返回 1/S，否则 1.0。
+
+    求和顺序固定为 EXPRESSION_BINDINGS 中嘴形维度的出现顺序，与
+    vrmBridge.js 的 `MOUTH_GROUP_DIMS` 一致，保证两边浮点结果相同。
+    """
+    total = 0.0
+    for dim in MOUTH_GROUP_DIMS:
+        value = clamp(float(m[DIM_INDEX[dim]]), 0.0, 1.0)
+        for _name, gain in EXPRESSION_BINDINGS[dim]:
+            total += clamp(value * gain, 0.0, 1.0)
+    return 1.0 / total if total > 1.0 else 1.0
+
+
 def expression_weights(motion: Sequence[float]) -> dict[str, float]:
     """18 维 -> VRM 表情权重（未列出的表情权重为 0）。
 
     只返回 Motion State v0 会驱动的 14 个表情名；资产里其余 27 个 preset/custom
-    权重恒为 0。
+    权重恒为 0。嘴形组（MOUTH_GROUP_DIMS）的权重先按各自 gain 算出，合计 S > 1
+    时整组乘以 1/S（见 docs/spec/vrm-motion-bridge-v0.md §3.1.1），其它维度不受影响。
     """
-    m = clamp_motion(np.asarray(motion, dtype=np.float64).reshape(NUM_DIMS))
+    # 用 float64 计算，不经过 clamp_motion 的 float32 中转：所有实际用到的维度
+    # （表情、视线）都在下面按范围钳制，保留 float64 才能和 vrmBridge.js 的
+    # JS double 逐位一致。
+    m = np.asarray(motion, dtype=np.float64).reshape(NUM_DIMS)
 
     def put(weights: dict[str, float], name: str, value: float) -> None:
         value = clamp(value, 0.0, 1.0)
         if value > weights.get(name, 0.0):
             weights[name] = value
 
-    out: dict[str, float] = {}
+    # 先按现有规则（gain + 钳制）算出每个维度对每个目标的权重，再统一归一化；
+    # max 合并放在归一化之后，语义与查看器的 em.setValue(max) 一致。
+    entries: list[tuple[str, str, float]] = []
     for dim, binds in EXPRESSION_BINDINGS.items():
         value = clamp(float(m[DIM_INDEX[dim]]), 0.0, 1.0)
         for name, gain in binds:
-            put(out, name, value * gain)
+            entries.append((dim, name, clamp(value * gain, 0.0, 1.0)))
+
+    scale = _mouth_group_scale(m)
+    out: dict[str, float] = {}
+    for dim, name, value in entries:
+        put(out, name, value * scale if dim in MOUTH_GROUP_DIM_SET else value)
 
     gx = clamp(float(m[DIM_INDEX["eye_gaze_x"]]), -1.0, 1.0)
     gy = clamp(float(m[DIM_INDEX["eye_gaze_y"]]), -1.0, 1.0)

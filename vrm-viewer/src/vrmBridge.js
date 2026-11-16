@@ -25,6 +25,15 @@ export const EXPRESSION_BINDINGS = {
   mouth_close: [{ name: 'detail_ih', gain: 0.65 }],
 };
 
+// Mouth group: Motion State dims named mouth_* that have an expression target.
+// Every detail_* mouth shape moves the tongue and teeth, so stacking them
+// pushes the tongue through the chin. Normalize the group's total to 1
+// (docs/spec/vrm-motion-bridge-v0.md §3.1.1). mouth_close is in the group
+// because it maps to detail_ih (gain 0.65).
+export const MOUTH_GROUP_DIMS = Object.keys(EXPRESSION_BINDINGS)
+  .filter((dim) => dim.startsWith('mouth_'));
+const MOUTH_GROUP_DIM_SET = new Set(MOUTH_GROUP_DIMS);
+
 
 // Motion State v1 body channels (see docs/spec/motion-state-v1.md).
 // Each entry: [boneName, [[axis, arrayIndex, sign], ...]]
@@ -155,7 +164,8 @@ export class VrmMotionBridge {
   /**
    * Apply all 18 dimensions. `motion` must already be clamped.
    * Expressions are applied with max() so overlapping dimensions never
-   * exceed 1.0, matching the old Blender bridge contract.
+   * exceed 1.0, matching the old Blender bridge contract. The mouth group is
+   * additionally normalized to a total of 1 (§3.1.1 of the bridge spec).
    */
   apply(motion, body = null) {
     if (!this.vrm) return;
@@ -165,17 +175,30 @@ export class VrmMotionBridge {
 
     if (em) {
       em.resetValues();
+      // First pass: per-dimension weight from the table (gain + clamp), before
+      // max-merging into expression targets. Sum order matches
+      // sru/motion.py `_mouth_group_scale` so both sides agree bit for bit.
+      const entries = [];
       for (const [dim, binds] of Object.entries(EXPRESSION_BINDINGS)) {
         const value = clamp(m(dim), 0, 1);
         for (const bind of binds) {
-          if (!this.expressionNames.has(bind.name)) {
-            this.missingExpressions.add(bind.name);
-            continue;
-          }
-          const weight = clamp(value * bind.gain, 0, 1);
-          const previous = em.getValue(bind.name) ?? 0;
-          if (weight > previous) em.setValue(bind.name, weight);
+          entries.push({ dim, bind, weight: clamp(value * bind.gain, 0, 1) });
         }
+      }
+      let mouthTotal = 0;
+      for (const entry of entries) {
+        if (MOUTH_GROUP_DIM_SET.has(entry.dim)) mouthTotal += entry.weight;
+      }
+      const mouthScale = mouthTotal > 1 ? 1 / mouthTotal : 1;
+
+      for (const { dim, bind, weight } of entries) {
+        if (!this.expressionNames.has(bind.name)) {
+          this.missingExpressions.add(bind.name);
+          continue;
+        }
+        const w = MOUTH_GROUP_DIM_SET.has(dim) ? weight * mouthScale : weight;
+        const previous = em.getValue(bind.name) ?? 0;
+        if (w > previous) em.setValue(bind.name, w);
       }
     }
 

@@ -1,8 +1,9 @@
 # Motion State v0 → VRM 1.0 桥接规范
 
-版本：`0.1.0`  
-日期：2026-11-13  
-状态：有效。18 维契约不变。SRU 的控制点更新（计划书 M3.1）沿用本文的映射。
+版本：`0.1.1`  
+日期：2026-11-16  
+状态：有效。18 维契约不变。SRU 的控制点更新（计划书 M3.1）沿用本文的映射。  
+变更：0.1.1 新增 §3.1.1「嘴形组归一化」（仅映射行为，不改维度表）。
 
 ## 1. 范围
 
@@ -50,6 +51,36 @@ VRM 表情 + humanoid 骨骼 + 相机
 
 同一目标被多于一维驱动时取 `max`，不叠加，避免超过 1.0。每帧先 `resetValues()` 再写入，
 保证滑条归零时没有残留权重。
+
+#### 3.1.1 嘴形组归一化
+
+嘴形组 = Motion State v0 中名字以 `mouth_` 开头、且在上表里有表情目标的全部维度：
+`mouth_open`→`detail_aa`、`mouth_smile`→`detail_happy_mouth`、`mouth_frown`→`detail_sad_mouth`、
+`mouth_o`→`detail_oh`、`mouth_u`→`detail_ou`、`mouth_close`→`detail_ih`（增益 0.65）。
+
+先按上表算出每个嘴形维度的原始权重（含 gain 与 `[0,1]` 钳制），记它们的和为 `S`：
+
+```text
+w_d = clamp(clamp(x_d, 0, 1) · g_d, 0, 1)        d ∈ 嘴形组
+S   = Σ_d w_d
+w'_d = w_d · (1/S)  若 S > 1
+w'_d = w_d          若 S ≤ 1
+w'_d / w'_e = w_d / w_e                         组内比例不变
+```
+
+即 `S > 1` 时整组乘以 `1/S`，归一化后合计恰为 1；`S ≤ 1` 时逐位不变。眨眼、眉毛、视线、
+头部和相机维度不参与，也不受影响。归一化在 `max` 合并到表情目标之前完成，Python
+（`sru/motion.py` 的 `expression_weights`）与查看器（`vrmBridge.js` 的 `apply`）用同一公式、
+同一求和顺序；Python 侧用 float64 计算（不经过 `clamp_motion` 的 float32 中转），与 JS double
+逐位一致。实测 `mouth_open 0.48` / `mouth_smile 0.98` / `mouth_o 0.87` 两边都得到
+`detail_aa 0.20600858369098712`、`detail_happy_mouth 0.4206008583690987`、
+`detail_oh 0.37339055793991416`。
+
+原因：`detail_aa` / `detail_happy_mouth` / `detail_oh` 等嘴形各自都会移动舌头和牙齿。
+片段 `expression_combo` 同时给 `mouth_open 0.48`、`mouth_smile 0.98`、`mouth_o 0.87`
+（合计 2.33）时，叠加后舌头下移 24–40 mm、前移约 36 mm，穿出下巴。原模型在同样权重下
+也穿；把合计限制到 1 是用户确认的行为决定（2026-11-16）。这是映射层行为，Motion State v0
+的 18 维名称、顺序、范围不变。
 
 ### 3.2 头部与视线
 
