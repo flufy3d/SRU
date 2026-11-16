@@ -452,3 +452,8 @@ P_out  = saturate_int16(round_shift(Σ_j w_j · p_j, 20))      # Q20 -> Q12
 M3 的脚本原来默认读 M3.1 时期的旧资产 `tmp/m3_1_mingyue.sru`；默认值改为当前资产 `tmp/mingyue_5000.sru`
 （16399 个控制点、12973 片，M2.27）。`python scripts/m3_1_dims.py` 重跑：画面响应 **18/18**，控制笼响应 15/18
 （三个相机维度按设计不动控制笼），耗时 380 秒。图已更新（`docs/images/m3_1_*.png`）。
+
+## 2026-11-16 在 17791 点资产上重跑
+
+`python scripts/m3_1_dims.py`，资产 `tmp/mingyue_5000.sru`（17791 个控制点、14300 片，M2.34）：画面响应 **18/18**，控制笼响应 15/18
+（三个相机维度按设计不动控制笼），耗时 444 秒。图已更新（`docs/images/m3_1_*.png`）。
