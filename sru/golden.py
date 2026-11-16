@@ -1620,6 +1620,10 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
                            normal_after_disp=normal_after_disp, **kwargs)
 # ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
 
+_TERMS_CACHE: dict = {}
+_TERMS_CACHE_MAX = 4
+
+
 def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
                         stencil_weights):
     """把（邻域索引、行模板、行局部索引）整理成向量化数组。
@@ -1629,7 +1633,18 @@ def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
     - term_w 是 Q14 整数权重；
     - 不足 K 的位置权重为 0、索引为 0。
     本函数只做整数整理，不含浮点。
+
+    结果只取决于资产里的这四张模板表（与相机、控制点无关），所以按这四个
+    对象的身份缓存：一帧一次的 0.83 s 整理降到 0。缓存同时持有这四个对象，
+    并且逐个校验身份，避免 id 被回收复用后误命中。
     """
+    key = (id(patch_neighbors), id(patch_row_template), id(patch_row_local),
+           id(stencil_weights))
+    hit = _TERMS_CACHE.get(key)
+    if (hit is not None and hit[0] is patch_neighbors
+            and hit[1] is patch_row_template and hit[2] is patch_row_local
+            and hit[3] is stencil_weights):
+        return hit[4], hit[5], hit[6]
     P = int(np.asarray(patch_row_template).shape[0])
     Kmax = 0
     for rows in patch_row_local:
@@ -1647,6 +1662,10 @@ def build_stencil_terms(patch_neighbors, patch_row_template, patch_row_local,
             if n:
                 term_idx[p, k, :n] = neigh[loc[:n]]
                 term_w[p, k, :n] = w[:n]
+    if len(_TERMS_CACHE) >= _TERMS_CACHE_MAX:
+        _TERMS_CACHE.pop(next(iter(_TERMS_CACHE)))
+    _TERMS_CACHE[key] = (patch_neighbors, patch_row_template, patch_row_local,
+                         stencil_weights, term_idx, term_w, int(Kmax))
     return term_idx, term_w, int(Kmax)
 
 

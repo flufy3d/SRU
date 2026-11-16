@@ -74,6 +74,40 @@ def _estimate_lengths(pcs, sc: int, cam):
     return maxdu, maxdv, vis, cross
 
 
+_BW_THRESH: dict = {}
+
+
+def _bw_exceed_threshold(ku: int, kv: int) -> int:
+    """`patch.required_bits(ca, ku, kv, "bezier") > DICER_REG_BITS` 的最小 ca。
+
+    required_bits 的界是 `ca * coef(ku,kv)`（ca >= 0），所以「超过寄存器位宽」
+    等价于 `ca >= ceil(2^(bits-1) / coef)`。批量判定因此只是一次整数比较：
+    逐子片调用 required_bits 是纯 Python 开销，且 ca*coef 在批量乘法里有溢出风险。
+    """
+    key = (int(ku), int(kv))
+    hit = _BW_THRESH.get(key)
+    if hit is not None:
+        return hit
+    coef = int(patch.required_bits_coef(int(ku), int(kv), "bezier"))
+    thr = (1 << 62) if coef <= 0 else -(-(1 << (int(golden.DICER_REG_BITS) - 1)) // coef)
+    _BW_THRESH[key] = thr
+    return thr
+
+
+def _bw_exceed(max_abs_rel, ku, kv):
+    """逐元素：`patch.required_bits(ca, ku, kv, "bezier") > DICER_REG_BITS`。"""
+    ca = np.asarray(max_abs_rel, dtype=np.int64)
+    ku = np.asarray(ku)
+    kv = np.asarray(kv)
+    out = np.zeros(ca.shape, dtype=bool)
+    if ca.size == 0:
+        return out
+    for a, b in np.unique(np.stack([ku, kv], axis=1), axis=0):
+        m = (ku == a) & (kv == b)
+        out |= m & (ca >= _bw_exceed_threshold(int(a), int(b)))
+    return out
+
+
 def _ks_from_lengths(maxdu, maxdv, density: dict):
     """间距（像素）-> 每方向所需步数 -> 2 的幂次。"""
     L_u = np.maximum(np.asarray(maxdu, dtype=np.int64), 1)
@@ -284,153 +318,227 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
                     adj_diff += 1
 
     discarded = 0
-    undersampled = 0
     bf_ds = None if double_sided is None else np.asarray(double_sided).ravel().astype(bool)
     bf_flip = None if flip is None else np.asarray(flip).ravel().astype(bool)
     cull_backface_count = 0
     cull_backface_samples = 0
     bitwidth_splits = 0
     max_bits = 0
-    ready = []
-    sub_counter = {}
     accepted = np.zeros(N, dtype=bool)
 
-    for n in proc_order:
+    # ---- 自适应拆分：按层（同一 BFS 轮次）整批处理 ----
+    # 原实现逐个面片推进 pending 队列，每一轮只估计 1–4 片，一帧要调用
+    # `_estimate_lengths` 上万次，时间几乎全花在 numpy 的小数组调用开销上。
+    # 这里把**同一层**里所有面片的待拆子片放进同一批做估计、判定与拆分，
+    # 一帧的估计次数降到「层数」量级。判定与拆分都是逐元素的整数运算，批量
+    # 处理不改变任何一个结果。
+    #
+    # ready 的顺序决定微四边形发射顺序（进而决定深度相等时的裁决）。每个子片
+    # 带上是「第几个被处理的面片」（ppos）：同一面片内的 pending 本来就是 BFS 序，
+    # 整批算完后对接受的子片按 ppos 做稳定排序，就还原成逐面片推进时的顺序。
+    fk_u = fk_v = None
+    if force_ks is not None:
+        fk_u = np.full(N, -1, dtype=np.int64)
+        fk_v = np.full(N, -1, dtype=np.int64)
+        for _n, _fk in force_ks.items():
+            fk_u[int(_n)] = int(_fk[0])
+            fk_v[int(_n)] = int(_fk[1])
+
+    roots = []
+    for pos in range(int(proc_order.size)):
+        n = int(proc_order[pos])
         if not bool(vis_arr[n]) or bool(cross_arr[n]):
             discarded += 1
             continue
         if cull_backface:
-            ds_n = True if bf_ds is None or int(n) >= bf_ds.shape[0] else bool(bf_ds[int(n)])
+            ds_n = True if bf_ds is None or n >= bf_ds.shape[0] else bool(bf_ds[n])
             if not ds_n:
-                fl_n = False if bf_flip is None or int(n) >= bf_flip.shape[0] else bool(bf_flip[int(n)])
+                fl_n = False if bf_flip is None or n >= bf_flip.shape[0] else bool(bf_flip[n])
                 if _backface_cull(pc_all[n], sc, cam, fl_n, cull_margin_px, disp_px):
                     cull_backface_count += 1
                     cull_backface_samples += (((1 << int(ku_orig[n])) + 1)
                                               * ((1 << int(kv_orig[n])) + 1))
                     continue
-        pending = [(np.asarray(pc_all[n], dtype=np.int64), 0, 0, 0, 0)]
-        patch_undersampled = False
-        while pending:
-            pcs = np.stack([p[0] for p in pending], axis=0).astype(np.int64)
-            maxdu_p, maxdv_p, vis_p, cross_p = _estimate_lengths(pcs, sc, cam)
-            ku_need, kv_need = _ks_from_lengths(maxdu_p, maxdv_p, density)
-            if chord_q4 > 0:
-                ku_ch, kv_ch = _chord_k(pcs, sc, cam, chord_q4)
-                ku_need = np.maximum(ku_need, ku_ch)
-                kv_need = np.maximum(kv_need, kv_ch)
-            next_pending = []
-            for i, (pc_i, su_i, sv_i, iu_i, iv_i) in enumerate(pending):
-                if not bool(vis_p[i]) or bool(cross_p[i]):
-                    discarded += 1
-                    continue
-                ku_i = int(ku_need[i])
-                kv_i = int(kv_need[i])
-                if force_ks is not None:
-                    fk = force_ks.get(int(n))
-                    if fk is not None:
-                        ku_i = max(int(fk[0]) - int(su_i), 0)
-                        kv_i = max(int(fk[1]) - int(sv_i), 0)
-                cmin = pc_i.reshape(-1, 3).min(axis=0)
-                cmax = pc_i.reshape(-1, 3).max(axis=0)
-                origin = ((cmin + cmax) // 2).astype(np.int64)
-                rel = pc_i - origin[None, None, :]
-                max_abs_rel = int(max(abs(int(rel.max())), abs(int(rel.min())))) if rel.size else 0
+        roots.append(pos)
 
-                ku_sub = min(ku_i, int(k_cap))
-                kv_sub = min(kv_i, int(k_cap))
-                if max_k is not None:
-                    ku_sub = min(ku_sub, int(max_k))
-                    kv_sub = min(kv_sub, int(max_k))
-                if ku_sub < 1:
-                    ku_sub = 1
-                if kv_sub < 1:
-                    kv_sub = 1
+    ppos = np.asarray(roots, dtype=np.int64)
+    pid = proc_order[ppos].astype(np.int64)
+    pcs = (np.ascontiguousarray(pc_all[pid]) if int(ppos.size)
+           else np.zeros((0, 4, 4, 3), dtype=np.int64))
+    su = np.zeros(int(pid.size), dtype=np.int64)
+    sv = np.zeros(int(pid.size), dtype=np.int64)
+    iu = np.zeros(int(pid.size), dtype=np.int64)
+    iv = np.zeros(int(pid.size), dtype=np.int64)
 
-                bw = patch.required_bits(max_abs_rel, ku_sub, kv_sub, "bezier")
-                bw_exceed = bool(bw > golden.DICER_REG_BITS)
+    kc = int(k_cap)
+    smd = int(split_max_depth)
+    und_flag = np.zeros(N, dtype=bool)
+    acc_pc, acc_pos, acc_pid = [], [], []
+    acc_ku, acc_kv, acc_su, acc_sv, acc_iu, acc_iv = [], [], [], [], [], []
 
-                split_u_density = bool(ku_i > int(k_cap) and su_i < int(split_max_depth))
-                split_v_density = bool(kv_i > int(k_cap) and sv_i < int(split_max_depth))
-                if (ku_i > int(k_cap) and su_i >= int(split_max_depth)) or \
-                   (kv_i > int(k_cap) and sv_i >= int(split_max_depth)):
-                    patch_undersampled = True
+    while int(pcs.shape[0]) > 0:
+        B = int(pcs.shape[0])
+        maxdu_p, maxdv_p, vis_p, cross_p = _estimate_lengths(pcs, sc, cam)
+        ku_need, kv_need = _ks_from_lengths(maxdu_p, maxdv_p, density)
+        if chord_q4 > 0:
+            ku_ch, kv_ch = _chord_k(pcs, sc, cam, chord_q4)
+            ku_need = np.maximum(ku_need, ku_ch)
+            kv_need = np.maximum(kv_need, kv_ch)
+        keep = vis_p & (~cross_p)
+        if not bool(keep.all()):
+            discarded += int(B - int(np.count_nonzero(keep)))
+            sel = np.nonzero(keep)[0]
+            pcs = pcs[sel]; pid = pid[sel]; ppos = ppos[sel]
+            su = su[sel]; sv = sv[sel]; iu = iu[sel]; iv = iv[sel]
+            ku_need = ku_need[sel]; kv_need = kv_need[sel]
+            B = int(pcs.shape[0])
+            if B == 0:
+                break
 
-                extra_bw = bool(bw_exceed and not (ku_i > int(k_cap) or kv_i > int(k_cap)))
-                split_u_bw = False
-                split_v_bw = False
-                if extra_bw:
-                    if su_i < int(split_max_depth):
-                        split_u_bw = True
-                    elif sv_i < int(split_max_depth):
-                        split_v_bw = True
-                if bw_exceed and split_u_density and not split_v_density and sv_i < int(split_max_depth):
-                    split_v_bw = True
-                if bw_exceed and split_v_density and not split_u_density and su_i < int(split_max_depth):
-                    split_u_bw = True
-                if bw_exceed and not (split_u_density or split_v_density or split_u_bw or split_v_bw):
-                    if su_i >= int(split_max_depth) and sv_i >= int(split_max_depth):
-                        patch_undersampled = True
+        ku_i = ku_need
+        kv_i = kv_need
+        if fk_u is not None:
+            fu = fk_u[pid]
+            has_fk = fu >= 0
+            if bool(has_fk.any()):
+                ku_i = np.where(has_fk, np.maximum(fu - su, 0), ku_i)
+                kv_i = np.where(has_fk, np.maximum(fk_v[pid] - sv, 0), kv_i)
 
-                split_u = bool(split_u_density or split_u_bw)
-                split_v = bool(split_v_density or split_v_bw)
+        ku_sub = np.minimum(ku_i, kc)
+        kv_sub = np.minimum(kv_i, kc)
+        if max_k is not None:
+            ku_sub = np.minimum(ku_sub, int(max_k))
+            kv_sub = np.minimum(kv_sub, int(max_k))
+        ku_sub = np.maximum(ku_sub, 1)
+        kv_sub = np.maximum(kv_sub, 1)
 
-                if extra_bw and (split_u_bw or split_v_bw):
-                    bitwidth_splits += int(split_u_bw) + int(split_v_bw)
-                if bw_exceed and split_u_density and split_v_bw:
-                    bitwidth_splits += 1
-                if bw_exceed and split_v_density and split_u_bw:
-                    bitwidth_splits += 1
+        # 位宽判据：包围盒中心的相对控制点绝对值最大值 -> required_bits。
+        # 批量里用「同结论」的整数阈值比较，见 `_bw_exceed`。
+        pc2 = pcs.reshape(B, -1, 3)
+        origin_l = ((pc2.min(axis=1) + pc2.max(axis=1)) // 2)
+        max_abs_rel = np.abs(pcs - origin_l[:, None, None, :]).reshape(B, -1).max(axis=1)
+        bw_exceed = _bw_exceed(max_abs_rel, ku_sub, kv_sub)
 
-                if not (split_u or split_v):
-                    accepted[int(n)] = True
-                    sid = sub_counter.get(int(n), 0)
-                    sub_counter[int(n)] = sid + 1
-                    ready.append({
-                        "orig_id": int(n),
-                        "sub_id": int(sid),
-                        "pc": pc_i.copy(),
-                        "sc": int(sc),
-                        "ku": int(ku_sub),
-                        "kv": int(kv_sub),
-                        "su": int(su_i),
-                        "sv": int(sv_i),
-                        "iu": int(iu_i),
-                        "iv": int(iv_i),
-                    })
-                    continue
+        su_d = (ku_i > kc) & (su < smd)          # 密度不足 -> 拆 u
+        sv_d = (kv_i > kc) & (sv < smd)          # 密度不足 -> 拆 v
+        under = ((ku_i > kc) & (su >= smd)) | ((kv_i > kc) & (sv >= smd))
+        extra_bw = bw_exceed & (~((ku_i > kc) | (kv_i > kc)))
+        su_bw = extra_bw & (su < smd)
+        sv_bw = extra_bw & (~(su < smd)) & (sv < smd)
+        sv_bw = sv_bw | (bw_exceed & su_d & (~sv_d) & (sv < smd))
+        su_bw = su_bw | (bw_exceed & sv_d & (~su_d) & (su < smd))
+        under = under | (bw_exceed & (~(su_d | sv_d | su_bw | sv_bw))
+                         & (su >= smd) & (sv >= smd))
+        bitwidth_splits += (int(np.count_nonzero(extra_bw & su_bw))
+                            + int(np.count_nonzero(extra_bw & sv_bw)))
+        bitwidth_splits += int(np.count_nonzero(bw_exceed & su_d & sv_bw))
+        bitwidth_splits += int(np.count_nonzero(bw_exceed & sv_d & su_bw))
+        split_u = su_d | su_bw
+        split_v = sv_d | sv_bw
 
-                cur = [(pc_i, int(su_i), int(sv_i), int(iu_i), int(iv_i))]
-                if split_u:
-                    nxt = []
-                    for pc_c, su_c, sv_c, iu_c, iv_c in cur:
-                        left, right = patch.split_bezier_ctrl(pc_c, 0)
-                        nxt.append((np.asarray(left, dtype=np.int64), su_c + 1, sv_c,
-                                    iu_c * 2, iv_c))
-                        nxt.append((np.asarray(right, dtype=np.int64), su_c + 1, sv_c,
-                                    iu_c * 2 + 1, iv_c))
-                    cur = nxt
-                if split_v:
-                    nxt = []
-                    for pc_c, su_c, sv_c, iu_c, iv_c in cur:
-                        left, right = patch.split_bezier_ctrl(pc_c, 1)
-                        nxt.append((np.asarray(left, dtype=np.int64), su_c, sv_c + 1,
-                                    iu_c, iv_c * 2))
-                        nxt.append((np.asarray(right, dtype=np.int64), su_c, sv_c + 1,
-                                    iu_c, iv_c * 2 + 1))
-                    cur = nxt
-                for (pc_c, su_c, sv_c, iu_c, iv_c) in cur:
-                    next_pending.append((pc_c, su_c, sv_c, iu_c, iv_c))
-            pending = next_pending
-        if patch_undersampled:
-            undersampled += 1
+        if bool(under.any()):
+            und_flag[pid[np.nonzero(under)[0]]] = True
 
-    for rank, inf in enumerate(ready):
-        inf["rank"] = int(rank)
+        acc_i = np.nonzero(~(split_u | split_v))[0]
+        if int(acc_i.size):
+            accepted[pid[acc_i]] = True
+            acc_pc.append(pcs[acc_i])
+            acc_pos.append(ppos[acc_i])
+            acc_pid.append(pid[acc_i])
+            acc_ku.append(ku_sub[acc_i]); acc_kv.append(kv_sub[acc_i])
+            acc_su.append(su[acc_i]); acc_sv.append(sv[acc_i])
+            acc_iu.append(iu[acc_i]); acc_iv.append(iv[acc_i])
+
+        sel = np.nonzero(split_u | split_v)[0]
+        if int(sel.size) == 0:
+            break
+        sp_u = split_u[sel]
+        sp_v = split_v[sel]
+        ch_pc, ch_key = [], []
+        ch_su, ch_sv, ch_iu, ch_iv = [], [], [], []
+        ch_pid, ch_pos = [], []
+
+        def _emit(pc_c, key_c, su_c, sv_c, iu_c, iv_c, pid_c, pos_c):
+            ch_pc.append(pc_c); ch_key.append(key_c)
+            ch_su.append(su_c); ch_sv.append(sv_c)
+            ch_iu.append(iu_c); ch_iv.append(iv_c)
+            ch_pid.append(pid_c); ch_pos.append(pos_c)
+
+        # 子片顺序与原实现一致：先 u 后 v；两个方向都拆时是
+        # (L,v0) (L,v1) (R,v0) (R,v1)。key = 层内元素序号 * 4 + 子序号，
+        # 排序后就是「按元素顺序、每个元素的子片顺序」。
+        m_u = sp_u & (~sp_v)
+        if bool(m_u.any()):
+            j = sel[m_u]
+            left, right = patch.split_bezier_ctrl(pcs[j], 0)
+            _emit(left, j * 4, su[j] + 1, sv[j], iu[j] * 2, iv[j], pid[j], ppos[j])
+            _emit(right, j * 4 + 1, su[j] + 1, sv[j], iu[j] * 2 + 1, iv[j], pid[j], ppos[j])
+        m_v = sp_v & (~sp_u)
+        if bool(m_v.any()):
+            j = sel[m_v]
+            left, right = patch.split_bezier_ctrl(pcs[j], 1)
+            _emit(left, j * 4, su[j], sv[j] + 1, iu[j], iv[j] * 2, pid[j], ppos[j])
+            _emit(right, j * 4 + 1, su[j], sv[j] + 1, iu[j], iv[j] * 2 + 1, pid[j], ppos[j])
+        m_b = sp_u & sp_v
+        if bool(m_b.any()):
+            j = sel[m_b]
+            m = int(j.size)
+            left, right = patch.split_bezier_ctrl(pcs[j], 0)
+            both_u = np.concatenate([left, right], axis=0)
+            v0, v1 = patch.split_bezier_ctrl(both_u, 1)
+            pc_c = np.empty((4 * m,) + both_u.shape[1:], dtype=both_u.dtype)
+            pc_c[0::4] = v0[:m]
+            pc_c[1::4] = v1[:m]
+            pc_c[2::4] = v0[m:]
+            pc_c[3::4] = v1[m:]
+            jj = np.repeat(j, 4)
+            q4 = np.arange(4, dtype=np.int64)
+            _emit(pc_c, jj * 4 + np.tile(q4, m), su[jj] + 1, sv[jj] + 1,
+                  iu[jj] * 2 + np.tile(np.array([0, 0, 1, 1], dtype=np.int64), m),
+                  iv[jj] * 2 + np.tile(np.array([0, 1, 0, 1], dtype=np.int64), m),
+                  pid[jj], ppos[jj])
+
+        order = np.argsort(np.concatenate(ch_key), kind="stable")
+        pcs = np.concatenate(ch_pc, axis=0)[order]
+        su = np.concatenate(ch_su)[order]
+        sv = np.concatenate(ch_sv)[order]
+        iu = np.concatenate(ch_iu)[order]
+        iv = np.concatenate(ch_iv)[order]
+        pid = np.concatenate(ch_pid)[order]
+        ppos = np.concatenate(ch_pos)[order]
+
+    undersampled = int(np.count_nonzero(und_flag))
+
+    # 还原 ready 顺序：按处理位置稳定排序（面片内已是 BFS 序）
+    if acc_pc:
+        perm = np.argsort(np.concatenate(acc_pos), kind="stable")
+        r_pc = np.concatenate(acc_pc, axis=0)[perm]
+        r_pid = np.concatenate(acc_pid)[perm]
+        r_ku = np.concatenate(acc_ku)[perm]
+        r_kv = np.concatenate(acc_kv)[perm]
+        r_su = np.concatenate(acc_su)[perm]
+        r_sv = np.concatenate(acc_sv)[perm]
+        r_iu = np.concatenate(acc_iu)[perm]
+        r_iv = np.concatenate(acc_iv)[perm]
+    else:
+        r_pc = np.zeros((0, 4, 4, 3), dtype=np.int64)
+        r_pid = r_ku = r_kv = r_su = r_sv = r_iu = r_iv = np.zeros(0, dtype=np.int64)
+    n_ready = int(r_pc.shape[0])
+
+    # sub_id：同一面片内按接受顺序从 0 编号（还原后的顺序与逐面片推进相同）
+    r_sub = np.zeros(n_ready, dtype=np.int64)
+    _prev, _sid = -1, 0
+    for k in range(n_ready):
+        _p = int(r_pid[k])
+        if _p != _prev:
+            _prev, _sid = _p, 0
+        r_sub[k] = _sid
+        _sid += 1
 
     # ---- 切分 + 投影 + 法线（按 (ku,kv) 分组，与 golden 相同） ----
     groups = {}
-    for rank, inf in enumerate(ready):
-        groups.setdefault((int(inf["ku"]), int(inf["kv"])), []).append(rank)
+    for rank in range(n_ready):
+        groups.setdefault((int(r_ku[rank]), int(r_kv[rank])), []).append(rank)
 
     vx_l, vy_l, vd_l, vu_l, vv_l = [], [], [], [], []
     vnx_l, vny_l, vnz_l = [], [], []
@@ -439,11 +547,15 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     q0_l, q1_l, q2_l, q3_l = [], [], [], []
     qpatch_l, qsub_l, qlocal_l = [], [], []
 
+    vbase_arr = np.zeros(n_ready, dtype=np.int64)
+    nu1_arr = np.zeros(n_ready, dtype=np.int64)
+    nv1_arr = np.zeros(n_ready, dtype=np.int64)
+
     v_offset = 0
     for (ku_g, kv_g), ranks in groups.items():
-        infos = [ready[r] for r in ranks]
-        pcs = np.stack([inf["pc"] for inf in infos], axis=0).astype(np.int64)
-        sc_inf = infos[0]["sc"]
+        ranks_idx = np.asarray(ranks, dtype=np.int64)
+        pcs = r_pc[ranks_idx]
+        sc_inf = int(sc)
         M = pcs.shape[0]
         cmin = pcs.reshape(M, -1, 3).min(axis=1)
         cmax = pcs.reshape(M, -1, 3).max(axis=1)
@@ -478,12 +590,12 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
 
         nrm = normal.normal_from_tangents(du, dv)
 
-        iu_g = np.array([inf["iu"] for inf in infos], dtype=np.int64)
-        iv_g = np.array([inf["iv"] for inf in infos], dtype=np.int64)
-        su_g = np.array([inf["su"] for inf in infos], dtype=np.int64)
-        sv_g = np.array([inf["sv"] for inf in infos], dtype=np.int64)
-        sub_rank_g = np.array([inf["rank"] for inf in infos], dtype=np.int64)
-        patch_g = np.array([inf["orig_id"] for inf in infos], dtype=np.int64)
+        iu_g = r_iu[ranks_idx]
+        iv_g = r_iv[ranks_idx]
+        su_g = r_su[ranks_idx]
+        sv_g = r_sv[ranks_idx]
+        sub_rank_g = ranks_idx
+        patch_g = r_pid[ranks_idx]
 
         nu = 1 << int(ku_g)
         nv = 1 << int(kv_g)
@@ -569,10 +681,9 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         vvlocal_l.append(np.tile(vs_grid, M))
 
         offs = v_offset + np.arange(M, dtype=np.int64) * spp
-        for k_i, inf in enumerate(infos):
-            inf["vbase"] = int(offs[k_i])
-            inf["nu1"] = int(nu1)
-            inf["nv1"] = int(nv1)
+        vbase_arr[ranks_idx] = offs
+        nu1_arr[ranks_idx] = int(nu1)
+        nv1_arr[ranks_idx] = int(nv1)
         jj = np.arange(nv, dtype=np.int64)[:, None]
         ii = np.arange(nu, dtype=np.int64)[None, :]
         q0g = (offs[:, None, None] + jj * nu1 + ii).reshape(-1)
@@ -624,7 +735,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     prep.qpatch = np.concatenate(qpatch_l) if qpatch_l else np.zeros(0, dtype=np.int64)
     prep.qsub = np.concatenate(qsub_l) if qsub_l else np.zeros(0, dtype=np.int64)
     prep.qlocal = np.concatenate(qlocal_l) if qlocal_l else np.zeros(0, dtype=np.int64)
-    prep.subpatches = len(ready)
+    prep.subpatches = n_ready
     prep.accepted = accepted
     prep.patch_index = patch_index
     prep.pc_all = pc_all
@@ -633,15 +744,15 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     prep.n_vertices = int(prep.vx.shape[0])
     prep.n_quads = int(prep.q0.shape[0])
     prep.subs = [{
-        "rank": int(inf["rank"]),
-        "orig": int(inf["orig_id"]),
-        "sub": int(inf["sub_id"]),
-        "iu": int(inf["iu"]), "iv": int(inf["iv"]),
-        "su": int(inf["su"]), "sv": int(inf["sv"]),
-        "ku": int(inf["ku"]), "kv": int(inf["kv"]),
-        "vbase": int(inf["vbase"]),
-        "nu1": int(inf["nu1"]), "nv1": int(inf["nv1"]),
-    } for inf in ready]
+        "rank": int(k),
+        "orig": int(r_pid[k]),
+        "sub": int(r_sub[k]),
+        "iu": int(r_iu[k]), "iv": int(r_iv[k]),
+        "su": int(r_su[k]), "sv": int(r_sv[k]),
+        "ku": int(r_ku[k]), "kv": int(r_kv[k]),
+        "vbase": int(vbase_arr[k]),
+        "nu1": int(nu1_arr[k]), "nv1": int(nv1_arr[k]),
+    } for k in range(n_ready)]
     prep.qseam = np.zeros(prep.n_quads, dtype=bool)
     prep.qpad = np.zeros(prep.n_quads, dtype=np.int64)
     prep.stitch = {}
@@ -650,7 +761,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         "chord_raised_patches": int(chord_raised),
         "patches": int(N),
         "patches_visible": int((vis_arr & (~cross_arr)).sum()) if vis_arr.size else 0,
-        "subpatches": int(len(ready)),
+        "subpatches": int(n_ready),
         "discarded": int(discarded),
         "undersampled_patches": int(undersampled),
         "bitwidth_splits": int(bitwidth_splits),
@@ -659,15 +770,17 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         "vertices": int(prep.n_vertices),
         "vertices_onscreen": int(prep.vvalid.sum()),
         "quads": int(prep.n_quads),
-        "k_histogram": _k_histogram(ready),
+        "k_histogram": _k_histogram(r_ku, r_kv),
     }
     return prep
 
 
-def _k_histogram(ready):
+def _k_histogram(ku_arr, kv_arr):
+    ku_arr = np.asarray(ku_arr)
+    kv_arr = np.asarray(kv_arr)
     hist = {}
-    for inf in ready:
-        key = "%d,%d" % (int(inf["ku"]), int(inf["kv"]))
+    for a, b in zip(ku_arr.tolist(), kv_arr.tolist()):
+        key = "%d,%d" % (int(a), int(b))
         hist[key] = hist.get(key, 0) + 1
     return hist
 

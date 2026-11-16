@@ -77,16 +77,14 @@ def eval_float(ctrl: np.ndarray, u: np.ndarray, v: np.ndarray, basis: str = "bsp
 
 from functools import lru_cache
 
-@lru_cache(maxsize=None)
-def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -> int:
-    """切分器寄存器位宽的严格上界（含符号位）。
 
-    对给定 (ku, kv, basis)，用 |fd_init_matrix(k) @ M| 的行绝对值和
-    作为每个差分寄存器（f, d1, d2, d3 × 两个方向）的严格上界：
-    每个方向的 4 个寄存器上界 L[a] = sum_j |(fd_init_matrix(k) @ M)[a, j]|；
-    二维寄存器 (a, b) 的上界 = ctrl_max_abs * L_u[a] * L_v[b]。
-    fd_init_matrix 已含 2^(3k) 的保护位，行绝对值和保守地覆盖递推过程中
-    的二项式增长（C(2^k, r) <= 2^(kr)）。
+@lru_cache(maxsize=None)
+def required_bits_coef(ku: int, kv: int, basis: str = "bspline") -> int:
+    """`required_bits` 里 `bound = ctrl_max_abs * coef` 的那个系数（只依赖 ku,kv）。
+
+    抽出来是为了让批量判定 `required_bits(...) > 位数` 退化成一次整数比较：
+    调用方每一帧要判上千个子片，逐点调用 `required_bits` 是纯 Python 开销。
+    这里的值与 `required_bits` 逐位一致（ca >= 0 时 max(ca*x) = ca*max(x)）。
     """
     m = _basis_matrix(basis).astype(object)
     au = fd_init_matrix(ku) @ m  # (4, 4)
@@ -108,13 +106,27 @@ def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -
     lu_g = growth(lu, ku)
     lv_g = growth(lv, kv)
 
-    bound = 0
-    ca = int(ctrl_max_abs)
+    coef = 0
     for a in range(4):
         for b in range(4):
-            cand = ca * lu_g[a] * lv_g[b]
-            if cand > bound:
-                bound = cand
+            cand = lu_g[a] * lv_g[b]
+            if cand > coef:
+                coef = cand
+    return int(coef)
+
+
+@lru_cache(maxsize=None)
+def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -> int:
+    """切分器寄存器位宽的严格上界（含符号位）。
+
+    对给定 (ku, kv, basis)，用 |fd_init_matrix(k) @ M| 的行绝对值和
+    作为每个差分寄存器（f, d1, d2, d3 × 两个方向）的严格上界：
+    每个方向的 4 个寄存器上界 L[a] = sum_j |(fd_init_matrix(k) @ M)[a, j]|；
+    二维寄存器 (a, b) 的上界 = ctrl_max_abs * L_u[a] * L_v[b]。
+    fd_init_matrix 已含 2^(3k) 的保护位，行绝对值和保守地覆盖递推过程中
+    的二项式增长（C(2^k, r) <= 2^(kr)）。
+    """
+    bound = int(ctrl_max_abs) * required_bits_coef(int(ku), int(kv), basis)
     if bound < 1:
         bound = 1
     return bound.bit_length() + 1
