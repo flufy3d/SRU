@@ -88,56 +88,61 @@ def test_shared_edge_rows_identical(n):
 
 
 def _cc_subdivide(v, q):
+    """一次 Catmull-Clark 细分（向量化）。
+
+    顶点/边/面顺序与原 Python 版本不同（无向边按排序后的端点编号），但逐顶点位置
+    相同；测试只取原始顶点索引处的极限位置。
+    """
     v = np.asarray(v, dtype=np.float64)
     q = np.asarray(q, dtype=np.int64)
-    edges = {}
-    for fi, f in enumerate(q):
-        for i in range(4):
-            a, b = int(f[i]), int(f[(i + 1) % 4])
-            k = (a, b) if a < b else (b, a)
-            edges.setdefault(k, []).append(fi)
+    m, n = q.shape[0], v.shape[0]
+    a = q.reshape(-1)
+    b = np.roll(q, -1, axis=1).reshape(-1)
+    key_flat = np.minimum(a, b) * (n + 1) + np.maximum(a, b)
+    uniq_flat, inv = np.unique(key_flat, return_inverse=True)
+    u = uniq_flat.size
+    e0 = uniq_flat // (n + 1)
+    e1 = uniq_flat % (n + 1)
+    counts = np.bincount(inv, minlength=u)
+
     face_pts = v[q].mean(axis=1)
-    edge_index = {k: i for i, k in enumerate(edges)}
-    edge_pts = []
-    for k, fs in edges.items():
-        a, b = k
-        if len(fs) == 2:
-            fp = face_pts[fs].mean(axis=0)
-            edge_pts.append((v[a] + v[b] + fp * 2.0) / 4.0)
-        else:
-            edge_pts.append((v[a] + v[b]) / 2.0)
-    edge_pts = np.asarray(edge_pts)
-    # 顶点：只对内部顶点用标准 CC，边界用 (6P+R1+R2)/8 的近似
-    n = len(v)
+    fdir = np.repeat(np.arange(m), 4)
+    face_sum = np.zeros((u, 3), dtype=np.float64)
+    np.add.at(face_sum, inv, face_pts[fdir])
+    edge_pts = (v[e0] + v[e1]) * 0.5
+    interior = counts == 2
+    edge_pts[interior] = (v[e0[interior]] + v[e1[interior]] + face_sum[interior]) * 0.25
+
+    val = np.bincount(np.concatenate([e0, e1]), minlength=n)
+    nbr_sum = np.zeros((n, 3), dtype=np.float64)
+    np.add.at(nbr_sum, e0, v[e1])
+    np.add.at(nbr_sum, e1, v[e0])
+    face_sum_v = np.zeros((n, 3), dtype=np.float64)
+    np.add.at(face_sum_v, a, face_pts[fdir])
     newv = v.copy()
-    vfaces = [[] for _ in range(n)]
-    for fi, f in enumerate(q):
-        for x in f:
-            vfaces[int(x)].append(fi)
-    for i in range(n):
-        fs = vfaces[i]
-        neigh = []
-        for k, lst in edges.items():
-            if i in k:
-                other = k[1] if k[0] == i else k[0]
-                neigh.append(other)
-        if len(neigh) == 4:
-            F = face_pts[fs].mean(axis=0)
-            R = np.mean([(v[i] + v[j]) / 2.0 for j in neigh], axis=0)
-            newv[i] = (F + 2.0 * R + (len(neigh) - 3) * v[i]) / len(neigh)
-        elif len(neigh) == 2:
-            newv[i] = (6.0 * v[i] + v[neigh[0]] + v[neigh[1]]) / 8.0
+    # 内部顶点（价 4）：F + 2R + (n-3)P)/n；边界顶点（价 2）：(6P + R1 + R2)/8
+    vi = np.nonzero(val == 4)[0]
+    f_mean = face_sum_v[vi] / np.bincount(a, minlength=n)[vi, None]
+    r_mean = (nbr_sum[vi] + 4.0 * v[vi]) * 0.125
+    newv[vi] = (f_mean + 2.0 * r_mean + v[vi]) * 0.25
+    bi = np.nonzero(val == 2)[0]
+    newv[bi] = (6.0 * v[bi] + nbr_sum[bi]) * 0.125
+
     out_v = np.concatenate([newv, edge_pts, face_pts], axis=0)
     ep = n
-    fp = n + len(edges)
-    out_q = []
-    for fi, f in enumerate(q):
-        for i in range(4):
-            a = int(f[i]); b = int(f[(i + 1) % 4]); c = int(f[(i - 1) % 4])
-            en = ep + edge_index[(a, b) if a < b else (b, a)]
-            eprev = ep + edge_index[(a, c) if a < c else (c, a)]
-            out_q.append([a, en, fp + fi, eprev])
-    return out_v, np.asarray(out_q, dtype=np.int64)
+    fp = n + u
+
+    def edge_id(p, r):
+        return np.searchsorted(uniq_flat,
+                               np.minimum(p, r) * (n + 1) + np.maximum(p, r))
+
+    out_q = np.empty((m * 4, 4), dtype=np.int64)
+    for i in range(4):
+        ai = q[:, i]
+        en = ep + edge_id(ai, q[:, (i + 1) % 4])
+        eprev = ep + edge_id(ai, q[:, (i - 1) % 4])
+        out_q[i::4] = np.stack([ai, en, fp + np.arange(m), eprev], axis=1)
+    return out_v, out_q
 
 
 def test_corner_limit_matches_numerical_cc():

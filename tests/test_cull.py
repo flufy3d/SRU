@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import numpy as np
 import pytest
 
@@ -12,18 +14,29 @@ def _scene(name):
     return scenes.SCENES[name]()
 
 
-@pytest.mark.parametrize("view", [look_at((0.0, 2.2, 4.0), (0, 0, 0)),
-                                 look_at((4.0, 0.0, 0.0), (0, 0, 0), up=(0, 0, 1))])
-def test_hiz_identity_torus(view):
+VIEWS = (look_at((0.0, 2.2, 4.0), (0, 0, 0)),
+         look_at((4.0, 0.0, 0.0), (0, 0, 0), up=(0, 0, 1)))
+
+
+@lru_cache(maxsize=None)
+def _render(view_index, cull_hiz, hiz_block, hiz_batch):
+    """缓存同一组参数的渲染结果：identity 测试与 block/batch 测试共用一帧。"""
     scene = _scene("torus")
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
-    cam = Camera(width=128, height=96, view=view)
+    cam = Camera(width=128, height=96, view=VIEWS[view_index])
     camq = quantize.quantize_camera(cam, rate=1.0)
     ctrl_view = golden.view_transform(ctrl_q, camq.view)
     depths = np.array([-ctrl_view[idx[n]].reshape(-1, 3)[:, 2].max() for n in range(idx.shape[0])])
     order = np.argsort(depths)
-    f0 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=False, order=order, visibility="point")
-    f1 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=8, hiz_batch=64, order=order, visibility="point")
+    return golden.render(ctrl_q, idx, basis, camq, cull_hiz=cull_hiz,
+                         hiz_block=hiz_block, hiz_batch=hiz_batch, order=order,
+                         visibility="point")
+
+
+@pytest.mark.parametrize("view_index", [0, 1])
+def test_hiz_identity_torus(view_index):
+    f0 = _render(view_index, False, 8, 64)
+    f1 = _render(view_index, True, 8, 64)
     assert np.array_equal(f0.depth, f1.depth)
     assert np.array_equal(f0.normal, f1.normal)
     assert np.array_equal(f0.patch_id, f1.patch_id)
@@ -33,15 +46,8 @@ def test_hiz_identity_torus(view):
 
 
 def test_hiz_block_batch_effect():
-    scene = _scene("torus")
-    ctrl_q, idx, basis = quantize.quantize_scene(scene)
-    cam = Camera(width=128, height=96, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
-    camq = quantize.quantize_camera(cam, rate=1.0)
-    ctrl_view = golden.view_transform(ctrl_q, camq.view)
-    depths = np.array([-ctrl_view[idx[n]].reshape(-1, 3)[:, 2].max() for n in range(idx.shape[0])])
-    order = np.argsort(depths)
-    f8 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=8, hiz_batch=64, order=order, visibility="point")
-    f16 = golden.render(ctrl_q, idx, basis, camq, cull_hiz=True, hiz_block=16, hiz_batch=64, order=order, visibility="point")
+    f8 = _render(0, True, 8, 64)
+    f16 = _render(0, True, 16, 64)
     assert f8.stats["hiz_culled_subpatches"] >= f16.stats["hiz_culled_subpatches"]
 
 

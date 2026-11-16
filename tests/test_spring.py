@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,25 @@ def _settle(sim, frames=70):
     return motion
 
 
+def _fork(sim):
+    """复用一个已收敛模拟器的状态（拷贝 Verlet 历史，之后的推进互不影响）。"""
+    out = copy.copy(sim)
+    out.current = sim.current.copy()
+    out.previous = sim.previous.copy()
+    out.last_pose = np.array(sim.last_pose, copy=True)
+    out.prev_pose = np.array(sim.prev_pose, copy=True)
+    return out
+
+
+@pytest.fixture(scope="module")
+def settled_spring(spring_rig):
+    """空转 110 帧后的模拟器；多个测试从这里分叉，省下各自的重跑。"""
+    _asset, _pose, rig = spring_rig
+    sim = SP.SpringSimulator(rig)
+    _settle(sim, 110)
+    return sim
+
+
 def test_synthetic_pendulum_period():
     """单摆周期 2π√(L·h/g)（three-vrm 的 Verlet 以 h=1/60 为固定步长）。"""
     length = 1.0
@@ -61,10 +81,9 @@ def test_synthetic_pendulum_period():
     assert np.linalg.norm(sim.current[0]) == pytest.approx(length, abs=1e-12)
 
 
-def test_bone_length_preserved(spring_rig):
+def test_bone_length_preserved(spring_rig, settled_spring):
     asset, pose, rig = spring_rig
-    sim = SP.SpringSimulator(rig)
-    motion = _settle(sim, 25)
+    sim = _fork(settled_spring)
     motion = np.zeros(M.NUM_DIMS)
     motion[M.DIM_INDEX["head_yaw"]] = 1.0
     worst = 0.0
@@ -76,10 +95,10 @@ def test_bone_length_preserved(spring_rig):
     assert worst < 1e-9
 
 
-def test_idle_does_not_drift(spring_rig):
+def test_idle_does_not_drift(spring_rig, settled_spring):
     asset, pose, rig = spring_rig
-    sim = SP.SpringSimulator(rig)
-    motion = _settle(sim, 110)
+    sim = _fork(settled_spring)
+    motion = np.zeros(M.NUM_DIMS)
     before = sim.current.copy()
     for _ in range(20):
         sim.advance(motion, 1.0 / 60.0)
@@ -117,11 +136,10 @@ def test_collision_push_sphere_and_capsule():
     assert np.linalg.norm(pushed - np.array([0.0, 1.0, 0.0])) - 0.5 >= -1e-12
 
 
-def test_clip_collision_nonnegative(spring_rig):
+def test_clip_collision_nonnegative(spring_rig, settled_spring):
     """15 帧转头+低头：所有关节到关联碰撞体的有符号距离 >= -1e-4 m。"""
     asset, pose, rig = spring_rig
-    sim = SP.SpringSimulator(rig)
-    _settle(sim, 30)
+    sim = _fork(settled_spring)
     worst = 1e9
     for frame in range(8):
         motion = np.zeros(M.NUM_DIMS)

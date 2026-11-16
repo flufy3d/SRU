@@ -162,7 +162,8 @@ def test_golden_subpixel_error():
 
 
 def test_golden_deterministic_and_order_independent():
-    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    # 只验证逐位确定性与顺序无关，与分辨率无关，用小帧
+    cam = Camera(width=128, height=96, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     scene = teapot()
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
     camq = quantize.quantize_camera(cam, rate=2.0)
@@ -183,36 +184,47 @@ def test_golden_deterministic_and_order_independent():
     assert f3.v.tobytes() == f1.v.tobytes()
 
 
+def _recip_relative_error(ds):
+    """逐元素的 |r*d - 2^s| / 2^s。
+
+    d < 2^28、r < 2^24，乘积 < 2^52，int64 精确；2^s < 2^53 也能精确转成 float，
+    除以 2 的幂是二进制精确缩放，所以结果与逐元素 Python 整数除法逐位相同。
+    """
+    ds = np.asarray(ds, dtype=np.int64)
+    r, s = golden.reciprocal(ds)
+    pow2s = np.left_shift(np.ones_like(s, dtype=np.int64), s)
+    num = np.abs(r * ds - pow2s)
+    return num / pow2s.astype(np.float64)
+
+
 def test_reciprocal_error_bound():
+    bound = 1.0 / (1 << 22)
     # 密集抽样：尾数全范围 (E=0)
     ms = np.arange(1 << 23, 1 << 24, dtype=np.int64)
-    r, s = golden.reciprocal(ms)
-    pow2s = 1 << 47
-    rel = np.abs(r.astype(object) * ms.astype(object) - pow2s) / float(pow2s)
-    assert float(rel.max()) <= 1.0 / (1 << 22)
+    rel = _recip_relative_error(ms)
+    assert float(rel.max()) <= bound
 
     # 全部 256 个区间的两端 (E=0..4)
+    lo_list, hi_list = [], []
     for E in range(5):
         scale = 1 << E
         for i in range(1 << golden.RECIP_LUT_INDEX_BITS):
             lo = ((1 << (golden.RECIP_MANTISSA_BITS - 1)) + (i << (golden.RECIP_MANTISSA_BITS - golden.RECIP_LUT_INDEX_BITS - 1))) * scale
             hi = lo + ((1 << (golden.RECIP_MANTISSA_BITS - golden.RECIP_LUT_INDEX_BITS - 1)) - 1) * scale
-            for d in (lo, hi):
-                if d <= 0 or d >= (1 << golden.RECIP_INPUT_MAX_BITS):
-                    continue
-                rr, ss = golden.reciprocal(int(d))
-                rel_e = abs(rr * d - (1 << ss)) / float(1 << ss)
-                assert rel_e <= 1.0 / (1 << 22), (E, i, d, rel_e)
+            lo_list.append(lo)
+            hi_list.append(hi)
+    ends = np.asarray(lo_list + hi_list, dtype=np.int64)
+    ends = ends[(ends > 0) & (ends < (1 << golden.RECIP_INPUT_MAX_BITS))]
+    rel_ends = _recip_relative_error(ends)
+    worst = int(rel_ends.argmax())
+    assert float(rel_ends[worst]) <= bound, (int(ends[worst]), float(rel_ends[worst]))
 
     # 随机跨范围
     rng = np.random.default_rng(42)
     ds = rng.integers(1, 1 << golden.RECIP_INPUT_MAX_BITS, size=200000, dtype=np.int64)
-    r, s = golden.reciprocal(ds)
-    for j in range(ds.size):
-        d = int(ds[j])
-        rr = int(r[j]); ss = int(s[j])
-        rel_e = abs(rr * d - (1 << ss)) / float(1 << ss)
-        assert rel_e <= 1.0 / (1 << 22), (d, rel_e)
+    rel_e = _recip_relative_error(ds)
+    worst = int(rel_e.argmax())
+    assert float(rel_e[worst]) <= bound, (int(ds[worst]), float(rel_e[worst]))
 
 
 def test_golden_perf_smoke():

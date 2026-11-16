@@ -44,7 +44,8 @@ def test_roundtrip_fields(tmp_path, scene_name):
 @pytest.mark.parametrize("scene_name", ["torus", "teapot"])
 def test_roundtrip_render_gbuffer(tmp_path, scene_name):
     scene = SCENES[scene_name]()
-    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    # 只验证资产往返后渲染逐位一致，与分辨率无关，用小分辨率
+    cam = Camera(width=96, height=72, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     frame_direct = quantize.render_scene(scene, cam, rate=1.0)
 
     asset = scene_to_asset(scene, name=scene_name)

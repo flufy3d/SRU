@@ -51,12 +51,22 @@ def _baseline(teapot_small, safety=3):
     return prep, mq.render_prepared(prep, rule="point")
 
 
-def test_point_rule_matches_golden(teapot_small):
+@pytest.fixture(scope="module")
+def teapot_tiny():
+    """逐位对比只验证拆分/舍入路径，与分辨率无关；用小帧省时间。"""
+    scene = teapot()
+    cam = Camera(width=96, height=72, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(scene)
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    return scene, cam, ctrl_q, index, basis, cam_q
+
+
+def test_point_rule_matches_golden(teapot_tiny):
     """点采样规则必须逐位复现 golden（锁定拆分控制流的重写与整数舍入）。"""
-    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_small
+    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_tiny
     g = golden.render(ctrl_q, index, basis, cam_q, visibility="point",
                       density_safety=3)
-    prep, f = _baseline(teapot_small)
+    prep, f = _baseline(teapot_tiny)
     assert prep.subpatches == g.stats["subpatches"]
     assert prep.stats["dicer_bits"] == g.stats["dicer_bits"]
     assert np.array_equal(f.depth, g.depth)
@@ -88,8 +98,8 @@ def test_flat_grid_covers_each_pixel_once(g_q4):
     assert bool(inner.all())               # 内部没有孔洞
 
 
-def test_determinism(teapot_small):
-    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_small
+def test_determinism(teapot_tiny):
+    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_tiny
     prep = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(32))
     f1 = mq.render_prepared(prep, rule="exact_interp", dilate_q4=8)
     f2 = mq.render_prepared(prep, rule="exact_interp", dilate_q4=8)
@@ -112,10 +122,10 @@ def test_teapot_holes_below_point_baseline(teapot_small, teapot_ref):
     assert m1["coverage_hole_rate"] < m0["coverage_hole_rate"]
     assert m1["coverage_hole_rate"] < 0.002
     # 同一目标间距下，纯点采样必然漏掉大量像素
-    pp = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(32))
-    fp = mq.render_prepared(pp, rule="point")
+    # （prep 与这里的 pp 参数相同，直接复用，不再重复 prepare）
+    fp = mq.render_prepared(prep, rule="point")
     mp = reference.compare_render(fp.depth, fp.patch_id, fp.u_q16, fp.v_q16,
-                                  fp.normal, teapot_ref, exclude_patches=~pp.accepted)
+                                  fp.normal, teapot_ref, exclude_patches=~prep.accepted)
     assert m1["coverage_hole_rate"] < mp["coverage_hole_rate"] / 20.0
 
 
@@ -299,8 +309,8 @@ def test_stitch_flat_grid_writes_each_pixel_once():
     assert bool(inner.all())
 
 
-def test_stitch_determinism(teapot_small):
-    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_small
+def test_stitch_determinism(teapot_tiny):
+    _scene, _cam, ctrl_q, index, basis, cam_q = teapot_tiny
     out = []
     for _ in range(2):
         prep = mq.prepare(ctrl_q, index, basis, cam_q, mq.density_from_g(32))
@@ -341,24 +351,39 @@ def test_stitch_no_float_and_allowed_imports():
 
 # ---------------------------------------------------------------- 第三轮：像素中心口径的参考帧自检
 
-def _disk_tris(cx, cy, r, n, phase=0.0):
+def _disk_tris(cx, cy, r, n, phase=0.0, layers=32):
+    """扇区三角形组成的正 n 边形；每瓣再沿半径切成 `layers` 圈。
+
+    切圈不改变覆盖几何（子三角形的并集与原扇区逐点相同），但把每个三角形的
+    包围盒缩到环带大小，避免细长三角的包围盒退化成整个圆盘——`rasterize_center`
+    的代价与包围盒总面积成正比。实测 300×240 与 240×192（r=80）、n=720/2880 时
+    覆盖掩码都与原扇区逐位相同。
+    """
     th = phase + np.arange(n + 1) * (2 * np.pi / n)
     rim = np.stack([cx + r * np.cos(th), cy + r * np.sin(th)], axis=1)
-    return np.stack([np.broadcast_to(np.array([[cx, cy]]), (n, 2)),
-                     rim[:-1], rim[1:]], axis=1)
+    center = np.array([[cx, cy]])
+    ts = np.linspace(0.0, 1.0, layers + 1)
+    rings = center + ts[:, None, None] * (rim - center)[None, :, :]
+    tris = [np.stack([np.broadcast_to(center, (n, 2)), rings[1, :-1], rings[1, 1:]], axis=1)]
+    for k in range(1, layers):
+        a, b = rings[k, :-1], rings[k, 1:]
+        d, c = rings[k + 1, :-1], rings[k + 1, 1:]
+        tris.append(np.stack([a, b, d], axis=1))
+        tris.append(np.stack([b, c, d], axis=1))
+    return np.concatenate(tris, axis=0)
 
 
 def test_center_rule_matches_analytic_disk():
     """像素中心规则 vs 解析圆盘：720 边形的覆盖像素数完全相等（差 0）。
 
-    同一条曲线用「点采样：采样点落入哪个像素就算覆盖」会多算约 1%——这就是第二轮
+    同一条曲线用「点采样：采样点落入哪个像素就算覆盖」会多算约 1.5%——这就是第二轮
     9.2 里「参考轮廓被向外膨胀约半像素」的来源。
     """
-    W, H = 300, 240
-    cx, cy, r = 120.71, 119.37, 100.0
+    W, H = 240, 192
+    cx, cy, r = 96.57, 95.5, 80.0
     yy, xx = np.mgrid[0:H, 0:W]
     ana = np.hypot(xx + 0.5 - cx, yy + 0.5 - cy) <= r
-    # 720 边形（弦高 1.1e-3 px）已经在解析值的 ±几个像素内
+    # 720 边形（弦高 7.6e-4 px）已经在解析值的 ±几个像素内
     m720 = reference.rasterize_center(_disk_tris(cx, cy, r, 720), W, H)
     assert abs(int(m720.sum()) - int(ana.sum())) <= 6
     # 2880 边形（弦高 7e-5 px）逐像素相等

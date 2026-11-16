@@ -12,6 +12,14 @@ from sru.asset.vrm import load_glb, decode_accessor, load_vrm
 MODEL = Path("D:/Projects/deepseek-chan-vrm/DeepSeek-chan.vrm")
 
 
+@pytest.fixture(scope="module")
+def vrm_model():
+    """解析一次模型，两个清点测试共用（VRM 解析约 0.7 秒）。"""
+    if not MODEL.exists():
+        pytest.skip("model file not present")
+    return load_vrm(MODEL)
+
+
 def _make_glb(gltf: dict, bin_data: bytes) -> bytes:
     json_str = json.dumps(gltf, separators=(",", ":"))
     # pad json to 4-byte
@@ -140,8 +148,8 @@ def test_synthetic_glb_parse(tmp_path):
 
 
 @pytest.mark.skipif(not MODEL.exists(), reason="model file not present")
-def test_vrm_inventory_key_numbers():
-    model = load_vrm(MODEL)
+def test_vrm_inventory_key_numbers(vrm_model):
+    model = vrm_model
     assert len(model.meshes) == 66
     assert sum(len(m.primitives) for m in model.meshes) == 73
     tris = sum(p.triangle_count for m in model.meshes for p in m.primitives)
@@ -154,8 +162,8 @@ def test_vrm_inventory_key_numbers():
 
 
 @pytest.mark.skipif(not MODEL.exists(), reason="model file not present")
-def test_accessor_self_check():
-    model = load_vrm(MODEL)
+def test_accessor_self_check(vrm_model):
+    model = vrm_model
     for mesh in model.meshes:
         for prim in mesh.primitives:
             if prim.indices is not None and prim.indices.size:

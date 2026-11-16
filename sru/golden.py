@@ -494,28 +494,19 @@ def _estimate_k_batch(pc, scale, cam, max_k=None, mode=None, safety=None):
     maxdv = met_v.reshape(M, -1).max(axis=1)
 
     # polyline lengths (u): max over 4 rows
-    # compute per-row sums
-    row_len_u = np.zeros((M, 4), dtype=np.int64)
-    for b in range(4):
-        s = np.zeros(M, dtype=np.int64)
-        for a in range(3):
-            vu = validg[:, a, b] & validg[:, a + 1, b]
-            du = np.abs(pxg[:, a + 1, b] - pxg[:, a, b])
-            dv_ = np.abs(pyg[:, a + 1, b] - pyg[:, a, b])
-            m = np.where(vu, np.maximum(du, dv_), 0)
-            s = s + m
-        row_len_u[:, b] = s
+    # 逐行累加的三重循环对 int64 来说是精确求和，改成沿轴求和逐位不变，
+    # 但把每层 _estimate_k_batch 的 numpy 调用从约 160 次降到 8 次。
+    dx_u = np.abs(pxg[:, 1:, :] - pxg[:, :-1, :])
+    dy_u = np.abs(pyg[:, 1:, :] - pyg[:, :-1, :])
+    met_u = np.where(validg[:, 1:, :] & validg[:, :-1, :],
+                     np.maximum(dx_u, dy_u), 0)
+    row_len_u = met_u.sum(axis=1)           # (M,4)
     poly_u = row_len_u.max(axis=1)
-    col_len_v = np.zeros((M, 4), dtype=np.int64)
-    for a in range(4):
-        s = np.zeros(M, dtype=np.int64)
-        for b in range(3):
-            vv = validg[:, a, b] & validg[:, a, b + 1]
-            du = np.abs(pxg[:, a, b + 1] - pxg[:, a, b])
-            dv_ = np.abs(pyg[:, a, b + 1] - pyg[:, a, b])
-            m = np.where(vv, np.maximum(du, dv_), 0)
-            s = s + m
-        col_len_v[:, a] = s
+    dx_v = np.abs(pxg[:, :, 1:] - pxg[:, :, :-1])
+    dy_v = np.abs(pyg[:, :, 1:] - pyg[:, :, :-1])
+    met_v = np.where(validg[:, :, 1:] & validg[:, :, :-1],
+                     np.maximum(dx_v, dy_v), 0)
+    col_len_v = met_v.sum(axis=2)           # (M,4)
     poly_v = col_len_v.max(axis=1)
 
     bbox_u = np.where(np.isfinite(px_min), (px_max - px_min), 0).astype(np.int64)

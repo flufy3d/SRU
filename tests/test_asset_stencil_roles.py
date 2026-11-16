@@ -118,6 +118,19 @@ def quantized_weights(rows_all):
     return [[_quantize_row(r) for r in rows] for rows in rows_all]
 
 
+_STENCIL_CACHE = {}
+
+
+def cached_stencils(name):
+    """同一合成网格的模板在 5 个用例间复用（build_stencils 是纯函数）。"""
+    st = _STENCIL_CACHE.get(name)
+    if st is None:
+        v, q = variants()[name]
+        st = build_stencils(v, q)
+        _STENCIL_CACHE[name] = st
+    return st
+
+
 def mode1_control_points(vertices, quads):
     """mode=1 全链路：逐片邻域 + 逐片行局部索引 + Q14 权重（整数路径）。"""
     from sru.asset.stencil import _round_div
@@ -139,9 +152,10 @@ def mode1_control_points(vertices, quads):
     return C.reshape(P, 4, 4, 3)
 
 
-def mode2_control_points(vertices, quads, tmp_path, name="m.sru"):
+def mode2_control_points(vertices, quads, tmp_path, name="m.sru", st=None):
     """mode=2 全链路：build_stencils -> 写盘(mode=2) -> 读回 -> 整数模板应用。"""
-    st = build_stencils(vertices, quads)
+    if st is None:
+        st = build_stencils(vertices, quads)
     ctrl_q = np.rint(np.asarray(vertices) * (1 << 12)).astype(np.int64)
     P = st.num_patches
     asset = SruAsset(
@@ -176,7 +190,8 @@ def mode2_control_points(vertices, quads, tmp_path, name="m.sru"):
 def test_mode1_mode2_control_points_identical(name, tmp_path):
     v, q = variants()[name]
     C1 = mode1_control_points(v, q)
-    C2, st, a2 = mode2_control_points(v, q, tmp_path, name=f"{name}.sru")
+    C2, st, a2 = mode2_control_points(v, q, tmp_path, name=f"{name}.sru",
+                                      st=cached_stencils(name))
     assert C1.shape == C2.shape
     assert np.array_equal(C1, C2), f"{name}: mode=1 与 mode=2 控制点不一致"
 
@@ -184,9 +199,9 @@ def test_mode1_mode2_control_points_identical(name, tmp_path):
 @pytest.mark.parametrize("name", list(variants()))
 def test_mode2_asset_roundtrip_matches_stencil(name, tmp_path):
     v, q = variants()[name]
-    st = build_stencils(v, q)
+    st = cached_stencils(name)
     C_ref = apply_stencils_float(v, st)
-    C2, _, _ = mode2_control_points(v, q, tmp_path, name=f"rt_{name}.sru")
+    C2, _, _ = mode2_control_points(v, q, tmp_path, name=f"rt_{name}.sru", st=st)
     assert np.max(np.abs(np.rint(C_ref.reshape(-1, 16, 3) * (1 << 12))
                          - C2.reshape(-1, 16, 3))) <= 2
 
@@ -199,7 +214,7 @@ def test_mode2_asset_roundtrip_matches_stencil(name, tmp_path):
 @pytest.mark.parametrize("name", list(variants()))
 def test_patch_corners_are_limit_positions(name):
     v, q = variants()[name]
-    st = build_stencils(v, q)
+    st = cached_stencils(name)
     rep = check_patch_geometry(v, q, st)
     assert rep["corner_bad_count"] == 0, rep["corner_bad"]
     assert rep["corner_err_max_mm"] < 5e-3
@@ -208,7 +223,7 @@ def test_patch_corners_are_limit_positions(name):
 @pytest.mark.parametrize("name", list(variants()))
 def test_patch_area_same_order_as_cage_quad(name):
     v, q = variants()[name]
-    st = build_stencils(v, q)
+    st = cached_stencils(name)
     rep = check_patch_geometry(v, q, st)
     assert rep["collapsed_count"] == 0, rep["collapsed"]
     assert rep["area_ratio_min"] > 0.2

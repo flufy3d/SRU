@@ -81,7 +81,8 @@ def test_dicer_bits_within_limit(teapot_frame, torus_frame):
 
 def test_determinism_and_order_independence():
     scene = teapot()
-    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    # 只验证确定性与面片顺序无关性，与分辨率无关，用小帧
+    cam = Camera(width=128, height=96, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     f1 = quantize.render_scene(scene, cam, rate=1.0, k_cap=3)
     f2 = quantize.render_scene(scene, cam, rate=1.0, k_cap=3)
     assert np.array_equal(f1.depth, f2.depth)
