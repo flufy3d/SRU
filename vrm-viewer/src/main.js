@@ -11,6 +11,7 @@ import {
   clampDim,
   clampMotion,
   formatValue,
+  interpolateBody,
   motionToArray,
   motionToObject,
   neutralMotion,
@@ -209,6 +210,9 @@ function setMotionFromArray(values, options = {}) {
 
 function resetMotion({ notify = true } = {}) {
   applyMotion(neutralMotion());
+  // Clear a body pose that came from clip playback; a body fed over the
+  // WebSocket belongs to that channel and is left alone.
+  if (state.clip?.body) state.body = null;
   state.clipPos = 0;
   state.playing = false;
   updatePlayButton();
@@ -396,10 +400,12 @@ async function loadVrmFile(file) {
 
 function loadClip(payload, name = 'clip.json') {
   const parsed = parseMotionPayload(payload);
+  const previousHadBody = Boolean(state.clip?.body);
   state.clip = {
     name,
     fps: parsed.fps,
     frames: parsed.frames,
+    body: parsed.body,
     source: parsed.source,
   };
   state.clipPos = 0;
@@ -409,6 +415,15 @@ function loadClip(payload, name = 'clip.json') {
   clipMeta.textContent = `${parsed.frames.length} 帧 · ${parsed.fps} fps · ${(parsed.frames.length / parsed.fps).toFixed(1)} s`;
   clipScrub.max = String(Math.max(0, parsed.frames.length - 1));
   clipScrub.value = '0';
+  // Motion State v1 body uses the same application path as the WebSocket
+  // channel: playback writes state.body and frame() calls
+  // VrmMotionBridge.apply(motion, body). v0 clips (no body) leave the current
+  // body pose untouched, exactly as before v1 support.
+  if (parsed.body) {
+    state.body = interpolateBody(parsed.body, 0, 0, 0);
+  } else if (previousHadBody) {
+    state.body = null;
+  }
   applyMotion(parsed.frames[0]);
   updatePlayButton();
   showToast(`片段已载入：${name}`);
@@ -434,7 +449,9 @@ function seekClip(frame) {
   if (!state.clip) return;
   state.playing = false;
   state.clipPos = Math.max(0, Math.min(frame, state.clip.frames.length - 1));
-  applyMotion(state.clip.frames[Math.round(state.clipPos)]);
+  const index = Math.round(state.clipPos);
+  applyMotion(state.clip.frames[index]);
+  if (state.clip.body) state.body = interpolateBody(state.clip.body, index, index, 0);
   clipScrub.value = String(Math.round(state.clipPos));
   updatePlayButton();
 }
@@ -459,6 +476,9 @@ function advanceClip(dt) {
   for (let i = 0; i < DIM_NAMES.length; i += 1) {
     state.motion[i] = frames[i0][i] + (frames[i1][i] - frames[i0][i]) * t;
   }
+  // v1 body follows the same interpolation and the same bridge path as the
+  // 18 dims; v0 clips have no bodyFrames and leave state.body untouched.
+  if (state.clip.body) state.body = interpolateBody(state.clip.body, i0, i1, t);
   syncUi();
   clipScrub.value = String(i0);
 }

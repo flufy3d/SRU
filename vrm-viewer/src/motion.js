@@ -8,6 +8,12 @@
 
 export const MOTION_VERSION = '0.1.0';
 
+// Motion State v1 optional body channels: 6 rows (spine / neck / left_arm /
+// right_arm / left_leg / right_leg) x 6 values, degrees. See
+// docs/spec/motion-state-v1.md section 3. The 18 dims stay untouched.
+export const BODY_ROWS = 6;
+export const BODY_COLS = 6;
+
 export const DIM_NAMES = [
   'head_yaw',
   'head_pitch',
@@ -122,6 +128,9 @@ export function clampMotion(values) {
  *   [18 numbers]
  *   { motion: [18 numbers] }
  *   { fps: 24, motion: [[18], ...] } / { fps: 24, frames: [[18], ...] }
+ * Motion State v1 payloads may also carry a parallel `body` array. It is
+ * returned as `body: [[6x6], ...]`, or `null` when the payload has no body
+ * (every v0 payload), so callers can leave the current body pose untouched.
  */
 export function parseMotionPayload(payload) {
   let data = payload;
@@ -135,6 +144,7 @@ export function parseMotionPayload(payload) {
   let frames;
   let fps = 24;
   let source = 'json';
+  let rawBody = null;
 
   if (Array.isArray(data)) {
     if (Array.isArray(data[0])) {
@@ -150,6 +160,7 @@ export function parseMotionPayload(payload) {
       throw new Error('缺少 frames / motion 数组');
     }
     frames = Array.isArray(raw[0]) ? raw : [raw];
+    rawBody = data.body ?? null;
   }
 
   if (!frames.length) {
@@ -165,7 +176,49 @@ export function parseMotionPayload(payload) {
     return Array.from(clampMotion(Array.from(row)));
   });
 
-  return { fps: Math.max(1, fps), frames: rows, source };
+  return { fps: Math.max(1, fps), frames: rows, body: parseBodyFrames(rawBody, rows.length), source };
+}
+
+function parseBodyFrames(rawBody, frameCount) {
+  if (rawBody === undefined || rawBody === null) return null;
+  if (!Array.isArray(rawBody)) {
+    throw new Error('body 必须是逐帧数组');
+  }
+  // Spec: an empty body is equivalent to a missing one (v0 behavior).
+  if (!rawBody.length) return null;
+  // Accept the single-frame shape used by WebSocket messages:
+  // {motion:[18], body:[[6],...]} -> one body frame.
+  if (frameCount === 1 && rawBody.length === BODY_ROWS && Array.isArray(rawBody[0])) {
+    rawBody = [rawBody];
+  }
+  if (rawBody.length !== frameCount) {
+    throw new Error(`body 有 ${rawBody.length} 帧，motion 有 ${frameCount} 帧`);
+  }
+  return rawBody.map((frame, frameIndex) => {
+    if (!Array.isArray(frame) || frame.length < BODY_ROWS) {
+      throw new Error(`第 ${frameIndex} 帧 body 必须是 ${BODY_ROWS}×${BODY_COLS} 数组`);
+    }
+    return frame.map((row) => {
+      if (!Array.isArray(row) || row.length < BODY_COLS) {
+        throw new Error(`第 ${frameIndex} 帧 body 每行需要 ${BODY_COLS} 个数字`);
+      }
+      return row.slice(0, BODY_COLS).map((value) => Number(value));
+    });
+  });
+}
+
+/**
+ * Body channels for a playback position, linearly interpolated between frames
+ * exactly like the 18 dims. Values are passed through unchanged (no clamping)
+ * so a clip frame and the same frame over the WebSocket take the identical
+ * path into VrmMotionBridge.applyBody. Returns null when the clip has no body.
+ */
+export function interpolateBody(bodyFrames, i0, i1, t) {
+  if (!bodyFrames) return null;
+  const a = bodyFrames[i0 % bodyFrames.length];
+  if (!(t > 0)) return a.map((row) => row.slice());
+  const b = bodyFrames[i1 % bodyFrames.length] ?? a;
+  return a.map((row, r) => row.map((value, c) => value + ((b[r]?.[c] ?? value) - value) * t));
 }
 
 export function motionToObject(motion) {

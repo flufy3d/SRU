@@ -128,6 +128,10 @@ v0 片段在 v1 代码下与 M3.1 的笼顶点路径逐位一致（body=None）�
 
 1. **查看器的片段回放没有接 `body`**：`state.body` 只从 WebSocket 消息读取；用片段文件在查看器里
    播放时身体字段会被忽略。要完整支持需要在 `motion.js`/`advanceClip` 里逐帧应用 `body`。
+   **2026-11-16 已补**：`motion.js` 的 `parseMotionPayload` 解析逐帧 `body`、`interpolateBody` 负责
+   帧间插值；`main.js` 的 `loadClip`/`seekClip`/`advanceClip` 写 `state.body`，与 WebSocket 通道共用
+   `VrmMotionBridge.apply(motion, body)`。`node scripts/m3_5_clip_body.mjs`：120 帧 × 7 根骨骼与
+   WebSocket 同帧结果四元数差 **0**；v0 示例片段解析出 `body === null`，应用路径不变。
 2. **没有浏览器画面一致性截图**：一致性到参数层（1e-8）和骨骼矩阵，没有查看器逐帧截图并排。
 3. 身体通道只做了 spine/neck/双臂；腿、手指、root 运动、六自由度相机只实现数据通路/规范，
    没有动作片段验证。

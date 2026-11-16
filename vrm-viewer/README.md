@@ -64,7 +64,14 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 ```
 
 然后点「载入片段」，或直接把 JSON 拖进画面。片段按 `fps` 播放，帧间线性插值；
-拖动滑条会自动暂停，进入手动模式。仓库里带了两个示例（来自 A 阶段组合测试集）：
+拖动滑条会自动暂停，进入手动模式。
+
+片段里如果带 Motion State v1 的可选 `body`（逐帧 6×6，度），回放会走与 WebSocket 通道相同的
+`VrmMotionBridge.apply(motion, body)` 路径逐帧驱动 spine / neck / 双臂；没有 `body` 的 v0 片段
+行为与之前完全相同。一致性检查：`node scripts/m3_5_clip_body.mjs`（片段帧与同帧 WebSocket 消息的
+骨骼四元数逐位相等）。
+
+仓库里带了两个示例（来自 A 阶段组合测试集）：
 
 - `public/samples/combo_000037.motion.json`：9 维同时激活，含头部/相机/表情；
 - `public/samples/combo_000034.motion.json`：9 维同时激活，含 `eye_gaze_x`，可直接看修复后的视线。
