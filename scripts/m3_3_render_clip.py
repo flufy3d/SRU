@@ -43,8 +43,27 @@ SIZE = (400, 300)
 WARMUP = 120
 
 
+def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
+    """带位移与烘焙颜色的一帧（纯底色，不加光照），背景浅灰。"""
+    from sru import golden, quantize
+    dm, cm = maps
+    frame = golden.render_stencil(
+        np.asarray(ctrl, dtype=np.int64),
+        asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
+        asset.stencil_weights, quantize.quantize_camera(cam, rate=1.0),
+        stencil_frac_bits=int(asset.stencil_frac_bits),
+        double_sided=np.asarray(asset.patch_double_sided),
+        flip=np.asarray(asset.patch_flip), visibility="microquad",
+        disp_map=dm, disp_step_q16=np.asarray(asset.bake_disp_step_q16, dtype=np.int64),
+    )
+    rgb, keep = golden.deferred_color(frame, color_map=cm, ambient=255, diffuse=0)
+    img = np.full(rgb.shape, 235, np.uint8)
+    img[keep] = np.asarray(rgb, np.uint8)[keep]
+    return img
+
+
 def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
-                    limit=None) -> list[dict]:
+                    limit=None, maps=None) -> list[dict]:
     sim = SP.SpringSimulator(rig)
     # 用片段第一帧做预热，避免开场从 mesh rest 跳到碰撞平衡。
     first = np.asarray(motion[0], dtype=np.float64)
@@ -67,7 +86,8 @@ def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
         rot, trans = M.quantize_skin_matrices(skin)
         ctrl = C.update(data, weights_q, rot, trans)
         t2 = time.perf_counter()
-        image = S.render_gold(asset, ctrl, cam)
+        image = (render_textured(asset, ctrl, cam, maps) if maps is not None
+                 else S.render_gold(asset, ctrl, cam))
         t3 = time.perf_counter()
         path = out_dir / f"frame_{frame:04d}.png"
         Image.fromarray(image).save(path)
@@ -124,6 +144,9 @@ def main(argv=None) -> int:
     ap.add_argument("--frames", type=int, default=90, help="最多渲染帧数")
     ap.add_argument("--size", type=int, nargs=2, default=SIZE, metavar=("W", "H"))
     ap.add_argument("--no-video", action="store_true")
+    ap.add_argument("--gif-width", type=int, default=200)
+    ap.add_argument("--textured", action="store_true",
+                    help="用烘焙的位移和颜色贴图出图（默认按类别着色）")
     ap.add_argument("--out-dir", type=Path, default=REPO / "tmp")
     ap.add_argument("--image-dir", type=Path, default=REPO / "docs" / "images")
     args = ap.parse_args(argv)
@@ -141,13 +164,18 @@ def main(argv=None) -> int:
     frame_dir = args.out_dir / "m3_3_clip_frames"
     if frame_dir.exists():
         shutil.rmtree(frame_dir)
+    maps = None
+    if args.textured:
+        import m2_5_eval as E
+        dm, cm, _am = E.dense_maps(asset)
+        maps = (dm, cm)
     rows = render_sequence(asset, data, pose, rig, motion, fps, tuple(args.size),
-                           frame_dir, limit=args.frames)
+                           frame_dir, limit=args.frames, maps=maps)
     total = time.perf_counter() - t0
 
     gif = None
     if not args.no_video:
-        gif = make_gif(rows, fps, args.out_dir / "m3_3_clip.gif")
+        gif = make_gif(rows, fps, args.out_dir / "m3_3_clip.gif", scale_w=args.gif_width)
         print("wrote", gif, flush=True)
     sheet, picks = make_sheet(rows, fps, args.image_dir / "m3_3_clip_sheet.png")
     print("wrote", sheet, flush=True)
