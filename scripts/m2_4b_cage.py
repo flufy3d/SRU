@@ -559,15 +559,38 @@ SMALL_PART_TARGET = 12
 RIM_DIV = 6                # 环形褶带（袖口花边、肩带花边）：原顶点数 / RIM_DIV 个控制点
 QS_MAX_TAU = 5e-3          # 共用代价门槛的上限（米）：抽不动的分量不许拖着别的分量陪压
 
-# 不走荷叶边路线的褶皱片（上衣分量 6：领口那一圈立起来的百褶领，1723 顶点 / 168 mm）。
-# 它是「两层折回」的立褶：斜率为 0 的褶峰与褶谷在同一个角度上叠在一起。实测这条分量
-# 走荷叶边路线时，带状网格把褶子平均掉（原→我们中位 4.5 mm、p95 16.8 mm），环形网格
-# 只剩一条细边（7.8 mm），管状网格（84 列 × 8 行）虽然中位 0.95 mm，但顶部空扇区被邻居
-# 顶点补齐，在领口上撑出一块盖子。交给弦收缩后它在 832 点卡住（tau 顶到 1.0），
-# 反距离中位 0.31 mm、p95 1.83 mm，褶子和领口开口都在。所以这一片跳过荷叶边判定，
-# 直留在弦收缩组里，并单独收缩（不参与组预算，免得它多吃掉别处的点；
-# 其余分量的点数与修改前一致，见 m2_37_collar.md）。
-QS_KEEP_RUFFLE = {("upper_body_Body_p0", 6)}
+# 不走荷叶边路线的褶皱片。
+#
+# 上衣分量 6（领口那一圈立起来的百褶领，1723 顶点 / 168 mm）：它是「两层折回」的立褶，
+# 斜率为 0 的褶峰与褶谷在同一个角度上叠在一起。实测这条分量走荷叶边路线时，带状网格把
+# 褶子平均掉（原→我们中位 4.5 mm、p95 16.8 mm），环形网格只剩一条细边（7.8 mm），
+# 管状网格（84 列 × 8 行）虽然中位 0.95 mm，但顶部空扇区被邻居顶点补齐，在领口上撑出
+# 一块盖子。交给弦收缩后它在 832 点卡住（tau 顶到 1.0），反距离中位 0.31 mm、p95 1.83 mm，
+# 褶子和领口开口都在（见 m2_37_collar.md）。
+#
+# 头饰分量 1（`head_back_Head_p0`，类别名是「头部-后脑皮肤」，几何上是头顶那一圈白色手风琴褶
+# 花边）：1821 顶点 / 外接 299 mm 的折回褶片，二面角 > 90° 的内部边 273 条、总长 1040 mm、
+# 15 条折线，最大 178.6°（外缘折回）。带状网格按 (弧长, 横向) 分箱平均，同样把折子抹成
+# 一条鼓包带子（455 点 / 360 片，原→我们中位 2.49、p95 8.86、最大 14.90 mm）；
+# 探针里弦收缩 734 点降到 0.25 / 1.52 / 3.38 mm（见 m2_39_headdress.md）。
+#
+# 这两片都跳过荷叶边判定、直接留在弦收缩组里，并单独收缩（不参与组预算，免得它们多吃掉
+# 别处的点；其余分量的点数与修改前一致）。
+QS_KEEP_RUFFLE = {("upper_body_Body_p0", 6), ("head_back_Head_p0", 1)}
+
+# 单独收缩的片自己的一份点数上限（不设时为 0 = 抽到抽不动为止）。只有该分量的
+# 「抽到抽不动」点数会撞上面片总预算时才需要，数值取自同一份探针的路线对比。
+# 头饰褶边不设上限是 737 点 / 719 片；900 点档实测 864 点 / 833 片，原→我们 95 分位
+# 1.63 → 1.28 mm、我们→原最大 8.24 → 3.78 mm。面片总预算（硬上限 16384，本轮余量 954）
+# 允许它多花这 114 片，就用上限档。
+QS_SOLO_TARGET = {("head_back_Head_p0", 1): 900}
+
+# 不做折痕的片（原模型顶点法线标的硬边也不用）。头发是双面薄带，标折痕会把一条发带
+# 拆成正反两层（见上面的拆片说明）；头饰褶边的手风琴折用光滑双三次面片自己就能跟住，
+# 把 18 条折痕边钉住反而让四边配对不规整：实测同样抽到抽不动时，带折痕 757 点 / 746 片
+# （我们→原最大 7.46 mm、原→我们最大 6.40 mm），不带折痕 737 点 / 719 片
+# （8.24 / 3.48 mm）；抽到 900 点档是 885 点（6.63 / 3.35）对 864 点（3.78 / 3.35）。
+QS_NO_CREASE = {("head_back_Head_p0", 1)}
 
 
 RUFFLE_DIHEDRAL = 25.0     # 原网格内部边的平均二面角（度，按边长加权）高于它就是荷叶边
@@ -758,11 +781,12 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                 # 其余片：原模型顶点法线判定的硬边（美术标的硬边）作为折痕；
                 # 没有法线硬边时退回「二面角 50° + 占比 ≥30% + ≤150 顶点」的小件规则。
                 cr = np.zeros((0, 2), np.int64)
-                if model is not None and not u.category.startswith("头发"):
+                no_crease = (u.safe_name, int(c.index)) in QS_NO_CREASE
+                if model is not None and not no_crease and not u.category.startswith("头发"):
                     he = hard_edges_for_mesh(model, c.source_mesh, c.prim_index, pv, pt)
                     if he is not None and len(he):
                         cr = he
-                if len(cr) == 0 and u.category not in _NO_CREASE_CATEGORIES:
+                if len(cr) == 0 and not no_crease and u.category not in _NO_CREASE_CATEGORIES:
                     d = quadsimp.detect_creases(pv, pt, angle_deg=CREASE_ANGLE)
                     if len(d) / max(ne, 1) >= CREASE_MIN_RATIO and pv.shape[0] <= CREASE_MAX_VERTS:
                         cr = d
@@ -807,11 +831,12 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
     # 而它自己在 832 点卡住、再抽不动，所以给一份独立预算（target 0 = 抽到抽不动为止）。
     solo_pts = 0
     for m, name, ci in solos:
-        tau_solo = quadsimp.simplify_group([m], 0, max_tau=QS_MAX_TAU)
+        tgt_solo = int(QS_SOLO_TARGET.get((name, ci), 0))
+        tau_solo = quadsimp.simplify_group([m], tgt_solo, max_tau=QS_MAX_TAU)
         solo_pts += int(len(m.v))
         if verbose:
             print(f"  quadsimp solo: {name} comp {ci} -> {len(m.v)} points "
-                  f"(tau {tau_solo:.2e}，不占组预算)")
+                  f"(target {tgt_solo}，tau {tau_solo:.2e}，不占组预算)")
         meshes.append(m)
         owner.append((name, ci))
     out, rows = {}, []
