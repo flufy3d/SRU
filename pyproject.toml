@@ -4,5 +4,12 @@ version = "0.1.0"
 description = "Surface Rendering Unit"
 requires-python = ">=3.11"
 
+# 可选依赖：显卡（CUDA）数组后端。金模型默认与基准都是 CPU（numpy），
+# 装了 CuPy 才能用 SRU_BACKEND=cuda 或 scripts/m3_3_render_clip.py --backend cuda。
+# 安装（Windows，驱动为 CUDA 13 时）：
+#   uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
+[project.optional-dependencies]
+cuda = ["cupy-cuda13x[ctk]>=14.0"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -20,6 +20,7 @@ import numpy as np
 
 from . import patch
 from . import normal as _normal
+from . import xp as _xp
 
 CTRL_FRAC_BITS = 12
 VIEW_FRAC_BITS = 12
@@ -140,14 +141,15 @@ def round_div(a, b):
         if a >= 0:
             return (a + (b // 2)) // b
         return -((-a + (b // 2)) // b)
-    a = np.asarray(a)
+    xp = _xp.pick_arrs(a)
+    a = xp.asarray(a)
     b = int(b)
     if b < 0:
         a = -a
         b = -b
-    sign = np.sign(a).astype(np.int64)
-    mag = (np.abs(a).astype(np.int64) + (b // 2)) // b
-    return (mag * sign).astype(np.int64)
+    sign = xp.sign(a).astype(xp.int64)
+    mag = (xp.abs(a).astype(xp.int64) + (b // 2)) // b
+    return (mag * sign).astype(xp.int64)
 
 
 # ---- 倒数单元 LUT ----
@@ -159,36 +161,56 @@ for _i in range(1 << RECIP_LUT_INDEX_BITS):
     RECIP_LUT[_i] = _num // _m_mid
 
 
-def reciprocal(d):
+def _bit_length_pos(x, xp):
+    """正 int64 的位长（= floor(log2(x)) + 1，x=0 时为 0），全整数。
+
+    原来的 `np.floor(np.log2(x))` 走浮点；这里用 6 次条件右移代替，
+    对正整数与浮点版结果逐位相同（对数只用来定位尾数，不是舍入点）。
+    """
+    m = xp.asarray(x, dtype=xp.int64).copy()
+    n = xp.zeros(m.shape, dtype=xp.int64)
+    for shift in (32, 16, 8, 4, 2, 1):
+        big = m >> shift
+        pos = big > 0
+        n = n + xp.where(pos, xp.int64(shift), xp.int64(0))
+        m = xp.where(pos, big, m)
+    return n + (m > 0).astype(xp.int64)
+
+
+def reciprocal(d, xp=None):
     scalar = np.isscalar(d)
-    arr = np.asarray(d)
+    if xp is None:
+        xp = _xp.pick_arrs(d)
+    arr = xp.asarray(d)
     shape = arr.shape
-    flat = arr.reshape(-1).astype(np.int64).copy()
-    r_out = np.zeros(flat.shape, dtype=np.int64)
-    s_out = np.ones(flat.shape, dtype=np.int64)
+    flat = xp.asarray(arr.reshape(-1), dtype=xp.int64).copy()
+    r_out = xp.zeros(flat.shape, dtype=xp.int64)
+    s_out = xp.ones(flat.shape, dtype=xp.int64)
 
     pos = flat > 0
-    if pos.any():
+    if bool(xp.any(pos)):
         dd = flat[pos]
         inrange = dd < (1 << RECIP_INPUT_MAX_BITS)
-        pos_idx = np.nonzero(pos)[0]
+        pos_idx = xp.nonzero(pos)[0]
         valid_idx = pos_idx[inrange]
         dv = dd[inrange]
-        if dv.size:
-            bl = np.floor(np.log2(dv.astype(np.float64))).astype(np.int64) + 1
+        if int(dv.size):
+            bl = _bit_length_pos(dv, xp)
             # guard for dv=1 (log2=0) etc.
-            bl = np.where(dv <= 0, 0, bl)
+            bl = xp.where(dv <= 0, xp.int64(0), bl)
             e_pos = bl - 1
             shift_down = e_pos - (RECIP_MANTISSA_BITS - 1)
 
-            m = np.zeros(dv.shape, dtype=np.int64)
+            m = xp.zeros(dv.shape, dtype=xp.int64)
             pos_shift = shift_down >= 0
             m[pos_shift] = dv[pos_shift] >> shift_down[pos_shift]
             neg = ~pos_shift
             m[neg] = dv[neg] << (-shift_down[neg])
 
             idx = (m >> (RECIP_MANTISSA_BITS - RECIP_LUT_INDEX_BITS - 1)) & ((1 << RECIP_LUT_INDEX_BITS) - 1)
-            r = RECIP_LUT[idx].astype(np.int64) << (RECIP_MANTISSA_BITS - RECIP_LUT_ENTRY_BITS)
+            lut = (_xp.device_const(RECIP_LUT, "recip_lut", RECIP_LUT)
+                   if xp is not np else RECIP_LUT)
+            r = lut[idx].astype(xp.int64) << (RECIP_MANTISSA_BITS - RECIP_LUT_ENTRY_BITS)
 
             for _ in range(RECIP_NEWTON_ITERS):
                 u = (m * r) >> (RECIP_MANTISSA_BITS - 1)
@@ -202,13 +224,27 @@ def reciprocal(d):
     r_out = r_out.reshape(shape)
     s_out = s_out.reshape(shape)
     if scalar:
-        return int(r_out.item()), int(s_out.item())
+        return int(_xp.asnumpy(r_out).item()), int(_xp.asnumpy(s_out).item())
     return r_out, s_out
 
 
 def view_transform(ctrl_world_q, view_q) -> np.ndarray:
-    ctrl = np.asarray(ctrl_world_q, dtype=np.int64)
     view = np.asarray(view_q, dtype=np.int64)
+    if _xp.is_gpu() and isinstance(ctrl_world_q, _xp.cp.ndarray):
+        # 整数精确求和 + 整数「半到偶」舍入，避免依赖浮点除法/rint 的设备差异。
+        # 除以 2^12 是精确的二进制缩放，舍入规则与 np.rint 相同。
+        c = ctrl_world_q.astype(_xp.cp.int64)
+        v = _xp.cp.asarray(view, dtype=_xp.cp.int64)
+        acc = (c[..., 0:1] * v[0:3, 0] + c[..., 1:2] * v[0:3, 1]
+               + c[..., 2:3] * v[0:3, 2])
+        q = _xp.cp.floor_divide(acc, 1 << VIEW_FRAC_BITS)
+        r = acc - q * (1 << VIEW_FRAC_BITS)
+        twice = 2 * r
+        inc = (twice > (1 << VIEW_FRAC_BITS)) | (
+            (twice == (1 << VIEW_FRAC_BITS)) & ((q & 1) == 1))
+        out = q + inc.astype(_xp.cp.int64) + v[0:3, 3]
+        return _xp.cp.ascontiguousarray(out, dtype=_xp.cp.int64)
+    ctrl = np.asarray(ctrl_world_q, dtype=np.int64)
     acc = ctrl @ view[:3, :3].T
     out = np.rint(np.divide(acc.astype('f8'), np.array(1 << VIEW_FRAC_BITS, dtype='f8'))).astype(np.int64) + view[:3, 3]
     return np.asarray(out, dtype=np.int64)
@@ -231,14 +267,15 @@ def _l1_step_vec(pc):
 
 def project(x_q, y_q, d_q, cam):
     scalar = np.isscalar(x_q) and np.isscalar(y_q) and np.isscalar(d_q)
-    x = np.asarray(x_q, dtype=np.int64)
-    y = np.asarray(y_q, dtype=np.int64)
-    d = np.asarray(d_q, dtype=np.int64)
+    xp = _xp.pick_arrs(x_q, y_q, d_q)
+    x = xp.asarray(x_q, dtype=xp.int64)
+    y = xp.asarray(y_q, dtype=xp.int64)
+    d = xp.asarray(d_q, dtype=xp.int64)
 
-    b = np.broadcast(x, y, d)
-    x = np.broadcast_to(x, b.shape).astype(np.int64).copy()
-    y = np.broadcast_to(y, b.shape).astype(np.int64).copy()
-    d = np.broadcast_to(d, b.shape).astype(np.int64).copy()
+    b = xp.broadcast(x, y, d)
+    x = xp.ascontiguousarray(xp.broadcast_to(x, b.shape), dtype=xp.int64)
+    y = xp.ascontiguousarray(xp.broadcast_to(y, b.shape), dtype=xp.int64)
+    d = xp.ascontiguousarray(xp.broadcast_to(d, b.shape), dtype=xp.int64)
 
     w = int(cam.width)
     h = int(cam.height)
@@ -250,24 +287,26 @@ def project(x_q, y_q, d_q, cam):
 
     valid = (d > 0) & (d < (1 << RECIP_INPUT_MAX_BITS)) & (d > (near << 4))
 
-    half_x = np.left_shift(np.ones_like(s, dtype=np.int64), s - 1)
-    denom = np.left_shift(np.ones_like(s, dtype=np.int64), s)
+    one_s = xp.ones_like(s, dtype=xp.int64)
+    half_x = xp.left_shift(one_s, s - 1)
+    denom = xp.left_shift(one_s, s)
     term_x_num = focal * x * (1 << F) * r
     term_y_num = focal * y * (1 << F) * r
-    term_x = np.floor_divide(term_x_num + half_x, denom)
-    term_y = np.floor_divide(term_y_num + half_x, denom)
+    term_x = xp.floor_divide(term_x_num + half_x, denom)
+    term_y = xp.floor_divide(term_y_num + half_x, denom)
 
     center_x = (w // 2) << F
     center_y = (h // 2) << F
     px_sub = center_x + term_x
     py_sub = center_y - term_y
 
-    px = np.floor_divide(px_sub, 1 << F)
-    py = np.floor_divide(py_sub, 1 << F)
+    px = xp.floor_divide(px_sub, 1 << F)
+    py = xp.floor_divide(py_sub, 1 << F)
     valid = valid & (px >= 0) & (px < w) & (py >= 0) & (py < h)
 
     if scalar:
-        return int(px_sub.item()), int(py_sub.item()), bool(valid.item())
+        return (int(_xp.asnumpy(px_sub).item()), int(_xp.asnumpy(py_sub).item()),
+                bool(_xp.asnumpy(valid).item()))
     return px_sub, py_sub, valid
 
 
@@ -279,25 +318,26 @@ def _project_ctrl_points(pc, scale, cam, return_depth_valid=False):
     继续处理的判据（`crossing`）应该用它：控制点落在画面外不应整片丢弃，
     逐采样点剔除即可（见 `_estimate_k_batch`）。
     """
-    pc = np.asarray(pc)
+    xp = _xp.pick_arrs(pc)
+    pc = xp.asarray(pc)
     if pc.ndim == 3:
         pc = pc[None, ...]
     M = pc.shape[0]
-    xs = (pc[..., 0].reshape(-1) << 4).astype(np.int64)
-    ys = (pc[..., 1].reshape(-1) << 4).astype(np.int64)
-    ds = ((-pc[..., 2]).reshape(-1) << 4).astype(np.int64)
+    xs = (pc[..., 0].reshape(-1) << 4).astype(xp.int64)
+    ys = (pc[..., 1].reshape(-1) << 4).astype(xp.int64)
+    ds = ((-pc[..., 2]).reshape(-1) << 4).astype(xp.int64)
     cam_p = CameraI(
         width=int(cam.width), height=int(cam.height), view=np.asarray(cam.view),
         focal=int(cam.focal), near=int(cam.near) * int(scale), rate=int(cam.rate),
     )
     px_sub, py_sub, valid = project(xs, ys, ds, cam_p)
-    pxg = (np.asarray(px_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
-    pyg = (np.asarray(py_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
-    validg = np.asarray(valid).reshape(M, 4, 4).astype(bool)
+    pxg = (_xp.asnumpy(px_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
+    pyg = (_xp.asnumpy(py_sub).reshape(M, 4, 4) // (1 << SUBPIXEL_BITS)).astype(np.int64)
+    validg = np.asarray(_xp.asnumpy(valid)).reshape(M, 4, 4).astype(bool)
     if not return_depth_valid:
         return pxg, pyg, validg
-    depth_valid = ((ds > 0) & (ds < (1 << RECIP_INPUT_MAX_BITS))
-                   & (ds > (int(cam_p.near) << 4))).reshape(M, 4, 4)
+    depth_valid = ((_xp.asnumpy(ds) > 0) & (_xp.asnumpy(ds) < (1 << RECIP_INPUT_MAX_BITS))
+                   & (_xp.asnumpy(ds) > (int(cam_p.near) << 4))).reshape(M, 4, 4)
     return pxg, pyg, validg, depth_valid
 
 
@@ -555,6 +595,59 @@ def _estimate_k_batch(pc, scale, cam, max_k=None, mode=None, safety=None):
     return ku.astype(np.int64), kv.astype(np.int64), visible.astype(bool), crossing.astype(bool), maxdu.astype(np.int64), maxdv.astype(np.int64)
 
 
+def _estimate_lengths_batch(pc, scale, cam):
+    """只算 `_estimate_k_batch` 里的 maxdu/maxdv/visible/crossing（fill 的密度估计用）。
+
+    与 `_estimate_k_batch(..., mode="maxadj", safety=1)` 的这四个返回值逐位相同：
+    控制点投影、可见性包围盒、相邻控制点 L∞ 间距的算法原样照抄，只是跳过
+    与结果无关的折线长度、包围盒尺寸、所需幂次与 log2 表（每帧调用次数只有
+    「层数」量级，但输入是显卡上的整批控制点）。
+    """
+    xp = _xp.pick_arrs(pc)
+    pc = xp.asarray(pc)
+    if pc.ndim == 3:
+        pc = pc[None, ...]
+    M = pc.shape[0]
+    if M == 0:
+        return (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=bool), np.zeros(0, dtype=bool))
+    pxg, pyg, validg, depth_validg = _project_ctrl_points(
+        pc, scale, cam, return_depth_valid=True)  # (M,4,4) numpy
+    valid_flat = validg.reshape(M, -1)
+    dvalid_flat = depth_validg.reshape(M, -1)
+    visible = dvalid_flat.any(axis=1)
+    crossing = (~dvalid_flat).any(axis=1)
+
+    px_all = np.clip(pxg.reshape(M, -1), -65536, 65536)
+    py_all = np.clip(pyg.reshape(M, -1), -65536, 65536)
+    vis_px_min = np.where(dvalid_flat, px_all, np.inf).min(axis=1)
+    vis_px_max = np.where(dvalid_flat, px_all, -np.inf).max(axis=1)
+    vis_py_min = np.where(dvalid_flat, py_all, np.inf).min(axis=1)
+    vis_py_max = np.where(dvalid_flat, py_all, -np.inf).max(axis=1)
+    out_of_screen = ((vis_px_max < 0) | (vis_px_min >= int(cam.width))
+                     | (vis_py_max < 0) | (vis_py_min >= int(cam.height)))
+    visible = visible & (~out_of_screen)
+
+    valid_u = validg[:, 1:, :] & validg[:, :-1, :]  # (M,3,4)
+    dx_u = pxg[:, 1:, :] - pxg[:, :-1, :]
+    dy_u = pyg[:, 1:, :] - pyg[:, :-1, :]
+    met_u = np.maximum(np.abs(dx_u), np.abs(dy_u))
+    met_u = np.where(valid_u, met_u, 0)
+    maxdu = met_u.reshape(M, -1).max(axis=1)
+
+    valid_v = validg[:, :, 1:] & validg[:, :, :-1]  # (M,4,3)
+    dx_v = pxg[:, :, 1:] - pxg[:, :, :-1]
+    dy_v = pyg[:, :, 1:] - pyg[:, :, :-1]
+    met_v = np.maximum(np.abs(dx_v), np.abs(dy_v))
+    met_v = np.where(valid_v, met_v, 0)
+    maxdv = met_v.reshape(M, -1).max(axis=1)
+
+    maxdu = np.where(visible, maxdu, 0)
+    maxdv = np.where(visible, maxdv, 0)
+    return (maxdu.astype(np.int64), maxdv.astype(np.int64),
+            visible.astype(bool), crossing.astype(bool))
+
+
 def choose_k(ctrl_view_q, index, cam, max_k=MAX_K):
     ctrl_view_q = np.asarray(ctrl_view_q, dtype=np.int64)
     index = np.asarray(index)
@@ -641,7 +734,7 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
         density_mode = globals().get("density_mode", DENSITY_MODE_DEFAULT)
     if density_safety is None:
         density_safety = globals().get("density_safety", DENSITY_SAFETY_DEFAULT)
-    ctrl_table = np.asarray(ctrl_table)
+    ctrl_table = np.asarray(_xp.asnumpy(ctrl_table))
     patch_index = np.asarray(patch_index)
     cam = camera
     h = int(cam.height)
@@ -1673,11 +1766,20 @@ def apply_stencils(ctrl_q, term_idx, term_w, frac_bits=14):
     """定点模板：笼顶点 Q12 -> 每片 16 个 Q12 Bézier 控制点。
 
     乘加用 int64 精确求和，最后只做一次 round_div(2^frac_bits)。
+    GPU 后端时模板表只上传一次、结果留在显卡上（下一步的视图变换与
+    控制点 gather 直接在卡上做）。
     """
-    ctrl_q = np.asarray(ctrl_q, dtype=np.int64)
-    vals = ctrl_q[np.asarray(term_idx, dtype=np.int64)]  # (P,16,K,3)
-    acc = (vals * np.asarray(term_w, dtype=np.int64)[..., None]).sum(axis=2)
-    return round_div(acc, 1 << int(frac_bits))
+    if not _xp.is_gpu():
+        ctrl_q = np.asarray(ctrl_q, dtype=np.int64)
+        vals = ctrl_q[np.asarray(term_idx, dtype=np.int64)]  # (P,16,K,3)
+        acc = (vals * np.asarray(term_w, dtype=np.int64)[..., None]).sum(axis=2)
+        return round_div(acc, 1 << int(frac_bits))
+    cp = _xp.cp
+    ti = _xp.device_const(term_idx, "stencil_idx", np.asarray(term_idx, dtype=np.int64))
+    tw = _xp.device_const(term_w, "stencil_w", np.asarray(term_w, dtype=np.int64))
+    vals = cp.asarray(ctrl_q, dtype=cp.int64)[ti]  # (P,16,K,3)
+    acc = (vals * tw[..., None]).sum(axis=2)
+    return cp.ascontiguousarray(round_div(acc, 1 << int(frac_bits)))
 
 
 def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
@@ -1722,20 +1824,26 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
 # ---- M1.4 G-buffer 打包与着色 ----
 
 def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w):
+    xp = _xp.module_of(depth_flat)
+    depth_flat = xp.asarray(depth_flat)
+    normal_flat = xp.asarray(normal_flat)
+    patch_flat = xp.asarray(patch_flat)
+    u_flat = xp.asarray(u_flat)
+    v_flat = xp.asarray(v_flat)
     N = depth_flat.shape[0]
-    out = np.zeros(N, dtype=np.uint64)
+    out = xp.zeros(N, dtype=xp.uint64)
     cov = depth_flat != -1
-    if not cov.any():
+    if not bool(xp.any(cov)):
         return out
-    depths = depth_flat[cov].astype(np.int64)
-    gdepth = np.clip(depths >> 4, 0, (1 << 16) - 1).astype(np.uint64)
+    depths = depth_flat[cov].astype(xp.int64)
+    gdepth = xp.clip(depths >> 4, 0, (1 << 16) - 1).astype(xp.uint64)
     tx, ty = _normal.oct_encode(normal_flat[cov, 0], normal_flat[cov, 1], normal_flat[cov, 2])
-    tx = (tx.astype(np.int64) & 0x1FF).astype(np.uint64)
-    ty = (ty.astype(np.int64) & 0x1FF).astype(np.uint64)
+    tx = (tx.astype(xp.int64) & 0x1FF).astype(xp.uint64)
+    ty = (ty.astype(xp.int64) & 0x1FF).astype(xp.uint64)
     normal_field = tx | (ty << 9)   # 18 位
-    patches = np.clip(patch_flat[cov].astype(np.int64), 0, (1 << 14) - 1).astype(np.uint64)
-    us = np.clip(u_flat[cov].astype(np.int64), 0, (1 << 8) - 1).astype(np.uint64)
-    vs = np.clip(v_flat[cov].astype(np.int64), 0, (1 << 8) - 1).astype(np.uint64)
+    patches = xp.clip(patch_flat[cov].astype(xp.int64), 0, (1 << 14) - 1).astype(xp.uint64)
+    us = xp.clip(u_flat[cov].astype(xp.int64), 0, (1 << 8) - 1).astype(xp.uint64)
+    vs = xp.clip(v_flat[cov].astype(xp.int64), 0, (1 << 8) - 1).astype(xp.uint64)
     vals = (
         (gdepth << 48)
         | (normal_field << 30)
@@ -1748,49 +1856,63 @@ def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w):
 
 
 def unpack_gbuffer(word):
-    word = np.asarray(word, dtype=np.uint64)
+    xp = _xp.module_of(word)
+    word = xp.asarray(word, dtype=xp.uint64)
     scalar = (word.ndim == 0)
     w = word.reshape(-1)
-    depth = ((w >> 48) & 0xFFFF).astype(np.int64)
-    normal_field = ((w >> 30) & ((1 << 18) - 1)).astype(np.int64)
-    tx = (normal_field & 0x1FF).astype(np.int64)
-    tx = np.where(tx >= 256, tx - 512, tx)
-    ty = ((normal_field >> 9) & 0x1FF).astype(np.int64)
-    ty = np.where(ty >= 256, ty - 512, ty)
-    material = np.zeros_like(depth)
-    patch_id = ((w >> 16) & 0x3FFF).astype(np.int64)
-    u = ((w >> 8) & 0xFF).astype(np.int64)
-    v = (w & 0xFF).astype(np.int64)
+    depth = ((w >> 48) & 0xFFFF).astype(xp.int64)
+    normal_field = ((w >> 30) & ((1 << 18) - 1)).astype(xp.int64)
+    tx = (normal_field & 0x1FF).astype(xp.int64)
+    tx = xp.where(tx >= 256, tx - 512, tx)
+    ty = ((normal_field >> 9) & 0x1FF).astype(xp.int64)
+    ty = xp.where(ty >= 256, ty - 512, ty)
+    material = xp.zeros_like(depth)
+    patch_id = ((w >> 16) & 0x3FFF).astype(xp.int64)
+    u = ((w >> 8) & 0xFF).astype(xp.int64)
+    v = (w & 0xFF).astype(xp.int64)
     dec = _normal.oct_decode(tx.reshape(-1), ty.reshape(-1))
     dec = dec.reshape(-1, 3)
-    out = {
-        "depth": depth.reshape(word.shape) if not scalar else int(depth[0]),
-        "tx": tx.reshape(word.shape) if not scalar else int(tx[0]),
-        "ty": ty.reshape(word.shape) if not scalar else int(ty[0]),
-        "normal": dec.reshape(*word.shape, 3) if not scalar else dec.reshape(3),
-        "material": material.reshape(word.shape) if not scalar else int(material[0]),
-        "patch_id": patch_id.reshape(word.shape) if not scalar else int(patch_id[0]),
-        "u": u.reshape(word.shape) if not scalar else int(u[0]),
-        "v": v.reshape(word.shape) if not scalar else int(v[0]),
+    if scalar:
+        return {
+            "depth": int(np.asarray(_xp.asnumpy(depth)).reshape(-1)[0]),
+            "tx": int(np.asarray(_xp.asnumpy(tx)).reshape(-1)[0]),
+            "ty": int(np.asarray(_xp.asnumpy(ty)).reshape(-1)[0]),
+            "normal": _xp.asnumpy(dec.reshape(3)),
+            "material": int(np.asarray(_xp.asnumpy(material)).reshape(-1)[0]),
+            "patch_id": int(np.asarray(_xp.asnumpy(patch_id)).reshape(-1)[0]),
+            "u": int(np.asarray(_xp.asnumpy(u)).reshape(-1)[0]),
+            "v": int(np.asarray(_xp.asnumpy(v)).reshape(-1)[0]),
+        }
+    return {
+        "depth": depth.reshape(word.shape),
+        "tx": tx.reshape(word.shape),
+        "ty": ty.reshape(word.shape),
+        "normal": dec.reshape(*word.shape, 3),
+        "material": material.reshape(word.shape),
+        "patch_id": patch_id.reshape(word.shape),
+        "u": u.reshape(word.shape),
+        "v": v.reshape(word.shape),
     }
-    return out
 
 
 def _shade_flat(normal_flat, h, w, covered):
+    xp = _xp.module_of(normal_flat)
+    normal_flat = xp.asarray(normal_flat)
+    covered = xp.asarray(covered)
     N = normal_flat.shape[0]
-    light = np.array([0, 0, 1 << 14], dtype=np.int64)
+    light = xp.asarray([0, 0, 1 << 14], dtype=xp.int64)
     amb = 24
     diff_scale = 231
-    out = np.zeros((N, 3), dtype=np.uint8)
-    if not covered.any():
+    out = xp.zeros((N, 3), dtype=xp.uint8)
+    if not bool(xp.any(covered)):
         return out
-    n = normal_flat[covered].astype(np.int64).copy()
+    n = normal_flat[covered].astype(xp.int64).copy()
     flip = n[:, 2] < 0
     n[flip] = -n[flip]
     dot = n[:, 0] * light[0] + n[:, 1] * light[1] + n[:, 2] * light[2]
-    dot = np.clip(dot, 0, None)
+    dot = xp.clip(dot, 0, None)
     lambert = amb + (diff_scale * dot) // (1 << 28)
-    lambert = np.clip(lambert, 0, 255).astype(np.uint8)
+    lambert = xp.clip(lambert, 0, 255).astype(xp.uint8)
     out[covered, 0] = lambert
     out[covered, 1] = lambert
     out[covered, 2] = lambert
@@ -1825,26 +1947,34 @@ lambert_shade = shade
 
 # ---- M2.5 延迟着色：按 G-buffer 的面片号 + u8/v8 读位移/颜色/alpha 贴图 ----
 
-def sample_patch_map_q8(map_arr, patch_id, u8, v8, channels=None):
+def sample_patch_map_q8(map_arr, patch_id, u8, v8, channels=None, tag="map"):
     """整数双线性采样 (P,S,S)。
 
     u8/v8 是 G-buffer 里的 8 位参数；S 为 2 的幂时每个纹素对应 256/S 个刻度，
     亚纹素权重取 `(u8 * S) & 255`。边界钳制。patch_id < 0（未覆盖）返回 0。
+
+    贴图不随帧变化：GPU 后端用 `xp.device_const` 上传一次后常住显存。
+    输入在显卡上时返回值也在显卡上；numpy 输入照旧返回 numpy。
     """
+    xp = _xp.module_of(patch_id)
     m = np.asarray(map_arr, dtype=np.int64)
-    pid = np.asarray(patch_id, dtype=np.int64)
+    if xp is not np:
+        m = _xp.device_const(map_arr, tag, m)
+    else:
+        m = xp.asarray(m)
+    pid = xp.asarray(patch_id, dtype=xp.int64)
     S = int(m.shape[1])
     if m.ndim != 3 or S < 2 or int(m.shape[2]) != S:
         raise ValueError("map_arr 必须是 (P,S,S)")
-    pu = np.clip(np.asarray(u8, dtype=np.int64), 0, 255) * S
-    pv = np.clip(np.asarray(v8, dtype=np.int64), 0, 255) * S
-    iu0 = np.clip(pu >> 8, 0, S - 1)
-    iv0 = np.clip(pv >> 8, 0, S - 1)
+    pu = xp.clip(xp.asarray(u8, dtype=xp.int64), 0, 255) * S
+    pv = xp.clip(xp.asarray(v8, dtype=xp.int64), 0, 255) * S
+    iu0 = xp.clip(pu >> 8, 0, S - 1)
+    iv0 = xp.clip(pv >> 8, 0, S - 1)
     fu = pu & 255
     fv = pv & 255
-    iu1 = np.clip(iu0 + 1, 0, S - 1)
-    iv1 = np.clip(iv0 + 1, 0, S - 1)
-    pp = np.clip(pid, 0, m.shape[0] - 1)
+    iu1 = xp.clip(iu0 + 1, 0, S - 1)
+    iv1 = xp.clip(iv0 + 1, 0, S - 1)
+    pp = xp.clip(pid, 0, m.shape[0] - 1)
     a00 = m[pp, iv0, iu0]
     a10 = m[pp, iv0, iu1]
     a01 = m[pp, iv1, iu0]
@@ -1852,28 +1982,35 @@ def sample_patch_map_q8(map_arr, patch_id, u8, v8, channels=None):
     top = a00 * (256 - fu) + a10 * fu
     bot = a01 * (256 - fu) + a11 * fu
     out = (top * (256 - fv) + bot * fv) >> 16
-    return np.where(pid >= 0, out, 0)
+    res = xp.where(pid >= 0, out, 0)
+    return res if xp is not np else _xp.asnumpy(res)
 
 
-def sample_patch_map_565(map_arr, patch_id, u8, v8):
+def sample_patch_map_565(map_arr, patch_id, u8, v8, tag="color_map"):
     """RGB565 的小数采样：按通道插值，避免打包整数的进位串色。
 
     返回 (r5, g6, b5) 三个整数数组（0..31 / 0..63 / 0..31）。
+    后端同 `sample_patch_map_q8`：贴图 GPU 上只传一次，numpy 输入返回 numpy。
     """
+    xp = _xp.module_of(patch_id)
     m = np.asarray(map_arr, dtype=np.int64)
+    if xp is not np:
+        m = _xp.device_const(map_arr, tag, m)
+    else:
+        m = xp.asarray(m)
     S = int(m.shape[1])
     if m.ndim != 3 or S < 2 or int(m.shape[2]) != S:
         raise ValueError("map_arr 必须是 (P,S,S)")
-    pid = np.asarray(patch_id, dtype=np.int64)
-    pu = np.clip(np.asarray(u8, dtype=np.int64), 0, 255) * S
-    pv = np.clip(np.asarray(v8, dtype=np.int64), 0, 255) * S
-    iu0 = np.clip(pu >> 8, 0, S - 1)
-    iv0 = np.clip(pv >> 8, 0, S - 1)
+    pid = xp.asarray(patch_id, dtype=xp.int64)
+    pu = xp.clip(xp.asarray(u8, dtype=xp.int64), 0, 255) * S
+    pv = xp.clip(xp.asarray(v8, dtype=xp.int64), 0, 255) * S
+    iu0 = xp.clip(pu >> 8, 0, S - 1)
+    iv0 = xp.clip(pv >> 8, 0, S - 1)
     fu = pu & 255
     fv = pv & 255
-    iu1 = np.clip(iu0 + 1, 0, S - 1)
-    iv1 = np.clip(iv0 + 1, 0, S - 1)
-    pp = np.clip(pid, 0, m.shape[0] - 1)
+    iu1 = xp.clip(iu0 + 1, 0, S - 1)
+    iv1 = xp.clip(iv0 + 1, 0, S - 1)
+    pp = xp.clip(pid, 0, m.shape[0] - 1)
     a00 = m[pp, iv0, iu0]
     a10 = m[pp, iv0, iu1]
     a01 = m[pp, iv1, iu0]
@@ -1887,7 +2024,8 @@ def sample_patch_map_565(map_arr, patch_id, u8, v8):
         top = c00 * (256 - fu) + c10 * fu
         bot = c01 * (256 - fu) + c11 * fu
         c = (top * (256 - fv) + bot * fv) >> 16
-        out.append(np.where(pid >= 0, c, 0))
+        res = xp.where(pid >= 0, c, 0)
+        out.append(res if xp is not np else _xp.asnumpy(res))
     return out[0], out[1], out[2]
 
 
@@ -1910,10 +2048,17 @@ def deferred_color(frame, color_map=None, alpha_map=None, alpha_threshold=128,
     （返回的 keep 为 False）。这是「逐像素读」的对照做法；「逐顶点读后插值」
     由 fill 的裁剪标量接口实现（逐顶点 alpha 进填充单元）。
     返回 (rgb (H,W,3) uint8, keep (H,W) bool)。
+
+    GPU 后端：G-buffer 与法线上传一次，颜色贴图常住显存，整段在卡上算完
+    再取回 rgb/keep（结果与 CPU 逐位相同）。
     """
-    pid = np.asarray(frame.patch_id, dtype=np.int64)
+    pid_np = np.asarray(frame.patch_id, dtype=np.int64)
+    h, w = pid_np.shape
+    if _xp.is_gpu() and h * w >= _xp.MIN_ELEMS:
+        return _deferred_color_gpu(frame, color_map, alpha_map, alpha_threshold,
+                                   light_dir, ambient, diffuse, two_sided)
+    pid = pid_np
     depth = np.asarray(frame.depth, dtype=np.int64)
-    h, w = pid.shape
     cov = (depth != -1) & (pid >= 0)
     gb = np.asarray(frame.gbuffer, dtype=np.uint64)
     d = unpack_gbuffer(gb)
@@ -1948,4 +2093,45 @@ def deferred_color(frame, color_map=None, alpha_map=None, alpha_threshold=128,
     out = np.zeros((h, w, 3), dtype=np.uint8)
     out[keep] = np.clip(rgb[keep], 0, 255).astype(np.uint8)
     return out, keep
+
+
+def _deferred_color_gpu(frame, color_map, alpha_map, alpha_threshold,
+                        light_dir, ambient, diffuse, two_sided):
+    cp = _xp.cp
+    pid = cp.asarray(np.asarray(frame.patch_id, dtype=np.int64))
+    depth = cp.asarray(np.asarray(frame.depth, dtype=np.int64))
+    h, w = pid.shape
+    cov = (depth != -1) & (pid >= 0)
+    gb = cp.asarray(np.asarray(frame.gbuffer, dtype=np.uint64))
+    d = unpack_gbuffer(gb)
+    u8 = d["u"]
+    v8 = d["v"]
+    normals = cp.asarray(np.asarray(frame.normal, dtype=np.int64))
+    flat = normals.reshape(-1, 3).copy()
+    if two_sided:
+        flip = flat[:, 2] < 0
+        flat[flip] = -flat[flip]
+    if light_dir is None:
+        light_dir = (0, 0, 1 << 14)
+    ld = tuple(int(x) for x in light_dir)
+    dot = flat[:, 0] * ld[0] + flat[:, 1] * ld[1] + flat[:, 2] * ld[2]
+    dot = cp.clip(dot, 0, None)
+    lam = ambient + (diffuse * dot) // (1 << 28)
+    lam = cp.clip(lam, 0, 255).astype(cp.int64).reshape(h, w)
+    if color_map is not None:
+        r5, g6, b5 = sample_patch_map_565(color_map, pid, u8, v8)
+        r8 = (r5 << 3) | (r5 >> 2)
+        g8 = (g6 << 2) | (g6 >> 4)
+        b8 = (b5 << 3) | (b5 >> 2)
+        rgb = cp.stack([r8, g8, b8], axis=-1).astype(cp.int64)
+        rgb = (rgb * lam[..., None]) // 255
+    else:
+        rgb = cp.repeat(lam[..., None], 3, axis=2)
+    keep = cov.copy()
+    if alpha_map is not None:
+        av = sample_patch_map_q8(alpha_map, pid, u8, v8)
+        keep &= av >= int(alpha_threshold)
+    out = cp.zeros((h, w, 3), dtype=cp.uint8)
+    out[keep] = cp.clip(rgb[keep], 0, 255).astype(cp.uint8)
+    return cp.asnumpy(out), cp.asnumpy(keep)
 

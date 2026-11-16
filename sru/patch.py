@@ -15,6 +15,8 @@ from __future__ import annotations
 import numpy as np
 from functools import lru_cache
 
+from . import xp as _xp
+
 # 6 * (B 样条基 -> 幂基)。第 i 行是 t^i 的系数，列是 4 个控制点。
 BSPLINE_M6 = np.array(
     [
@@ -301,13 +303,14 @@ def actual_max_reg(ctrl, ku: int, kv: int, basis: str = "bezier") -> int:
 
 def _round_div_int(num, den):
     """整数四舍五入除法（支持标量与数组，半入舍入离开零）。"""
-    arr = np.asarray(num)
+    xp = _xp.module_of(num)
+    arr = xp.asarray(num)
     if den < 0:
-        num = -np.asarray(num)
+        num = -xp.asarray(num)
         den = -den
-        arr = np.asarray(num)
+        arr = xp.asarray(num)
     half = den // 2
-    out = np.where(arr >= 0, (arr + half) // den, -((-arr + half) // den))
+    out = xp.where(arr >= 0, (arr + half) // den, -((-arr + half) // den))
     if np.isscalar(num) and np.ndim(num) == 0 and not isinstance(num, np.ndarray):
         return int(out)
     return out
@@ -318,8 +321,10 @@ def split_bezier_ctrl(ctrl, axis: int = 0):
 
     ctrl: (..., 4, 4, C) 或 (4, 4, C) 的整数数组。返回 (left, right)，形状与输入一致。
     拆分后的控制点按整数舍入回输入的定点格式（分母 2/4/8）。
+    输入在显卡上时（GPU 后端）拆分也在卡上做，结果仍是同一后端。
     """
-    ctrl = np.asarray(ctrl)
+    xp = _xp.module_of(ctrl)
+    ctrl = xp.asarray(ctrl)
     squeeze = False
     if ctrl.ndim == 3:
         ctrl = ctrl[None, ...]
@@ -331,8 +336,8 @@ def split_bezier_ctrl(ctrl, axis: int = 0):
     if axis == 0:
         # 对每一行 v 做 de Casteljau
         P = ctrl  # (B,4,4,C)
-        left = np.empty_like(P)
-        right = np.empty_like(P)
+        left = xp.empty_like(P)
+        right = xp.empty_like(P)
         # L0=P0, L1=(P0+P1)/2, L2=(P0+2P1+P2)/4, L3=(P0+3P1+3P2+P3)/8
         left[:, 0, :, :] = P[:, 0, :, :]
         left[:, 1, :, :] = _round_div_int(P[:, 0, :, :] + P[:, 1, :, :], 2)
@@ -344,8 +349,8 @@ def split_bezier_ctrl(ctrl, axis: int = 0):
         right[:, 3, :, :] = P[:, 3, :, :]
     elif axis == 1:
         P = ctrl
-        left = np.empty_like(P)
-        right = np.empty_like(P)
+        left = xp.empty_like(P)
+        right = xp.empty_like(P)
         left[:, :, 0, :] = P[:, :, 0, :]
         left[:, :, 1, :] = _round_div_int(P[:, :, 0, :] + P[:, :, 1, :], 2)
         left[:, :, 2, :] = _round_div_int(P[:, :, 0, :] + 2 * P[:, :, 1, :] + P[:, :, 2, :], 4)
@@ -361,7 +366,7 @@ def split_bezier_ctrl(ctrl, axis: int = 0):
         left = left[0]
         right = right[0]
     # 保持整数 dtype
-    if np.issubdtype(ctrl.dtype, np.integer):
+    if ctrl.dtype.kind in "iu":
         left = left.astype(ctrl.dtype)
         right = right.astype(ctrl.dtype)
     return left, right

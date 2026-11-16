@@ -25,6 +25,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import golden, patch, normal
+from . import xp as _xp
 
 RULES = ("point", "bbox", "exact_flat", "exact_interp")
 G_VALUES = (16, 24, 32, 48, 64)  # Q4 的目标间距：1.0, 1.5, 2.0, 3.0, 4.0 像素
@@ -53,25 +54,25 @@ def density_safety(safety: int = 3, rate: int = 16) -> dict:
 
 def _ceil_div(a, b: int):
     """整数 ceil(a/b)，b>0，支持负数（Python 的 // 向下取整）。"""
-    return -((-np.asarray(a, dtype=np.int64)) // int(b))
+    xp = _xp.module_of(a)
+    return -((-xp.asarray(a, dtype=xp.int64)) // int(b))
 
 
 def _round_div_half_even(num, den: int):
     """整数「半到偶」舍入除法，复刻 np.rint(num/den)（den>0）。"""
-    num = np.asarray(num, dtype=np.int64)
+    xp = _xp.module_of(num)
+    num = xp.asarray(num, dtype=xp.int64)
     den = int(den)
-    q = np.floor_divide(num, den)
+    q = xp.floor_divide(num, den)
     r = num - q * den          # 0 <= r < den
     twice = 2 * r
     inc = (twice > den) | ((twice == den) & ((q & 1) == 1))
-    return q + inc.astype(np.int64)
+    return q + inc.astype(xp.int64)
 
 
 def _estimate_lengths(pcs, sc: int, cam):
     """复用 golden 的投影/可见性/相邻控制点间距估计，只取长度与掩码。"""
-    _ku, _kv, vis, cross, maxdu, maxdv = golden._estimate_k_batch(
-        pcs, sc, cam, None, mode="maxadj", safety=1)
-    return maxdu, maxdv, vis, cross
+    return golden._estimate_lengths_batch(pcs, sc, cam)
 
 
 _BW_THRESH: dict = {}
@@ -96,9 +97,9 @@ def _bw_exceed_threshold(ku: int, kv: int) -> int:
 
 def _bw_exceed(max_abs_rel, ku, kv):
     """逐元素：`patch.required_bits(ca, ku, kv, "bezier") > DICER_REG_BITS`。"""
-    ca = np.asarray(max_abs_rel, dtype=np.int64)
-    ku = np.asarray(ku)
-    kv = np.asarray(kv)
+    ca = np.asarray(_xp.asnumpy(max_abs_rel), dtype=np.int64)
+    ku = np.asarray(_xp.asnumpy(ku))
+    kv = np.asarray(_xp.asnumpy(kv))
     out = np.zeros(ca.shape, dtype=bool)
     if ca.size == 0:
         return out
@@ -138,6 +139,7 @@ def _chord_k(pcs, sc: int, cam, chord_q4: int):
     落在近平面后的控制点（valid=False）不参与差分，避免投影值爆炸。
     """
     chord_q4 = int(chord_q4)
+    pcs = _xp.asnumpy(pcs)
     n = int(pcs.shape[0]) if np.ndim(pcs) >= 3 else 1
     if chord_q4 <= 0 or n == 0:
         return np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
@@ -197,7 +199,7 @@ class Prepared:
                  "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal",
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
                  "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
-                 "qcull", "qbucket",
+                 "qcull", "qbucket", "_dev_cache",
                  "cull_backface_count", "cull_backface_samples")
 
 
@@ -205,32 +207,39 @@ def _sample_attr_q16(attr_map, vpatch, vu, vv):
     """把 (P,S,S) 的参数域标量场在顶点 (u,v) 处双线性采样（全部整数）。
 
     返回逐顶点的 int64 数组；attr_map 为 None 时返回 None（= 不做裁剪）。
+    贴图在 GPU 后端只上传一次（`xp.device_const`），结果仍取回 numpy——
+    顶点属性是后续 CPU 控制流（准备阶段）的输入。
     """
     if attr_map is None:
         return None
-    amap = np.asarray(attr_map, dtype=np.int64)
-    if amap.ndim != 3 or amap.shape[0] == 0 or vu.size == 0:
-        return np.zeros(vu.shape[0], dtype=np.int64)
+    xp = _xp.pick_arrs(vpatch, vu, vv)
+    n_v = int(np.size(_xp.asnumpy(vu)))
+    if xp is np:
+        amap = np.asarray(attr_map, dtype=np.int64)
+    else:
+        amap = _xp.device_const(attr_map, "attr_map", np.asarray(attr_map, dtype=np.int64))
+    if amap.ndim != 3 or amap.shape[0] == 0 or n_v == 0:
+        return np.zeros(n_v, dtype=np.int64)
     S = int(amap.shape[1])
     if S != int(amap.shape[2]) or S < 2:
         raise ValueError("attr_map 必须是 (P,S,S)，S >= 2")
     one = 1 << 16
-    pu = np.clip(vu, 0, one - 1) * (S - 1)
-    pv = np.clip(vv, 0, one - 1) * (S - 1)
-    iu0 = np.minimum(pu >> 16, S - 1)
-    iv0 = np.minimum(pv >> 16, S - 1)
+    pu = xp.clip(xp.asarray(vu, dtype=xp.int64), 0, one - 1) * (S - 1)
+    pv = xp.clip(xp.asarray(vv, dtype=xp.int64), 0, one - 1) * (S - 1)
+    iu0 = xp.minimum(pu >> 16, S - 1)
+    iv0 = xp.minimum(pv >> 16, S - 1)
     fu = pu & (one - 1)
     fv = pv & (one - 1)
-    iu1 = np.minimum(iu0 + 1, S - 1)
-    iv1 = np.minimum(iv0 + 1, S - 1)
-    pp = np.clip(vpatch, 0, amap.shape[0] - 1)
+    iu1 = xp.minimum(iu0 + 1, S - 1)
+    iv1 = xp.minimum(iv0 + 1, S - 1)
+    pp = xp.clip(xp.asarray(vpatch, dtype=xp.int64), 0, amap.shape[0] - 1)
     a00 = amap[pp, iv0, iu0]
     a10 = amap[pp, iv0, iu1]
     a01 = amap[pp, iv1, iu0]
     a11 = amap[pp, iv1, iu1]
     top = a00 * (one - fu) + a10 * fu
     bot = a01 * (one - fu) + a11 * fu
-    return (top * (one - fv) + bot * fv) >> 32
+    return _xp.asnumpy((top * (one - fv) + bot * fv) >> 32)
 
 
 def _backface_cull(pc, sc, cam, flip_flag: bool, margin_px: int = 2,
@@ -278,18 +287,27 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     force_ks: 仅实验/测试用，{原始面片号: (ku,kv)} 强制该片的目标幂次（子片继承
     `ku - su`）。用来构造幂次不同、拆分层级不同的接缝；正常运行传 None。
     """
-    ctrl_table = np.asarray(ctrl_table, dtype=np.int64)
+    ctrl_np = np.asarray(_xp.asnumpy(ctrl_table))
+    if ctrl_np.dtype != np.int64:
+        ctrl_np = ctrl_np.astype(np.int64)
+    if _xp.is_gpu() and isinstance(ctrl_table, _xp.cp.ndarray):
+        ctrl_dev = ctrl_table.astype(_xp.cp.int64)
+    else:
+        ctrl_dev = ctrl_np
     patch_index = np.asarray(patch_index)
     cam = camera
     W, H = int(cam.width), int(cam.height)
-    ctrl_view_q = golden.view_transform(ctrl_table, np.asarray(cam.view))
+    ctrl_view_q = golden.view_transform(ctrl_dev, np.asarray(cam.view))
     N = patch_index.shape[0]
     proc_order = np.arange(N) if order is None else np.asarray(order).ravel()
     sc = golden.BSPLINE_SCALE if basis == "bspline" else 1
     if basis == "bspline":
-        pc_all = patch.bspline_to_bezier_int(ctrl_view_q[patch_index] * golden.BSPLINE_SCALE)
+        # B 样条 -> Bézier 的整数换算在 CPU 上做（场景规模小，且它是一次性的）。
+        pc_all = patch.bspline_to_bezier_int(
+            _xp.asnumpy(ctrl_view_q)[patch_index] * golden.BSPLINE_SCALE)
     else:
-        pc_all = np.asarray(ctrl_view_q[patch_index], dtype=np.int64).copy()
+        xp = _xp.module_of(ctrl_view_q)
+        pc_all = xp.ascontiguousarray(ctrl_view_q[patch_index], dtype=xp.int64)
 
     maxdu0, maxdv0, vis_arr, cross_arr = _estimate_lengths(pc_all, sc, cam)
     ku_orig, kv_orig = _ks_from_lengths(maxdu0, maxdv0, density)
@@ -363,7 +381,8 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
 
     ppos = np.asarray(roots, dtype=np.int64)
     pid = proc_order[ppos].astype(np.int64)
-    pcs = (np.ascontiguousarray(pc_all[pid]) if int(ppos.size)
+    xp_pc = _xp.module_of(pc_all)
+    pcs = (xp_pc.ascontiguousarray(pc_all[pid]) if int(ppos.size)
            else np.zeros((0, 4, 4, 3), dtype=np.int64))
     su = np.zeros(int(pid.size), dtype=np.int64)
     sv = np.zeros(int(pid.size), dtype=np.int64)
@@ -416,7 +435,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         # 批量里用「同结论」的整数阈值比较，见 `_bw_exceed`。
         pc2 = pcs.reshape(B, -1, 3)
         origin_l = ((pc2.min(axis=1) + pc2.max(axis=1)) // 2)
-        max_abs_rel = np.abs(pcs - origin_l[:, None, None, :]).reshape(B, -1).max(axis=1)
+        max_abs_rel = xp_pc.abs(pcs - origin_l[:, None, None, :]).reshape(B, -1).max(axis=1)
         bw_exceed = _bw_exceed(max_abs_rel, ku_sub, kv_sub)
 
         su_d = (ku_i > kc) & (su < smd)          # 密度不足 -> 拆 u
@@ -484,22 +503,22 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             j = sel[m_b]
             m = int(j.size)
             left, right = patch.split_bezier_ctrl(pcs[j], 0)
-            both_u = np.concatenate([left, right], axis=0)
+            both_u = xp_pc.concatenate([left, right], axis=0)
             v0, v1 = patch.split_bezier_ctrl(both_u, 1)
-            pc_c = np.empty((4 * m,) + both_u.shape[1:], dtype=both_u.dtype)
+            pc_c = xp_pc.empty((4 * m,) + both_u.shape[1:], dtype=both_u.dtype)
             pc_c[0::4] = v0[:m]
             pc_c[1::4] = v1[:m]
             pc_c[2::4] = v0[m:]
             pc_c[3::4] = v1[m:]
             jj = np.repeat(j, 4)
-            q4 = np.arange(4, dtype=np.int64)
-            _emit(pc_c, jj * 4 + np.tile(q4, m), su[jj] + 1, sv[jj] + 1,
+            _emit(pc_c, jj * 4 + np.tile(np.arange(4, dtype=np.int64), m),
+                  su[jj] + 1, sv[jj] + 1,
                   iu[jj] * 2 + np.tile(np.array([0, 0, 1, 1], dtype=np.int64), m),
                   iv[jj] * 2 + np.tile(np.array([0, 1, 0, 1], dtype=np.int64), m),
                   pid[jj], ppos[jj])
 
         order = np.argsort(np.concatenate(ch_key), kind="stable")
-        pcs = np.concatenate(ch_pc, axis=0)[order]
+        pcs = xp_pc.concatenate(ch_pc, axis=0)[xp_pc.asarray(order)]
         su = np.concatenate(ch_su)[order]
         sv = np.concatenate(ch_sv)[order]
         iu = np.concatenate(ch_iu)[order]
@@ -512,7 +531,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 还原 ready 顺序：按处理位置稳定排序（面片内已是 BFS 序）
     if acc_pc:
         perm = np.argsort(np.concatenate(acc_pos), kind="stable")
-        r_pc = np.concatenate(acc_pc, axis=0)[perm]
+        r_pc = xp_pc.concatenate(acc_pc, axis=0)[xp_pc.asarray(perm)]
         r_pid = np.concatenate(acc_pid)[perm]
         r_ku = np.concatenate(acc_ku)[perm]
         r_kv = np.concatenate(acc_kv)[perm]
@@ -554,7 +573,8 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     v_offset = 0
     for (ku_g, kv_g), ranks in groups.items():
         ranks_idx = np.asarray(ranks, dtype=np.int64)
-        pcs = r_pc[ranks_idx]
+        # 切分（dice）是逐行的前向差分，仍在 CPU：这里只把该组的控制点取回。
+        pcs = np.ascontiguousarray(_xp.asnumpy(r_pc[ranks_idx]), dtype=np.int64)
         sc_inf = int(sc)
         M = pcs.shape[0]
         cmin = pcs.reshape(M, -1, 3).min(axis=1)
@@ -577,18 +597,19 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         fs_q = (int(fs) >> 4) * int(sc_inf)
         if fs_q < 1:
             fs_q = 1
-        x_q = _round_div_half_even(x_raw, fs_q)
-        y_q = _round_div_half_even(y_raw, fs_q)
-        d_q = _round_div_half_even(-z_raw, fs_q)
+        # 定点舍入 / 投影 / 法线 / 位移采样：整批交给当前后端（大数组才上卡）。
+        x_q = _xp.asnumpy(_round_div_half_even(x_raw, fs_q)).astype(np.int64)
+        y_q = _xp.asnumpy(_round_div_half_even(y_raw, fs_q)).astype(np.int64)
+        d_q = _xp.asnumpy(_round_div_half_even(-z_raw, fs_q)).astype(np.int64)
 
         px_sub, py_sub, valid = golden.project(x_q, y_q, d_q, cam)
-        px_sub = np.asarray(px_sub, dtype=np.int64)
-        py_sub = np.asarray(py_sub, dtype=np.int64)
-        valid = np.asarray(valid, dtype=bool)
+        px_sub = _xp.asnumpy(px_sub).astype(np.int64)
+        py_sub = _xp.asnumpy(py_sub).astype(np.int64)
+        valid = np.asarray(_xp.asnumpy(valid)).astype(bool)
         depth_ok = ((d_q > 0) & (d_q < (1 << golden.RECIP_INPUT_MAX_BITS)) &
                     (d_q > (int(cam.near) << 4)))
 
-        nrm = normal.normal_from_tangents(du, dv)
+        nrm = _xp.asnumpy(normal.normal_from_tangents(du, dv))
 
         iu_g = r_iu[ranks_idx]
         iv_g = r_iv[ranks_idx]
@@ -623,16 +644,16 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             dq = (a - int(disp_zero)) * step            # Q16 米
             nx = nrm.reshape(-1)
             # 沿法线位移：x += d*n（法线 Q1.14）
-            x_q = x_q.reshape(-1) + golden.round_div(dq * nx[0::3], 1 << 14)
-            y_q = y_q.reshape(-1) + golden.round_div(dq * nx[1::3], 1 << 14)
-            d_q = d_q.reshape(-1) + golden.round_div(dq * nx[2::3], 1 << 14)
+            x_q = x_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[0::3], 1 << 14))
+            y_q = y_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[1::3], 1 << 14))
+            d_q = d_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
             d_q = d_q.reshape(M, nv1, nu1)
             xx = x_q.reshape(M, nv1, nu1)
             yy = y_q.reshape(M, nv1, nu1)
             px_sub, py_sub, valid = golden.project(xx, yy, d_q, cam)
-            px_sub = np.asarray(px_sub, dtype=np.int64)
-            py_sub = np.asarray(py_sub, dtype=np.int64)
-            valid = np.asarray(valid, dtype=bool)
+            px_sub = _xp.asnumpy(px_sub).astype(np.int64)
+            py_sub = _xp.asnumpy(py_sub).astype(np.int64)
+            valid = np.asarray(_xp.asnumpy(valid)).astype(bool)
             if normal_after_disp == "diff":
                 # 位移后用中心差分重估法线（边界用加倍的单边差分，避免偏置）
                 def _diff(arr, axis):
@@ -738,7 +759,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     prep.subpatches = n_ready
     prep.accepted = accepted
     prep.patch_index = patch_index
-    prep.pc_all = pc_all
+    prep.pc_all = np.asarray(_xp.asnumpy(pc_all))
     prep.cull_backface_count = int(cull_backface_count)
     prep.cull_backface_samples = int(cull_backface_samples)
     prep.n_vertices = int(prep.vx.shape[0])
@@ -819,49 +840,53 @@ class MicroQuadFrame:
 # ---------------------------------------------------------------- 填充
 
 def _pick4(idx, a0, a1, a2, a3):
-    out = np.where(idx == 0, a0, np.where(idx == 1, a1, np.where(idx == 2, a2, a3)))
+    xp = _xp.module_of(idx)
+    out = xp.where(idx == 0, a0, xp.where(idx == 1, a1,
+                 xp.where(idx == 2, a2, a3)))
     return out
 
 
 def _nearest_corner(xc, yc, x0, y0, x1, y1, x2, y2, x3, y3):
     """Manhattan 距离最近的角点编号（并列取编号小者）。"""
-    d0 = np.abs(xc - x0) + np.abs(yc - y0)
-    d1 = np.abs(xc - x1) + np.abs(yc - y1)
-    d2 = np.abs(xc - x2) + np.abs(yc - y2)
-    d3 = np.abs(xc - x3) + np.abs(yc - y3)
+    xp = _xp.module_of(xc)
+    d0 = xp.abs(xc - x0) + xp.abs(yc - y0)
+    d1 = xp.abs(xc - x1) + xp.abs(yc - y1)
+    d2 = xp.abs(xc - x2) + xp.abs(yc - y2)
+    d3 = xp.abs(xc - x3) + xp.abs(yc - y3)
     best = d0
-    bidx = np.zeros_like(d0)
+    bidx = xp.zeros_like(d0)
     m = d1 < best
-    best = np.where(m, d1, best)
-    bidx = np.where(m, 1, bidx)
+    best = xp.where(m, d1, best)
+    bidx = xp.where(m, 1, bidx)
     m = d2 < best
-    best = np.where(m, d2, best)
-    bidx = np.where(m, 2, bidx)
+    best = xp.where(m, d2, best)
+    bidx = xp.where(m, 2, bidx)
     m = d3 < best
-    best = np.where(m, d3, best)
-    bidx = np.where(m, 3, bidx)
+    best = xp.where(m, d3, best)
+    bidx = xp.where(m, 3, bidx)
     return bidx
 
 
 def _normalize_q14(vec):
     """复用 M1.4 的块浮点 + rsqrt 单元，把 Q1.14 向量归一化。"""
-    vec = np.asarray(vec, dtype=np.int64)
+    xp = _xp.module_of(vec)
+    vec = xp.asarray(vec, dtype=xp.int64)
     orig = vec.shape
-    bf, _sh = normal._block_float(vec, normal.NORMAL_T_BITS)
+    bf, _sh = normal._block_float(vec, normal.NORMAL_T_BITS, xp)
     v = bf.reshape(-1, 3)
     mag2 = v[:, 0] * v[:, 0] + v[:, 1] * v[:, 1] + v[:, 2] * v[:, 2]
-    y, s = normal._rsqrt_unit(mag2)
-    out = np.zeros_like(v)
+    y, s = normal._rsqrt_unit(mag2, xp)
+    out = xp.zeros_like(v)
     nz = mag2 > 0
-    if bool(nz.any()):
+    if bool(xp.any(nz)):
         yy = y[nz]
         den_exp = s[nz] - 14
-        halfd = np.left_shift(np.ones_like(den_exp), den_exp - 1)
+        halfd = xp.left_shift(xp.ones_like(den_exp), den_exp - 1)
         for ci in range(3):
             num = v[nz, ci] * yy
-            sgn = np.sign(num)
-            out[nz, ci] = np.right_shift(num + sgn * halfd, den_exp)
-    if bool((~nz).any()):
+            sgn = xp.sign(num)
+            out[nz, ci] = xp.right_shift(num + sgn * halfd, den_exp)
+    if bool(xp.any(~nz)):
         out[~nz, 2] = 1 << 14
     return out.reshape(orig)
 
@@ -879,40 +904,64 @@ def _inside(E, s, ax, ay, bx, by, dilate_q4):
     在 dilate 到 dilate*sqrt(2) 之间。外扩后相邻四边形会重叠，写入不再唯一。
     dilate_q4 可以是标量或逐像素数组（缝合三角形用它做 1 个 Q4 单位的保险外扩）。
     """
+    xp = _xp.module_of(E)
     v = s * E
     dx = bx - ax
     dy = by - ay
     inc = (dy > 0) | ((dy == 0) & (dx < 0))
     inside = (v > 0) | ((v == 0) & inc)
-    d = np.asarray(dilate_q4)
-    if bool(np.any(d > 0)):
-        pad = d * (np.abs(dx) + np.abs(dy))
+    d = xp.asarray(dilate_q4)
+    if bool(xp.any(d > 0)):
+        pad = d * (xp.abs(dx) + xp.abs(dy))
         inside = inside | ((d > 0) & (v >= -pad))
     return inside
 
 
 def _expand_pixels(x0, y0, x1, y1, x2, y2, x3, y3, W, H, pad):
     """四边形（Q4 坐标）的候选像素：像素中心落在包围盒内。"""
-    minx = np.minimum(np.minimum(x0, x1), np.minimum(x2, x3))
-    maxx = np.maximum(np.maximum(x0, x1), np.maximum(x2, x3))
-    miny = np.minimum(np.minimum(y0, y1), np.minimum(y2, y3))
-    maxy = np.maximum(np.maximum(y0, y1), np.maximum(y2, y3))
+    xp = _xp.module_of(x0)
+    minx = xp.minimum(xp.minimum(x0, x1), xp.minimum(x2, x3))
+    maxx = xp.maximum(xp.maximum(x0, x1), xp.maximum(x2, x3))
+    miny = xp.minimum(xp.minimum(y0, y1), xp.minimum(y2, y3))
+    maxy = xp.maximum(xp.maximum(y0, y1), xp.maximum(y2, y3))
     pxlo = _ceil_div(minx - _HALF_PIXEL, _Q4) - pad
     pxhi = (maxx - _HALF_PIXEL) // _Q4 + pad
     pylo = _ceil_div(miny - _HALF_PIXEL, _Q4) - pad
     pyhi = (maxy - _HALF_PIXEL) // _Q4 + pad
-    pxlo = np.maximum(pxlo, 0)
-    pxhi = np.minimum(pxhi, W - 1)
-    pylo = np.maximum(pylo, 0)
-    pyhi = np.minimum(pyhi, H - 1)
+    pxlo = xp.maximum(pxlo, 0)
+    pxhi = xp.minimum(pxhi, W - 1)
+    pylo = xp.maximum(pylo, 0)
+    pyhi = xp.minimum(pyhi, H - 1)
     wq = pxhi - pxlo + 1
     hq = pyhi - pylo + 1
     keep = (wq > 0) & (hq > 0)
     return pxlo, pylo, wq, hq, keep
 
 
+def _device_arrays(prep, xp):
+    """把 prep 的顶点/四边形数组缓存到当前后端（GPU 上一帧只上传一次）。
+
+    缓存按数组身份 + 元素数做键：缝合一类会追加/替换 prep 的数组，键变了
+    就重新上传，不会用到旧数据。CPU 后端直接返回 None（不复制任何东西）。
+    """
+    if xp is np:
+        return None
+    names = ("vx", "vy", "vd", "vu", "vv", "vnx", "vny", "vnz",
+             "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal")
+    key = tuple((id(getattr(prep, n)), int(np.size(getattr(prep, n)))) for n in names)
+    cache = getattr(prep, "_dev_cache", None)
+    if cache is not None and cache[0] == key:
+        return cache[1]
+    dev = {n: xp.asarray(getattr(prep, n)) for n in names}
+    if getattr(prep, "va", None) is not None:
+        dev["va"] = xp.asarray(prep.va)
+    prep._dev_cache = (key, dev)
+    return dev
+
+
 def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
-                grazing_ratio_q8=0, silhouette_q4=0, band_cos_q8=0, clip=False):
+                grazing_ratio_q8=0, silhouette_q4=0, band_cos_q8=0, clip=False,
+                gpu=None):
     """微四边形填充，返回写入列表（未裁决）。
 
     grazing_q4/grazing_ratio_q8：只对「投影后很扁」的四边形做保守外扩。
@@ -923,12 +972,37 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
     silhouette_q4：只对「四个角点的法线朝向不一致」的四边形（即屏幕上跨过
     轮廓线的那些四边形）额外外扩。朝向用 n·V 的符号判定，V 是视图空间
     从相机到顶点的向量，全整数。
+
+    后端：nq >= `xp.MIN_QUADS` 且 GPU 后端时整批在显卡上做（`gpu=False`
+    可强制 CPU，单遍增量模式用它避免每桶一次内核启动）。两个后端的判定、
+    插值与打包逐位相同。
     """
     W, H = prep.width, prep.height
-    x0a, y0a = prep.vx, prep.vy
     nq = prep.n_quads
     if nq == 0:
         return None
+    if gpu is None:
+        gpu = _xp.is_gpu() and int(nq) >= _xp.MIN_QUADS
+    xp = _xp.cp if gpu else np
+    dev = _device_arrays(prep, xp)
+    if dev is None:
+        vx, vy, vd = prep.vx, prep.vy, prep.vd
+        vu, vv_all = prep.vu, prep.vv
+        va = getattr(prep, "va", None)
+        vnx, vny, vnz = prep.vnx, prep.vny, prep.vnz
+        q0, q1, q2, q3 = prep.q0, prep.q1, prep.q2, prep.q3
+        qpatch_all, qsub_all, qlocal_all = prep.qpatch, prep.qsub, prep.qlocal
+        qcull_all = getattr(prep, "qcull", None)
+    else:
+        vx, vy, vd = dev["vx"], dev["vy"], dev["vd"]
+        vu, vv_all = dev["vu"], dev["vv"]
+        va = dev.get("va")
+        vnx, vny, vnz = dev["vnx"], dev["vny"], dev["vnz"]
+        q0, q1, q2, q3 = dev["q0"], dev["q1"], dev["q2"], dev["q3"]
+        qpatch_all, qsub_all, qlocal_all = dev["qpatch"], dev["qsub"], dev["qlocal"]
+        qcull_all = (None if getattr(prep, "qcull", None) is None
+                     else xp.asarray(prep.qcull))
+    x0a, y0a = vx, vy
 
     out = {
         "pixel": [], "depth": [], "patch": [], "u": [], "v": [],
@@ -942,30 +1016,33 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
     n_sil = 0
     n_seam_writes = 0
 
-    chunk = 8192
+    chunk = 32768 if gpu else 8192
     dilate_q4 = int(dilate_q4)
     grazing_q4 = int(grazing_q4)
     grazing_ratio_q8 = int(grazing_ratio_q8)
     band_cos_q8 = int(band_cos_q8)
     qpad_all = getattr(prep, "qpad", None)
     qseam_all = getattr(prep, "qseam", None)
+    if gpu:
+        qpad_all = None if qpad_all is None else xp.asarray(qpad_all)
+        qseam_all = None if qseam_all is None else xp.asarray(qseam_all)
     pad = 0
     if dilate_q4 > 0:
         pad = (dilate_q4 + _HALF_PIXEL) // _Q4 + 1
     for start in range(0, nq, chunk):
         stop = min(start + chunk, nq)
-        i0 = prep.q0[start:stop]
-        i1 = prep.q1[start:stop]
-        i2 = prep.q2[start:stop]
-        i3 = prep.q3[start:stop]
+        i0 = q0[start:stop]
+        i1 = q1[start:stop]
+        i2 = q2[start:stop]
+        i3 = q3[start:stop]
         x0, y0 = x0a[i0], y0a[i0]
         x1, y1 = x0a[i1], y0a[i1]
         x2, y2 = x0a[i2], y0a[i2]
         x3, y3 = x0a[i3], y0a[i3]
 
         # 深度无效（近平面之后或超出倒数单元范围）的角点：整片丢弃
-        d0, d1 = prep.vd[i0], prep.vd[i1]
-        d2, d3 = prep.vd[i2], prep.vd[i3]
+        d0, d1 = vd[i0], vd[i1]
+        d2, d3 = vd[i2], vd[i3]
         dmax = 1 << golden.RECIP_INPUT_MAX_BITS
         dnear = int(prep.cam.near) << 4
         depth_ok = ((d0 > dnear) & (d1 > dnear) & (d2 > dnear) & (d3 > dnear) &
@@ -973,44 +1050,44 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
         n_depth_bad += int((~depth_ok).sum())
 
         # 两个三角形都退化的四边形跳过（投影后共线，面积恰为 0）
-        s1 = np.sign((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
-        s2 = np.sign((x2 - x0) * (y3 - y0) - (y2 - y0) * (x3 - x0))
+        s1 = xp.sign((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
+        s2 = xp.sign((x2 - x0) * (y3 - y0) - (y2 - y0) * (x3 - x0))
         keepq = depth_ok & ((s1 != 0) | (s2 != 0))
-        if prep.qcull is not None:
-            keepq = keepq & (~prep.qcull[start:stop])
+        if qcull_all is not None:
+            keepq = keepq & (~qcull_all[start:stop])
         n_degenerate += int((depth_ok & ~keepq).sum())
         if not bool(keepq.any()):
             continue
 
-        sel = np.nonzero(keepq)[0]
+        sel = xp.nonzero(keepq)[0]
         x0, y0, x1, y1 = x0[sel], y0[sel], x1[sel], y1[sel]
         x2, y2, x3, y3 = x2[sel], y2[sel], x3[sel], y3[sel]
         s1, s2 = s1[sel], s2[sel]
         d0, d1, d2, d3 = d0[sel], d1[sel], d2[sel], d3[sel]
-        qsub = prep.qsub[start:stop][sel]
-        qlocal = prep.qlocal[start:stop][sel]
-        qpatch = prep.qpatch[start:stop][sel]
+        qsub = qsub_all[start:stop][sel]
+        qlocal = qlocal_all[start:stop][sel]
+        qpatch = qpatch_all[start:stop][sel]
         if qseam_all is None:
-            qseam = np.zeros(x0.shape[0], dtype=bool)
+            qseam = xp.zeros(x0.shape[0], dtype=bool)
         else:
             qseam = qseam_all[start:stop][sel]
         if qpad_all is None:
-            pad_q = np.zeros(x0.shape[0], dtype=np.int64)
+            pad_q = xp.zeros(x0.shape[0], dtype=xp.int64)
         else:
             pad_q = qpad_all[start:stop][sel]
         vix = (i0[sel], i1[sel], i2[sel], i3[sel])
         if grazing_q4 > 0 and grazing_ratio_q8 > 0:
             d1x, d1y = x2 - x0, y2 - y0
             d2x, d2y = x3 - x1, y3 - y1
-            area2 = np.abs(d1x * d2y - d1y * d2x)
+            area2 = xp.abs(d1x * d2y - d1y * d2x)
             e0 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
             e1 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)
             e2 = (x3 - x2) * (x3 - x2) + (y3 - y2) * (y3 - y2)
             e3 = (x0 - x3) * (x0 - x3) + (y0 - y3) * (y0 - y3)
-            emax = np.maximum(np.maximum(e0, e1), np.maximum(e2, e3))
-            ratio8 = (area2 << 8) // np.maximum(emax, 1)
+            emax = xp.maximum(xp.maximum(e0, e1), xp.maximum(e2, e3))
+            ratio8 = (area2 << 8) // xp.maximum(emax, 1)
             graze = ratio8 < grazing_ratio_q8
-            pad_q = np.where(graze, np.maximum(pad_q, grazing_q4), pad_q)
+            pad_q = xp.where(graze, xp.maximum(pad_q, grazing_q4), pad_q)
             n_graze += int(graze.sum())
         if silhouette_q4 > 0:
             fx = int(prep.cam.focal) * _Q4
@@ -1022,54 +1099,54 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
             ay2 = y2 - (H // 2) * _Q4
             ax3 = x3 - (W // 2) * _Q4
             ay3 = y3 - (H // 2) * _Q4
-            t0 = (prep.vnx[vix[0]] * ax0 - prep.vny[vix[0]] * ay0
-                  - prep.vnz[vix[0]] * fx)
-            t1_ = (prep.vnx[vix[1]] * ax1 - prep.vny[vix[1]] * ay1
-                   - prep.vnz[vix[1]] * fx)
-            t2_ = (prep.vnx[vix[2]] * ax2 - prep.vny[vix[2]] * ay2
-                   - prep.vnz[vix[2]] * fx)
-            t3_ = (prep.vnx[vix[3]] * ax3 - prep.vny[vix[3]] * ay3
-                   - prep.vnz[vix[3]] * fx)
-            neg = ((t0 < 0).astype(np.int64) + (t1_ < 0).astype(np.int64) +
-                   (t2_ < 0).astype(np.int64) + (t3_ < 0).astype(np.int64))
+            t0 = (vnx[vix[0]] * ax0 - vny[vix[0]] * ay0
+                  - vnz[vix[0]] * fx)
+            t1_ = (vnx[vix[1]] * ax1 - vny[vix[1]] * ay1
+                   - vnz[vix[1]] * fx)
+            t2_ = (vnx[vix[2]] * ax2 - vny[vix[2]] * ay2
+                   - vnz[vix[2]] * fx)
+            t3_ = (vnx[vix[3]] * ax3 - vny[vix[3]] * ay3
+                   - vnz[vix[3]] * fx)
+            neg = ((t0 < 0).astype(xp.int64) + (t1_ < 0).astype(xp.int64) +
+                   (t2_ < 0).astype(xp.int64) + (t3_ < 0).astype(xp.int64))
             sil = (neg > 0) & (neg < 4)
             if band_cos_q8 > 0:
-                tmin = np.minimum(np.minimum(np.abs(t0), np.abs(t1_)),
-                                  np.minimum(np.abs(t2_), np.abs(t3_)))
+                tmin = xp.minimum(xp.minimum(xp.abs(t0), xp.abs(t1_)),
+                                  xp.minimum(xp.abs(t2_), xp.abs(t3_)))
                 sil = sil | (tmin < (band_cos_q8 * fx * 16384) // 256)
-            pad_q = np.where(sil, np.maximum(pad_q, silhouette_q4), pad_q)
+            pad_q = xp.where(sil, xp.maximum(pad_q, silhouette_q4), pad_q)
             n_sil += int(sil.sum())
         loc = {
             "x0": x0, "y0": y0, "x1": x1, "y1": y1,
             "x2": x2, "y2": y2, "x3": x3, "y3": y3,
             "s1": s1, "s2": s2,
             "d0": d0, "d1": d1, "d2": d2, "d3": d3,
-            "u0": prep.vu[vix[0]], "u1": prep.vu[vix[1]],
-            "u2": prep.vu[vix[2]], "u3": prep.vu[vix[3]],
-            "w0": prep.vv[vix[0]], "w1": prep.vv[vix[1]],
-            "w2": prep.vv[vix[2]], "w3": prep.vv[vix[3]],
-            "n0x": prep.vnx[vix[0]], "n1x": prep.vnx[vix[1]],
-            "n2x": prep.vnx[vix[2]], "n3x": prep.vnx[vix[3]],
-            "n0y": prep.vny[vix[0]], "n1y": prep.vny[vix[1]],
-            "n2y": prep.vny[vix[2]], "n3y": prep.vny[vix[3]],
-            "n0z": prep.vnz[vix[0]], "n1z": prep.vnz[vix[1]],
-            "n2z": prep.vnz[vix[2]], "n3z": prep.vnz[vix[3]],
+            "u0": vu[vix[0]], "u1": vu[vix[1]],
+            "u2": vu[vix[2]], "u3": vu[vix[3]],
+            "w0": vv_all[vix[0]], "w1": vv_all[vix[1]],
+            "w2": vv_all[vix[2]], "w3": vv_all[vix[3]],
+            "n0x": vnx[vix[0]], "n1x": vnx[vix[1]],
+            "n2x": vnx[vix[2]], "n3x": vnx[vix[3]],
+            "n0y": vny[vix[0]], "n1y": vny[vix[1]],
+            "n2y": vny[vix[2]], "n3y": vny[vix[3]],
+            "n0z": vnz[vix[0]], "n1z": vnz[vix[1]],
+            "n2z": vnz[vix[2]], "n3z": vnz[vix[3]],
             "qsub": qsub, "qlocal": qlocal, "qpatch": qpatch,
             "qseam": qseam, "qpad": pad_q,
         }
-        if clip and prep.va is not None:
-            loc["a0"] = prep.va[vix[0]]
-            loc["a1"] = prep.va[vix[1]]
-            loc["a2"] = prep.va[vix[2]]
-            loc["a3"] = prep.va[vix[3]]
+        if clip and va is not None:
+            loc["a0"] = va[vix[0]]
+            loc["a1"] = va[vix[1]]
+            loc["a2"] = va[vix[2]]
+            loc["a3"] = va[vix[3]]
 
-        pad_arr = np.where(pad_q > 0, (pad_q + _HALF_PIXEL) // _Q4 + 1, pad)
+        pad_arr = xp.where(pad_q > 0, (pad_q + _HALF_PIXEL) // _Q4 + 1, pad)
         pxlo, pylo, wq, hq, keep = _expand_pixels(
             x0, y0, x1, y1, x2, y2, x3, y3, W, H, pad_arr)
         n_empty += int((~keep).sum())
         if not bool(keep.any()):
             continue
-        subsel = np.nonzero(keep)[0]
+        subsel = xp.nonzero(keep)[0]
         pxlo, pylo, wq, hq = pxlo[subsel], pylo[subsel], wq[subsel], hq[subsel]
         for key in loc:
             loc[key] = loc[key][subsel]
@@ -1078,16 +1155,16 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
         total = int(area.sum())
         if total == 0:
             continue
-        cum = np.cumsum(area)
-        qid = np.repeat(np.arange(mq, dtype=np.int64), area)
-        local = np.arange(total, dtype=np.int64) - np.repeat(cum - area, area)
+        cum = xp.cumsum(area)
+        qid = xp.repeat(xp.arange(mq, dtype=xp.int64), area)
+        local = xp.arange(total, dtype=xp.int64) - xp.repeat(cum - area, area)
         ox = local % wq[qid]
         oy = local // wq[qid]
         pxc = pxlo[qid] + ox
         pyc = pylo[qid] + oy
         xc = pxc * _Q4 + _HALF_PIXEL
         yc = pyc * _Q4 + _HALF_PIXEL
-        dil = np.maximum(np.int64(dilate_q4), loc["qpad"][qid])
+        dil = xp.maximum(xp.int64(dilate_q4), loc["qpad"][qid])
 
         def g(name):
             # 闭包读取当前的 qid：筛选后重新绑定 qid 即生效
@@ -1097,7 +1174,7 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
         X2, Y2, X3, Y3 = g("x2"), g("y2"), g("x3"), g("y3")
 
         if rule == "bbox":
-            keep2 = np.ones(total, dtype=bool)
+            keep2 = xp.ones(total, dtype=bool)
             t1 = keep2
             e01 = e12 = e23 = e30 = ed = None
         else:
@@ -1116,7 +1193,7 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
         if not bool(keep2.any()):
             continue
 
-        sel2 = np.nonzero(keep2)[0]
+        sel2 = xp.nonzero(keep2)[0]
         n_seam_writes += int(g("qseam")[sel2].sum())
         qid = qid[sel2]
         xc, yc = xc[sel2], yc[sel2]
@@ -1138,7 +1215,7 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
             ny = _pick4(bidx, g("n0y"), g("n1y"), g("n2y"), g("n3y"))
             nz = _pick4(bidx, g("n0z"), g("n1z"), g("n2z"), g("n3z"))
             clipv = (_pick4(bidx, g("a0"), g("a1"), g("a2"), g("a3"))
-                     if clip and prep.va is not None else None)
+                     if clip and va is not None else None)
         else:
             # 重心权重：w_i = max(sigma * 对边边函数, 0)，再按和归一。
             # 三角形内部的像素三个权重都为正（与旧版 |E| 等价）；
@@ -1146,21 +1223,21 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
             # 夹到三角形边界上（最近点），不会出现负数权重的外插爆炸。
             s1c = g("s1")
             s2c = g("s2")
-            w01 = np.maximum(s1c * e12, 0)
-            w11 = np.maximum(s1c * (-ed), 0)
-            w21 = np.maximum(s1c * e01, 0)
-            w02 = np.maximum(s2c * e23, 0)
-            w22 = np.maximum(s2c * e30, 0)
-            w32 = np.maximum(s2c * ed, 0)
-            den1 = np.maximum(w01 + w11 + w21, 1)
-            den2 = np.maximum(w02 + w22 + w32, 1)
+            w01 = xp.maximum(s1c * e12, 0)
+            w11 = xp.maximum(s1c * (-ed), 0)
+            w21 = xp.maximum(s1c * e01, 0)
+            w02 = xp.maximum(s2c * e23, 0)
+            w22 = xp.maximum(s2c * e30, 0)
+            w32 = xp.maximum(s2c * ed, 0)
+            den1 = xp.maximum(w01 + w11 + w21, 1)
+            den2 = xp.maximum(w02 + w22 + w32, 1)
             half1 = den1 // 2
             half2 = den2 // 2
 
             def interp(a0, a1, a2, a3):
                 one = (w01 * a0 + w11 * a1 + w21 * a2 + half1) // den1
                 two = (w02 * a0 + w22 * a2 + w32 * a3 + half2) // den2
-                return np.where(t1, one, two)
+                return xp.where(t1, one, two)
 
             depth = interp(g("d0"), g("d1"), g("d2"), g("d3"))
             uu = interp(g("u0"), g("u1"), g("u2"), g("u3"))
@@ -1174,10 +1251,10 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
                 nx_i = interp(g("n0x"), g("n1x"), g("n2x"), g("n3x"))
                 ny_i = interp(g("n0y"), g("n1y"), g("n2y"), g("n3y"))
                 nz_i = interp(g("n0z"), g("n1z"), g("n2z"), g("n3z"))
-                nvec = _normalize_q14(np.stack([nx_i, ny_i, nz_i], axis=1))
+                nvec = _normalize_q14(xp.stack([nx_i, ny_i, nz_i], axis=1))
                 nx, ny, nz = nvec[:, 0], nvec[:, 1], nvec[:, 2]
             clipv = (interp(g("a0"), g("a1"), g("a2"), g("a3"))
-                     if clip and prep.va is not None else None)
+                     if clip and va is not None else None)
 
         vals = [pyc * W + pxc, depth, g("qpatch"), uu, vv, nx, ny, nz,
                 g("qsub"), g("qlocal"), pyc, pxc, g("qseam")]
@@ -1229,37 +1306,47 @@ def _fill_points(prep, clip=False):
 
 
 def _resolve(writes, W, H, rule):
-    """z-buffer 裁决：深度严格更小者胜，相等时先发射者胜。"""
+    """z-buffer 裁决：深度严格更小者胜，相等时先发射者胜。
+
+    GPU 后端时输入是显卡上的写入流，裁决也在卡上做（结果逐位相同）：
+    每个像素先散射取最小深度，再在该深度的候选里依次取最小的
+    「局部序号 -> 子片号 -> 全局发射序号」，得到唯一赢家。整数最小值是
+    结合的，散射顺序不影响结果，所以不依赖排序稳定性；发射流本身仍用
+    `lexsort`（CuPy 文档保证稳定排序，tests/test_backend_cuda.py 逐位对照）。
+    """
     pixel = writes["pixel"]
     if isinstance(pixel, list):
-        pixel = np.concatenate(pixel) if pixel else np.zeros(0, dtype=np.int64)
-        depth = np.concatenate(writes["depth"]) if writes["depth"] else np.zeros(0, dtype=np.int64)
-        patch_a = np.concatenate(writes["patch"]) if writes["patch"] else np.zeros(0, dtype=np.int64)
-        u_a = np.concatenate(writes["u"]) if writes["u"] else np.zeros(0, dtype=np.int64)
-        v_a = np.concatenate(writes["v"]) if writes["v"] else np.zeros(0, dtype=np.int64)
-        nx_a = np.concatenate(writes["nx"]) if writes["nx"] else np.zeros(0, dtype=np.int64)
-        ny_a = np.concatenate(writes["ny"]) if writes["ny"] else np.zeros(0, dtype=np.int64)
-        nz_a = np.concatenate(writes["nz"]) if writes["nz"] else np.zeros(0, dtype=np.int64)
-        sub_a = np.concatenate(writes["sub"]) if writes["sub"] else np.zeros(0, dtype=np.int64)
-        py_a = np.concatenate(writes["py"]) if writes["py"] else np.zeros(0, dtype=np.int64)
-        px_a = np.concatenate(writes["px"]) if writes["px"] else np.zeros(0, dtype=np.int64)
-        loc_a = np.concatenate(writes["local"]) if writes["local"] else np.zeros(0, dtype=np.int64)
+        xp = _xp.module_of(pixel[0]) if pixel else np
+        cat = xp.concatenate
+        pixel = cat(pixel) if pixel else np.zeros(0, dtype=np.int64)
+        depth = cat(writes["depth"]) if writes["depth"] else np.zeros(0, dtype=np.int64)
+        patch_a = cat(writes["patch"]) if writes["patch"] else np.zeros(0, dtype=np.int64)
+        u_a = cat(writes["u"]) if writes["u"] else np.zeros(0, dtype=np.int64)
+        v_a = cat(writes["v"]) if writes["v"] else np.zeros(0, dtype=np.int64)
+        nx_a = cat(writes["nx"]) if writes["nx"] else np.zeros(0, dtype=np.int64)
+        ny_a = cat(writes["ny"]) if writes["ny"] else np.zeros(0, dtype=np.int64)
+        nz_a = cat(writes["nz"]) if writes["nz"] else np.zeros(0, dtype=np.int64)
+        sub_a = cat(writes["sub"]) if writes["sub"] else np.zeros(0, dtype=np.int64)
+        py_a = cat(writes["py"]) if writes["py"] else np.zeros(0, dtype=np.int64)
+        px_a = cat(writes["px"]) if writes["px"] else np.zeros(0, dtype=np.int64)
+        loc_a = cat(writes["local"]) if writes["local"] else np.zeros(0, dtype=np.int64)
         seam_w = writes.get("seam") or []
-        seam_a = np.concatenate(seam_w) if seam_w else np.zeros(0, dtype=bool)
+        seam_a = cat(seam_w) if seam_w else np.zeros(0, dtype=bool)
     else:
-        pixel = np.asarray(pixel, dtype=np.int64)
-        depth = np.asarray(writes["depth"], dtype=np.int64)
-        patch_a = np.asarray(writes["patch"], dtype=np.int64)
-        u_a = np.asarray(writes["u"], dtype=np.int64)
-        v_a = np.asarray(writes["v"], dtype=np.int64)
-        nx_a = np.asarray(writes["nx"], dtype=np.int64)
-        ny_a = np.asarray(writes["ny"], dtype=np.int64)
-        nz_a = np.asarray(writes["nz"], dtype=np.int64)
-        sub_a = np.asarray(writes["sub"], dtype=np.int64)
-        py_a = np.asarray(writes["py"], dtype=np.int64)
-        px_a = np.asarray(writes["px"], dtype=np.int64)
-        loc_a = np.asarray(writes["local"], dtype=np.int64)
-        seam_a = np.asarray(writes.get("seam", np.zeros(pixel.shape[0], dtype=bool)),
+        xp = _xp.module_of(pixel)
+        pixel = xp.asarray(pixel, dtype=xp.int64)
+        depth = xp.asarray(writes["depth"], dtype=xp.int64)
+        patch_a = xp.asarray(writes["patch"], dtype=xp.int64)
+        u_a = xp.asarray(writes["u"], dtype=xp.int64)
+        v_a = xp.asarray(writes["v"], dtype=xp.int64)
+        nx_a = xp.asarray(writes["nx"], dtype=xp.int64)
+        ny_a = xp.asarray(writes["ny"], dtype=xp.int64)
+        nz_a = xp.asarray(writes["nz"], dtype=xp.int64)
+        sub_a = xp.asarray(writes["sub"], dtype=xp.int64)
+        py_a = xp.asarray(writes["py"], dtype=xp.int64)
+        px_a = xp.asarray(writes["px"], dtype=xp.int64)
+        loc_a = xp.asarray(writes["local"], dtype=xp.int64)
+        seam_a = xp.asarray(writes.get("seam", np.zeros(pixel.shape[0], dtype=bool)),
                             dtype=bool)
 
     n = int(pixel.shape[0])
@@ -1270,36 +1357,82 @@ def _resolve(writes, W, H, rule):
                 np.zeros(n, dtype=np.int64), 0, np.zeros((H, W), dtype=bool))
 
     if rule == "point":
-        seq_order = np.lexsort((loc_a, sub_a))
+        seq_order = xp.lexsort(xp.stack([loc_a, sub_a]))
     else:
-        seq_order = np.lexsort((px_a, py_a, loc_a, sub_a))
-    seq = np.empty(n, dtype=np.int64)
-    seq[seq_order] = np.arange(n, dtype=np.int64)
+        seq_order = xp.lexsort(xp.stack([px_a, py_a, loc_a, sub_a]))
+    seq = xp.empty(n, dtype=xp.int64)
+    seq[seq_order] = xp.arange(n, dtype=xp.int64)
 
-    order = np.lexsort((seq, depth, pixel))
-    p_s = pixel[order]
-    uniq, first = np.unique(p_s, return_index=True)
-    win = order[first]
+    if xp is np:
+        # CPU 路径保持原来的一步到位：按 (pixel, depth, seq) 排序后每像素取首条。
+        order = np.lexsort((seq, depth, pixel))
+        p_s = pixel[order]
+        uniq, first = np.unique(p_s, return_index=True)
+        win = order[first]
+        depth_flat = np.full(H * W, -1, dtype=np.int64)
+        patch_flat = np.full(H * W, -1, dtype=np.int64)
+        u_flat = np.zeros(H * W, dtype=np.int64)
+        v_flat = np.zeros(H * W, dtype=np.int64)
+        sub_flat = np.full(H * W, -1, dtype=np.int64)
+        normal_flat = np.zeros((H * W, 3), dtype=np.int64)
+        depth_flat[uniq] = depth[win]
+        patch_flat[uniq] = patch_a[win]
+        u_flat[uniq] = u_a[win]
+        v_flat[uniq] = v_a[win]
+        sub_flat[uniq] = sub_a[win]
+        normal_flat[uniq, 0] = nx_a[win]
+        normal_flat[uniq, 1] = ny_a[win]
+        normal_flat[uniq, 2] = nz_a[win]
+        emit = pixel[seq_order]
+        seam_flat = np.zeros(H * W, dtype=bool)
+        seam_flat[uniq] = seam_a[win]
+        return (depth_flat.reshape(H, W), patch_flat.reshape(H, W),
+                u_flat.reshape(H, W), v_flat.reshape(H, W),
+                normal_flat.reshape(H, W, 3), sub_flat.reshape(H, W),
+                emit, int(n), seam_flat.reshape(H, W))
 
-    depth_flat = np.full(H * W, -1, dtype=np.int64)
-    patch_flat = np.full(H * W, -1, dtype=np.int64)
-    u_flat = np.zeros(H * W, dtype=np.int64)
-    v_flat = np.zeros(H * W, dtype=np.int64)
-    sub_flat = np.full(H * W, -1, dtype=np.int64)
-    normal_flat = np.zeros((H * W, 3), dtype=np.int64)
-    depth_flat[uniq] = depth[win]
-    patch_flat[uniq] = patch_a[win]
-    u_flat[uniq] = u_a[win]
-    v_flat[uniq] = v_a[win]
-    sub_flat[uniq] = sub_a[win]
-    normal_flat[uniq, 0] = nx_a[win]
-    normal_flat[uniq, 1] = ny_a[win]
-    normal_flat[uniq, 2] = nz_a[win]
+    npix = H * W
+    depth_flat = xp.full(npix, -1, dtype=xp.int64)
+    patch_flat = xp.full(npix, -1, dtype=xp.int64)
+    u_flat = xp.zeros(npix, dtype=xp.int64)
+    v_flat = xp.zeros(npix, dtype=xp.int64)
+    sub_flat = xp.full(npix, -1, dtype=xp.int64)
+    normal_flat = xp.zeros((npix, 3), dtype=xp.int64)
+    seam_flat = xp.zeros(npix, dtype=bool)
+
+    big = xp.int64(1 << 62)
+    # 每像素最小深度
+    dmin = xp.full(npix, big, dtype=xp.int64)
+    xp.minimum.at(dmin, pixel, depth)
+    cand = depth == dmin[pixel]
+    # 深度相等者里先取最小子片号，再取最小局部序号——CPU 的发射序是
+    # `lexsort((px, py, loc, sub))`，主键是最后一个 sub，其次 loc，所以
+    # 「先发射」= (sub, loc) 字典序最小。
+    smin = xp.full(npix, big, dtype=xp.int64)
+    xp.minimum.at(smin, pixel[cand], sub_a[cand])
+    cand = cand & (sub_a == smin[pixel])
+    lmin = xp.full(npix, big, dtype=xp.int64)
+    xp.minimum.at(lmin, pixel[cand], loc_a[cand])
+    cand = cand & (loc_a == lmin[pixel])
+    # 最后取最早发射的那条（同一子片里 (loc,sub) 也相同的写入按数组顺序裁决）
+    idx = xp.arange(n, dtype=xp.int64)
+    imin = xp.full(npix, big, dtype=xp.int64)
+    xp.minimum.at(imin, pixel[cand], idx[cand])
+    win = cand & (idx == imin[pixel])
+    wpix = pixel[win]
+
+    depth_flat[wpix] = depth[win]
+    patch_flat[wpix] = patch_a[win]
+    u_flat[wpix] = u_a[win]
+    v_flat[wpix] = v_a[win]
+    sub_flat[wpix] = sub_a[win]
+    normal_flat[wpix, 0] = nx_a[win]
+    normal_flat[wpix, 1] = ny_a[win]
+    normal_flat[wpix, 2] = nz_a[win]
+    seam_flat[wpix] = seam_a[win]
 
     # 发射顺序（不是裁决后的顺序）：给 z-buffer 命中统计用
     emit = pixel[seq_order]
-    seam_flat = np.zeros(H * W, dtype=bool)
-    seam_flat[uniq] = seam_a[win]
     return (depth_flat.reshape(H, W), patch_flat.reshape(H, W),
             u_flat.reshape(H, W), v_flat.reshape(H, W),
             normal_flat.reshape(H, W, 3), sub_flat.reshape(H, W),
@@ -1318,28 +1451,29 @@ def _block_max_depth(depth, block, full_only: bool = False):
     块的最大值要等整块写满才知道）；否则只要块里有已覆盖像素就有效（预言式模式，
     max 只统计已覆盖像素，未覆盖像素是 +inf，同样保守）。
     """
-    d = np.asarray(depth, dtype=np.int64)
+    xp = _xp.module_of(depth)
+    d = xp.asarray(depth, dtype=xp.int64)
     H, W = d.shape
     b = int(block)
     bh = (H + b - 1) // b
     bw = (W + b - 1) // b
     if b <= 0 or bh == 0 or bw == 0:
         return None, 0, 0
-    pad = np.full((bh * b, bw * b), -1, dtype=np.int64)
+    pad = xp.full((bh * b, bw * b), -1, dtype=xp.int64)
     pad[:H, :W] = d
     blk = pad.reshape(bh, b, bw, b)
     cov = (blk != -1).any(axis=(1, 3))
-    mx = np.where(blk == -1, -1, blk).max(axis=(1, 3))
+    mx = xp.where(blk == -1, -1, blk).max(axis=(1, 3))
     if full_only:
         # 只数画面内的像素：画面的余数块要求「画面内部分全部覆盖」
-        inb = np.zeros((bh * b, bw * b), dtype=bool)
+        inb = xp.zeros((bh * b, bw * b), dtype=bool)
         inb[:H, :W] = True
         inb = inb.reshape(bh, b, bw, b)
         full = (blk != -1) | (~inb)
         valid = full.all(axis=(1, 3))
     else:
         valid = cov
-    mx = np.where(valid, mx, 1 << 62)
+    mx = xp.where(valid, mx, xp.int64(1 << 62))
     return mx, bh, bw
 
 
@@ -1545,7 +1679,10 @@ def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
     """把解析后的缓冲打包成 MicroQuadFrame（G-buffer + 着色 + 统计）。
 
     render_prepared 与单遍增量模式共用这一段，保证两种模式的 G-buffer 逐位相同。
+    GPU 后端时输入是显卡上的缓冲，打包（含八面体编码与 Lambert）也在卡上做，
+    最后一次性取回 numpy 交给帧对象（对外接口不变）。
     """
+    xp = _xp.module_of(depth)
     H, W = int(prep.height), int(prep.width)
     covered = depth != -1
     n_cov = int(covered.sum())
@@ -1561,19 +1698,22 @@ def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
     stats["seam_pixels"] = int((covered & seam_mask).sum())
     stats["seam_quads"] = int(prep.qseam.sum()) if getattr(prep, "qseam", None) is not None else 0
     depth_flat = depth.reshape(-1)
-    u16 = np.asarray(u_q16, dtype=np.int64).reshape(-1)
-    v16 = np.asarray(v_q16, dtype=np.int64).reshape(-1)
-    nflat = np.asarray(nrm, dtype=np.int64).reshape(-1, 3)
-    u8 = np.clip((u16 * 256 + (1 << 15)) >> 16, 0, 255)
-    v8 = np.clip((v16 * 256 + (1 << 15)) >> 16, 0, 255)
-    gbuf = golden._pack_gbuffer(depth_flat, nflat, np.asarray(patch_id).reshape(-1),
+    u16 = xp.asarray(u_q16, dtype=xp.int64).reshape(-1)
+    v16 = xp.asarray(v_q16, dtype=xp.int64).reshape(-1)
+    nflat = xp.asarray(nrm, dtype=xp.int64).reshape(-1, 3)
+    u8 = xp.clip((u16 * 256 + (1 << 15)) >> 16, 0, 255)
+    v8 = xp.clip((v16 * 256 + (1 << 15)) >> 16, 0, 255)
+    gbuf = golden._pack_gbuffer(depth_flat, nflat, xp.asarray(patch_id).reshape(-1),
                                 u8, v8, H, W)
     color = golden._shade_flat(nflat, H, W, covered.reshape(-1))
-    frame = MicroQuadFrame(depth, patch_id, np.asarray(u_q16).reshape(H, W),
-                           np.asarray(v_q16).reshape(H, W), nrm, sub_id, W, H,
-                           stats, gbuf.reshape(H, W),
-                           color.reshape(H, W, 3).astype(np.uint8), seam_mask)
-    frame.emit_pixels = emit
+    frame = MicroQuadFrame(_xp.asnumpy(depth), _xp.asnumpy(patch_id),
+                           _xp.asnumpy(u_q16).reshape(H, W),
+                           _xp.asnumpy(v_q16).reshape(H, W), _xp.asnumpy(nrm),
+                           _xp.asnumpy(sub_id), W, H,
+                           stats, _xp.asnumpy(gbuf).reshape(H, W),
+                           _xp.asnumpy(color).reshape(H, W, 3).astype(np.uint8),
+                           _xp.asnumpy(seam_mask))
+    frame.emit_pixels = _xp.asnumpy(emit)
     return frame
 
 
@@ -1667,7 +1807,7 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
                             grazing_q4=grazing_q4,
                             grazing_ratio_q8=grazing_ratio_q8,
                             silhouette_q4=silhouette_q4,
-                            band_cos_q8=band_cos_q8, clip=clip)
+                            band_cos_q8=band_cos_q8, clip=clip, gpu=False)
         finally:
             prep.qcull = None
         if w is None:
@@ -1747,7 +1887,7 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
         writes = _fill()
         if hiz_block and writes is not None:
             # 两遍：第一遍解析出本帧最终深度，据此建块最大深度表做保守剔除。
-            d1 = _resolve(writes, W, H, rule)[0]
+            d1 = _xp.asnumpy(_resolve(writes, W, H, rule)[0])
             cull, hiz_stats = hiz_cull(prep, d1, int(hiz_block))
             if bool(cull.any()):
                 prep.qcull = cull

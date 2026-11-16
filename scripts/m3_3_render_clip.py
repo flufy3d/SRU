@@ -44,6 +44,7 @@ from sru import clips  # noqa: E402
 from sru import control_update as C  # noqa: E402
 from sru import motion as M  # noqa: E402
 from sru import spring as SP  # noqa: E402
+from sru import xp  # noqa: E402
 from sru.asset.format import read_sru  # noqa: E402
 from sru.raster import Camera, look_at  # noqa: E402
 import m3_1_dims as S  # noqa: E402
@@ -290,11 +291,23 @@ def main(argv=None) -> int:
     ap.add_argument("--image-dir", type=Path, default=REPO / "docs" / "images")
     ap.add_argument("--workers", type=int, default=default_workers(),
                     help="出图进程数（1 = 串行；默认 min(4, 核数//2)）")
+    ap.add_argument("--backend", choices=("cpu", "cuda"), default="cpu",
+                    help="数组后端（默认 cpu；cuda 需要装 cupy-cuda13x[ctk]）。"
+                         "cuda 强制单进程：多个进程各自上传约 1 GB 贴图会抢显存。")
     args = ap.parse_args(argv)
     if not args.asset.exists():
         raise SystemExit(f"缺少资产 {args.asset}")
     if args.workers < 1:
         raise SystemExit(f"--workers 至少为 1（收到 {args.workers}）")
+    try:
+        used = xp.set_backend(args.backend)
+    except RuntimeError as exc:
+        raise SystemExit(f"--backend {args.backend} 不可用：{exc}")
+    if used != args.backend:
+        raise SystemExit(f"--backend {args.backend} 没有生效（得到 {used}）")
+    if args.backend == "cuda" and args.workers > 1:
+        print(f"cuda 后端强制单进程（--workers {args.workers} -> 1）", flush=True)
+        args.workers = 1
 
     motion, fps, meta = clips.clip_argument(args.clip)
     print(f"clip {args.clip}: {motion.shape[0]} frames @ {fps:g} fps", flush=True)
@@ -349,6 +362,7 @@ def main(argv=None) -> int:
         "fps": float(fps),
         "size": list(args.size),
         "workers": int(args.workers),
+        "backend": str(args.backend),
         "total_seconds": round(total, 2),
         # 序列渲染墙钟（并行时含子进程启动；模拟与出图有重叠，所以会小于三者之和）
         "wall_seconds": round(wall, 2),

@@ -26,7 +26,7 @@ SRU 的软件金模型和板卡输出都与它比较。
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 文档、框架、种子实现 | ✅ 2026-11-14 |
-| M1 | 切分器与定点金模型（犹他茶壶） | ✅ 2026-11-14；可见性一级已改为微面元填充加缝合（M1.8），溟月上半身一条填充单元够用，脸部特写需两条；单帧批处理（模板表缓存、按层整批拆分、缝合整数组化）后胸像机位 9.42 s → 1.67 s，逐位不变，见 `docs/results/m1_perf_batch.md` |
+| M1 | 切分器与定点金模型（犹他茶壶） | ✅ 2026-11-14；可见性一级已改为微面元填充加缝合（M1.8），溟月上半身一条填充单元够用，脸部特写需两条；单帧批处理（模板表缓存、按层整批拆分、缝合整数组化）后胸像机位 9.42 s → 1.67 s，逐位不变，见 `docs/results/m1_perf_batch.md`；可选 CuPy 显卡后端逐位一致，三机位 1.68/6.05/1.83 → 0.71/0.72/0.95 s，见 `docs/results/m1_perf_cuda.md` |
 | M2 | 资产编译器（溟月 VRM → 面片资产） | 进行中（控制笼 17791 点、14300 片（1 万点上限已取消，已定事项 23），胸像 0.982 / 0.970，全身 0.986 / 0.990，脸部 1.000 / 0.963，三镜头都达标；颜色误差按 1 像素错位口径 3.3 / 3.9 / 4.0（目标 8，达标；原口径 7.2 / 6.0 / 8.8，已定事项 24；M2.30–M2.32 修了嘴部白色镂空、嘴唇一圈细缝、脸颊色块和取色最近点的错误，M2.33 重建了发饰蝴蝶结和双手的控制笼，M2.34 把袖口的箍改成方球网格，参考图改按角点取 UV，数字与之前不能直接比）；袖口与肩带花边改走环形褶带网格；三角面基线：1 万点时同样点数的三角网格比面片资产更接近原模型，见 `docs/results/m2_26_tri_baseline.md`；硬边在编译期支持，胸口宝石切面已还原，纽扣与小蝴蝶结走方球网格，荷叶边加密后头饰花边出褶子；刘海发梢未做） |
 | M3 | 动画与驱动（18 维、iPad、身体） | 待做 |
 | M4 | 材质、光照、Deep Shadow Maps | 待做 |
@@ -55,6 +55,31 @@ cp ../deepseek-chan-vrm/DeepSeek-chan.vrm vrm-viewer/public/
 cd vrm-viewer && npm install && npm run dev      # http://127.0.0.1:5173
 ```
 
+## 可选的 CUDA（CuPy）后端
+
+金模型的**默认与基准都是 CPU/numpy**，显卡只是可选的加速路径：只有
+`SRU_BACKEND=cuda` 或 `from sru import xp; xp.set_backend('cuda')` 才启用，
+输出与 CPU **逐位相同**（整数位宽、舍入、裁决顺序都不变）。安装：
+
+```bash
+uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"   # CUDA 13 驱动
+# CUDA 12 驱动用 cupy-cuda12x[ctk]；[ctk] 带 CUDA 头文件，少了它 CuPy 的 JIT 会失败。
+```
+
+用法：
+
+```bash
+SRU_BACKEND=cuda .venv/Scripts/python.exe -m sru.render --scene torus --out tmp/torus.png
+.venv/Scripts/python.exe scripts/m3_3_render_clip.py --textured --backend cuda   # 强制单进程
+```
+
+搬到显卡的是整批数组运算（模板乘加、投影/法线/位移采样、微四边形填充、
+z-buffer 裁决、G-buffer 打包、延迟着色）；小数组（逐面片控制流、切分递推、
+缝合的逐边配对）仍在 CPU。溟月三个机位单帧 **1.68/6.05/1.83 s → 0.71/0.72/0.95 s**，
+但 400×300 片段用 4 进程 CPU 仍比单进程 GPU 快（写操作是内存带宽型），
+数字与原因见 [docs/results/m1_perf_cuda.md](docs/results/m1_perf_cuda.md)。
+没有 CuPy 或没有显卡时 `tests/test_backend_cuda.py` 整个跳过。
+
 ## 目录
 
 | 路径 | 内容 |
@@ -63,6 +88,7 @@ cd vrm-viewer && npm install && npm run dev      # http://127.0.0.1:5173
 | `sru/golden.py`、`sru/quantize.py` | 全定点金模型与离线量化 |
 | `sru/raster.py`、`sru/render.py` | 软件金模型（种子版）与命令行；`sru/raster.py` 仅作浮点参考，金模型以 `sru/golden.py` 为准 |
 | `sru/scenes.py` | 测试场景 |
+| `sru/xp.py` | 数组后端选择：默认 numpy，可选 CuPy（`SRU_BACKEND=cuda`） |
 | `sru/motion.py`、`sru/ipad.py` | Motion State v0、iPad 面捕 UDP 接收 |
 | `vrm-viewer/` | 参考渲染器：three.js + three-vrm |
 | `rtl/` | RTL（M5 开始） |

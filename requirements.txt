@@ -4,3 +4,10 @@ pytest==9.2.0
 matplotlib==3.11.2
 scipy==1.18.1
 websockets==17.4
+
+# 可选（非必需）：显卡数组后端。金模型默认与基准都是 CPU；装了它才能用
+# SRU_BACKEND=cuda / xp.set_backend('cuda') / scripts/m3_3_render_clip.py --backend cuda。
+# 驱动为 CUDA 13 时（nvidia-smi 的 CUDA UMD 版本）：
+#   uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
+# CUDA 12 驱动改用 cupy-cuda12x[ctk]。没装时 tests/test_backend_cuda.py 整个跳过。
+# cupy-cuda13x[ctk]==14.2.0
