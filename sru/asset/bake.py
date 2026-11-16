@@ -8,7 +8,8 @@
 - 每片面片在自己的参数域 (u,v) 上烘焙一张 N×N 的贴图，格点取 u = i/(N-1)，
   u=0/1 的格点正好落在面片边界上，公共边两侧可以逐点配对。
 - 位移：8 位，`d_m = (q - 128) * step_m`，`step_m` 每片一个（Q16 米，整数）。
-- 颜色：RGB565。alpha：8 位。
+- 颜色：RGB565，按解码值最近取整；平滑渐变的片用 4x4 Bayer 有序抖动
+  （常数色片和边长 < 4 的片不抖动，见 `COLOR_DITHER`）。alpha：8 位。
 - 只对「本部件」的原网格求交；有 orig_comp 时再限定到该片角点所属的分量。
 
 公共边：同一笼边上的两个面片，格点按边参数配对（同向 i↔i，反向 i↔N-1-i），
@@ -160,11 +161,99 @@ def _pos_key(p):
     return tuple(np.round(np.asarray(p, dtype=np.float64) * 1e6).astype(np.int64).tolist())
 
 
+# ---------------------------------------------------------------- RGB565 量化
+
+COLOR_DITHER = False  # 平滑渐变片用 4x4 Bayer 有序抖动；常数色片 / L < 4 仍最近取整
+
+# 4x4 Bayer 有序抖动矩阵，阈值 t = (B + 0.5) / 16；三个通道共用同一个阈值。
+BAYER4 = np.array([[0, 8, 2, 10],
+                   [12, 4, 14, 6],
+                   [3, 11, 1, 9],
+                   [15, 7, 13, 5]], dtype=np.int64)
+
+
+def _rgb565_levels(bits):
+    """码值 -> 解码后的 8 位值（与 `sru.golden.unpack_rgb565` 的位复制一致）。
+
+    5 位：(c << 3) | (c >> 2)；6 位：(c << 2) | (c >> 4)。
+    """
+    c = np.arange(1 << int(bits), dtype=np.int64)
+    s = 8 - int(bits)
+    return (c << s) | (c >> (int(bits) - s))
+
+
+def _nearest_code_lut(dec):
+    """8 位输入 -> 解码值最近（并列取较小码）的码值，256 项，模块加载时算好。
+
+    直接截断低位（`>>3` / `>>2`）最多偏 7 / 3 个 8 位级；线性公式
+    `(x*31+127)//255` 也不是处处最近（实测 5 位有 12 个输入、6 位有 30 个输入
+    会选到相邻的另一档），所以这里对 256 个输入穷举，保证「按解码值最近」。
+    """
+    x = np.arange(256, dtype=np.int64)
+    return np.abs(dec[None, :] - x[:, None]).argmin(axis=1).astype(np.int64)
+
+
+_R5_DEC = _rgb565_levels(5)
+_G6_DEC = _rgb565_levels(6)
+_B5_DEC = _R5_DEC
+_R5_LUT = _nearest_code_lut(_R5_DEC)
+_G6_LUT = _nearest_code_lut(_G6_DEC)
+_B5_LUT = _R5_LUT
+
+
 def rgb_to_565(rgb):
-    r = (np.asarray(rgb[:, 0], dtype=np.int64) >> 3) & 31
-    g = (np.asarray(rgb[:, 1], dtype=np.int64) >> 2) & 63
-    b = (np.asarray(rgb[:, 2], dtype=np.int64) >> 3) & 31
+    """(K,3) 的 0..255 整数 -> (K,) RGB565，按解码值最近取整。
+
+    取整后再解码（`unpack_rgb565` 的位复制）与输入的差不超过半档：R/B ≤ 4、
+    G ≤ 2 个 8 位级。截断低位会让平滑渐变出现 8 级一档的台阶和整体偏暗。
+    """
+    v = np.clip(np.asarray(rgb, dtype=np.int64), 0, 255)
+    r = _R5_LUT[v[:, 0]]
+    g = _G6_LUT[v[:, 1]]
+    b = _B5_LUT[v[:, 2]]
     return (r << 11) | (g << 5) | b
+
+
+def _dither_channel(x, dec, lut, t):
+    """单个通道 (L,L) 浮点 -> 抖动后的码 (L,L)。
+
+    lo/hi 是输入两侧相邻的解码档位，f = (x - lo) / (hi - lo)；纹素 (i,j) 在
+    f > t[i,j] 时取 hi，否则取 lo。四条边（第 0 行、最后一行、第 0 列、最后一列）
+    不用抖动、改用最近取整，这样相邻片在公共边上的颜色仍然一致。
+    """
+    idx = np.clip(np.searchsorted(dec, x, side="right") - 1, 0, dec.size - 2)
+    lo = dec[idx]
+    hi = dec[idx + 1]
+    f = np.clip((x - lo) / (hi - lo), 0.0, 1.0)
+    code = np.where(f > t, idx + 1, idx)
+    near = lut[np.clip(np.rint(x), 0, 255).astype(np.int64)]
+    code[0, :] = near[0, :]
+    code[-1, :] = near[-1, :]
+    code[:, 0] = near[:, 0]
+    code[:, -1] = near[:, -1]
+    return code
+
+
+def rgb_to_565_dither(rgb, L):
+    """(L,L,3) 浮点或 uint8 颜色 -> (L,L) uint16 RGB565，4x4 Bayer 有序抖动。
+
+    有序抖动把「离哪一档更近」的决定摊到 4x4 纹素上：每 16 个纹素里约有
+    16*f 个取 hi，块均值因此接近未量化的输入，而不是被整档吸走。
+    输入应保持浮点（不要先取整到 uint8），否则小数位置的信息就丢了。
+    """
+    x = np.asarray(rgb, dtype=np.float64)
+    L = int(L)
+    if x.shape != (L, L, 3):
+        raise ValueError(f"rgb_to_565_dither 需要 ({L},{L},3) 的输入，得到 {x.shape}")
+    x = np.clip(x, 0.0, 255.0)
+    side = int(BAYER4.shape[0])
+    ii = np.arange(L, dtype=np.int64)[:, None] % side
+    jj = np.arange(L, dtype=np.int64)[None, :] % side
+    t = (BAYER4[ii, jj] + 0.5) / float(side * side)
+    r = _dither_channel(x[..., 0], _R5_DEC, _R5_LUT, t)
+    g = _dither_channel(x[..., 1], _G6_DEC, _G6_LUT, t)
+    b = _dither_channel(x[..., 2], _B5_DEC, _B5_LUT, t)
+    return ((r << 11) | (g << 5) | b).astype(np.uint16)
 
 
 def _sample_tex(tex, uv):
@@ -825,7 +914,11 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             color_const[p] = True
             rgbf = np.full_like(rgbf, rgbf.reshape(-1, 3).mean(axis=0))
         rgb8 = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)
-        color_l.append(rgb_to_565(rgb8.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
+        if color_const[p] or L < 4 or not COLOR_DITHER:
+            color_l.append(rgb_to_565(rgb8.reshape(-1, 3)).reshape(L, L).astype(np.uint16))
+        else:
+            # 抖动用未取整的 rgbf：先取整到 uint8 会丢掉「离哪一档更近」的小数位置。
+            color_l.append(rgb_to_565_dither(rgbf.reshape(L, L, 3), L))
         if c["opaque"]:
             alpha_l.append(np.full((L, L), 255, np.uint8))
         else:
