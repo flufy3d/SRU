@@ -226,6 +226,29 @@ def metrics(gmask, gcat, gdepth, rmask, rcat, rdepth, cats):
     }
 
 
+def color_mae_shift(rgb, ref_rgb, mask, ref_mask, radius=1):
+    """允许 radius 像素错位的颜色误差（已定事项 24）。
+
+    mask 内每个像素，在参考图的 (2r+1)² 邻域里（只看参考有覆盖的像素）取与它最接近的颜色，
+    误差是三通道绝对差的均值；再对 mask 内像素取平均。radius=0 就是原口径。
+    贴图细节位置差不到一个像素时原口径会给出很大的误差，这个口径量的是「颜色对不对」。
+    """
+    g = np.asarray(rgb, dtype=np.float64)
+    r = np.asarray(ref_rgb, dtype=np.float64)
+    h, w = mask.shape
+    best = np.full((h, w), np.inf)
+    R = int(radius)
+    rp = np.pad(r, ((R, R), (R, R), (0, 0)), mode="edge")
+    mp = np.pad(np.asarray(ref_mask, dtype=bool), ((R, R), (R, R)), constant_values=False)
+    for dy in range(2 * R + 1):
+        for dx in range(2 * R + 1):
+            d = np.abs(g - rp[dy:dy + h, dx:dx + w]).mean(axis=-1)
+            d[~mp[dy:dy + h, dx:dx + w]] = np.inf
+            best = np.minimum(best, d)
+    sel = np.asarray(mask, dtype=bool) & np.isfinite(best)
+    return float(best[sel].mean()) if sel.any() else 0.0
+
+
 def dense_maps(asset, stride=64):
     P = int(asset.num_patches)
     levels = (1 << np.asarray(asset.bake_level_log2, dtype=np.int64)).reshape(P)
@@ -366,6 +389,7 @@ def main(argv=None):
                 m["color_mae"] = float(np.abs(
                     rgb[bothc].astype(np.float64)
                     - rrgb[bothc].astype(np.float64)).mean()) if bothc.any() else 0.0
+                m["color_mae_1px"] = color_mae_shift(rgb, rrgb, bothc, rmask, radius=1)
                 per = {}
                 for i, cname in enumerate(cats):
                     mm = bothc & (rcat == i)
@@ -393,7 +417,8 @@ def main(argv=None):
             print(f"[{a.budget}] {preset:5s} {name:9s} IoU {m['iou']:.4f} "
                   f"cat {m['category_agreement']:.4f} "
                   f"depth {m['depth_median_mm']:.3f}/{m['depth_p95_mm']:.2f} mm"
-                  + (f" colorMAE {m.get('color_mae', 0):.2f}" if use_color else ""))
+                  + (f" colorMAE(1px) {m.get('color_mae_1px', 0):.2f}"
+                     f" colorMAE(原口径) {m.get('color_mae', 0):.2f}" if use_color else ""))
         res["shots"][preset] = {"reference_s": round(t_ref, 3), **stats}
         # 并排图：参考（带贴图）| 金模型加位移加颜色
         gap = 8
