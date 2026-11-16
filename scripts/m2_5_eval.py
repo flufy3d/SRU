@@ -84,7 +84,9 @@ def _unit_uv_and_tex(units, model):
         mat = (model.meshes[mi].primitives[prim_i].material
                if mi is not None and prim_i < len(model.meshes[mi].primitives) else None)
         tex = bakemod._material_texture(model, mat, cache)
-        out.append((vuv, tex))
+        # 第三项是每个三角形三个角点各自的 UV：UV 接缝两侧、以及每个三角形单独占一小块贴图的零件
+        # （嘴唇 525 个三角形里 523 个如此）不能按顶点共用一个 UV。
+        out.append((vuv, tex, tri_uv))
     return out
 
 
@@ -111,7 +113,8 @@ def rasterize_ref(units, cam, cats, uvtex=None):
         vuv = None
         tex = None
         if uvtex is not None:
-            vuv, tex = uvtex[ui]
+            vuv, tex = uvtex[ui][0], uvtex[ui][1]
+            tuv = uvtex[ui][2] if len(uvtex[ui]) > 2 else None
             if tex is None or tex[0] is None:
                 tex = None
         for ti in sel:
@@ -143,8 +146,9 @@ def rasterize_ref(units, cam, cats, uvtex=None):
             sub[take] = inv[take]
             cat[ys:ye + 1, xs:xe + 1][take] = cid
             if tex is not None and vuv is not None:
-                uvs = (uu[..., None] * vuv[t[0]] + vv[..., None] * vuv[t[1]]
-                       + ww[..., None] * vuv[t[2]])
+                c0, c1, c2 = ((tuv[ti, 0], tuv[ti, 1], tuv[ti, 2]) if tuv is not None
+                              else (vuv[t[0]], vuv[t[1]], vuv[t[2]]))
+                uvs = uu[..., None] * c0 + vv[..., None] * c1 + ww[..., None] * c2
                 hh, ww2 = tex[0].shape[:2]
                 px = np.mod((uvs[..., 0] % 1.0) * ww2, ww2).astype(np.int64)
                 py = np.mod((uvs[..., 1] % 1.0) * hh, hh).astype(np.int64)

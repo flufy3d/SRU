@@ -41,6 +41,7 @@ PRESETS = {
 N_MAX = 64
 LEVELS = (1, 2, 4, 8, 16, 32, 64)
 COLOR_BY_COMPONENT = True
+COLOR_UV_INSET_TEXELS = 1.0  # 取色的 UV 向所在三角形的重心收 1 个纹素（见 closest_uv）
 DISP_CAP_MM = 4.0           # 射线距离上限（每方向）
 PILOT_N = 16                # 先按 16×16 试点，估计位移方差
 COLOR_FORMAT = "RGB565+A8"
@@ -214,19 +215,47 @@ def _image_rgba(model, image_index):
     return arr[:, :, :3].astype(np.uint8), arr[:, :, 3].astype(np.uint8)
 
 
+def _apply_color_factor(rgb, factor):
+    """glTF 的底色系数在线性空间里乘：sRGB 贴图 → 线性 → 乘系数 → sRGB。逐通道查表。"""
+    x = np.arange(256, dtype=np.float64) / 255.0
+    lin = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    out = np.empty_like(rgb)
+    for ch in range(3):
+        y = np.clip(lin * float(factor[ch]), 0.0, 1.0)
+        srgb = np.where(y <= 0.0031308, y * 12.92, 1.055 * y ** (1.0 / 2.4) - 0.055)
+        lut = np.clip(np.rint(srgb * 255.0), 0, 255).astype(rgb.dtype)
+        out[..., ch] = lut[rgb[..., ch]]
+    return out
+
+
 def _material_texture(model, mat_index, cache):
+    """材质的底色贴图 (rgb, alpha)，已乘上材质的底色系数。
+
+    口腔内壁、牙齿这类材质没有贴图，颜色全靠系数（内壁是 (0.27, 0.037, 0.037)）；上衣、下身的系数是 0.8。
+    不乘系数的话内壁和牙齿是纯白，衣服比查看器里亮。没有贴图的材质返回 1×1 的纯色贴图。
+    """
     if mat_index is None or not (0 <= int(mat_index) < len(model.materials)):
         return (None, None)
     mat = model.materials[int(mat_index)]
-    if mat.base_color_texture is None:
+    factor = tuple(float(x) for x in (list(mat.base_color_factor or [1, 1, 1, 1]) + [1, 1, 1, 1])[:3])
+    img = None
+    if mat.base_color_texture is not None:
+        ti = int(mat.base_color_texture)
+        if ti < len(model.textures) and model.textures[ti].source_image is not None:
+            img = int(model.textures[ti].source_image)
+    unit = all(abs(f - 1.0) < 1e-6 for f in factor)
+    if img is None and unit:
         return (None, None)
-    ti = int(mat.base_color_texture)
-    if ti >= len(model.textures) or model.textures[ti].source_image is None:
-        return (None, None)
-    img = int(model.textures[ti].source_image)
-    if img not in cache:
-        cache[img] = _image_rgba(model, img)
-    return cache[img]
+    key = img if unit else (img, factor)
+    if key not in cache:
+        if img is None:
+            base = (np.full((1, 1, 3), 255, np.uint8), np.full((1, 1), 255, np.uint8))
+        else:
+            if img not in cache:
+                cache[img] = _image_rgba(model, img)
+            base = cache[img]
+        cache[key] = base if unit else (_apply_color_factor(base[0], factor), base[1])
+    return cache[key]
 
 
 def unit_name_table(model):
@@ -283,13 +312,20 @@ def _prim_uv_tris(model, mesh_name, node_name, prim_index, unit_pos, unit_tris):
 
 
 def _closest_bary(p, a, b, c):
-    """点到三角形的最近点重心坐标（向量化）。"""
+    """点到三角形的最近点重心坐标（向量化，返回形状 (...,3)）。
+
+    投影落在三角形内部时取平面投影点；否则在三条边上各取最近点，选距离最小者。
+    外部点的初值距离取 +inf，否则平面投影点到 p 的距离永远不大于边上的点，三条边
+    都赢不了，会返回外推的重心坐标（负分量）。退化三角形（|ab × ac| 相对 |ab||ac|
+    可忽略）一律当作不在内部，只走边分支。返回各分量 >= 0、和为 1。
+    """
     ab = b - a
     ac = c - a
     n = np.cross(ab, ac)
-    nn = np.maximum((n * n).sum(-1, keepdims=True), 1e-30)
+    nn = (n * n).sum(-1)
     w = p - a
-    proj = w - n * ((w * n).sum(-1, keepdims=True) / nn)
+    proj = w - n * ((w * n).sum(-1, keepdims=True)
+                    / np.maximum(nn, 1e-30)[..., None])
     d00 = (ab * ab).sum(-1)
     d01 = (ab * ac).sum(-1)
     d11 = (ac * ac).sum(-1)
@@ -299,8 +335,14 @@ def _closest_bary(p, a, b, c):
     v = (d11 * d20 - d01 * d21) / den
     ww = (d00 * d21 - d01 * d20) / den
     u = 1.0 - v - ww
-    best = np.stack([u, v, ww], axis=-1).copy()
-    inside = (u >= 0) & (v >= 0) & (ww >= 0)
+    # sin^2(夹角) = |ab × ac|^2 / (|ab|^2 |ac|^2)；<= 1e-24 视为退化（共线/重合）
+    deg = nn <= 1e-24 * np.maximum(d00 * d11, 1e-300)
+    inside = (u >= 0) & (v >= 0) & (ww >= 0) & ~deg
+    proj_pt = a + proj
+    # 内部：投影点就是最近点；外部：初值无效，让下面三条边依次竞争
+    best = np.where(inside[..., None], np.stack([u, v, ww], axis=-1),
+                    np.array([1.0, 0.0, 0.0]))
+    best_d = np.where(inside, ((p - proj_pt) ** 2).sum(-1), np.inf)
     for e0, e1, k0, k1 in ((a, b, 0, 1), (a, c, 0, 2), (b, c, 1, 2)):
         e = e1 - e0
         ee = np.maximum((e * e).sum(-1), 1e-30)
@@ -310,14 +352,14 @@ def _closest_bary(p, a, b, c):
         bary[..., k1] = t
         cand = bary[..., 0:1] * a + bary[..., 1:2] * b + bary[..., 2:3] * c
         dd = ((p - cand) ** 2).sum(-1)
-        cur = best[..., 0:1] * a + best[..., 1:2] * b + best[..., 2:3] * c
-        curd = ((p - cur) ** 2).sum(-1)
-        take = (~inside) & (dd < curd)
-        best[take] = bary[take]
+        take = dd < best_d
+        best = np.where(take[..., None], bary, best)
+        best_d = np.where(take, dd, best_d)
     return best
 
 
-def closest_uv(points, tri_pos, tri_uv, tree, k: int = 6, chunk: int = 2048):
+def closest_uv(points, tri_pos, tri_uv, tree, k: int = 6, chunk: int = 2048,
+               inset: float = 0.0):
     """每个点到原网格的最近点 UV（用单元原网格三角形与其 primitive UV）。"""
     n = int(points.shape[0])
     out = np.zeros((n, 2), dtype=np.float64)
@@ -341,7 +383,15 @@ def closest_uv(points, tri_pos, tri_uv, tree, k: int = 6, chunk: int = 2048):
         rows = np.arange(p.shape[0])
         bb = bary[rows, pick]
         tt = tri_uv[idx[rows, pick]]
-        out[s:e] = np.einsum("nc,ncd->nd", bb, tt)
+        uv = np.einsum("nc,ncd->nd", bb, tt)
+        if inset > 0.0:
+            # 最近点常常正好落在三角形的边上；每个三角形单独占一小块贴图的零件（嘴唇）在那里
+            # 双线性取样会混进块与块之间的白色空隙。向三角形的 UV 重心收 inset（UV 单位）。
+            cen = tt.mean(axis=1)
+            dv = uv - cen
+            ln = np.linalg.norm(dv, axis=1, keepdims=True)
+            uv = cen + dv * np.clip(1.0 - inset / np.maximum(ln, 1e-12), 0.0, 1.0)
+        out[s:e] = uv
     return out
 
 
@@ -765,7 +815,9 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                    if int(msk.sum()) >= 1 else None)
             if comp_cache[key] is not None:
                 ct, cu, ctree = comp_cache[key]
-        uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8)
+        tw = c["tex"][0].shape[1] if c["tex"][0] is not None else 1
+        uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8,
+                        inset=COLOR_UV_INSET_TEXELS / float(tw))
         rgb, _a = _sample_tex(c["tex"], uv)
         rgbf = rgb.astype(np.float64)
         sd = float(np.max(rgbf.reshape(-1, 3).std(axis=0))) if rgb.size else 0.0

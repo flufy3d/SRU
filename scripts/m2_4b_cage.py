@@ -151,7 +151,7 @@ _QA_KEEP["face_skin_Head_p0"] = 1393
 _QA_KEEP["body_skin_Body_p3"] = 250
 TIER[5000] = {"keep": dict(_QA_KEEP), **_QA, "upper": 700,
               "qs_groups": [(_HAIR, 6000), (_REST, 1200), (_SKIRT, 1500), (_TOP, 1800),
-                            (("口内-唇",), 36), (("眼睛-眼白",), 110)]}
+                            (("口内-唇",), 160), (("眼睛-眼白",), 110)]}
 TIER[7000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 3650, "upper": 700}
 TIER[6000] = {"keep": dict(_QA_KEEP), **_QA, "qs_total": 2650, "upper": 600}
 # 3000 档把脸皮压到 1000 点（M2.6 的 3000 档是 755 点 / 0.408 mm）
@@ -595,6 +595,7 @@ VIS_WEIGHT = {
 
 
 BOUNDARY_FIT_OTHER = True
+BOUNDARY_FIT_KEEP = True
 BOUNDARY_FIT_UNITS = ("",)   # 这些单元的开放边界做极限曲线贴回原边界
 
 
@@ -996,6 +997,11 @@ def main():
                            else (v, {}))
             # 拓扑清理：拆非流形捏点、删退化四边面
             v, q, cstats = gc.clean_cage_topology(v, q)
+            if BOUNDARY_FIT_KEEP:
+                # 保留旧笼的单元（脸皮）同样有开放边界内缩：嘴部开口处脸皮缩回去，露出口腔内壁
+                v = gc.fit_open_boundary(v, q, ovs, np.concatenate(
+                    [np.asarray(c.triangles) + sum(x.positions.shape[0] for x in u.components[:k])
+                     for k, c in enumerate(u.components)]))
             _, j = cKDTree(ovs).query(v, k=1)
             cid = comp[j]
             rows_all.append({"unit": u.safe_name, "comp": -1, "target": int(v.shape[0]),

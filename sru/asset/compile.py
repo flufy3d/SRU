@@ -276,7 +276,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             "头发-主发块": 32, "头发-摇摆束": 32, "衣服-上身": 32, "衣服-下身": 32,
             "衣服-裙摆": 32, "配饰": 32, "配饰-丝带": 32, "配饰-鲸尾": 32,
             "眼睛-眼白": 32, "眼睛-虹膜": 32, "眼睛-高光": 32,
-            "眉毛": 32, "睫毛": 32, "脸皮": 16, "口内-牙": 16, "口内-唇": 16,
+            "眉毛": 32, "睫毛": 32, "脸皮": 16, "口内-牙": 16, "口内-唇": 32,
         }
         vis = np.asarray(getattr(asset, "_vis_edge", np.zeros(int(asset.num_patches))), dtype=np.int64)
         cat_of_patch = [units[int(i)].category for i in patch_unit]
