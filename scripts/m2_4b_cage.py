@@ -522,6 +522,9 @@ BLOB_DIAG = 0.045          # 米：小壳走方球网格的尺寸上限
 BLOB_TINY_DIAG = 0.015
 BLOB_MIN_VERTS = 20
 BLOB_MAX_OPEN = 16         # 开放边不超过这么多才算接近封闭
+DRUM_DIAG = 0.20           # 米：封闭凸零件走加密方球网格的尺寸上限
+DRUM_MAX_VERTS = 300
+DRUM_CONVEXITY = 0.75      # 体积不小于凸包体积的这个比例才算接近凸
 FACET_ANGLE = 10.0
 FACET_MAX_VERTS = 60
 FACET_RATIO = 0.70
@@ -692,6 +695,25 @@ def build_quadsimp_cages(units, total_target, categories=QUADSIMP_CATEGORIES, mi
                         split_info["patches"] += 1
                         split_info["verts_after"] += int(pv.shape[0])
                         continue
+                # 封闭、接近凸的中等零件（袖口外面那一圈短圆鼓：137 顶点、13 厘米）：弦收缩卡在
+                # 107 点后被「小零件降级」压成 24 点的平片，半径缩得和袖管一样。它是凸的实心扁圆柱，
+                # 用加密的方球网格（98 点 96 面）贴到表面；两圈棱留给位移贴图。
+                if (not u.category.startswith("头发") and u.category not in _FACE_QS
+                        and BLOB_DIAG <= diag_p < DRUM_DIAG and pv.shape[0] <= DRUM_MAX_VERTS
+                        and pv.shape[0] >= BLOB_MIN_VERTS):
+                    ee = np.sort(np.concatenate([pt[:, [0, 1]], pt[:, [1, 2]], pt[:, [2, 0]]]), 1)
+                    if int((np.unique(ee, axis=0, return_counts=True)[1] == 1).sum()) == 0:
+                        from scipy.spatial import ConvexHull
+                        tv = pv[pt]
+                        vol = abs(float(np.einsum("ij,ij->i", tv[:, 0], np.cross(tv[:, 1], tv[:, 2])).sum())) / 6.0
+                        if vol >= DRUM_CONVEXITY * float(ConvexHull(pv).volume):
+                            bv, bq = blobcage.blob_cage(pv, pt, 4)
+                            ruffles.append((u.safe_name, int(c.index), bv, bq, pv, pt, "blob"))
+                            split_info["patches"] += 1
+                            split_info["verts_after"] += int(pv.shape[0])
+                            print(f"    drum blob: {u.safe_name} comp {c.index} verts {pv.shape[0]} "
+                                  f"diag {diag_p * 1000:.0f} mm")
+                            continue
                 # 其余片：原模型顶点法线判定的硬边（美术标的硬边）作为折痕；
                 # 没有法线硬边时退回「二面角 50° + 占比 ≥30% + ≤150 顶点」的小件规则。
                 cr = np.zeros((0, 2), np.int64)
