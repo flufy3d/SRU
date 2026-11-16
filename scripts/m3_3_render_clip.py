@@ -4,18 +4,29 @@
   python scripts/m3_3_render_clip.py                       # look_around 90 帧
   python scripts/m3_3_render_clip.py --clip blink_talk --frames 60
   python scripts/m3_3_render_clip.py --no-video
+  python scripts/m3_3_render_clip.py --textured --workers 6
 
 输出：
   tmp/m3_3_clip_frames/frame_XXXX.png   帧序列（不入仓库）
   tmp/m3_3_clip.gif                     GIF（没有 ffmpeg）
   docs/images/m3_3_clip_sheet.png       8 帧联系表（入仓库）
   tmp/m3_3_clip.json                    每帧耗时与统计
+
+并行（--workers N > 1）：
+  弹簧模拟和控制点更新有帧间状态，仍在父进程按帧序串行跑；每帧得到的 ctrl 交给
+  spawn 出来的进程池做「ctrl -> 图像 -> 写 PNG」。每个子进程在 initializer 里各读
+  一次资产、各算一次 dense_maps，贴图不逐帧过 pickle，只有每帧 ctrl（约 0.4 MB）
+  和 PNG 路径进入任务队列。子进程的数值库线程数由父进程在 spawn 之前用环境变量压到 1
+  （spawn 的子进程继承环境，且它在自己导入 numpy 之前就读到）。图像是整数金模型输出，
+  所以并行与串行逐像素相同。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing as mp
+import os
 import shutil
 import subprocess
 import sys
@@ -42,6 +53,37 @@ BUST_CAM = ((0.0, 1.35, 1.45), (0.0, 1.30, 0.0), 30.0)
 SIZE = (400, 300)
 WARMUP = 120
 
+# 子进程的数值库线程数。渲染是整数 elementwise 运算，不开 BLAS 多线程也够快；
+# 多进程本身已经用满核，再让每个进程开多线程只会互相抢核。
+THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+              "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS")
+WORKER_THREADS = 1
+
+# 子进程启动时放进去的共享物：资产、烘焙贴图、相机。每帧任务只带 ctrl 和输出路径。
+_WORKER: dict = {}
+
+
+def default_workers() -> int:
+    """默认进程数：一半逻辑核，最多 4（实测 4 之后受内存带宽限制，几乎不再加速）。"""
+    return max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+def limit_numeric_threads(threads: int = WORKER_THREADS) -> None:
+    """把数值库线程数写进环境变量，必须在创建进程池（spawn）之前调用。
+
+    spawn 的子进程继承父进程环境，而子进程的 numpy 是在它导入本模块时才被导入的，
+    所以在这里设置就能保证「在子进程导入 numpy 之前」生效。父进程自己的 numpy 早已
+    初始化，改环境变量不会收回它已有的线程。
+    """
+    for name in THREAD_ENV:
+        os.environ[name] = str(int(threads))
+
+
+def bust_camera(size) -> Camera:
+    """片段相机。串行和子进程都调它，保证两边构型完全一样。"""
+    return Camera(width=int(size[0]), height=int(size[1]), fov_y_deg=BUST_CAM[2],
+                  view=look_at(BUST_CAM[0], BUST_CAM[1]))
+
 
 def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
     """带位移与烘焙颜色的一帧（纯底色，不加光照），背景浅灰。"""
@@ -62,21 +104,30 @@ def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
     return img
 
 
-def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
-                    limit=None, maps=None) -> list[dict]:
+def render_frame_image(asset, ctrl, cam, maps) -> np.ndarray:
+    """一帧：有贴图就用烘焙位移+颜色，否则按类别着色。串行与子进程共用。"""
+    return (render_textured(asset, ctrl, cam, maps) if maps is not None
+            else S.render_gold(asset, ctrl, cam))
+
+
+def total_frames(motion, limit=None) -> int:
+    return int(motion.shape[0]) if limit is None else min(int(limit), int(motion.shape[0]))
+
+
+def control_frames(asset, data, pose, rig, motion, fps, limit=None):
+    """父进程串行跑弹簧模拟和控制点更新（有帧间状态，不能并行）。
+
+    yield (frame, ctrl, spring_s, control_update_s)，按原帧序。串行和并行两条路
+    都用它，模拟部分只有一份实现。
+    """
     sim = SP.SpringSimulator(rig)
     # 用片段第一帧做预热，避免开场从 mesh rest 跳到碰撞平衡。
     first = np.asarray(motion[0], dtype=np.float64)
     for _ in range(WARMUP):
         sim.advance(first, 1.0 / 60.0)
 
-    cam = Camera(width=size[0], height=size[1], fov_y_deg=BUST_CAM[2],
-                 view=look_at(BUST_CAM[0], BUST_CAM[1]))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rows = []
-    total_frames = int(motion.shape[0]) if limit is None else min(int(limit), int(motion.shape[0]))
     dt = 1.0 / float(fps)
-    for frame in range(total_frames):
+    for frame in range(total_frames(motion, limit)):
         m = np.asarray(motion[frame], dtype=np.float64)
         t0 = time.perf_counter()
         skin = pose.skin_matrices_float(m, sim, dt)
@@ -86,20 +137,108 @@ def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
         rot, trans = M.quantize_skin_matrices(skin)
         ctrl = C.update(data, weights_q, rot, trans)
         t2 = time.perf_counter()
-        image = (render_textured(asset, ctrl, cam, maps) if maps is not None
-                 else S.render_gold(asset, ctrl, cam))
-        t3 = time.perf_counter()
+        yield frame, ctrl, t1 - t0, t2 - t1
+
+
+def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
+                    limit=None, maps=None) -> tuple[list[dict], float]:
+    """串行渲染（--workers 1 走这里，输出与并行化之前逐像素一致）。"""
+    cam = bust_camera(size)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t_wall = time.perf_counter()
+    rows = []
+    total = total_frames(motion, limit)
+    for frame, ctrl, spring_s, control_s in control_frames(
+            asset, data, pose, rig, motion, fps, limit):
+        t_render = time.perf_counter()
+        image = render_frame_image(asset, ctrl, cam, maps)
+        render_s = time.perf_counter() - t_render
         path = out_dir / f"frame_{frame:04d}.png"
         Image.fromarray(image).save(path)
         rows.append({"frame": frame, "image": str(path),
-                     "spring_s": round(t1 - t0, 5),
-                     "control_update_s": round(t2 - t1, 5),
-                     "render_s": round(t3 - t2, 5),
-                     "total_s": round(t3 - t0, 5)})
-        if frame % 10 == 0 or frame == total_frames - 1:
-            print(f"  frame {frame + 1}/{total_frames} "
-                  f"update {(t2 - t1) * 1000:.2f} ms render {t3 - t2:.2f} s", flush=True)
-    return rows
+                     "spring_s": round(spring_s, 5),
+                     "control_update_s": round(control_s, 5),
+                     "render_s": round(render_s, 5),
+                     "total_s": round(spring_s + control_s + render_s, 5)})
+        if frame % 10 == 0 or frame == total - 1:
+            print(f"  frame {frame + 1}/{total} "
+                  f"update {control_s * 1000:.2f} ms render {render_s:.2f} s", flush=True)
+    return rows, time.perf_counter() - t_wall
+
+
+# --------------------------------------------------------------------------- #
+# 并行：每个子进程各读一次资产，任务只有 ctrl 和输出路径
+# --------------------------------------------------------------------------- #
+
+
+def _worker_init(asset_path: str, size, textured: bool) -> None:
+    """子进程启动时跑一次：读资产、算 dense_maps、造相机。
+
+    贴图（每片 64×64，约 0.9 GB）留在子进程里，不逐帧过 pickle。线程数已经由父进程
+    在 spawn 之前写进环境变量（子进程导入 numpy 时就生效），这里就不再改。
+    """
+    asset = read_sru(Path(asset_path))
+    maps = None
+    if textured:
+        import m2_5_eval as E
+        dm, cm, _am = E.dense_maps(asset)
+        maps = (dm, cm)
+    _WORKER.clear()
+    _WORKER.update(asset=asset, maps=maps, cam=bust_camera(size))
+
+
+def _render_frame_task(job):
+    """子进程任务：(frame, ctrl, png 路径) -> (frame, render_s)。"""
+    frame, ctrl, path = job
+    t0 = time.perf_counter()
+    image = render_frame_image(_WORKER["asset"], ctrl, _WORKER["cam"], _WORKER["maps"])
+    render_s = time.perf_counter() - t0
+    Image.fromarray(image).save(path)
+    return frame, render_s
+
+
+def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, size,
+                             out_dir, limit=None, textured=False, workers=1
+                             ) -> tuple[list[dict], float]:
+    """父进程串行模拟，子进程池出图。返回 (rows, wall_seconds)。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    total = total_frames(motion, limit)
+    stamps: dict[int, tuple[float, float]] = {}
+
+    def jobs():
+        # 生成器按帧序生产任务，imap 的喂料线程边生产边派发：
+        # 父进程跑模拟的同时子进程在载入资产/出图。
+        for frame, ctrl, spring_s, control_s in control_frames(
+                asset, data, pose, rig, motion, fps, limit):
+            stamps[frame] = (spring_s, control_s)
+            yield frame, ctrl, str(out_dir / f"frame_{frame:04d}.png")
+
+    limit_numeric_threads(WORKER_THREADS)
+    ctx = mp.get_context("spawn")
+    t_wall = time.perf_counter()
+    pool = ctx.Pool(processes=int(workers), initializer=_worker_init,
+                    initargs=(str(asset_path), tuple(int(x) for x in size), bool(textured)))
+    rows = []
+    try:
+        for frame, render_s in pool.imap(_render_frame_task, jobs(), chunksize=1):
+            spring_s, control_s = stamps[frame]
+            path = out_dir / f"frame_{frame:04d}.png"
+            rows.append({"frame": frame, "image": str(path),
+                         "spring_s": round(spring_s, 5),
+                         "control_update_s": round(control_s, 5),
+                         "render_s": round(render_s, 5),
+                         "total_s": round(spring_s + control_s + render_s, 5)})
+            if frame % 10 == 0 or frame == total - 1:
+                print(f"  frame {frame + 1}/{total} "
+                      f"update {control_s * 1000:.2f} ms render {render_s:.2f} s",
+                      flush=True)
+        pool.close()
+        pool.join()
+    except BaseException:
+        pool.terminate()
+        pool.join()
+        raise
+    return rows, time.perf_counter() - t_wall
 
 
 def make_sheet(rows, fps, path: Path, columns: int = 4):
@@ -149,9 +288,13 @@ def main(argv=None) -> int:
                     help="用烘焙的位移和颜色贴图出图（默认按类别着色）")
     ap.add_argument("--out-dir", type=Path, default=REPO / "tmp")
     ap.add_argument("--image-dir", type=Path, default=REPO / "docs" / "images")
+    ap.add_argument("--workers", type=int, default=default_workers(),
+                    help="出图进程数（1 = 串行；默认 min(4, 核数//2)）")
     args = ap.parse_args(argv)
     if not args.asset.exists():
         raise SystemExit(f"缺少资产 {args.asset}")
+    if args.workers < 1:
+        raise SystemExit(f"--workers 至少为 1（收到 {args.workers}）")
 
     motion, fps, meta = clips.clip_argument(args.clip)
     print(f"clip {args.clip}: {motion.shape[0]} frames @ {fps:g} fps", flush=True)
@@ -164,13 +307,20 @@ def main(argv=None) -> int:
     frame_dir = args.out_dir / "m3_3_clip_frames"
     if frame_dir.exists():
         shutil.rmtree(frame_dir)
-    maps = None
-    if args.textured:
-        import m2_5_eval as E
-        dm, cm, _am = E.dense_maps(asset)
-        maps = (dm, cm)
-    rows = render_sequence(asset, data, pose, rig, motion, fps, tuple(args.size),
-                           frame_dir, limit=args.frames, maps=maps)
+    if args.workers > 1:
+        print(f"workers {args.workers}: 父进程串行跑模拟和控制点更新，"
+              f"子进程各读一次资产出图", flush=True)
+        rows, wall = render_sequence_parallel(
+            args.asset, asset, data, pose, rig, motion, fps, tuple(args.size),
+            frame_dir, limit=args.frames, textured=args.textured, workers=args.workers)
+    else:
+        maps = None
+        if args.textured:
+            import m2_5_eval as E
+            dm, cm, _am = E.dense_maps(asset)
+            maps = (dm, cm)
+        rows, wall = render_sequence(asset, data, pose, rig, motion, fps, tuple(args.size),
+                                     frame_dir, limit=args.frames, maps=maps)
     total = time.perf_counter() - t0
 
     gif = None
@@ -198,7 +348,10 @@ def main(argv=None) -> int:
         "frames": len(rows),
         "fps": float(fps),
         "size": list(args.size),
+        "workers": int(args.workers),
         "total_seconds": round(total, 2),
+        # 序列渲染墙钟（并行时含子进程启动；模拟与出图有重叠，所以会小于三者之和）
+        "wall_seconds": round(wall, 2),
         "mean_render_s": float(np.mean([r["render_s"] for r in rows])),
         "mean_control_update_s": float(np.mean([r["control_update_s"] for r in rows])),
         "mean_spring_s": float(np.mean([r["spring_s"] for r in rows])),
@@ -211,8 +364,8 @@ def main(argv=None) -> int:
     }
     out = args.out_dir / "m3_3_clip.json"
     out.write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"wrote {out} ({total:.1f} s total, "
-          f"{stats['mean_render_s']:.2f} s/frame)", flush=True)
+    print(f"wrote {out} ({total:.1f} s total, {wall:.1f} s sequence, "
+          f"{stats['mean_render_s']:.2f} s/frame, workers {args.workers})", flush=True)
     return 0
 
 
