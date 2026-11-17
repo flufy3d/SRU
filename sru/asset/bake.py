@@ -87,6 +87,10 @@ class BakeResult:
     edge_step_q16: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int32))
     vert_disp: np.ndarray = field(default_factory=lambda: np.zeros(0, np.uint8))
     vert_step_q16: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int32))
+    # M2.45 诊断（`diag_rays=True` 才有值，正常路径为 None）
+    ray_cls: Optional[np.ndarray] = None      # (P,16,16) 射线类别
+    ray_d16: Optional[np.ndarray] = None      # (P,16,16) 夹上限前的试点位移（米）
+    patch_cap_mm: np.ndarray = field(default_factory=lambda: np.zeros(0, np.float32))
 
     @property
     def num_patches(self) -> int:
@@ -669,16 +673,24 @@ def _nohit_projection(pts, dirs, tris, comp_ids=None, comps=None, cap_mm=None):
 
 def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
                cap_mm=DISP_CAP_MM, tree=None, cap_probe_mm=None,
-               nohit_fallback=False):
+               nohit_fallback=False, diag=None, dir_sign=1.0,
+               validate_hits=False):
     """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。
 
     两段式射线搜索：先用 cap_mm 找（便宜），没打到的点再用 cap_probe_mm 找一遍
     （面片外的法线方向），仍打不到且 nohit_fallback 时用最近点距离在法线上的投影。
+
+    `dir_sign` = -1 时沿 -n 射线（= 金模型 `normal.normal_from_tangents` 的方向，
+    见 M2.45 结果文档：`patch_grid` 的 `cross(du,dv)` 与金模型的叉积顺序相反）。
+
+    `diag` 非 None 时填入诊断（M2.45 残差探针用，不影响正常路径）：`cls (n,n)`
+    是每个纹素的射线类别（1=第一段命中、2=第二段命中、3=nohit 回退、0=nohit 记 0），
+    `d_raw (n,n)` 是夹上限之前的位移（米）。
     """
     S, du, dv = patch_grid(C, n)
     nrm = _unit_normals(du, dv)
     pts = S.reshape(-1, 3)
-    dirs = nrm.reshape(-1, 3)
+    dirs = float(dir_sign) * nrm.reshape(-1, 3)
     if tris.size == 0:
         return (np.zeros((n, n)), np.zeros((n, n, 3), np.uint8),
                 np.zeros((n, n), np.uint8), np.zeros((n, n), bool))
@@ -686,6 +698,7 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
         tree = cKDTree(tris.mean(axis=1))
     t, tri, bary, hit = _ray_search(pts, dirs, tris, tree, cap_mm,
                                     comp_ids=comp_ids, comps=comps, bound_pts=ctrl_pts)
+    cls = np.where(hit, 1, 0).astype(np.int64)
     if cap_probe_mm is not None and cap_probe_mm > cap_mm and (~hit).any():
         miss = np.nonzero(~hit)[0]
         t2, tri2, bary2, hit2 = _ray_search(pts[miss], dirs[miss], tris, tree,
@@ -695,6 +708,7 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
         tri[miss] = tri2
         bary[miss] = bary2
         hit[miss] = hit2
+        cls[miss] = np.where(hit2, 2, 0)
     disp = np.where(hit, t, 0.0)
     if nohit_fallback and (~hit).any():
         miss = np.nonzero(~hit)[0]
@@ -702,6 +716,21 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
         disp[miss] = _nohit_projection(pts[miss], dirs[miss], tris,
                                        comp_ids=comp_ids, comps=comps,
                                        cap_mm=lim)
+        cls[miss] = 3
+    if validate_hits:
+        # M2.45：命中点必须与「同一分量的最近点」一致。射线在 ±cap 内可能打到
+        # 折回的另一层（裙摆内外、发束前后），位移会远大于该点到原曲面的真实
+        # 距离；这些纹素改用最近点在法线上的投影（与 nohit 回退同一个公式）。
+        near = _nohit_projection(pts, dirs, tris, comp_ids=comp_ids, comps=comps,
+                                 cap_mm=None)
+        bad = np.abs(disp) > 1.5 * np.abs(near) + 0.5e-3
+        if bool(bad.any()):
+            disp[bad] = near[bad]
+            cls[bad] = 4
+    if diag is not None:
+        diag["cls"] = cls.reshape(n, n)
+        diag["d_raw"] = disp.reshape(n, n)
+        diag["hit"] = hit.reshape(n, n)
     rgb = np.full((pts.shape[0], 3), 255, np.uint8)
     alpha = np.where(hit, np.uint8(255), np.uint8(0))
     if hit.any():
@@ -730,7 +759,7 @@ def _edge_corners(q):
             "v0": (c[0], c[1]), "v1": (c[3], c[2])}
 
 
-def _average_seams(res: BakeResult, units, patch_unit, patch_offsets):
+def _average_seams(res: BakeResult, units, patch_unit, patch_offsets, do_disp=True):
     pairs = []
     for ui, u in enumerate(units):
         qs = np.asarray(u.quads, dtype=np.int64)
@@ -756,11 +785,12 @@ def _average_seams(res: BakeResult, units, patch_unit, patch_offsets):
         idx1 = np.stack([i1, j1], axis=-1)
         if f1 != f2:
             idx1 = idx1[::-1]
-        a = res.disp[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
-        b = res.disp[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
-        avg = ((a + b + 1) // 2).astype(np.uint8)
-        res.disp[p1][idx0[:, 0], idx0[:, 1]] = avg
-        res.disp[p2][idx1[:, 0], idx1[:, 1]] = avg
+        if do_disp:
+            a = res.disp[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
+            b = res.disp[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
+            avg = ((a + b + 1) // 2).astype(np.uint8)
+            res.disp[p1][idx0[:, 0], idx0[:, 1]] = avg
+            res.disp[p2][idx1[:, 0], idx1[:, 1]] = avg
         aa = res.alpha[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
         bb = res.alpha[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
         avga = ((aa + bb + 1) // 2).astype(np.uint8)
@@ -935,8 +965,94 @@ def _quant_codes(vals, step=None):
     return q, step
 
 
+def _sample_col_q16(cols, lens, eid, t_q16):
+    """一维边列的双线性采样（离线侧，与 `fill._sample_edge_col` 同一套权重）。"""
+    t = np.clip(np.asarray(t_q16, np.int64), 0, 65535)
+    le = np.asarray(lens, np.int64).reshape(-1)[eid]
+    p = t * (le - 1)
+    i0 = p >> 16
+    i1 = np.minimum(i0 + 1, le - 1)
+    f = p & 65535
+    c0 = np.asarray(cols)[eid, i0].astype(np.int64)
+    c1 = np.asarray(cols)[eid, i1].astype(np.int64)
+    return (c0 * (65536 - f) + c1 * f) >> 16
+
+
+def _write_edges_into_maps(res, edge_tab, cols, lens, estep, vdisp, vstep):
+    """M2.45：把边列 / 顶点样本写回每片贴图的最外一圈，保证边界内侧连续。
+
+    渲染器在边界顶点上读的是边列/顶点样本，片内一格之外读的是自己的贴图。
+    两侧各自的烘焙值在公共边上有差（M2.43 实测 p95 0.5–4.4 mm，平均后一半的差
+    会变成一条沿每条公共边的台阶），等级不同时 `_average_seams` 也不处理。
+    这里把边列（钉 0 的边取 0）与角点样本写回贴图，使「边界顶点」与「边界内侧
+    纹素」读到同一个值。全部按该片自己的 8 位步长量化；需要时把步长抬大一档。
+    """
+    from .dispedge import REASON_OK
+    P = int(res.levels.shape[0])
+    peid = np.asarray(edge_tab["patch_edge_id"], np.int64)
+    pflip = np.asarray(edge_tab["patch_edge_flip"], bool)
+    ppin = np.asarray(edge_tab["patch_edge_pinned"], bool)
+    pcorner = np.asarray(edge_tab["patch_corner_vid"], np.int64)
+    n_written = 0
+    for p in range(P):
+        L = int(res.levels[p])
+        if L < 1:
+            continue
+        sides = [s for s in range(4) if peid[p, s] >= 0]
+        if not sides:
+            continue
+        step = int(res.step_q16[p])
+        d = ((np.asarray(res.disp[p], np.int64) - 128) * step).astype(np.float64) / 65536.0
+        changed = False
+        for s in range(4):
+            # 该侧的两个角点下标（与 dispedge.SIDE_CORNERS 一致）
+            ca, cb = ((0, 1), (3, 2), (0, 3), (1, 2))[s]
+            if L == 1:
+                continue
+            i = np.arange(L, dtype=np.int64)
+            t = (i * 65536 + (L - 1) // 2) // (L - 1)
+            if ppin[p, s] or peid[p, s] < 0:
+                val = np.zeros(L, dtype=np.float64)
+            else:
+                tc = 65536 - t if bool(pflip[p, s]) else t
+                q = _sample_col_q16(cols, lens, np.full(L, peid[p, s], np.int64), tc)
+                val = (q.astype(np.float64) - 128.0) * float(estep[peid[p, s]]) / 65536.0
+            # 两端角点用顶点样本（与渲染器一致）
+            for k, cidx in ((0, ca), (L - 1, cb)):
+                vid = int(pcorner[p, cidx])
+                val[k] = (float(vdisp[vid]) - 128.0) * float(vstep[vid]) / 65536.0
+            if s == 0:
+                d[:, 0] = val
+            elif s == 1:
+                d[:, -1] = val
+            elif s == 2:
+                d[0, :] = val
+            else:
+                d[-1, :] = val
+            changed = True
+        if not changed:
+            continue
+        mx = float(np.max(np.abs(d))) if d.size else 0.0
+        need = max(1, int(np.ceil(mx * 65536.0 / 127.0)))
+        if need > step:
+            step = need
+            res.step_q16[p] = step
+        q = np.clip(np.rint(d * 65536.0 / step).astype(np.int64) + 128, 0, 255).astype(np.uint8)
+        res.disp[p] = q
+        res.max_disp_mm[p] = mx * 1000.0
+        if bool(res.disp_const[p]) and bool(np.any(q != 128)):
+            res.disp_const[p] = False
+        n_written += 1
+    res.stats["edge_maps_written"] = int(n_written)
+
+
 def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edge):
-    """M2.44：由两侧的边界线平均出共享边列，由角点平均出逐顶点样本。"""
+    """M2.44：由两侧的边界线在米域平均出共享边列，由角点平均出逐顶点样本。
+
+    M2.45 试过改成「只取属主一侧」（与 fill 的位置复制规则逐位自洽，避免两侧法线
+    夹角造成 |d|·sin(θ)/2 的误差），实测反而略差（身体皮肤 0.5 边界残差中位
+    0.49→0.55 mm），所以保留了平均。
+    """
     from .dispedge import REASON_OK
     E = int(edge_tab["edge_a"].shape[0])
     lens = np.ones(E, dtype=np.int32)
@@ -959,10 +1075,12 @@ def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edg
             v = _resample_line(line, L)
             if flip:
                 v = v[::-1]
-            vals.append(v)
+            vals.append((p, v))
         if not vals:
             continue
-        m = np.mean(np.stack(vals, axis=0), axis=0)
+        # 两侧平均（M2.44 的规则）。改成只取属主一侧（面片号最小）实测略差
+        # 0.05–0.15 mm（身体皮肤 0.5 的边界残差中位 0.49→0.55），所以保留平均。
+        m = np.mean(np.stack([v for _p, v in vals], axis=0), axis=0)
         q, st = _quant_codes(m)
         cols[e, :L] = q
         if L < Lmax:
@@ -976,6 +1094,7 @@ def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edg
     if nV:
         num = np.zeros(nV, dtype=np.float64)
         cnt = np.zeros(nV, dtype=np.int64)
+        owner = np.full(nV, -1, dtype=np.int64)
         for p in range(int(levels.size)):
             if not bool(need_edge[p]):
                 continue
@@ -1004,7 +1123,7 @@ def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edg
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True,
                only_units=None, shared_edges: bool = False,
-               cap_mode=None) -> BakeResult:
+               cap_mode=None, diag_rays: bool = False) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
     if cap_mode is None:
@@ -1079,6 +1198,12 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     cap_patch = np.zeros(P)
     nohit = np.zeros(P)
     ray_miss = np.zeros(P)
+    ray_cls = np.zeros((P, PILOT_N, PILOT_N), dtype=np.int8) if diag_rays else None
+    ray_d16 = np.zeros((P, PILOT_N, PILOT_N), dtype=np.float32) if diag_rays else None
+    # M2.45：共享边模式下位移方向改用金模型的叉积顺序（-patch_grid 的 n）。
+    # 默认模式保持原样（逐位不变），见结果文档里「方向符号」一节。
+    dir_sign = -1.0 if shared_edges else 1.0
+    validate_hits = bool(shared_edges)
     for p in range(P):
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
         if only_units is not None and u.safe_name not in only_units:
@@ -1095,17 +1220,24 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             probe_cap[p] = cap_patch[p] = float(caps.get(u.safe_name, cap_mm))
             d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, corners,
                                            c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
-                                           comps, cap_mm=probe_cap[p], tree=c["tree"])
+                                           comps, cap_mm=probe_cap[p], tree=c["tree"],
+                                           dir_sign=dir_sign,
+                                           validate_hits=validate_hits)
             d16[p] = d
             hit16[p] = hit
             ray_miss[p] = nohit[p] = 1.0 - float(hit.mean())
             continue
         probe_cap[p] = patch_probe_cap_mm(corners)
+        _diag = {} if diag_rays else None
         d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, corners,
                                        c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
                                        comps, cap_mm=min(DISP_CAP_INITIAL_MM, probe_cap[p]),
                                        tree=c["tree"], cap_probe_mm=probe_cap[p],
-                                       nohit_fallback=DISP_NOHIT_FALLBACK)
+                                       nohit_fallback=DISP_NOHIT_FALLBACK, diag=_diag,
+                                       dir_sign=dir_sign, validate_hits=validate_hits)
+        if diag_rays:
+            ray_cls[p] = _diag["cls"]
+            ray_d16[p] = _diag["d_raw"]
         # 每片实际上限 = 该片位移绝对值的分位数（去 0.5% 的离群尖刺），夹到探测半径。
         # 8 位量化：step = max|d|/127，量化误差 ≤ max|d|/254（≤0.3 mm @ 64 mm），
         # 所以「上限」不是精度瓶颈，只是防离群/防打穿。
@@ -1181,17 +1313,18 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             qv[0, :] = 128; qv[-1, :] = 128; qv[:, 0] = 128; qv[:, -1] = 128
         disp_l.append(qv.astype(np.uint8))
         if shared_edges and bool(need_edge[p]):
-            # d 的内部格点是 [u, v]（patch_grid 的 S[v,u] 与金模型 u/v 的对应
-            # 见 `to_storage_order` 的说明）：u0 = 第 0 列、v0 = 第 0 行。
-            edge_lines[(p, 0)] = d[0, :].copy()
-            edge_lines[(p, 1)] = d[-1, :].copy()
-            edge_lines[(p, 2)] = d[:, 0].copy()
-            edge_lines[(p, 3)] = d[:, -1].copy()
+            # d 是内部格点，下标是 [v, u]（patch_grid 的 S[v,u]；见 `to_storage_order`）。
+            # M2.45 修正：侧槽位与金模型一致 —— u0 = u=0 那条边（沿 v），v0 = v=0（沿 u）。
+            # 之前按 [u, v] 写，四条边整体错位（0↔2、1↔3），角点 1↔3 也交换了。
+            edge_lines[(p, 0)] = d[:, 0].copy()
+            edge_lines[(p, 1)] = d[:, -1].copy()
+            edge_lines[(p, 2)] = d[0, :].copy()
+            edge_lines[(p, 3)] = d[-1, :].copy()
             # 角点：c0=(u0,v0) c1=(u0,v1) c2=(u1,v1) c3=(u1,v0)
             corner_val[p, 0] = d[0, 0]
-            corner_val[p, 1] = d[0, -1]
+            corner_val[p, 1] = d[-1, 0]
             corner_val[p, 2] = d[-1, -1]
-            corner_val[p, 3] = d[-1, 0]
+            corner_val[p, 3] = d[0, -1]
         if only_units is not None and u.safe_name not in only_units:
             color_const[p] = True
             color_l.append(np.full((L, L), rgb_to_565(np.array([[200, 200, 200]]))[0],
@@ -1248,6 +1381,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                      disp_cap_mm=cap_patch.astype(np.float32),
                      probe_cap_mm=probe_cap.astype(np.float32),
                      ray_miss=ray_miss.astype(np.float32))
+    if diag_rays:
+        res.ray_cls = ray_cls
+        res.ray_d16 = ray_d16
+    res.patch_cap_mm = cap_patch.astype(np.float32)
     if shared_edges and edge_tab is not None:
         cols, lens, estep, vdisp, vstep, est = _build_shared_edge_arrays(
             edge_tab, np.asarray(levels), edge_lines, corner_val, need_edge)
@@ -1259,7 +1396,8 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         res.vert_step_q16 = vstep
         res.stats["shared_edges"] = est
         res.stats["edge_reason"] = dict(edge_tab["stats"].get("reason", {}))
-    _average_seams(res, units, patch_unit, offsets)
+        _write_edges_into_maps(res, edge_tab, cols, lens, estep, vdisp, vstep)
+    _average_seams(res, units, patch_unit, offsets, do_disp=not shared_edges)
     by_unit = {}
     for ui, u in enumerate(units):
         sel = np.asarray(patch_unit) == ui

@@ -317,8 +317,11 @@ def _shared_edge_samples(a, step, pv, vu, vv, pids, iu, iv, su, sv, ku, kv,
         a[corner] = vdisp[vid]
         step[corner] = vstep[vid]
 
-    for side, use_u_side in ((0, True), (1, True), (2, False), (3, False)):
-        if use_u_side:
+    for side, u_edge in ((0, True), (1, True), (2, False), (3, False)):
+        # 侧槽位：0/1 是 u 在边界（u=0 / u=1，沿 v 方向），2/3 是 v 在边界
+        # （v=0 / v=1，沿 u 方向）。M2.45 修正：u 边的沿边参数是 **v**，v 边的沿边
+        # 参数是 **u**；之前两者取反，整条边上都按 t=0 取值（边列退化成常数）。
+        if u_edge:
             m = bu & ~bv & (u1 if side == 1 else ~u1)
         else:
             m = bv & ~bu & (v1 if side == 3 else ~v1)
@@ -333,7 +336,7 @@ def _shared_edge_samples(a, step, pv, vu, vv, pids, iu, iv, su, sv, ku, kv,
         mm = np.nonzero(m)[0]
         e_ok = eid[ok]
         fl = pflip[pv[mm[ok]], side]
-        t = (t_u[mm[ok]] if use_u_side else t_v[mm[ok]])
+        t = (t_v[mm[ok]] if u_edge else t_u[mm[ok]])
         t = np.where(fl, 65536 - t, t)
         code = _sample_edge_col(cols, lens, e_ok, t)
         a[mm[ok]] = code
@@ -912,7 +915,16 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             # 沿法线位移：x += d*n（法线 Q1.14）
             x_q = x_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[0::3], 1 << 14))
             y_q = y_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[1::3], 1 << 14))
-            d_q = d_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
+            if disp_edge is None:
+                # 0.4.0 路径（逐位不变）。注意这里 `d_q` 存的是**深度** = -z，所以
+                # 「沿法线位移」的 z 分量在这里被取反，实际方向是 (nx, ny, -nz)。
+                d_q = d_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
+            else:
+                # M2.45：共享边模式（新规则）按真正的法线方向位移。d_q 是深度 = -z，
+                # z 分量要取负号才是 +d*n；否则掠射面片（|nz| 小）的横向位移会反号
+                # （M2.45 结果文档：默认路径这个符号与烘焙法线的符号相互抵消，只对
+                # 正对相机的面成立）。
+                d_q = d_q.reshape(-1) - _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
             d_q = d_q.reshape(M, nv1, nu1)
             xx = x_q.reshape(M, nv1, nu1)
             yy = y_q.reshape(M, nv1, nu1)
