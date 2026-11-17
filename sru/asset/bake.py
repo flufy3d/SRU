@@ -80,6 +80,13 @@ class BakeResult:
     probe_cap_mm: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     ray_miss: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     stats: dict = field(default_factory=dict)
+    # M2.44 可选模式：共享边位移（公共边上位移不为 0）
+    edge_table: Optional[dict] = None
+    edge_cols: np.ndarray = field(default_factory=lambda: np.zeros((0, 1), np.uint8))
+    edge_len: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int32))
+    edge_step_q16: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int32))
+    vert_disp: np.ndarray = field(default_factory=lambda: np.zeros(0, np.uint8))
+    vert_step_q16: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int32))
 
     @property
     def num_patches(self) -> int:
@@ -906,14 +913,123 @@ def _prim_geom(model, mesh_name, node_name, prim_index):
     return pos[tris], np.asarray(prim.uvs, dtype=np.float64)[tris]
 
 
+def _resample_line(line, out_n):
+    """把一条边上的样本从 L 点线性重采样到 out_n 点（参数按 i/(L-1)）。"""
+    a = np.asarray(line, dtype=np.float64).reshape(-1)
+    if a.size == out_n:
+        return a.copy()
+    if a.size == 1:
+        return np.full(out_n, a[0], dtype=np.float64)
+    return np.interp(np.linspace(0.0, 1.0, int(out_n)),
+                     np.linspace(0.0, 1.0, a.size), a)
+
+
+def _quant_codes(vals, step=None):
+    """浮点位移（米）-> 8 位码值 + 一个 Q16 步长（按该组 |d| 的最大值定）。"""
+    v = np.asarray(vals, dtype=np.float64)
+    if step is None:
+        mx = float(np.max(np.abs(v))) if v.size else 0.0
+        step = max(1, int(np.ceil(mx * 65536.0 / 127.0)))
+    q = np.clip(np.rint(v * 65536.0 / np.asarray(step).astype(np.float64)).astype(np.int64)
+                + 128, 0, 255).astype(np.uint8)
+    return q, step
+
+
+def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edge):
+    """M2.44：由两侧的边界线平均出共享边列，由角点平均出逐顶点样本。"""
+    from .dispedge import REASON_OK
+    E = int(edge_tab["edge_a"].shape[0])
+    lens = np.ones(E, dtype=np.int32)
+    for e, sides in enumerate(edge_tab["edge_sides"]):
+        if int(edge_tab["edge_reason"][e]) != REASON_OK:
+            continue
+        lens[e] = max(int(levels[p]) for (p, _s, _f) in sides)
+    Lmax = int(lens.max()) if E else 1
+    cols = np.full((E, Lmax), 128, dtype=np.uint8)
+    estep = np.ones(E, dtype=np.int32)
+    for e, sides in enumerate(edge_tab["edge_sides"]):
+        if int(edge_tab["edge_reason"][e]) != REASON_OK:
+            continue
+        L = int(lens[e])
+        vals = []
+        for (p, s, flip) in sides:
+            line = edge_lines.get((p, s))
+            if line is None:
+                continue
+            v = _resample_line(line, L)
+            if flip:
+                v = v[::-1]
+            vals.append(v)
+        if not vals:
+            continue
+        m = np.mean(np.stack(vals, axis=0), axis=0)
+        q, st = _quant_codes(m)
+        cols[e, :L] = q
+        if L < Lmax:
+            cols[e, L:] = q[-1]
+        estep[e] = int(st)
+
+    cv = np.asarray(edge_tab["patch_corner_vid"], dtype=np.int64)
+    nV = int(cv.max()) + 1 if cv.size else 0
+    vdisp = np.full(nV, 128, dtype=np.uint8)
+    vstep = np.ones(nV, dtype=np.int32)
+    if nV:
+        num = np.zeros(nV, dtype=np.float64)
+        cnt = np.zeros(nV, dtype=np.int64)
+        for p in range(int(levels.size)):
+            if not bool(need_edge[p]):
+                continue
+            for k in range(4):
+                vid = int(cv[p, k])
+                num[vid] += float(corner_val[p, k])
+                cnt[vid] += 1
+        ok = np.asarray(edge_tab["vert_ok"], dtype=bool) & (cnt > 0)
+        if bool(ok.any()):
+            vals = num[ok] / cnt[ok].astype(np.float64)
+            st = np.maximum(1, np.ceil(np.abs(vals) * 65536.0 / 127.0)).astype(np.int64)
+            q = np.clip(np.rint(vals * 65536.0 / st.astype(np.float64)).astype(np.int64)
+                        + 128, 0, 255).astype(np.uint8)
+            vdisp[ok] = q
+            vstep[ok] = st.astype(np.int32)
+    stats = {
+        "edges": int(E),
+        "edge_bytes": int(lens.sum()) + 4 * int(E),
+        "vertex_bytes": int(nV) + 4 * int(nV),
+        "edge_len_max": int(Lmax),
+        "edge_len_p95": int(np.percentile(lens, 95)) if E else 0,
+    }
+    return cols, lens, estep, vdisp, vstep, stats
+
+
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True,
-               only_units=None) -> BakeResult:
+               only_units=None, shared_edges: bool = False,
+               cap_mode=None) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
-    per_patch = (DISP_CAP_MODE == "patch")
+    if cap_mode is None:
+        cap_mode = DISP_CAP_MODE
+    per_patch = (str(cap_mode) == "patch")
     caps = {} if per_patch else _fit_caps(budget)
     offsets = np.cumsum([0] + [len(u.quads) for u in units])
+    # M2.44：共享边表只依赖控制笼拓扑与 Bézier 控制点（不进资产，原型阶段
+    # 由调用方在内存里传给渲染函数）。
+    edge_tab = None
+    if shared_edges:
+        from .dispedge import build_edge_table
+        voff = np.cumsum([0] + [int(np.asarray(u.vertices).shape[0]) for u in units])
+        qg = np.concatenate([np.asarray(u.quads, dtype=np.int64) + voff[i]
+                             for i, u in enumerate(units)], axis=0) if units else np.zeros((0, 4), np.int64)
+        ce = None
+        crease_l = []
+        for i, u in enumerate(units):
+            c = getattr(u, "crease_edges", None)
+            if c is not None and len(c):
+                crease_l.append(np.asarray(c, dtype=np.int64) + voff[i])
+        crease = np.concatenate(crease_l, axis=0) if crease_l else None
+        edge_tab = build_edge_table(qg, np.asarray(C_all).reshape(-1, 4, 4, 3),
+                                    crease_edges=crease,
+                                    n_vertices=int(voff[-1]) if len(voff) else 0)
     tex_cache = {}
     ctx = {}
     for ui, u in enumerate(units):
@@ -1023,6 +1139,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     alpha_const = np.ones(P, dtype=bool)
     coons_amp = []
     edge_vals = {}
+    edge_lines = {}
+    corner_val = np.zeros((P, 4), dtype=np.float64)
+    need_edge = (np.any(edge_tab["patch_edge_id"] >= 0, axis=1)
+                 if edge_tab is not None else np.zeros(P, dtype=bool))
     for p in range(P):
         L = int(levels[p])
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
@@ -1032,7 +1152,8 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         else:
             d0 = np.zeros_like(d0)
         d = _upsample(d0, L)
-        d = _coons_subtract(d)[0]
+        if not shared_edges:
+            d = _coons_subtract(d)[0]
         # Coons 修正可能把片内位移放大到原始位移以上（边界值与片心反号时最多 2 倍）。
         # 位移本来是为了贴回原曲面，超过该片自己的无上限法向距离就是纯噪声：夹回去。
         lim = cap_patch[p] * 1e-3
@@ -1043,15 +1164,34 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         coons_amp.append(float(np.max(np.abs(d))) / max(float(np.max(np.abs(d0))), 1e-12)
                          if np.any(d0) else 1.0)
         p2p = float(np.ptp(d)) * 1000.0
-        if p2p < 0.05:
+        if shared_edges:
+            # 共享边模式下「整片常数位移」是有意义的（旧规则会把它全减掉），
+            # 只有真正为 0 的片才压成常数片。
+            if p2p < 0.005:
+                d = np.zeros_like(d)
+                disp_const[p] = True
+        elif p2p < 0.05:
             d = np.zeros_like(d)
             disp_const[p] = True
         max_disp[p] = float(np.max(np.abs(d))) * 1000.0
         step_q = max(1, int(np.ceil(max_disp[p] * 1e-3 * 65536.0 / 127.0)))
         step_q16[p] = step_q
         qv = np.clip(np.rint(d * 65536.0 / step_q).astype(np.int64) + 128, 0, 255)
-        qv[0, :] = 128; qv[-1, :] = 128; qv[:, 0] = 128; qv[:, -1] = 128
+        if not shared_edges:
+            qv[0, :] = 128; qv[-1, :] = 128; qv[:, 0] = 128; qv[:, -1] = 128
         disp_l.append(qv.astype(np.uint8))
+        if shared_edges and bool(need_edge[p]):
+            # d 的内部格点是 [u, v]（patch_grid 的 S[v,u] 与金模型 u/v 的对应
+            # 见 `to_storage_order` 的说明）：u0 = 第 0 列、v0 = 第 0 行。
+            edge_lines[(p, 0)] = d[0, :].copy()
+            edge_lines[(p, 1)] = d[-1, :].copy()
+            edge_lines[(p, 2)] = d[:, 0].copy()
+            edge_lines[(p, 3)] = d[:, -1].copy()
+            # 角点：c0=(u0,v0) c1=(u0,v1) c2=(u1,v1) c3=(u1,v0)
+            corner_val[p, 0] = d[0, 0]
+            corner_val[p, 1] = d[0, -1]
+            corner_val[p, 2] = d[-1, -1]
+            corner_val[p, 3] = d[-1, 0]
         if only_units is not None and u.safe_name not in only_units:
             color_const[p] = True
             color_l.append(np.full((L, L), rgb_to_565(np.array([[200, 200, 200]]))[0],
@@ -1108,6 +1248,17 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                      disp_cap_mm=cap_patch.astype(np.float32),
                      probe_cap_mm=probe_cap.astype(np.float32),
                      ray_miss=ray_miss.astype(np.float32))
+    if shared_edges and edge_tab is not None:
+        cols, lens, estep, vdisp, vstep, est = _build_shared_edge_arrays(
+            edge_tab, np.asarray(levels), edge_lines, corner_val, need_edge)
+        res.edge_table = edge_tab
+        res.edge_cols = cols
+        res.edge_len = lens
+        res.edge_step_q16 = estep
+        res.vert_disp = vdisp
+        res.vert_step_q16 = vstep
+        res.stats["shared_edges"] = est
+        res.stats["edge_reason"] = dict(edge_tab["stats"].get("reason", {}))
     _average_seams(res, units, patch_unit, offsets)
     by_unit = {}
     for ui, u in enumerate(units):
@@ -1135,6 +1286,8 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             "cap_max_mm": float(probe_cap.max()) if P else 0.0,
         },
         "disp_cap_mode": DISP_CAP_MODE,
+        "shared_edges": bool(shared_edges),
+        "coons_subtract": (not shared_edges),
         "nohit_fallback": bool(DISP_NOHIT_FALLBACK) and per_patch,
         "coons_amp_p95": float(np.percentile(coons_amp, 95)) if coons_amp else 1.0,
         "coons_amp_max": float(np.max(coons_amp)) if coons_amp else 1.0,
@@ -1161,6 +1314,18 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     res.color = [to_storage_order(x) for x in res.color]
     res.alpha = [to_storage_order(x) for x in res.alpha]
     return res
+
+
+def disp_edge_payload(res: BakeResult):
+    """M2.44：把共享边样本打包成 `golden.render_stencil(disp_edge=...)` 的输入。
+
+    原型阶段不进资产（不升 .sru 版本），由调用方在内存里传；旧资产照常读取。
+    """
+    if getattr(res, "edge_table", None) is None:
+        return None
+    from .dispedge import pack_disp_edge
+    return pack_disp_edge(res.edge_table, res.edge_cols, res.edge_len,
+                          res.edge_step_q16, res.vert_disp, res.vert_step_q16)
 
 
 def to_storage_order(grid):

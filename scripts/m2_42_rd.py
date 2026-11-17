@@ -677,7 +677,8 @@ def visible_levels_part(asset, margin: int = 2):
     return (1 << np.clip(log2, 0, 6)).astype(np.int64)
 
 
-def build_subset_asset(units, model, budget=5000, verbose=False):
+def build_subset_asset(units, model, budget=5000, verbose=False, disp_mode="zero",
+                       cap_mode=None):
     """只含这些单元的小资产：模板 + 材质 + 烘焙（无骨骼、无裁剪块）。
 
     m2_5_eval 的度量通路不读 trim 块，所以这里不烘焙裁剪距离场；几何与贴图
@@ -752,7 +753,9 @@ def build_subset_asset(units, model, budget=5000, verbose=False):
     C_all = patch_control_points(V, st)
     t0 = time.time()
     res = bakemod.bake_asset(units, C_all, patch_unit, model, levels=levels,
-                             budget=budget, verbose=False)
+                             budget=budget, verbose=False,
+                             shared_edges=(disp_mode == "shared"),
+                             cap_mode=cap_mode)
     bake_s = time.time() - t0
     asset.bake_level_log2 = np.log2(res.levels).astype(np.uint8)
     asset.bake_disp_step_q16 = np.asarray(res.step_q16, dtype=np.int32)
@@ -764,6 +767,8 @@ def build_subset_asset(units, model, budget=5000, verbose=False):
              | (np.asarray(res.alpha_const, dtype=np.uint8) << 2))
     asset.bake_flags = flags.astype(np.uint8)
     asset.bake_color_mode = 1
+    if disp_mode == "shared":
+        asset._disp_edge = bakemod.disp_edge_payload(res)
     asset.patch_max_displacement = np.rint(
         np.asarray(res.max_disp_mm, dtype=np.float64) * 1e-3 * 4096).astype(np.int32)
     meta = {"bake_seconds": bake_s, "bake_bytes": int(res.total_bytes()),
@@ -773,6 +778,7 @@ def build_subset_asset(units, model, budget=5000, verbose=False):
             "report": {k: report[k] for k in ("area_ratio_min", "area_ratio_median",
                                                "area_ratio_max", "corner_err_max_mm",
                                                "inflated_count")},
+            "disp_mode": disp_mode,
             "bake_result": res}
     return asset, meta
 
@@ -863,6 +869,7 @@ def bidirectional_distance(units, n_samples=8):
 
 def render_subset(asset, cam, disp=True, maps=None):
     dm, cm, am = maps if maps is not None else E.dense_maps(asset)
+    de = getattr(asset, "_disp_edge", None) if disp else None
     fr = golden.render_stencil(
         np.asarray(asset.control_points, dtype=np.int64),
         asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
@@ -872,7 +879,8 @@ def render_subset(asset, cam, disp=True, maps=None):
         flip=np.asarray(asset.patch_flip), visibility="microquad",
         disp_map=(dm if disp else None),
         disp_step_q16=(np.asarray(asset.bake_disp_step_q16, np.int64) if disp else None),
-        alpha_map=am, alpha_threshold=128, normal_after_disp="keep")
+        alpha_map=am, alpha_threshold=128, normal_after_disp="keep",
+        disp_edge=de)
     return fr
 
 
@@ -948,7 +956,7 @@ def _cage_signature(path):
 
 
 def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patches,
-              route="quadsimp", label=None, force=False, seen=None):
+              route="quadsimp", label=None, force=False, seen=None, disp_mode="zero"):
     """建笼 -> 拟合 -> 小资产 -> 7 视角度量。返回 (row, imgs)。
 
     route="existing" 时直接读 tmp/cage_grid/5000 的现有笼（1.0 基准）。
@@ -958,7 +966,8 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
     t_all = time.time()
     tim = {}
     label = label or ratio_label(ratio)
-    row = {"ratio": float(ratio), "label": label, "target_points": int(target)}
+    row = {"ratio": float(ratio), "label": label, "target_points": int(target),
+           "disp_mode": disp_mode}
     tag_dir = part_dir / label
     tag_dir.mkdir(parents=True, exist_ok=True)
 
@@ -973,7 +982,8 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
         if (cached and not cached.get("error")
                 and cached.get("label") == label
                 and int(cached.get("target_points", -1)) == int(target)
-                and cached.get("route") == route):
+                and cached.get("route") == route
+                and cached.get("disp_mode", "zero") == disp_mode):
             sig = _cage_signature(tag_dir / "cage.npz")
             if sig:
                 cached["_sig"] = sig
@@ -1060,7 +1070,7 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
     # 3) 小资产 + 烘焙
     t0 = time.time()
     try:
-        asset, meta = build_subset_asset(cu, model)
+        asset, meta = build_subset_asset(cu, model, disp_mode=disp_mode)
     except Exception as exc:
         row["error"] = f"{type(exc).__name__}: {exc}"
         row["timing_s"] = {**tim, "total": time.time() - t_all}
@@ -1073,6 +1083,8 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
     row["nohit_frac_mean"] = meta["nohit_frac_mean"]
     row["fit"] = {k: v for k, v in fit_stats.items()}
     write_sru(tag_dir / "asset.sru", asset)
+    if disp_mode == "shared" and getattr(asset, "_disp_edge", None) is not None:
+        np.savez(tag_dir / "edge_disp.npz", **asset._disp_edge)
 
     # 4) 位移统计（上限冻结为生产资产的每单元上限）
     caps = bakemod._fit_caps(budget=5000)
@@ -1222,6 +1234,8 @@ def main(argv=None):
                     help="不额外做「1.0 目标点数的 quadsimp 路线」对照")
     ap.add_argument("--force", action="store_true", help="重算参考渲染缓存")
     ap.add_argument("--skip-images", action="store_true")
+    ap.add_argument("--disp-mode", choices=["zero", "shared"], default="zero",
+                    help="位移边界规则：zero = 0.4.0（边界恒 0）；shared = M2.44 原型")
     a = ap.parse_args(argv)
 
     if a.backend == "cuda":
@@ -1300,7 +1314,8 @@ def main(argv=None):
                   f"目标 {target} 点）")
             row, imgs = run_ratio(units, spec, ratio, target, model, views,
                                   part_dir, cur_patches, route=route,
-                                  label=label, force=a.force, seen=seen)
+                                  label=label, force=a.force, seen=seen,
+                                  disp_mode=a.disp_mode)
             if row.get("error"):
                 print(f"     !! {row['error']}")
                 rows.append(row)
@@ -1327,7 +1342,7 @@ def main(argv=None):
         if extras:
             er, _ = run_ratio(units, spec, 1.0, cur_pts, model, views, part_dir,
                               cur_patches, route="quadsimp", label="1.0q",
-                              force=a.force, seen=None)
+                              force=a.force, seen=None, disp_mode=a.disp_mode)
             extra_row = er
             if er.get("error"):
                 print(f"     1.0q !! {er['error']}")
@@ -1386,7 +1401,14 @@ def main(argv=None):
 def read_back(part_dir, label):
     from sru.asset.format import read_sru
     p = Path(part_dir) / str(label) / "asset.sru"
-    return read_sru(p) if p.exists() else None
+    if not p.exists():
+        return None
+    a = read_sru(p)
+    q = p.parent / "edge_disp.npz"
+    if q.exists():
+        z = np.load(q)
+        a._disp_edge = {k: np.asarray(z[k]) for k in z.files}
+    return a
 
 
 

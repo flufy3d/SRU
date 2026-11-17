@@ -671,7 +671,8 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
                     dilate_q4=None, graze_q4=None, graze_ratio_q8=None,
                     fill_stitch=True, attr_map=None, disp_map=None,
                     disp_step_q16=None, disp_zero=128, alpha_map=None,
-                    alpha_threshold=128, normal_after_disp="keep", **kwargs):
+                    alpha_threshold=128, normal_after_disp="keep",
+                    disp_edge=None, **kwargs):
     # 别名与 cull 选项解析
     if "cull" in kwargs and kwargs["cull"] is not None:
         c = kwargs["cull"]
@@ -715,7 +716,7 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             order=order, attr_map=attr_map, disp_map=disp_map,
             disp_step_q16=disp_step_q16, disp_zero=disp_zero,
             alpha_map=alpha_map, alpha_threshold=alpha_threshold,
-            normal_after_disp=normal_after_disp,
+            normal_after_disp=normal_after_disp, disp_edge=disp_edge,
             cull_backface=cull_backface, cull_hiz=cull_hiz,
             hiz_block=hiz_block, hiz_batch=hiz_batch,
             hiz_mode=hiz_mode, hiz_level=hiz_level, hiz_buckets=hiz_buckets)
@@ -1589,6 +1590,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       hiz_block=8, hiz_batch=32, disp_map=None,
                       disp_step_q16=None, disp_zero=128, alpha_map=None,
                       alpha_threshold=128, normal_after_disp="keep",
+                      disp_edge=None,
                       hiz_mode="oracle", hiz_level="quad", hiz_buckets=64):
     """可见性一级 = 微四边形填充 + 缝合（M1.8）。
 
@@ -1623,7 +1625,8 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                          disp_step_q16=disp_step_q16, disp_zero=int(disp_zero),
                          alpha_map=alpha_map,
                          alpha_threshold=int(alpha_threshold),
-                         normal_after_disp=normal_after_disp)
+                         normal_after_disp=normal_after_disp,
+                         disp_edge=disp_edge)
     stitch_info = {}
     if fill_stitch:
         stitch_info = _fill.stitch_prepared(prep)
@@ -1699,7 +1702,7 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
           dilate_q4=None, graze_q4=None, graze_ratio_q8=None, fill_stitch=True,
           attr_map=None, chord_px=None, disp_map=None, disp_step_q16=None,
           disp_zero=128, alpha_map=None, alpha_threshold=128,
-          normal_after_disp="keep", **kwargs):
+          normal_after_disp="keep", disp_edge=None, **kwargs):
     return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth,
                            density_mode=density_mode, density_safety=density_safety,
                            cull_backface=cull_backface, cull_hiz=cull_hiz, hiz_block=hiz_block, hiz_batch=hiz_batch,
@@ -1710,7 +1713,8 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
                            chord_px=chord_px, disp_map=disp_map,
                            disp_step_q16=disp_step_q16, disp_zero=disp_zero,
                            alpha_map=alpha_map, alpha_threshold=alpha_threshold,
-                           normal_after_disp=normal_after_disp, **kwargs)
+                           normal_after_disp=normal_after_disp, disp_edge=disp_edge,
+                           **kwargs)
 # ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
 
 _TERMS_CACHE: dict = {}
@@ -1792,7 +1796,7 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                    fill_stitch=True, attr_map=None, chord_px=None,
                    disp_map=None, disp_step_q16=None, disp_zero=128,
                    alpha_map=None, alpha_threshold=128,
-                   normal_after_disp="keep", **kwargs):
+                   normal_after_disp="keep", disp_edge=None, **kwargs):
     """M2.4：模板设置 -> 现有的拆分/切分/投影/z-buffer/法线/G-buffer。"""
     term_idx, term_w, Kmax = build_stencil_terms(
         patch_neighbors, patch_row_template, patch_row_local, stencil_weights)
@@ -1811,7 +1815,8 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                            chord_px=chord_px, disp_map=disp_map,
                            disp_step_q16=disp_step_q16, disp_zero=disp_zero,
                            alpha_map=alpha_map, alpha_threshold=alpha_threshold,
-                           normal_after_disp=normal_after_disp, **kwargs)
+                           normal_after_disp=normal_after_disp, disp_edge=disp_edge,
+                           **kwargs)
     macs = int(np.count_nonzero(term_w)) * 3  # 每个 Bézier 控制点 3 个坐标
     frame.stats["stencil_macs"] = int(np.count_nonzero(term_w)) * 3
     frame.stats["stencil_terms"] = int(np.count_nonzero(term_w))

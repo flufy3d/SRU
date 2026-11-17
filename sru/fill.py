@@ -242,6 +242,265 @@ def _sample_attr_q16(attr_map, vpatch, vu, vv):
     return _xp.asnumpy((top * (one - fv) + bot * fv) >> 32)
 
 
+def _sample_edge_col(cols, lens, eid, t_q16):
+    """一维边列的双线性采样（整数）。与 `_sample_attr_q16` 同一套权重。
+
+    `cols (E,Lmax)` 是补齐到同一长度的边列（每条前 lens[e] 个有效），
+    `t_q16` 是沿规范方向的参数（0..65535）。两侧面片用同一个 t_q16 与同一列，
+    所以读到的整数逐位相同。
+    """
+    t = np.clip(np.asarray(t_q16, dtype=np.int64), 0, 65535)
+    le = np.asarray(lens, dtype=np.int64).reshape(-1)[eid]
+    p = t * (le - 1)
+    i0 = p >> 16
+    i1 = np.minimum(i0 + 1, le - 1)
+    f = p & 65535
+    c0 = np.asarray(cols)[eid, i0].astype(np.int64)
+    c1 = np.asarray(cols)[eid, i1].astype(np.int64)
+    return (c0 * (65536 - f) + c1 * f) >> 16
+
+
+# 顶点的 (u,v) 落在哪个参数角上 -> q 的角点下标（c0=(u0,v0), c1=(u0,v1),
+# c2=(u1,v1), c3=(u1,v0)）。行 = v 是否在 1 端，列 = u 是否在 1 端。
+_CORNER_LUT = np.array([[0, 3], [1, 2]], dtype=np.int64)
+
+
+def _shared_edge_samples(a, step, pv, vu, vv, pids, iu, iv, su, sv, ku, kv,
+                         nu1, nv1, de):
+    """M2.44 可选模式：边界顶点改读共享的边列 / 顶点样本。
+
+    输入输出都是逐顶点的扁平数组（`a` 是 8 位码值、`step` 是 Q16 步长）。
+    角点用逐顶点样本（被多片共用，含奇异点），其余边界点用该笼边的一列样本。
+    钉 0 的边（开放/折痕/退化/法线夹角超阈值）`patch_edge_id = -1`，位移取 0，
+    与 0.4.0 的规则逐位相同。
+    """
+    peid = np.asarray(de["patch_edge_id"], dtype=np.int64)
+    pflip = np.asarray(de["patch_edge_flip"], dtype=bool)
+    ppin = (np.asarray(de["patch_edge_pinned"], dtype=bool)
+            if "patch_edge_pinned" in de else np.zeros_like(peid, dtype=bool))
+    pcorner = np.asarray(de["patch_corner_vid"], dtype=np.int64)
+    cols = de["edge_cols"]
+    lens = de["edge_len"]
+    estep = np.asarray(de["edge_step_q16"], dtype=np.int64)
+    vdisp = np.asarray(de["vert_disp"], dtype=np.int64)
+    vstep = np.asarray(de["vert_step_q16"], dtype=np.int64)
+
+    nuv = int(nu1); nvv = int(nv1)
+    M = int(pids.size)
+    # 沿边参数的精确有理数 -> Q16（与 u_q16/v_q16 的取整公式相同）
+    us = np.arange(nuv, dtype=np.int64)
+    vs = np.arange(nvv, dtype=np.int64)
+    N_u = (iu * np.left_shift(1, ku))[:, None] + us[None, :]        # (M,nu1)
+    D_u = (su + ku)[:, None]
+    N_v = (iv * np.left_shift(1, kv))[:, None] + vs[None, :]        # (M,nv1)
+    D_v = (sv + kv)[:, None]
+    half_u = np.where(D_u > 0, np.left_shift(np.ones_like(D_u), np.maximum(D_u - 1, 0)), 0)
+    half_v = np.where(D_v > 0, np.left_shift(np.ones_like(D_v), np.maximum(D_v - 1, 0)), 0)
+    t_u = np.where(D_u > 0, (N_u * 65536 + half_u) >> D_u, 0)
+    t_v = np.where(D_v > 0, (N_v * 65536 + half_v) >> D_v, 0)
+    t_u = np.broadcast_to(t_u[:, None, :], (M, nvv, nuv)).reshape(-1)
+    t_v = np.broadcast_to(t_v[:, :, None], (M, nvv, nuv)).reshape(-1)
+
+    bu = (vu <= 0) | (vu >= 65535)
+    bv = (vv <= 0) | (vv >= 65535)
+    bnd = bu | bv
+    corner = bu & bv
+    u1 = (vu >= 65535)
+    v1 = (vv >= 65535)
+
+    a = np.array(a, dtype=np.int64, copy=True)
+    step = np.array(step, dtype=np.int64, copy=True)
+
+    if bool(corner.any()):
+        ci = _CORNER_LUT[v1[corner].astype(np.int64), u1[corner].astype(np.int64)]
+        vid = pcorner[pv[corner], ci]
+        a[corner] = vdisp[vid]
+        step[corner] = vstep[vid]
+
+    for side, use_u_side in ((0, True), (1, True), (2, False), (3, False)):
+        if use_u_side:
+            m = bu & ~bv & (u1 if side == 1 else ~u1)
+        else:
+            m = bv & ~bu & (v1 if side == 3 else ~v1)
+        if not bool(m.any()):
+            continue
+        eid = peid[pv[m], side]
+        ok = (~ppin[pv[m], side]) & (eid >= 0)
+        if not bool(ok.any()):
+            a[m] = 128
+            step[m] = 1
+            continue
+        mm = np.nonzero(m)[0]
+        e_ok = eid[ok]
+        fl = pflip[pv[mm[ok]], side]
+        t = (t_u[mm[ok]] if use_u_side else t_v[mm[ok]])
+        t = np.where(fl, 65536 - t, t)
+        code = _sample_edge_col(cols, lens, e_ok, t)
+        a[mm[ok]] = code
+        step[mm[ok]] = estep[e_ok]
+        if not bool(ok.all()):
+            a[mm[~ok]] = 128
+            step[mm[~ok]] = 1
+    # 非边界顶点不受影响；这里返回新的 a/step
+    return a, step
+
+
+def _reduce_frac(N, D):
+    """把 N/2^D 约成最简二进制分数（N>0），返回 (N', D')。"""
+    N = np.asarray(N, dtype=np.int64).copy()
+    D = np.asarray(D, dtype=np.int64).copy()
+    mm = np.maximum(N, 1)
+    tz = np.zeros_like(mm)
+    while True:
+        even = (mm & 1) == 0
+        if not bool(even.any()):
+            break
+        tz = tz + even.astype(np.int64)
+        mm = np.where(even, mm >> 1, mm)
+    N = np.where(N > 0, N >> tz, N)
+    D = np.where(N > 0, D - tz, D)
+    return N, D
+
+
+def _shared_edge_stitch_positions(prep, de):
+    """M2.44 可选模式：公共边上两侧顶点位置逐位一致（属主规则）。
+
+    每条笼边 / 每个笼顶点取「面片号最小」的那一侧算出的位移后顶点，其余侧在这一
+    参数点上直接复用它的 (screen x, screen y, depth)。参数点是精确二进制有理数，
+    两侧的切分参数只有幂次不同，所以公共点集合是同一批。
+
+    返回统计（供测试与报告）：被改写的顶点数、改写前的位置差（Q16 像素单位）。
+    """
+    subs = prep.subs
+    if not subs:
+        return {}
+    nS = len(subs)
+    pid = np.array([s["orig"] for s in subs], dtype=np.int64)
+    iu = np.array([s["iu"] for s in subs], dtype=np.int64)
+    iv = np.array([s["iv"] for s in subs], dtype=np.int64)
+    su = np.array([s["su"] for s in subs], dtype=np.int64)
+    sv = np.array([s["sv"] for s in subs], dtype=np.int64)
+    ku = np.array([s["ku"] for s in subs], dtype=np.int64)
+    kv = np.array([s["kv"] for s in subs], dtype=np.int64)
+    vbase = np.array([s["vbase"] for s in subs], dtype=np.int64)
+    nu1 = np.array([s["nu1"] for s in subs], dtype=np.int64)
+    nv1 = np.array([s["nv1"] for s in subs], dtype=np.int64)
+    peid = np.asarray(de["patch_edge_id"], dtype=np.int64)
+    pflip = np.asarray(de["patch_edge_flip"], dtype=bool)
+    pcorner = np.asarray(de["patch_corner_vid"], dtype=np.int64)
+    if "patch_degenerate" in de:
+        pdeg = np.asarray(de["patch_degenerate"], dtype=bool)
+    else:  # 旧旁路文件没有这一列：从角点表直接推（相邻角点重合 = 退化）
+        pc = np.asarray(pcorner, dtype=np.int64)
+        pdeg = np.zeros(pc.shape[0], dtype=bool)
+        for _a, _b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            pdeg |= pc[:, _a] == pc[:, _b]
+
+    idx_l, key_l, orig_l = [], [], []
+    # 4 条边：每条线上的两个端点是角点，交给顶点键
+    for side in range(4):
+        if side in (0, 1):
+            if side == 0:
+                m = iu == 0
+            else:
+                m = (iu + 1) == np.left_shift(np.ones_like(iu), su)
+            if not bool(m.any()):
+                continue
+            sel = np.nonzero(m)[0]
+            eid = peid[pid[sel], side]
+            good = eid >= 0
+            sel = sel[good]; eid = eid[good]
+            if sel.size == 0:
+                continue
+            flip = pflip[pid[sel], side]
+            n = nv1[sel]
+            nmax = int(n.max())
+            j = np.arange(0, nmax, dtype=np.int64)[None, :]
+            N = iv[sel][:, None] * np.left_shift(np.ones_like(n)[:, None], kv[sel][:, None]) + j
+            D = (sv[sel] + kv[sel])[:, None] * np.ones_like(N)
+            # 只去掉整条笼边的两个端点（角点），子片之间的分界点要保留；
+            # 同时不能越过本子片的行数（不同子片的 nv1 可以不同）。
+            valid = ((j < n[:, None]) & (N > 0)
+                     & (N < np.left_shift(np.ones_like(N), D)))
+            start = (vbase[sel] + (0 if side == 0 else (nu1[sel] - 1)))[:, None]
+            vidx = start + j * nu1[sel][:, None]
+        else:
+            if side == 2:
+                m = iv == 0
+            else:
+                m = (iv + 1) == np.left_shift(np.ones_like(iv), sv)
+            if not bool(m.any()):
+                continue
+            sel = np.nonzero(m)[0]
+            eid = peid[pid[sel], side]
+            good = eid >= 0
+            sel = sel[good]; eid = eid[good]
+            if sel.size == 0:
+                continue
+            flip = pflip[pid[sel], side]
+            n = nu1[sel]
+            nmax = int(n.max())
+            j = np.arange(0, nmax, dtype=np.int64)[None, :]
+            N = iu[sel][:, None] * np.left_shift(np.ones_like(n)[:, None], ku[sel][:, None]) + j
+            D = (su[sel] + ku[sel])[:, None] * np.ones_like(N)
+            valid = ((j < n[:, None]) & (N > 0)
+                     & (N < np.left_shift(np.ones_like(N), D)))
+            start = (vbase[sel] + (0 if side == 2 else (nv1[sel] - 1) * nu1[sel]))[:, None]
+            vidx = start + j
+        # 规范方向
+        fl = np.broadcast_to(flip[:, None], N.shape)
+        Dmax = np.maximum(D, 1)
+        Nc = np.where(fl, np.left_shift(np.ones_like(N), Dmax) - N, N)
+        Nr, Dr = _reduce_frac(Nc, D)
+        keys = (eid[:, None] * np.int64(1 << 24)) + (Dr * (1 << 12) + Nr)
+        pidx = np.broadcast_to(pid[sel][:, None], N.shape)
+        vm = valid
+        idx_l.append(vidx[vm]); key_l.append(keys[vm]); orig_l.append(pidx[vm])
+
+    # 角点：按笼顶点编号
+    vu = prep.vu; vv = prep.vv
+    bu = (vu <= 0) | (vu >= 65535)
+    bv = (vv <= 0) | (vv >= 65535)
+    corner_v = np.nonzero(bu & bv)[0]
+    if corner_v.size:
+        corner_v = corner_v[~pdeg[prep.vpatch[corner_v]]]
+        u1m = (vu[corner_v] >= 65535).astype(np.int64)
+        v1m = (vv[corner_v] >= 65535).astype(np.int64)
+        ci = _CORNER_LUT[v1m, u1m]
+        sp = prep.vpatch[corner_v]
+        vid = pcorner[sp, ci]
+        idx_l.append(corner_v)
+        key_l.append((np.int64(1) << 60) + vid)
+        orig_l.append(prep.vpatch[corner_v])
+
+    if not idx_l:
+        return {}
+    vidx = np.concatenate(idx_l)
+    keys = np.concatenate(key_l)
+    orig = np.concatenate(orig_l)
+    order = np.lexsort((vidx, orig, keys))
+    sk = keys[order]
+    first = np.ones(order.size, dtype=bool)
+    first[1:] = sk[1:] != sk[:-1]
+    owner_of_key = order[first]
+    ukeys = sk[first]
+    pos = np.searchsorted(ukeys, keys)
+    own = vidx[order[first]][pos]
+    diff = ((prep.vx[vidx] != prep.vx[own])
+            | (prep.vy[vidx] != prep.vy[own])
+            | (prep.vd[vidx] != prep.vd[own]))
+    n_fix = int(np.count_nonzero(diff))
+    dev_max = 0
+    if n_fix:
+        dev_max = int(np.max(np.abs(prep.vx[vidx] - prep.vx[own])
+                             + np.abs(prep.vy[vidx] - prep.vy[own])))
+    prep.vx[vidx] = prep.vx[own]
+    prep.vy[vidx] = prep.vy[own]
+    prep.vd[vidx] = prep.vd[own]
+    return {"shared_edge_vertices": int(vidx.size), "shared_edge_fixed": n_fix,
+            "shared_edge_dev_max_q4": dev_max}
+
+
 def _backface_cull(pc, sc, cam, flip_flag: bool, margin_px: int = 2,
                    disp_px: int = 0) -> bool:
     """片级保守背面剔除：16 个 Bézier 控制点投影成的 3×3 格，全部同号背向才剔。
@@ -280,6 +539,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             attr_map=None, disp_map=None, disp_step_q16=None, disp_zero: int = 128,
             alpha_map=None, alpha_threshold: int = 128,
             normal_after_disp: str = "keep",
+            disp_edge=None,
             cull_backface: bool = False, double_sided=None, flip=None,
             cull_margin_px: int = 2, disp_px: int = 0) -> Prepared:
     """面片设置 + 自适应拆分 + 切分 + 投影 + 法线，返回全部顶点与四边形。
@@ -637,10 +897,16 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             vu = u_q16.reshape(-1)
             vv = v_q16.reshape(-1)
             a = _sample_attr_q16(disp_map, pv, vu, vv)
-            # 面片边界（参数 u 或 v 落在边上）的位移恒为 0：公共边水密性由构造保证
-            edge = ((vu <= 0) | (vu >= 65535) | (vv <= 0) | (vv >= 65535))
-            a = np.where(edge, int(disp_zero), a)
             step = np.asarray(disp_step_q16, dtype=np.int64).reshape(-1)[pv]
+            if disp_edge is None:
+                # 面片边界（参数 u 或 v 落在边上）的位移恒为 0：公共边水密性由构造保证
+                edge = ((vu <= 0) | (vu >= 65535) | (vv <= 0) | (vv >= 65535))
+                a = np.where(edge, int(disp_zero), a)
+            else:
+                # M2.44 可选模式：公共边读共享的边列 / 顶点样本
+                a, step = _shared_edge_samples(
+                    a, step, pv, vu, vv, patch_g,
+                    iu_g, iv_g, su_g, sv_g, ku_g, kv_g, nu1, nv1, disp_edge)
             dq = (a - int(disp_zero)) * step            # Q16 米
             nx = nrm.reshape(-1)
             # 沿法线位移：x += d*n（法线 Q1.14）
@@ -793,6 +1059,8 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         "quads": int(prep.n_quads),
         "k_histogram": _k_histogram(r_ku, r_kv),
     }
+    if disp_edge is not None:
+        prep.stats.update(_shared_edge_stitch_positions(prep, disp_edge))
     return prep
 
 
