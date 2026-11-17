@@ -185,9 +185,10 @@ def make_expression_image(rig: RigTransfer, asset, budget: int, name: str,
 
 
 def evaluate_budget(model, budget: int, all_direct: bool, skin_direct: bool,
-                    verbose: bool = True) -> dict:
+                    verbose: bool = True, cage_dir: Path | None = None,
+                    fit_dir: Path | None = None) -> dict:
     t0 = time.time()
-    units = load_fitted_units(budget)
+    units = load_fitted_units(budget, cage_dir=cage_dir, fit_dir=fit_dir)
     rig = build_rig(model, units, verbose=False)
     face_cp = sum(u.vertices.shape[0] for u in rig.units if u.group in FACE_GROUPS)
     if verbose:
@@ -288,6 +289,10 @@ def main(argv=None):
     ap.add_argument("--images-only", action="store_true")
     ap.add_argument("--all-direct", action="store_true",
                     help="每档都跑 41 个表情的直接转移对照（较慢）")
+    ap.add_argument("--cage-dir", type=Path, default=None,
+                    help="笼目录（默认 tmp/cage_grid/<budget>；M2.48 的混合档位用）")
+    ap.add_argument("--fit-dir", type=Path, default=None,
+                    help="拟合结果目录（默认 tmp/fit/<budget>）")
     ap.add_argument("--out-dir", type=Path, default=REPO / "tmp")
     a = ap.parse_args(argv)
 
@@ -297,7 +302,8 @@ def main(argv=None):
         for budget in a.budgets:
             t0 = time.time()
             st = evaluate_budget(model, budget, all_direct=(a.all_direct or budget == 5000),
-                                 skin_direct=(budget == 5000), verbose=True)
+                                 skin_direct=(budget == 5000), verbose=True,
+                                 cage_dir=a.cage_dir, fit_dir=a.fit_dir)
             st["seconds"] = round(time.time() - t0, 1)
             all_stats[str(budget)] = st
             out = a.out_dir / f"m2_6_rig_{budget}.json"

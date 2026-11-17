@@ -108,11 +108,17 @@ def visible_levels(asset, margin: int = 2, min_level: int = 1):
     return (1 << np.clip(log2, 0, 6)).astype(np.int64)
 
 
-def load_fitted_units(budget: int, fit: bool = True):
-    units = load_units(budget)
+def load_fitted_units(budget: int, fit: bool = True, cage_dir: Path | None = None,
+                      fit_dir: Path | None = None):
+    """读控制笼与拟合结果。
+
+    ``cage_dir`` / ``fit_dir`` 用于读「逐零件混合档位」装出来的笼（M2.48）：
+    默认分别是 `tmp/cage_grid/<budget>` 与 `tmp/fit/<budget>`，默认行为逐位不变。
+    """
+    units = load_units(budget) if cage_dir is None else load_units(budget, root=cage_dir)
     if not fit:
         return units
-    fit_root = REPO / "tmp" / "fit" / str(budget)
+    fit_root = Path(fit_dir) if fit_dir is not None else (REPO / "tmp" / "fit" / str(budget))
     for u in units:
         p = fit_root / f"{u.safe_name}.npz"
         if p.exists():
@@ -141,17 +147,21 @@ def apply_level_floors(levels, vis_edge, categories, floors, always_floor=()):
 def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
                   verbose: bool = False, bake: bool = True,
-                  bake_units=None, disp_edge: str = "zero") -> SruAsset:
+                  bake_units=None, disp_edge: str = "zero",
+                  cage_dir: Path | None = None, fit_dir: Path | None = None) -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
     - ``"zero"``（默认）：0.4.0 规则，面片四条边上的位移恒为 0，**输出与之前逐位相同**；
     - ``"shared"``：M2.44/M2.45 的公共边共用位移（`shared_edges=True` + 每片上限规则）。
+
+    ``cage_dir`` / ``fit_dir``：读哪个笼目录与拟合目录（M2.48 的逐零件混合档位）。
+    默认 `tmp/cage_grid/<budget>` / `tmp/fit/<budget>`，默认输出逐位不变。
     """
     if disp_edge not in ("zero", "shared"):
         raise SystemExit(f"未知 --disp-edge {disp_edge!r}（只能是 zero 或 shared）")
     shared_edges = (disp_edge == "shared")
-    units = load_fitted_units(budget, fit=fit)
+    units = load_fitted_units(budget, fit=fit, cage_dir=cage_dir, fit_dir=fit_dir)
     model = None
     if not units:
         raise SystemExit(f"没有找到 budget {budget} 的控制笼")
@@ -292,6 +302,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             "rig": rig_meta,
             "bake": bake_meta,
             "disp_edge": disp_edge,
+            **({"cage_dir": str(cage_dir)} if cage_dir is not None else {}),
+            **({"fit_dir": str(fit_dir)} if fit_dir is not None else {}),
         },
         stencil_mode=True,
         patch_neighbors=st.patch_neighbors,
@@ -420,6 +432,10 @@ def main(argv=None):
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
                     help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
                          "shared = 公共边共用位移（M2.44/M2.45）")
+    ap.add_argument("--cage-dir", type=Path, default=None,
+                    help="笼目录（默认 tmp/cage_grid/<budget>；M2.48 的混合档位用）")
+    ap.add_argument("--fit-dir", type=Path, default=None,
+                    help="拟合结果目录（默认 tmp/fit/<budget>）")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
@@ -427,7 +443,8 @@ def main(argv=None):
     asset = compile_asset(a.budget, fit=not a.no_fit, out=out, rig=not a.no_rig,
                           model_path=a.model, verbose=a.verbose,
                           bake=not a.no_bake, bake_units=a.bake_units,
-                          disp_edge=a.disp_edge)
+                          disp_edge=a.disp_edge, cage_dir=a.cage_dir,
+                          fit_dir=a.fit_dir)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     de = asset.disp_edge
