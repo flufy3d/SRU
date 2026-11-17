@@ -304,3 +304,52 @@ def test_color_grid_follows_golden_texel_convention():
     assert np.allclose(yc, ye[0] + (ye[-1] - ye[0]) * np.arange(L) / L)
     assert np.isclose(yc[0], ye[0])                 # 第一个纹素两端一致
     assert not np.isclose(yc[-1], ye[-1])           # 最后一个纹素：参数 (L-1)/L 而不是 1
+
+
+# ---------------------------------------------------------------- M2.43 上限与 nohit 回退
+
+def test_probe_cap_scales_with_patch_size():
+    """每片搜索半径按面片自身尺寸定（夹在 [0.5, 64] mm），不读单元名。"""
+    small = _flat_patch_ctrl(0.004, 0.004)          # 4 mm 见方
+    big = _flat_patch_ctrl(0.040, 0.040)            # 40 mm 见方
+    cap_small = bk.patch_probe_cap_mm(small.reshape(-1, 3))
+    cap_big = bk.patch_probe_cap_mm(big.reshape(-1, 3))
+    # 对角线 5.66 / 56.6 mm，×0.25，上限 16 mm
+    assert 1.2 < cap_small < 1.6
+    assert 12.0 < cap_big < bk.DISP_CAP_MAX_MM
+    assert cap_big > cap_small
+    # 极小片夹到下限，极大片夹到上限
+    assert bk.patch_probe_cap_mm(np.zeros((16, 3))) == pytest.approx(bk.DISP_CAP_MIN_MM)
+    far = np.zeros((16, 3))
+    far[:, 0] = np.linspace(0.0, 0.5, 16)           # 500 mm
+    assert bk.patch_probe_cap_mm(far) == pytest.approx(bk.DISP_CAP_MAX_MM)
+
+
+def test_two_stage_cap_reaches_surface_beyond_first_pass():
+    """6 mm 外的原曲面：2 mm 的第一段打不到，探测半径打得到。"""
+    C = _flat_patch_ctrl(0.02, 0.02)
+    tri = np.array([[[-0.05, -0.05, -0.006], [0.05, -0.05, -0.006], [0.05, 0.05, -0.006]],
+                    [[-0.05, -0.05, -0.006], [0.05, 0.05, -0.006], [-0.05, 0.05, -0.006]]])
+    uv = np.zeros((2, 3, 2))
+    kw = dict(tris=tri, tri_uv=uv, tex=(None, None))
+    d0, _r, _a, h0 = bk.bake_patch(C, 8, C.reshape(-1, 3), cap_mm=2.0, **kw)
+    assert h0.mean() == 0.0 and np.allclose(d0, 0.0)
+    d1, _r, _a, h1 = bk.bake_patch(C, 8, C.reshape(-1, 3), cap_mm=2.0,
+                                   cap_probe_mm=20.0, **kw)
+    assert h1.all()
+    assert np.max(np.abs(d1 + 0.006)) < 1e-9
+
+
+def test_nohit_falls_back_to_normal_projection():
+    """射线打不到（原曲面偏在一边）时，用最近点距离在法线上的投影当位移，不记 0。"""
+    C = _flat_patch_ctrl(0.02, 0.02)
+    # 面片在 z=0、x∈[-0.01,0.01]；原曲面在 z=-2 mm 但横向偏到 x∈[0.03,0.05]
+    tri = np.array([[[0.03, -0.05, -0.002], [0.05, -0.05, -0.002], [0.05, 0.05, -0.002]],
+                    [[0.03, -0.05, -0.002], [0.05, 0.05, -0.002], [0.03, 0.05, -0.002]]])
+    uv = np.zeros((2, 3, 2))
+    kw = dict(tris=tri, tri_uv=uv, tex=(None, None), cap_mm=30.0)
+    d0, _r, _a, h0 = bk.bake_patch(C, 6, C.reshape(-1, 3), **kw)
+    assert h0.mean() == 0.0 and np.allclose(d0, 0.0)
+    d1, _r, _a, h1 = bk.bake_patch(C, 6, C.reshape(-1, 3), nohit_fallback=True, **kw)
+    assert h1.mean() == 0.0                      # 射线确实没打到
+    assert np.max(np.abs(d1 + 0.002)) < 1e-9     # 投影 = -2 mm

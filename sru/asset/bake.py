@@ -44,7 +44,21 @@ LEVELS = (1, 2, 4, 8, 16, 32, 64)
 COLOR_BY_COMPONENT = True
 COLOR_CONST_RANGE = 3.0  # 片内颜色极差不超过这么多灰度级时存成常数色片
 COLOR_UV_INSET_TEXELS = 1.0  # 取色的 UV 向所在三角形的重心收 1 个纹素（见 closest_uv）
-DISP_CAP_MM = 4.0           # 射线距离上限（每方向）
+DISP_CAP_MM = 4.0           # 射线距离上限（每方向）的兜底值：只在没有几何信息时用
+DISP_CAP_MIN_MM = 0.5       # 每片搜索半径下限
+DISP_CAP_MAX_MM = 16.0      # 每片搜索半径上限（防打穿到别的层；弦误差 p95 约 7 mm）
+DISP_CAP_DIAG_FRAC = 0.25   # 每片搜索半径 = 该片控制点包围盒对角线 × 该系数
+DISP_CAP_INITIAL_MM = 2.0   # 第一段（便宜）搜索的半径；没打到的点再按探测半径找一遍
+DISP_CAP_QUANTILE = 99.5    # 每片实际上限 = 该片位移绝对值的该分位数（去离群尖刺）
+# 位移上限规则：
+#   "unit"  = 每单元 clamp(3×拟合中位误差, 0.5, 8) mm，打不到记 0（正式资产用，默认）
+#   "patch" = 每片按面片尺寸自动定 + 打不到时用最近点投影（M2.43 实验规则）
+# M2.43 实测：在「面片边界位移恒为 0」的规范下，"patch" 让位移变大但画面略差
+# （三镜头深度 p95 +0.5%~+7%），所以默认仍是 "unit"；边界规则改动后再切换。
+DISP_CAP_MODE = "unit"
+DISP_NOHIT_FALLBACK = True  # 射线打不到的纹素用「最近点距离在法线上的投影」，不记 0
+
+
 PILOT_N = 16                # 先按 16×16 试点，估计位移方差
 COLOR_FORMAT = "RGB565+A8"
 DISP_BITS = 8
@@ -62,6 +76,9 @@ class BakeResult:
     color_const: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
     alpha_const: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
     nohit: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    disp_cap_mm: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    probe_cap_mm: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    ray_miss: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     stats: dict = field(default_factory=dict)
 
     @property
@@ -530,41 +547,59 @@ def _fill_invalid(a, valid):
 
 # ---------------------------------------------------------------- 单面片
 
-def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
-               cap_mm=DISP_CAP_MM, tree=None):
-    """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。"""
-    S, du, dv = patch_grid(C, n)
-    nrm = _unit_normals(du, dv)
-    pts = S.reshape(-1, 3)
-    dirs = nrm.reshape(-1, 3)
-    if tris.size == 0:
-        return (np.zeros((n, n)), np.zeros((n, n, 3), np.uint8),
-                np.zeros((n, n), np.uint8), np.zeros((n, n), bool))
-    cap = cap_mm * 1e-3
-    if tree is None:
-        tree = cKDTree(tris.mean(axis=1))
-    center = ctrl_pts.reshape(-1, 3).mean(axis=0)
-    radius = float(np.linalg.norm(ctrl_pts.reshape(-1, 3).max(axis=0)
-                                  - ctrl_pts.reshape(-1, 3).min(axis=0))) * 0.5 + cap
+def patch_probe_cap_mm(ctrl_pts, frac=DISP_CAP_DIAG_FRAC,
+                       lo=DISP_CAP_MIN_MM, hi=DISP_CAP_MAX_MM):
+    """每片的射线搜索半径（mm）：该片控制点包围盒对角线 × frac，夹到 [lo, hi]。
+
+    面片越粗、弦离原曲面越远，需要的位移越大；用面片自身的尺寸做尺度，不用
+    按零件/单元名冻结的常数。裁剪上限只防「射线打穿到别的层」，不是精度上限。
+    """
+    p = np.asarray(ctrl_pts, dtype=np.float64).reshape(-1, 3)
+    if p.shape[0] == 0:
+        return float(lo)
+    diag = float(np.linalg.norm(p.max(axis=0) - p.min(axis=0)))
+    return float(np.clip(float(frac) * diag * 1000.0, float(lo), float(hi)))
+
+
+def _ray_search(pts, dirs, tris, tree, cap_mm, comp_ids=None, comps=None, bound_pts=None):
+    """沿 ±dirs 找最近的原始面（|cos|>0.5、半径 cap_mm）。
+
+    返回 (t (K,) 带符号、tri (K,) 全局三角形号、bary (K,3)、hit (K,))。
+    """
+    K = pts.shape[0]
+    t_out = np.zeros(K)
+    tri_out = np.full(K, -1, dtype=np.int64)
+    bary_out = np.zeros((K, 3))
+    hit_out = np.zeros(K, dtype=bool)
+    if K == 0 or tris.shape[0] == 0:
+        return t_out, tri_out, bary_out, hit_out
+    cap = float(cap_mm) * 1e-3
+    p = np.asarray(pts, dtype=np.float64)
+    # 候选三角形的搜索球：给了 bound_pts（该片控制点）就按它的均值和包围盒定，
+    # 与 M2.43 之前的烘焙逐位一致；否则按采样点的包围盒。
+    if bound_pts is not None:
+        bp = np.asarray(bound_pts, dtype=np.float64).reshape(-1, 3)
+        center = bp.mean(axis=0)
+        radius = float(np.linalg.norm(bp.max(axis=0) - bp.min(axis=0))) * 0.5 + cap
+    else:
+        center = 0.5 * (p.min(axis=0) + p.max(axis=0))
+        radius = float(np.linalg.norm(p.max(axis=0) - p.min(axis=0))) * 0.5 + cap
     idx = np.asarray(tree.query_ball_point(center, radius), dtype=np.int64)
     if comp_ids is not None and comps is not None and idx.size:
-        keep = np.isin(comp_ids[idx], comps)
-        if int(keep.sum()) >= 8:
-            idx = idx[keep]
+        keepc = np.isin(comp_ids[idx], comps)
+        if int(keepc.sum()) >= 8:
+            idx = idx[keepc]
     if idx.size == 0:
         idx = np.arange(tris.shape[0], dtype=np.int64)
     sub = tris[idx]
-    best_abs = np.full(pts.shape[0], np.inf)
-    best_t = np.zeros(pts.shape[0])
-    best_tri = np.full(pts.shape[0], -1, dtype=np.int64)
-    best_bary = np.zeros((pts.shape[0], 3))
+    best_abs = np.full(K, np.inf)
     fn = np.cross(sub[:, 1] - sub[:, 0], sub[:, 2] - sub[:, 0])
     fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-30)
     chunk = max(1, int(2_000_000 // max(sub.shape[0], 1)))
-    for s in range(0, pts.shape[0], chunk):
-        e = min(s + chunk, pts.shape[0])
-        o = pts[s:e]
-        d = dirs[s:e]
+    for s in range(0, K, chunk):
+        e = min(s + chunk, K)
+        o = p[s:e]
+        d = np.asarray(dirs[s:e], dtype=np.float64)
         t1, b1, h1 = ray_triangles(o, d, sub)
         t2, b2, h2 = ray_triangles(o, -d, sub)
         # 命中面法线与曲面法线夹角 < 60 度（|dot| > 0.5），排除打到侧壁/别的层
@@ -580,16 +615,91 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
                              b2[np.arange(b2.shape[0]), tri_pick])
         upd = np.abs(tt) < best_abs[s:e]
         best_abs[s:e] = np.where(upd, np.abs(tt), best_abs[s:e])
-        best_t[s:e] = np.where(upd, tt, best_t[s:e])
-        best_tri[s:e] = np.where(upd, idx[tri_pick], best_tri[s:e])
-        best_bary[s:e] = np.where(upd[:, None], bary_pick, best_bary[s:e])
-    hit = np.isfinite(best_abs) & (best_tri >= 0)
-    disp = np.where(hit, best_t, 0.0)
+        t_out[s:e] = np.where(upd, tt, t_out[s:e])
+        tri_out[s:e] = np.where(upd, idx[tri_pick], tri_out[s:e])
+        bary_out[s:e] = np.where(upd[:, None], bary_pick, bary_out[s:e])
+    hit_out = np.isfinite(best_abs) & (tri_out >= 0)
+    return t_out, tri_out, bary_out, hit_out
+
+
+def _nohit_projection(pts, dirs, tris, comp_ids=None, comps=None, cap_mm=None):
+    """射线没打到的点：用最近点距离在法线上的投影当位移（不是记 0）。
+
+    粗笼把面片放到原曲面之外时，法线往往斜着指向曲面，射线可能擦过边界打空；
+    最近点仍然存在，取 `dot(q - p, n)` 作为一阶估计。候选三角形先按分量过滤，
+    再用局部 KD 树取最近的 16 个做精确最近点。
+    """
+    K = pts.shape[0]
+    out = np.zeros(K)
+    if K == 0 or tris.shape[0] == 0:
+        return out
+    if comp_ids is not None and comps is not None:
+        m = np.isin(comp_ids, comps)
+        if int(m.sum()) >= 8:
+            tris = tris[m]
+    cen = tris.mean(axis=1)
+    tree = cKDTree(cen)
+    kk = int(min(16, tris.shape[0]))
+    _dd, ii = tree.query(pts, k=kk)
+    if kk == 1:
+        ii = ii[:, None]
+    a = tris[ii][..., 0, :]
+    b = tris[ii][..., 1, :]
+    c = tris[ii][..., 2, :]
+    bary = _closest_bary(np.asarray(pts)[:, None, :], a, b, c)
+    q = bary[..., 0:1] * a + bary[..., 1:2] * b + bary[..., 2:3] * c
+    d2 = ((q - np.asarray(pts)[:, None, :]) ** 2).sum(-1)
+    pick = d2.argmin(axis=1)
+    rows = np.arange(K)
+    cp = q[rows, pick]
+    proj = ((cp - np.asarray(pts)) * np.asarray(dirs)).sum(-1)
+    if cap_mm is not None:
+        lim = float(cap_mm) * 1e-3
+        proj = np.clip(proj, -lim, lim)
+    out[:] = proj
+    return out
+
+
+def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
+               cap_mm=DISP_CAP_MM, tree=None, cap_probe_mm=None,
+               nohit_fallback=False):
+    """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。
+
+    两段式射线搜索：先用 cap_mm 找（便宜），没打到的点再用 cap_probe_mm 找一遍
+    （面片外的法线方向），仍打不到且 nohit_fallback 时用最近点距离在法线上的投影。
+    """
+    S, du, dv = patch_grid(C, n)
+    nrm = _unit_normals(du, dv)
+    pts = S.reshape(-1, 3)
+    dirs = nrm.reshape(-1, 3)
+    if tris.size == 0:
+        return (np.zeros((n, n)), np.zeros((n, n, 3), np.uint8),
+                np.zeros((n, n), np.uint8), np.zeros((n, n), bool))
+    if tree is None:
+        tree = cKDTree(tris.mean(axis=1))
+    t, tri, bary, hit = _ray_search(pts, dirs, tris, tree, cap_mm,
+                                    comp_ids=comp_ids, comps=comps, bound_pts=ctrl_pts)
+    if cap_probe_mm is not None and cap_probe_mm > cap_mm and (~hit).any():
+        miss = np.nonzero(~hit)[0]
+        t2, tri2, bary2, hit2 = _ray_search(pts[miss], dirs[miss], tris, tree,
+                                            cap_probe_mm,
+                                            comp_ids=comp_ids, comps=comps)
+        t[miss] = t2
+        tri[miss] = tri2
+        bary[miss] = bary2
+        hit[miss] = hit2
+    disp = np.where(hit, t, 0.0)
+    if nohit_fallback and (~hit).any():
+        miss = np.nonzero(~hit)[0]
+        lim = max(float(cap_mm), float(cap_probe_mm or cap_mm))
+        disp[miss] = _nohit_projection(pts[miss], dirs[miss], tris,
+                                       comp_ids=comp_ids, comps=comps,
+                                       cap_mm=lim)
     rgb = np.full((pts.shape[0], 3), 255, np.uint8)
     alpha = np.where(hit, np.uint8(255), np.uint8(0))
     if hit.any():
-        ti = best_tri[hit]
-        uvh = np.einsum("kc,kcl->kl", best_bary[hit], tri_uv[ti])
+        ti = tri[hit]
+        uvh = np.einsum("kc,kcl->kl", bary[hit], tri_uv[ti])
         rgbs, alphas = _sample_tex(tex, uvh)
         rgb[hit] = rgbs
         alpha[hit] = alphas
@@ -656,7 +766,11 @@ def _average_seams(res: BakeResult, units, patch_unit, patch_offsets):
 # ---------------------------------------------------------------- 主入口
 
 def _fit_caps(budget: int = 5000):
-    """每单元位移上限 = clamp(3 x 拟合中位误差, 0.5, 8) mm。"""
+    """旧规则（M2.5–M2.42）：每单元位移上限 = clamp(3 x 拟合中位误差, 0.5, 8) mm。
+
+    M2.43 起烘焙不再用它（改成每片按几何量算，见 `patch_probe_cap_mm`）；
+    保留这个函数只是为了让实验脚本还能读旧规则的数字做对照。
+    """
     root = Path(__file__).resolve().parents[2] / "tmp" / "fit" / str(budget)
     out = {}
     p = root / "_summary.json"
@@ -797,7 +911,8 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                only_units=None) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
-    caps = _fit_caps(budget)
+    per_patch = (DISP_CAP_MODE == "patch")
+    caps = {} if per_patch else _fit_caps(budget)
     offsets = np.cumsum([0] + [len(u.quads) for u in units])
     tex_cache = {}
     ctx = {}
@@ -838,28 +953,56 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                        tri_comp=tri_comp, uv_matched=matched,
                        opaque=(alpha_mode == "OPAQUE"),
                        col_tris=col_tris, col_uv=col_uv, col_tree=col_tree,
-                       col_comp=col_comp,
-                       cap_mm=caps.get(u.safe_name, cap_mm))
+                       col_comp=col_comp)
 
     comp_cache = {}
     # 试点 16x16：位移（后续放大到各等级）、无交点比例
     d16 = np.zeros((P, PILOT_N, PILOT_N))
     hit16 = np.zeros((P, PILOT_N, PILOT_N), dtype=bool)
+    probe_cap = np.zeros(P)
+    cap_patch = np.zeros(P)
     nohit = np.zeros(P)
+    ray_miss = np.zeros(P)
     for p in range(P):
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
         if only_units is not None and u.safe_name not in only_units:
             nohit[p] = 1.0
+            ray_miss[p] = 1.0
             continue
         q = np.asarray(u.quads, dtype=np.int64)[p - offsets[ui]]
+        corners = np.asarray(u.vertices)[q]
         comps = (np.unique(np.asarray(u.cage_comp, dtype=np.int64)[q])
                  if u.cage_comp is not None else None)
-        d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, np.asarray(u.vertices)[q],
+        # 每片搜索半径由该片面片尺寸定（不按单元名冻结）；先按小半径找，没打到
+        # 的点再按探测半径找一遍；仍打不到就用最近点投影当位移。
+        if not per_patch:
+            probe_cap[p] = cap_patch[p] = float(caps.get(u.safe_name, cap_mm))
+            d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, corners,
+                                           c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
+                                           comps, cap_mm=probe_cap[p], tree=c["tree"])
+            d16[p] = d
+            hit16[p] = hit
+            ray_miss[p] = nohit[p] = 1.0 - float(hit.mean())
+            continue
+        probe_cap[p] = patch_probe_cap_mm(corners)
+        d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, corners,
                                        c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
-                                       comps, cap_mm=c["cap_mm"], tree=c["tree"])
+                                       comps, cap_mm=min(DISP_CAP_INITIAL_MM, probe_cap[p]),
+                                       tree=c["tree"], cap_probe_mm=probe_cap[p],
+                                       nohit_fallback=DISP_NOHIT_FALLBACK)
+        # 每片实际上限 = 该片位移绝对值的分位数（去 0.5% 的离群尖刺），夹到探测半径。
+        # 8 位量化：step = max|d|/127，量化误差 ≤ max|d|/254（≤0.3 mm @ 64 mm），
+        # 所以「上限」不是精度瓶颈，只是防离群/防打穿。
+        finite = d[np.isfinite(d)]
+        if finite.size:
+            # d 是米，上限按 mm 夹
+            cap_patch[p] = float(np.percentile(np.abs(finite), DISP_CAP_QUANTILE)) * 1000.0
+        cap_patch[p] = float(np.clip(cap_patch[p], DISP_CAP_MIN_MM, probe_cap[p]))
+        d = np.clip(d, -cap_patch[p] * 1e-3, cap_patch[p] * 1e-3)
         d16[p] = d
-        hit16[p] = hit
-        nohit[p] = 1.0 - float(hit.mean())
+        hit16[p] = hit | bool(DISP_NOHIT_FALLBACK)
+        ray_miss[p] = 1.0 - float(hit.mean())
+        nohit[p] = ray_miss[p]
         if verbose and (p + 1) % 2000 == 0:
             print(f"[bake] pilot {p + 1}/{P}")
 
@@ -878,6 +1021,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     disp_const = np.zeros(P, dtype=bool)
     color_const = np.zeros(P, dtype=bool)
     alpha_const = np.ones(P, dtype=bool)
+    coons_amp = []
     edge_vals = {}
     for p in range(P):
         L = int(levels[p])
@@ -889,6 +1033,15 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             d0 = np.zeros_like(d0)
         d = _upsample(d0, L)
         d = _coons_subtract(d)[0]
+        # Coons 修正可能把片内位移放大到原始位移以上（边界值与片心反号时最多 2 倍）。
+        # 位移本来是为了贴回原曲面，超过该片自己的无上限法向距离就是纯噪声：夹回去。
+        lim = cap_patch[p] * 1e-3
+        if np.any(d0):
+            lim = min(lim, float(np.max(np.abs(d0))))
+        if per_patch:
+            d = np.clip(d, -lim, lim)
+        coons_amp.append(float(np.max(np.abs(d))) / max(float(np.max(np.abs(d0))), 1e-12)
+                         if np.any(d0) else 1.0)
         p2p = float(np.ptp(d)) * 1000.0
         if p2p < 0.05:
             d = np.zeros_like(d)
@@ -951,7 +1104,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                      step_q16=step_q16.astype(np.int32),
                      max_disp_mm=max_disp.astype(np.float32),
                      disp_const=disp_const, color_const=color_const,
-                     alpha_const=alpha_const, nohit=nohit.astype(np.float32))
+                     alpha_const=alpha_const, nohit=nohit.astype(np.float32),
+                     disp_cap_mm=cap_patch.astype(np.float32),
+                     probe_cap_mm=probe_cap.astype(np.float32),
+                     ray_miss=ray_miss.astype(np.float32))
     _average_seams(res, units, patch_unit, offsets)
     by_unit = {}
     for ui, u in enumerate(units):
@@ -968,6 +1124,21 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         "bytes_total": res.total_bytes(),
         "bytes_full64": res.bytes_full64(),
         "disp_cap_mm": float(cap_mm),
+        "disp_cap_rule": {
+            "kind": "per-patch bbox diagonal x frac, clipped to quantile",
+            "frac": float(DISP_CAP_DIAG_FRAC),
+            "min_mm": float(DISP_CAP_MIN_MM), "max_mm": float(DISP_CAP_MAX_MM),
+            "initial_mm": float(DISP_CAP_INITIAL_MM),
+            "quantile": float(DISP_CAP_QUANTILE),
+            "cap_p50_mm": float(np.median(probe_cap)) if P else 0.0,
+            "cap_p95_mm": float(np.percentile(probe_cap, 95)) if P else 0.0,
+            "cap_max_mm": float(probe_cap.max()) if P else 0.0,
+        },
+        "disp_cap_mode": DISP_CAP_MODE,
+        "nohit_fallback": bool(DISP_NOHIT_FALLBACK) and per_patch,
+        "coons_amp_p95": float(np.percentile(coons_amp, 95)) if coons_amp else 1.0,
+        "coons_amp_max": float(np.max(coons_amp)) if coons_amp else 1.0,
+        "ray_miss_frac_mean": float(ray_miss.mean()) if P else 0.0,
         "quant": {"disp_bits": DISP_BITS, "color": COLOR_FORMAT},
         "max_disp_mm": float(max_disp.max()) if P else 0.0,
         "p95_disp_mm": float(np.percentile(max_disp, 95)) if P else 0.0,
