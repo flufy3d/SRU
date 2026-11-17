@@ -149,7 +149,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   verbose: bool = False, bake: bool = True,
                   bake_units=None, disp_edge: str = "zero",
                   cage_dir: Path | None = None, fit_dir: Path | None = None,
-                  color_mode: str = "nearest") -> SruAsset:
+                  color_mode: str = "nearest", color_sample: str = "base") -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
@@ -158,9 +158,14 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
 
     ``cage_dir`` / ``fit_dir``：读哪个笼目录与拟合目录（M2.48 的逐零件混合档位）。
     默认 `tmp/cage_grid/<budget>` / `tmp/fit/<budget>`，默认输出逐位不变。
+
+    ``color_sample``：颜色取在哪个位置上（M2.50）。``"base"``（默认）= 未位移的面片
+    曲面点，输出逐位不变；``"displaced"`` = 位移后该 (u,v) 实际落到的点。
     """
     if disp_edge not in ("zero", "shared"):
         raise SystemExit(f"未知 --disp-edge {disp_edge!r}（只能是 zero 或 shared）")
+    if color_sample not in ("base", "displaced"):
+        raise SystemExit(f"未知 --color-sample {color_sample!r}（只能是 base 或 displaced）")
     shared_edges = (disp_edge == "shared")
     units = load_fitted_units(budget, fit=fit, cage_dir=cage_dir, fit_dir=fit_dir)
     model = None
@@ -339,7 +344,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                              only_units=(set(bake_units) if bake_units else None),
                              shared_edges=shared_edges,
                              cap_mode=("patch" if shared_edges else None),
-                             color_mode=color_mode)
+                             color_mode=color_mode, color_sample=color_sample)
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -433,6 +438,9 @@ def main(argv=None):
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--color-mode", choices=("nearest", "region"), default="nearest",
                     help="取色候选范围：nearest（默认，逐位不变）/ region（M2.49 沿原网格连通区域）")
+    ap.add_argument("--color-sample", choices=("base", "displaced"), default="base",
+                    help="取色位置：base（默认，未位移曲面，逐位不变）/ "
+                         "displaced（位移后该 (u,v) 实际落到的点，M2.50）")
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
                     help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
                          "shared = 公共边共用位移（M2.44/M2.45）")
@@ -448,7 +456,8 @@ def main(argv=None):
                           model_path=a.model, verbose=a.verbose,
                           bake=not a.no_bake, bake_units=a.bake_units,
                           disp_edge=a.disp_edge, cage_dir=a.cage_dir,
-                          fit_dir=a.fit_dir, color_mode=a.color_mode)
+                          fit_dir=a.fit_dir, color_mode=a.color_mode,
+                          color_sample=a.color_sample)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     de = asset.disp_edge

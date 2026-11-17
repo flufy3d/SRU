@@ -77,6 +77,7 @@ HEIGHT_FRACTION = 0.80
 WIDTH_FRACTION = 0.92
 COLOR_PX_RADIUS = 1
 COLOR_MODE_G = "nearest"     # M2.49：nearest / region（透传给 bake_asset）
+COLOR_SAMPLE_G = "base"      # M2.50：base / displaced（颜色取在未位移 / 位移后的点）
 
 # 与 scripts/m2_4b_cage.py 相同的几何门槛（不是例外表，只是几何常数）
 CREASE_ANGLE = 50.0
@@ -765,7 +766,8 @@ def build_subset_asset(units, model, budget=5000, verbose=False, disp_mode="zero
                              # 那个模式，数字不能用来选档。zero 保持 None（不变）。
                              cap_mode=(("patch" if disp_mode == "shared" else None)
                                        if cap_mode is None else cap_mode),
-                             color_mode=COLOR_MODE_G)
+                             color_mode=COLOR_MODE_G,
+                             color_sample=COLOR_SAMPLE_G)
     bake_s = time.time() - t0
     asset.bake_level_log2 = np.log2(res.levels).astype(np.uint8)
     asset.bake_disp_step_q16 = np.asarray(res.step_q16, dtype=np.int32)
@@ -983,7 +985,8 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
     tim = {}
     label = label or ratio_label(ratio)
     row = {"ratio": float(ratio), "label": label, "target_points": int(target),
-           "disp_mode": disp_mode, "color_mode": COLOR_MODE_G}
+           "disp_mode": disp_mode, "color_mode": COLOR_MODE_G,
+           "color_sample": COLOR_SAMPLE_G}
     tag_dir = part_dir / label
     tag_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1000,7 +1003,8 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
                 and int(cached.get("target_points", -1)) == int(target)
                 and cached.get("route") == route
                 and cached.get("disp_mode", "zero") == disp_mode
-                and cached.get("color_mode", "nearest") == COLOR_MODE_G):
+                and cached.get("color_mode", "nearest") == COLOR_MODE_G
+                and cached.get("color_sample", "base") == COLOR_SAMPLE_G):
             sig = _cage_signature(tag_dir / "cage.npz")
             if sig:
                 cached["_sig"] = sig
@@ -1255,9 +1259,12 @@ def main(argv=None):
                     help="位移边界规则：zero = 0.4.0（边界恒 0）；shared = M2.44 原型")
     ap.add_argument("--color-mode", choices=["nearest", "region"], default="nearest",
                     help="M2.49 取色模式（透传给 bake_asset）")
+    ap.add_argument("--color-sample", choices=["base", "displaced"], default="base",
+                    help="M2.50 取色位置（base = 未位移曲面；displaced = 位移后的点）")
     a = ap.parse_args(argv)
-    global COLOR_MODE_G
+    global COLOR_MODE_G, COLOR_SAMPLE_G
     COLOR_MODE_G = a.color_mode
+    COLOR_SAMPLE_G = a.color_sample
 
     if a.backend == "cuda":
         try:
