@@ -284,3 +284,23 @@ def test_golden_u_follows_first_control_index():
     rows, cols = np.nonzero(cov)
     u = np.asarray(f.u)[cov].astype(float); v = np.asarray(f.v)[cov].astype(float)
     assert abs(np.corrcoef(u, rows)[0, 1]) > 0.99 and abs(np.corrcoef(v, cols)[0, 1]) > 0.99
+
+
+def test_color_grid_follows_golden_texel_convention():
+    """颜色格点的第 i 个纹素取参数 i/L：金模型按 floor(u*S) 取纹素，两者必须对得上。
+
+    金模型的取样是 `iu = floor(u*S)`，也就是第 i 个纹素代表参数 i/L。颜色烘焙原来把第 i 个
+    纹素放在 i/(L-1)（两端贴边），整张颜色贴图在片内被压缩了 L/(L-1)：片中间差半个纹素、
+    u≈1 处差近一个纹素，高频贴图上就是细线错位。位移仍然用两端贴边的 `patch_grid`
+    （规范要求面片边界上的位移恒为 0）。
+    """
+    L = 8
+    C = _flat_patch_ctrl(0.02, 0.02)
+    Sc = bk.patch_grid_color_points(C, L)
+    Se, _, _ = bk.patch_grid(C, L)
+    # 平面片上 y 只随第一下标（v）变化
+    yc = Sc[:, 0, 1]; ye = Se[:, 0, 1]
+    assert np.allclose(ye, np.linspace(ye[0], ye[-1], L))
+    assert np.allclose(yc, ye[0] + (ye[-1] - ye[0]) * np.arange(L) / L)
+    assert np.isclose(yc[0], ye[0])                 # 第一个纹素两端一致
+    assert not np.isclose(yc[-1], ye[-1])           # 最后一个纹素：参数 (L-1)/L 而不是 1

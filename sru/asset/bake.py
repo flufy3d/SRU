@@ -139,6 +139,21 @@ def _unit_normals(du, dv):
     return n / np.maximum(ln, 1e-30)
 
 
+def patch_grid_color_points(C, n):
+    """颜色贴图的格点：第 i 个纹素取参数 i/n。
+
+    金模型取样（`golden.sample_patch_map_565`）按 `iu = floor(u*S)` 取第 i 个纹素，也就是
+    「第 i 个纹素代表参数 i/L」。烘焙原先把第 i 个纹素放在 i/(L-1)（参数域两端都贴边），
+    整张贴图在片内被压缩了 L/(L-1)：片中间差半个纹素、到 u≈1 差将近 1 个纹素，颜色与参考
+    的细节错开（高频贴图上就是细线错位）。位移贴图仍用 `patch_grid`：规范要求面片边界上的
+    位移恒为 0，必须让第 0 / 最后一个纹素正好落在 u=0/1 上。
+    """
+    t = np.arange(int(n), dtype=np.float64) / float(n)
+    bu = np.stack([t ** i for i in range(4)], axis=-1) @ _MB
+    C = np.asarray(C, dtype=np.float64)
+    return np.einsum("vb,ua,bac->vuc", bu, bu, C)
+
+
 def ray_triangles(orig, dirs, tris):
     """Möller–Trumbore 向量化。返回 (t (R,T), bary (R,T,3), hit (R,T))。"""
     v0 = tris[None, :, 0, :]
@@ -891,7 +906,8 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             alpha_l.append(np.full((L, L), 255, np.uint8))
             continue
         # 颜色：每个纹素在正确三角形上找最近点的 UV（限制在本分量/本材质）
-        S, _du, _dv = patch_grid(C_all[p], L)
+        # 格点按金模型的取样约定取参数 i/L（见 patch_grid_color_points）。
+        S = patch_grid_color_points(C_all[p], L)
         # 取色限定在本片所属的原分量内：纽扣、蝴蝶结这类小件的面片离底下的衣服很近，
         # 不限定时最近的三角形常常是衣服的。只在取色三角形就是单元自己的三角形时才有分量信息。
         ct, cu, ctree = c["col_tris"], c["col_uv"], c["col_tree"]
