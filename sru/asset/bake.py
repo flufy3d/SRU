@@ -42,6 +42,11 @@ PRESETS = {
 N_MAX = 64
 LEVELS = (1, 2, 4, 8, 16, 32, 64)
 COLOR_BY_COMPONENT = True
+# M2.49：取色候选范围。
+#   "nearest"（默认）= 每个纹素在本分量内独立找最近原三角形（逐位不变）；
+#   "region"         = 先给每个面片在**原网格的连通区域**里定一个取色范围（见
+#                      `sru/asset/colorregion.py`），纹素只在区域 + 一圈余量里找最近点。
+COLOR_MODE = "nearest"
 COLOR_CONST_RANGE = 3.0  # 片内颜色极差不超过这么多灰度级时存成常数色片
 COLOR_UV_INSET_TEXELS = 1.0  # 取色的 UV 向所在三角形的重心收 1 个纹素（见 closest_uv）
 DISP_CAP_MM = 4.0           # 射线距离上限（每方向）的兜底值：只在没有几何信息时用
@@ -1184,9 +1189,14 @@ def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edg
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True,
                only_units=None, shared_edges: bool = False,
-               cap_mode=None, diag_rays: bool = False) -> BakeResult:
+               cap_mode=None, diag_rays: bool = False,
+               color_mode: str = None) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
+    if color_mode is None:
+        color_mode = COLOR_MODE
+    if color_mode not in ("nearest", "region"):
+        raise SystemExit(f"未知取色模式 {color_mode!r}（只能是 nearest 或 region）")
     if cap_mode is None:
         cap_mode = DISP_CAP_MODE
     per_patch = (str(cap_mode) == "patch")
@@ -1252,6 +1262,13 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                        col_comp=col_comp)
 
     comp_cache = {}
+    # M2.49 可选：沿原网格连通区域的取色（先建好每片的候选三角形区域）
+    region_index = {}
+    region_stats = None
+    if color_mode == "region":
+        from .colorregion import build_regions
+        region_index, region_stats = build_regions(units, patch_unit, offsets,
+                                                   C_all, ctx, verbose=verbose)
     # 试点 16x16：位移（后续放大到各等级）、无交点比例
     d16 = np.zeros((P, PILOT_N, PILOT_N))
     hit16 = np.zeros((P, PILOT_N, PILOT_N), dtype=bool)
@@ -1413,6 +1430,15 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                    if int(msk.sum()) >= 1 else None)
             if comp_cache[key] is not None:
                 ct, cu, ctree = comp_cache[key]
+        # M2.49：区域模式——纹素只在本片自己的原网格连通区域（+一圈余量）里找最近点。
+        # 区域为空 / 传播失败的面片退回上面那条「本分量最近点」。
+        if color_mode == "region":
+            regs = region_index.get(ui)
+            reg = regs[p - offsets[ui]] if regs is not None else None
+            if reg is not None and len(reg):
+                ct = c["col_tris"][reg]
+                cu = c["col_uv"][reg]
+                ctree = cKDTree(ct.mean(axis=1))
         tw = c["tex"][0].shape[1] if c["tex"][0] is not None else 1
         uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8,
                         inset=COLOR_UV_INSET_TEXELS / float(tw))
@@ -1451,6 +1477,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         res.ray_cls = ray_cls
         res.ray_d16 = ray_d16
     res.patch_cap_mm = cap_patch.astype(np.float32)
+    if region_stats is not None:
+        # 只有非默认模式才写进 META，保证默认（nearest）输出逐位不变。
+        res.stats["color_mode"] = color_mode
+        res.stats["color_region"] = region_stats
     if shared_edges and edge_tab is not None:
         cols, lens, estep, vdisp, vstep, est = _build_shared_edge_arrays(
             edge_tab, np.asarray(levels), edge_lines, corner_val, need_edge)

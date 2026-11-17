@@ -76,6 +76,7 @@ VIEW_SIZE = 512
 HEIGHT_FRACTION = 0.80
 WIDTH_FRACTION = 0.92
 COLOR_PX_RADIUS = 1
+COLOR_MODE_G = "nearest"     # M2.49：nearest / region（透传给 bake_asset）
 
 # 与 scripts/m2_4b_cage.py 相同的几何门槛（不是例外表，只是几何常数）
 CREASE_ANGLE = 50.0
@@ -195,7 +196,7 @@ def view_camera(view):
 
 
 def aggregate_views(views, keys=("iou", "depth_p50", "depth_p95",
-                                 "color_mae", "color_mae_1px",
+                                 "color_mae", "color_mae_1px", "color_dots",
                                  "iou_nodisp", "depth_p50_nodisp", "depth_p95_nodisp",
                                  "color_mae_nodisp", "color_mae_1px_nodisp")):
     """把 7 个视角的指标汇总成 mean / worst（IoU 取最小，误差取最大）。"""
@@ -763,7 +764,8 @@ def build_subset_asset(units, model, budget=5000, verbose=False, disp_mode="zero
                              # `cap_mode="patch"`）：否则实验台的 shared 档不是资产里的
                              # 那个模式，数字不能用来选档。zero 保持 None（不变）。
                              cap_mode=(("patch" if disp_mode == "shared" else None)
-                                       if cap_mode is None else cap_mode))
+                                       if cap_mode is None else cap_mode),
+                             color_mode=COLOR_MODE_G)
     bake_s = time.time() - t0
     asset.bake_level_log2 = np.log2(res.levels).astype(np.uint8)
     asset.bake_disp_step_q16 = np.asarray(res.step_q16, dtype=np.int32)
@@ -932,6 +934,12 @@ def measure_view(asset, maps, cam, ref_mask, ref_depth, ref_rgb, want_images=Fal
             out["color_mae_1px"] = E.color_mae_shift(rgb, ref_rgb, bothc, ref_mask,
                                                      radius=COLOR_PX_RADIUS)
             out["color_pixels"] = int(bothc.sum())
+            # M2.49：孤立色点（单零件口径，类别只有一个）
+            import m2_48_eval as E48
+            dots, _bycat = E48.isolated_color_dots(
+                rgb, ref_rgb, bothc, ref_mask, np.zeros(bothc.shape, np.int32),
+                ["part"])
+            out["color_dots"] = int(dots)
             if want_images:
                 img = np.full(gmask.shape + (3,), 235, np.uint8)
                 img[bothc] = rgb[bothc]
@@ -975,7 +983,7 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
     tim = {}
     label = label or ratio_label(ratio)
     row = {"ratio": float(ratio), "label": label, "target_points": int(target),
-           "disp_mode": disp_mode}
+           "disp_mode": disp_mode, "color_mode": COLOR_MODE_G}
     tag_dir = part_dir / label
     tag_dir.mkdir(parents=True, exist_ok=True)
 
@@ -991,7 +999,8 @@ def run_ratio(units, spec, ratio, target, model, views, part_dir, current_patche
                 and cached.get("label") == label
                 and int(cached.get("target_points", -1)) == int(target)
                 and cached.get("route") == route
-                and cached.get("disp_mode", "zero") == disp_mode):
+                and cached.get("disp_mode", "zero") == disp_mode
+                and cached.get("color_mode", "nearest") == COLOR_MODE_G):
             sig = _cage_signature(tag_dir / "cage.npz")
             if sig:
                 cached["_sig"] = sig
@@ -1244,7 +1253,11 @@ def main(argv=None):
     ap.add_argument("--skip-images", action="store_true")
     ap.add_argument("--disp-mode", choices=["zero", "shared"], default="zero",
                     help="位移边界规则：zero = 0.4.0（边界恒 0）；shared = M2.44 原型")
+    ap.add_argument("--color-mode", choices=["nearest", "region"], default="nearest",
+                    help="M2.49 取色模式（透传给 bake_asset）")
     a = ap.parse_args(argv)
+    global COLOR_MODE_G
+    COLOR_MODE_G = a.color_mode
 
     if a.backend == "cuda":
         try:

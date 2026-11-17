@@ -148,7 +148,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
                   verbose: bool = False, bake: bool = True,
                   bake_units=None, disp_edge: str = "zero",
-                  cage_dir: Path | None = None, fit_dir: Path | None = None) -> SruAsset:
+                  cage_dir: Path | None = None, fit_dir: Path | None = None,
+                  color_mode: str = "nearest") -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
@@ -337,7 +338,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                              budget=budget, verbose=verbose,
                              only_units=(set(bake_units) if bake_units else None),
                              shared_edges=shared_edges,
-                             cap_mode=("patch" if shared_edges else None))
+                             cap_mode=("patch" if shared_edges else None),
+                             color_mode=color_mode)
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -429,6 +431,8 @@ def main(argv=None):
     ap.add_argument("--bake-units", nargs="*", default=None,
                     help="调试：只烘焙这些单元（其余存常数），用于快速迭代")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    ap.add_argument("--color-mode", choices=("nearest", "region"), default="nearest",
+                    help="取色候选范围：nearest（默认，逐位不变）/ region（M2.49 沿原网格连通区域）")
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
                     help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
                          "shared = 公共边共用位移（M2.44/M2.45）")
@@ -444,7 +448,7 @@ def main(argv=None):
                           model_path=a.model, verbose=a.verbose,
                           bake=not a.no_bake, bake_units=a.bake_units,
                           disp_edge=a.disp_edge, cage_dir=a.cage_dir,
-                          fit_dir=a.fit_dir)
+                          fit_dir=a.fit_dir, color_mode=a.color_mode)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     de = asset.disp_edge

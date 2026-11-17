@@ -44,8 +44,14 @@ import m2_5_eval as E  # noqa: E402
 DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 REF_DIR = REPO / "tmp" / "m248_eval" / "ref"
 
-SHOT_SIZE = {"upper": (800, 600), "face": (800, 600), "full": (800, 600)}
+SHOT_SIZE = {"upper": (800, 600), "face": (800, 600), "full": (800, 600),
+             "face_closeup": (420, 420), "mouth_closeup": (480, 480)}
 ORBIT_SIZE = 512
+# M2.49：孤立色点。每像素的颜色差先按 1 像素错位口径取 (3x3) 邻域最小，
+# 超过 COLOR_DOT_THRESHOLD 且 3x3 窗口里多数像素不超阈 -> 孤立色点。
+COLOR_DOT_THRESHOLD = 40.0
+COLOR_DOT_MAX_BAD_NEIGHBORS = 4      # 3x3 窗口（含自己）里超过阈值的像素上限
+CLOSEUP_SHOTS = ("face_closeup", "mouth_closeup")
 ORBIT_AZIMUTHS = (0, 45, 90, 135, 180, 225, 270, 315)
 ORBIT_TOP_AZIMUTHS = (0, 90, 180, 270)
 ORBIT_TOP_ELEV = 20.0
@@ -58,7 +64,7 @@ TOL_CAT = 0.0005
 TOL_REL = 0.02
 TOL_HOLE = 0.0005                        # 0.05%
 METRICS = ("iou", "category_agreement", "depth_median_mm", "depth_p95_mm",
-           "color_mae_1px", "color_mae")
+           "color_mae_1px", "color_mae", "color_dots")
 
 
 def direction_vector(azimuth_deg, elevation_deg):
@@ -83,6 +89,8 @@ def view_list(shots=("upper", "face", "full"), orbit=True):
     """[(视角名, 类别, 相机)]：类别是 shot / orbit。"""
     out = []
     for preset in shots:
+        if preset in CLOSEUP_SHOTS:
+            continue                    # 近景相机需要模型单元，在 Harness 里加
         w, h = SHOT_SIZE[preset]
         out.append((f"shot_{preset}", "shot",
                     E.make_camera(preset, w, h), preset))
@@ -98,9 +106,68 @@ def view_list(shots=("upper", "face", "full"), orbit=True):
     return out
 
 
+def closeup_camera(name, units, model):
+    """近景相机：脸部与 `scripts/m2_48_cmp.py` 的 face 相同；嘴部沿用
+    `tmp/exprcmp.py` 的机位（fov 4°、cy 1.45、480×480）。"""
+    from sru.raster import Camera, look_at
+    if name == "face_closeup":
+        import m2_46_cmp as C46
+        w, h = SHOT_SIZE[name]
+        return C46.cameras(units, model, w)["face"]
+    if name == "mouth_closeup":
+        w, h = SHOT_SIZE[name]
+        return Camera(width=w, height=h, fov_y_deg=4.0,
+                      view=look_at((0.0, 1.45, 1.45), (0.0, 1.45, 0.0)))
+    raise KeyError(name)
+
+
 # --------------------------------------------------------------------------- #
 # 参考图与单视角度量
 # --------------------------------------------------------------------------- #
+
+def color_shift_map(rgb, ref_rgb, ref_mask, radius=1):
+    """每个像素在参考图 (2r+1)² 邻域里的最小三通道平均差（1 像素错位口径）。"""
+    g = np.asarray(rgb, dtype=np.float64)
+    r = np.asarray(ref_rgb, dtype=np.float64)
+    h, w = r.shape[:2]
+    best = np.full((h, w), np.inf)
+    R = int(radius)
+    rp = np.pad(r, ((R, R), (R, R), (0, 0)), mode="edge")
+    mp = np.pad(np.asarray(ref_mask, dtype=bool), ((R, R), (R, R)), constant_values=False)
+    for dy in range(2 * R + 1):
+        for dx in range(2 * R + 1):
+            d = np.abs(g - rp[dy:dy + h, dx:dx + w]).mean(axis=-1)
+            d[~mp[dy:dy + h, dx:dx + w]] = np.inf
+            best = np.minimum(best, d)
+    return best
+
+
+def isolated_color_dots(rgb, ref_rgb, mask, ref_mask, cat, cats,
+                        threshold=COLOR_DOT_THRESHOLD,
+                        max_bad=COLOR_DOT_MAX_BAD_NEIGHBORS):
+    """孤立色点：1 像素错位口径的颜色差 > threshold，且 3×3 窗口里多数像素不超阈。
+
+    返回 (总数, {类别名: 数量})。`mask` 是「两边都有覆盖且类别一致」的像素（与
+    `color_mae_1px` 同一个集合），所以轮廓/遮挡差 1 像素的地方不会算进来。
+    阈值与邻域判据见模块顶部的 COLOR_DOT_*。
+    """
+    mask = np.asarray(mask, dtype=bool)
+    best = color_shift_map(rgb, ref_rgb, ref_mask, radius=1)
+    bad = mask & np.isfinite(best) & (best > float(threshold))
+    h, w = mask.shape
+    cnt = np.zeros((h, w), np.int32)
+    p = np.pad(bad.astype(np.int32), 1)
+    for dy in range(3):
+        for dx in range(3):
+            cnt += p[dy:dy + h, dx:dx + w]
+    iso = bad & (cnt <= int(max_bad))
+    by_cat = {}
+    if iso.any():
+        c = np.asarray(cat)[iso]
+        for ci, n in zip(*np.unique(c, return_counts=True)):
+            by_cat[cats[int(ci)] if int(ci) >= 0 else "其它"] = int(n)
+    return int(iso.sum()), by_cat
+
 
 class Harness:
     """原模型参考图（按视角缓存）+ 资产渲染度量。"""
@@ -113,6 +180,10 @@ class Harness:
         self.units = list(build_unit_set(self._model).units)
         self.cats, _ = E.category_table()
         self._uvtex = None
+        for preset in shots:
+            if preset in CLOSEUP_SHOTS:
+                cam = closeup_camera(preset, self.units, self._model)
+                self.views.append((f"shot_{preset}", "shot", cam, preset))
 
     @property
     def uvtex(self):
@@ -171,9 +242,13 @@ class Harness:
                                       - rrgb[bothc].astype(np.float64)).mean())
                           if bothc.any() else 0.0)
         m["color_mae_1px"] = E.color_mae_shift(rgb, rrgb, bothc, rmask, radius=1)
+        dots, dots_cat = isolated_color_dots(rgb, rrgb, bothc, rmask, gcat, self.cats)
+        m["color_dots"] = dots
+        m["color_dots_by_cat"] = dots_cat
         m["covered_pixels"] = int(gmask.sum())
         m["render_s"] = round(time.time() - t0, 2)
         out = {k: m[k] for k in METRICS}
+        out["color_dots_by_cat"] = dots_cat
         if want_image:
             out["_rgb"] = rgb
             out["_mask"] = gmask
@@ -228,6 +303,13 @@ def aggregate_orbit(views):
             out[f"frame_{frame}"][k + "_mean"] = float(np.mean(vals))
             out[f"frame_{frame}"][k + "_worst"] = (
                 float(min(vals)) if k in ("iou", "category_agreement") else float(max(vals)))
+    # 孤立色点按类别汇总（所有环绕视角相加），便于看是哪个零件在冒点
+    by_cat = {}
+    for v in views.values():
+        for c, n in (v.get("color_dots_by_cat") or {}).items():
+            by_cat[c] = by_cat.get(c, 0) + int(n)
+    if by_cat:
+        out["color_dots_by_cat"] = by_cat
     return out
 
 
@@ -247,6 +329,13 @@ def compare(cand: dict, base: dict, tol_iou=TOL_IOU, tol_cat=TOL_CAT, tol_rel=TO
         if c is None or b is None:
             return
         metric = name.rsplit(".", 1)[-1]      # 项目名是 "<镜头/汇总>.<指标>"
+        if metric == "color_dots":
+            # 孤立色点：验收镜头（含近景）允许 +2 个；环绕汇总按 +2% 判定。
+            lim = 2.0 if name.startswith("shot_") else max(2.0, 0.02 * abs(float(b)))
+            items[name] = {"cand": float(c), "base": float(b),
+                           "delta": float(c) - float(b), "rel": _rel(c, b),
+                           "ok": bool(float(c) <= float(b) + lim)}
+            return
         if metric in ("iou", "category_agreement"):
             tol = tol_iou if metric == "iou" else tol_cat
             delta = float(c) - float(b)
@@ -349,7 +438,8 @@ def main(argv=None):
     ap.add_argument("--tag", default=None)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    ap.add_argument("--shots", nargs="+", default=["upper", "face", "full"])
+    ap.add_argument("--shots", nargs="+",
+                    default=["upper", "face", "full", "face_closeup", "mouth_closeup"])
     ap.add_argument("--no-orbit", action="store_true")
     ap.add_argument("--views", nargs="+", default=None,
                     help="只评这些视角（视角名，见 view_list；默认全部）")
