@@ -20,6 +20,18 @@ from .stencil import (build_stencils, check_patch_geometry, describe_patch_probl
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 
+# 烘焙等级下限（按材质类别）。compile_asset 与离线实验工具共用同一张表，
+# 改这里就是改生产规则；scripts/m2_42_rd.py 只读它，不自带例外表。
+BAKE_LEVEL_FLOORS = {
+    "头发-主发块": 32, "头发-摇摆束": 32, "衣服-上身": 32, "衣服-下身": 32,
+    "衣服-裙摆": 32, "配饰": 32, "配饰-丝带": 32, "配饰-鲸尾": 32,
+    "眼睛-眼白": 32, "眼睛-虹膜": 32, "眼睛-高光": 32,
+    "眉毛": 32, "睫毛": 32, "脸皮": 16, "口内-牙": 16, "口内-唇": 32,
+    # 舌头表面是逐片常数色时近景有斜向色带（M2.36 第 4 节），和嘴唇一样给 32 级
+    "口内-舌": 32,
+}
+BAKE_LEVEL_MAX = 32
+
 CATEGORY_COLOR = {
     "脸皮": (224, 170, 150),
     "脸部-额头": (224, 180, 160),
@@ -289,14 +301,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         from .stencil import patch_control_points
         levels = visible_levels(asset)
         # 类别下限（只对可见片）与等级上限，控制存储
-        floors = {
-            "头发-主发块": 32, "头发-摇摆束": 32, "衣服-上身": 32, "衣服-下身": 32,
-            "衣服-裙摆": 32, "配饰": 32, "配饰-丝带": 32, "配饰-鲸尾": 32,
-            "眼睛-眼白": 32, "眼睛-虹膜": 32, "眼睛-高光": 32,
-            "眉毛": 32, "睫毛": 32, "脸皮": 16, "口内-牙": 16, "口内-唇": 32,
-            # 舌头表面是逐片常数色时近景有斜向色带（M2.36 第 4 节），和嘴唇一样给 32 级
-            "口内-舌": 32,
-        }
+        floors = BAKE_LEVEL_FLOORS
         vis = np.asarray(getattr(asset, "_vis_edge", np.zeros(int(asset.num_patches))), dtype=np.int64)
         cat_of_patch = [units[int(i)].category for i in patch_unit]
         # 三个预设镜头都看不到、但近景（张嘴表情）会看到的片：下限不受可见性限制。
@@ -304,7 +309,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         # 张嘴近景上就成了逐片色块（M2.36 第 4 节的斜向色带）。
         levels = apply_level_floors(levels, vis, cat_of_patch, floors,
                                     always_floor=("口内-舌",))
-        levels = np.minimum(levels, 32)
+        levels = np.minimum(levels, BAKE_LEVEL_MAX)
         C_all = patch_control_points(V, st)
         bake_res = bake_asset(units, C_all, patch_unit, model, levels=levels,
                              budget=budget, verbose=verbose,
