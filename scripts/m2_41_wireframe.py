@@ -286,6 +286,7 @@ def draw_wire(img, pid, interior_color=LINE_INTERIOR, silhouette_color=LINE_SILH
 # ---------------------------------------------------------------- 资产渲染
 
 def render_asset(asset, cam, want_color):
+    from sru.asset.render import render_kwargs
     dm, cm, _am = E.dense_maps(asset)
     fr = golden.render_stencil(
         np.asarray(asset.control_points, dtype=np.int64),
@@ -294,7 +295,7 @@ def render_asset(asset, cam, want_color):
         stencil_frac_bits=int(asset.stencil_frac_bits),
         double_sided=np.asarray(asset.patch_double_sided),
         flip=np.asarray(asset.patch_flip), visibility="microquad",
-        disp_map=dm, disp_step_q16=np.asarray(asset.bake_disp_step_q16, np.int64),
+        **render_kwargs(asset, disp_map=dm),
     )
     pid = np.asarray(fr.patch_id, dtype=np.int64)
     depth_q16 = np.asarray(fr.depth, dtype=np.int64)

@@ -59,7 +59,9 @@ def test_bake_plane_height_within_quant_step():
                                     cap_mm=8.0)
     t = np.linspace(0.0, 1.0, N)
     uu, vv = np.meshgrid(t, t)  # (v,u)
-    truth = 2e-3 * uu - 1e-3 * vv
+    # M2.46：烘焙的默认方向改成**金模型法线**（`cross(∂/∂u, ∂/∂v)`）。这个平片的
+    # 法线是 (0,0,-1)，所以「把面片推到 +z 高度场 h」的位移是 -h（模值不变）。
+    truth = -(2e-3 * uu - 1e-3 * vv)
     assert hit.mean() > 0.5
     assert np.max(np.abs(d - truth)[hit]) < 1e-9
     # 量化：step 由最大位移决定，重建误差 ≤ step/2
@@ -151,8 +153,11 @@ def test_displacement_moves_depth_by_exact_q16(plane_scene):
     b = np.asarray(base.depth)[inner]
     m = np.asarray(moved.depth)[inner]
     diff = np.median(m) - np.median(b)
-    # 沿 +z（朝相机）位移 -1800 Q16 -> 深度增加 1800（Q16 距离）
-    assert abs(float(diff) - 1800.0) <= 1.5
+    # M2.46：位移沿**金模型法线** n。这个平面片的 n = (0,0,-1)（法线背向相机），
+    # d = -1800 表示沿 −n = +z 移动 1800 Q16（朝相机），所以深度**减少** 1800。
+    # 修之前渲染侧写成 `d_q += d·n_z`（d_q 是深度 = −z），得到 +1800：那是与烘焙
+    # 侧 `dir_sign=+1` 相互抵消后的结果，横向分量是反的（M2.45 第 11.4 条）。
+    assert abs(float(diff) + 1800.0) <= 1.5
 
 
 def test_alpha_cutout_circle(plane_scene):
@@ -337,7 +342,9 @@ def test_two_stage_cap_reaches_surface_beyond_first_pass():
     d1, _r, _a, h1 = bk.bake_patch(C, 8, C.reshape(-1, 3), cap_mm=2.0,
                                    cap_probe_mm=20.0, **kw)
     assert h1.all()
-    assert np.max(np.abs(d1 + 0.006)) < 1e-9
+    # 原曲面在 z=-6 mm、平片法线是 -z ⇒ 沿法线的位移是 +6 mm（M2.46 方向约定；
+    # 修之前是 -6 mm，模值相同）
+    assert np.max(np.abs(d1 - 0.006)) < 1e-9
 
 
 def test_nohit_falls_back_to_normal_projection():
@@ -352,4 +359,6 @@ def test_nohit_falls_back_to_normal_projection():
     assert h0.mean() == 0.0 and np.allclose(d0, 0.0)
     d1, _r, _a, h1 = bk.bake_patch(C, 6, C.reshape(-1, 3), nohit_fallback=True, **kw)
     assert h1.mean() == 0.0                      # 射线确实没打到
-    assert np.max(np.abs(d1 + 0.002)) < 1e-9     # 投影 = -2 mm
+    # 投影沿**金模型法线**（这里 (0,0,-1)）量：原曲面在 -2 mm 处 ⇒ +2 mm
+    # （M2.46 方向约定；修之前是 -2 mm，模值相同）
+    assert np.max(np.abs(d1 - 0.002)) < 1e-9

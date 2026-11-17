@@ -673,7 +673,7 @@ def _nohit_projection(pts, dirs, tris, comp_ids=None, comps=None, cap_mm=None):
 
 def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
                cap_mm=DISP_CAP_MM, tree=None, cap_probe_mm=None,
-               nohit_fallback=False, diag=None, dir_sign=1.0,
+               nohit_fallback=False, diag=None, dir_sign=-1.0,
                validate_hits=False):
     """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。
 
@@ -1200,9 +1200,12 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     ray_miss = np.zeros(P)
     ray_cls = np.zeros((P, PILOT_N, PILOT_N), dtype=np.int8) if diag_rays else None
     ray_d16 = np.zeros((P, PILOT_N, PILOT_N), dtype=np.float32) if diag_rays else None
-    # M2.45：共享边模式下位移方向改用金模型的叉积顺序（-patch_grid 的 n）。
-    # 默认模式保持原样（逐位不变），见结果文档里「方向符号」一节。
-    dir_sign = -1.0 if shared_edges else 1.0
+    # M2.46：烘焙的射线方向统一沿**金模型法线** `cross(∂/∂u, ∂/∂v)`
+    # （`normal.normal_from_tangents`）。`patch_grid` 的 `cross(du, dv)` 与它相差
+    # 180°，所以这里固定取 -1。M2.45 之前默认模式取 +1，与渲染侧
+    # `d_q += d·n_z`（`d_q` 是深度 = −z）相互抵消，只对正对相机的面片成立；
+    # 两边一起修正后（见 `fill.prepare`）位移沿真法线。
+    dir_sign = -1.0
     validate_hits = bool(shared_edges)
     for p in range(P):
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
@@ -1394,7 +1397,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         res.edge_step_q16 = estep
         res.vert_disp = vdisp
         res.vert_step_q16 = vstep
-        res.stats["shared_edges"] = est
+        res.stats["disp_edge_stats"] = est
         res.stats["edge_reason"] = dict(edge_tab["stats"].get("reason", {}))
         _write_edges_into_maps(res, edge_tab, cols, lens, estep, vdisp, vstep)
     _average_seams(res, units, patch_unit, offsets, do_disp=not shared_edges)

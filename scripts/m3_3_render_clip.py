@@ -89,6 +89,7 @@ def bust_camera(size) -> Camera:
 def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
     """带位移与烘焙颜色的一帧（纯底色，不加光照），背景浅灰。"""
     from sru import golden, quantize
+    from sru.asset.render import render_kwargs
     dm, cm = maps
     frame = golden.render_stencil(
         np.asarray(ctrl, dtype=np.int64),
@@ -97,7 +98,7 @@ def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
         stencil_frac_bits=int(asset.stencil_frac_bits),
         double_sided=np.asarray(asset.patch_double_sided),
         flip=np.asarray(asset.patch_flip), visibility="microquad",
-        disp_map=dm, disp_step_q16=np.asarray(asset.bake_disp_step_q16, dtype=np.int64),
+        **render_kwargs(asset, disp_map=dm),
     )
     rgb, keep = golden.deferred_color(frame, color_map=cm, ambient=255, diffuse=0)
     img = np.full(rgb.shape, 235, np.uint8)

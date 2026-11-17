@@ -601,7 +601,11 @@ def make_cage_units(units, cage_by_name, flags):
     out = []
     for u in units:
         v, q, cc, ce = cage_by_name[u.safe_name]
-        ov, ot, _vc, oc = concat_unit_orig([u])
+        # M2.46：这里必须是**逐顶点**的分量编号（第 3 项），不是逐三角形的（第 4 项）。
+        # `bake_asset` 用 `orig_comp[tris[:, 0]]` 由它导出逐三角形的分量：
+        # 传成逐三角形数组时长度与顶点数不符，索引出来的是别的三角形的分量，
+        # 取色就被限制到错误的原网格分片上（主发块刘海正面因此取到内层发根的深蓝）。
+        ov, ot, oc, _tc = concat_unit_orig([u])
         f = flags.get(u.safe_name, {})
         out.append(CageUnit(u.safe_name, u.category, u.group,
                             v, q, ov, ot, int(len(v)), [u.safe_name],

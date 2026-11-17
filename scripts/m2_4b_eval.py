@@ -140,6 +140,8 @@ def recolor(frame, asset):
 
 
 def render_golden(asset, cam, rate=1.0):
+    """纯几何渲染（不带烘焙位移）。资产带共享边块时这条通路不受影响：
+    没有 disp_map 就没有位移，边界规则不参与（见 `sru.asset.render.render_kwargs`）。"""
     cam_q = quantize.quantize_camera(cam, rate=rate)
     return golden.render_stencil(
         np.asarray(asset.control_points, dtype=np.int64),
@@ -285,8 +287,11 @@ def part_error(budget, fit_root):
     return out
 
 
-def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
-    asset_path = REPO / "tmp" / f"mingyue_{budget}.sru"
+def evaluate_budget(budget, model_units, images_only=False, out_dir=None,
+                    asset_path=None):
+    if asset_path is None:
+        asset_path = REPO / "tmp" / f"mingyue_{budget}.sru"
+    asset_path = Path(asset_path)
     if not asset_path.exists():
         print("missing", asset_path)
         return None
@@ -464,6 +469,8 @@ def evaluate_budget(budget, model_units, images_only=False, out_dir=None):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--budgets", type=int, nargs="+", default=[5000, 4000, 3000])
+    ap.add_argument("--asset", type=Path, default=None,
+                    help="只评估这一个资产（默认按 budget 取 tmp/mingyue_<budget>.sru）")
     ap.add_argument("--images-only", action="store_true")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--out-dir", type=Path, default=REPO / "docs" / "images")
@@ -472,7 +479,8 @@ def main(argv=None):
     units = build_unit_set(model).units
     all_res = {}
     for b in a.budgets:
-        r = evaluate_budget(b, units, images_only=a.images_only, out_dir=a.out_dir)
+        r = evaluate_budget(b, units, images_only=a.images_only, out_dir=a.out_dir,
+                            asset_path=a.asset)
         if r:
             all_res[str(b)] = r
     if not a.images_only:

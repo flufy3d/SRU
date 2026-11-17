@@ -66,6 +66,8 @@ def main(argv=None):
         new_lo = RD.read_back(NEW / RD.part_key(part), r_lo)
         new_mid = RD.read_back(NEW / RD.part_key(part), r_mid)
         new_hi = RD.read_back(NEW / RD.part_key(part), r_hi)
+        if new_hi is None:   # 笼已抽到地板（例如脸皮 0.35 与 0.5 逐位相同）
+            new_hi, r_hi = new_mid, r_mid + "（笼同）"
         if any(x is None for x in (old_lo, old_mid, new_lo, new_mid, new_hi)):
             print("skip", part)
             continue

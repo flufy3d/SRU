@@ -912,19 +912,13 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
                     iu_g, iv_g, su_g, sv_g, ku_g, kv_g, nu1, nv1, disp_edge)
             dq = (a - int(disp_zero)) * step            # Q16 米
             nx = nrm.reshape(-1)
-            # 沿法线位移：x += d*n（法线 Q1.14）
+            # 沿法线位移：x += d*n（法线 Q1.14）。`d_q` 存的是**深度** = −z，所以 z 分量
+            # 的更新取负号（Δ深度 = −d·n_z）。M2.46：两种边界模式共用这一套方向约定。
+            # M2.45 之前默认分支写成 `+=`，与烘焙侧 `cross(du,dv)` 的 180° 相互抵消：
+            # 正对相机的面片恰好对、掠射面片横向位移反号（M2.45 第 11.4 条）。
             x_q = x_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[0::3], 1 << 14))
             y_q = y_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[1::3], 1 << 14))
-            if disp_edge is None:
-                # 0.4.0 路径（逐位不变）。注意这里 `d_q` 存的是**深度** = -z，所以
-                # 「沿法线位移」的 z 分量在这里被取反，实际方向是 (nx, ny, -nz)。
-                d_q = d_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
-            else:
-                # M2.45：共享边模式（新规则）按真正的法线方向位移。d_q 是深度 = -z，
-                # z 分量要取负号才是 +d*n；否则掠射面片（|nz| 小）的横向位移会反号
-                # （M2.45 结果文档：默认路径这个符号与烘焙法线的符号相互抵消，只对
-                # 正对相机的面成立）。
-                d_q = d_q.reshape(-1) - _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
+            d_q = d_q.reshape(-1) - _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
             d_q = d_q.reshape(M, nv1, nu1)
             xx = x_q.reshape(M, nv1, nu1)
             yy = y_q.reshape(M, nv1, nu1)

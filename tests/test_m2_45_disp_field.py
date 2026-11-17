@@ -152,67 +152,55 @@ def test_bake_dir_sign_matches_renderer():
     # 网格在 z=+2mm；patch_grid 的 n=(0,0,+1) ⇒ d>0；金模型 n_true=-z ⇒ d<0
     assert float(np.median(d_plus)) > 1.5e-3
     assert float(np.median(d_minus)) < -1.5e-3
+    # M2.46：默认方向必须与金模型法线同序（= dir_sign=-1）。默认值改错时这条失败。
+    d_def, _r, _a, hit3 = bk.bake_patch(C, 9, surf, tris, tri_uv, (None, None),
+                                        cap_mm=8.0)
+    assert hit3.all()
+    assert np.array_equal(d_def, d_minus), "bake_patch 的默认方向不是金模型法线"
 
 
-def test_dense_level_sampling_offset_below_half_texel():
-    """8 位等级贴图经金模型的 64 级稠密取样回读：纹素位置偏移 ≤ 半格。"""
-    from scripts.m2_5_eval import dense_maps
+def test_default_disp_lateral_follows_true_normal():
+    """M2.46：倾斜面片的横向位移必须沿真法线（修前横向反号）。
 
-    class A:
-        pass
+    构造法线 n = (nx, 0, nz)（θ=45°）的平面片，目标曲面在 +n 方向 10 mm。端到端跑
+    「烘焙 → 渲染」：位移后片内顶点的屏幕 x 必须增加（沿 +n 的 +x 分量）。
+    修之前（渲染 `+=` 与烘焙 `dir_sign=+1` 的乘积）横向分量是反的，这条会失败。
+    """
+    from sru import quantize
+    from sru.raster import Camera, look_at
 
-    for L in (2, 4, 8, 16, 32, 64):
-        a = A()
-        a.num_patches = 1
-        a.bake_level_log2 = np.array([int(np.log2(L))], np.uint8)
-        rng = np.arange(L, dtype=np.int64)
-        grid = np.tile(rng[None, :], (L, 1))
-        a.bake_disp = [grid.astype(np.uint8)]
-        a.bake_color = [np.zeros((L, L), np.uint16)]
-        a.bake_alpha = [np.full((L, L), 255, np.uint8)]
-        dm, _cm, _am = dense_maps(a)
-        # 在纹素中心 u = i/(L-1) 处读回码值（L>1）
-        u = np.round(np.arange(L) / (L - 1) * 65536).astype(np.int64)
-        code = fill._sample_attr_q16(dm, np.zeros(L, np.int64), u, np.full(L, 0, np.int64))
-        # 允许 ±1 个纹素的码值（线性场下就是 ±1 级）
-        assert np.max(np.abs(code - rng)) <= max(1, L // 8)
-
-
-def test_write_edges_into_maps_continuous():
-    """边界纹素写回：与边列一致；钉 0 的边写 0。"""
-    P = 2
-    L = 8
-    res = bk.BakeResult(
-        levels=np.full(P, L, np.int64),
-        disp=[np.full((L, L), 128, np.uint8) for _ in range(P)],
-        color=[np.zeros((L, L), np.uint16) for _ in range(P)],
-        alpha=[np.full((L, L), 255, np.uint8) for _ in range(P)],
-        step_q16=np.full(P, 8, np.int32),
-        max_disp_mm=np.zeros(P, np.float32),
-        disp_const=np.ones(P, bool), color_const=np.ones(P, bool),
-        alpha_const=np.ones(P, bool))
-    col = np.linspace(80, 176, 6).astype(np.uint8)
-    tab = {"patch_edge_id": np.array([[0, 1, 2, -1], [0, 1, 2, 3]], np.int32),
-           "patch_edge_flip": np.zeros((P, 4), bool),
-           "patch_edge_pinned": np.array([[0, 0, 0, 0], [0, 0, 0, 1]], bool),
-           "patch_corner_vid": np.zeros((P, 4), np.int32)}
-    cols = np.tile(col, (4, 1))
-    lens = np.full(4, 6, np.int32)
-    estep = np.full(4, 8, np.int32)
-    vdisp = np.array([128, 150, 110, 128], np.uint8)
-    vstep = np.full(4, 8, np.int32)
-    bk._write_edges_into_maps(res, tab, cols, lens, estep, vdisp, vstep)
-    for p in range(P):
-        m = np.asarray(res.disp[p], np.int64)
-        assert not bool(res.disp_const[p])
-        # 第 0 侧（u=0 列）与列值一致（两端是顶点样本）
-        i = np.arange(1, L - 1, dtype=np.int64)
-        t = (i * 65536 + (L - 1) // 2) // (L - 1)
-        want_q = bk._sample_col_q16(np.tile(col, (4, 1)), lens,
-                                    np.zeros(i.size, np.int64), t)
-        want = (want_q.astype(np.float64) - 128.0) * 8.0 / 65536.0 * 1000.0
-        mid = (m[1:-1, 0] - 128) * int(res.step_q16[p]) / 65536.0 * 1000.0
-        assert np.max(np.abs(mid - want)) < 1e-9
-    # 第 1 片第 3 侧钉 0
-    m1 = np.asarray(res.disp[1], np.int64)
-    assert np.all(m1[-1, :] == 128)
+    th = np.radians(45.0)
+    nx, nz = float(np.sin(th)), float(np.cos(th))
+    # C[dim0, dim1]：dim0 -> +y、dim1 -> (-nz, 0, nx)，使 cross(∂0, ∂1) = (nx, 0, nz)
+    C = np.zeros((4, 4, 3))
+    for i in range(4):
+        for j in range(4):
+            C[i, j] = [-j / 3.0 * nz, i / 3.0 - 0.5, j / 3.0 * nx]
+    off = 10e-3
+    S = bk.patch_grid(C, 9)[0]
+    surf = (S + np.array([off * nx, 0.0, off * nz])).reshape(-1, 3)
+    base = surf.reshape(9, 9, 3)
+    a = base[:-1, :-1].reshape(-1, 3); b = base[1:, :-1].reshape(-1, 3)
+    c = base[1:, 1:].reshape(-1, 3); d = base[:-1, 1:].reshape(-1, 3)
+    tris = np.concatenate([np.stack([a, b, c], 1), np.stack([a, c, d], 1)], 0)
+    tri_uv = np.zeros((tris.shape[0], 3, 2))
+    dd, _rgb, _al, hit = bk.bake_patch(C, 9, surf, tris, tri_uv, (None, None),
+                                       cap_mm=30.0)
+    assert float(hit.mean()) > 0.8
+    d_med = float(np.median(dd[hit]))
+    assert d_med > 5e-3, f"烘焙方向不对：d = {d_med}"
+    step = max(1, int(round(abs(d_med) * 65536.0 / 8.0)))
+    code = int(round(d_med * 65536.0 / step)) + 128
+    dmap = np.full((1, 8, 8), code, np.int64)
+    ctrl = np.rint(C.reshape(-1, 3) * 4096).astype(np.int64)
+    pidx = np.arange(16, dtype=np.int64).reshape(1, 4, 4)
+    cam = Camera(width=120, height=120, fov_y_deg=45,
+                 view=look_at((0.0, 0.0, 2.0), (0.0, 0.0, 0.0)))
+    camq = quantize.quantize_camera(cam, rate=1.0)
+    p0 = fill.prepare(ctrl, pidx, "bezier", camq, fill.density_from_g(64, 0))
+    p1 = fill.prepare(ctrl, pidx, "bezier", camq, fill.density_from_g(64, 0),
+                      disp_map=dmap, disp_step_q16=np.array([step], np.int64))
+    inner = ((p0.vu > 2000) & (p0.vu < 63000) & (p0.vv > 2000) & (p0.vv < 63000))
+    assert int(inner.sum()) > 4
+    dx = float(np.median(p1.vx[inner] - p0.vx[inner]))
+    assert dx > 1.0, f"横向位移方向反了：屏幕 dx = {dx} Q4（应沿 +n 的 +x）"

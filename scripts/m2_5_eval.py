@@ -213,6 +213,7 @@ def metrics(gmask, gcat, gdepth, rmask, rcat, rdepth, cats):
     gold_px = np.bincount(gcat[gmask].astype(np.int64), minlength=ncat)
     inter_px = np.bincount(rcat[both & (gcat == rcat)].astype(np.int64), minlength=ncat)
     split = {}
+    per_depth = {}
     for i, c in enumerate(cats):
         r, g, k = int(ref_px[i]), int(gold_px[i]), int(inter_px[i])
         if r + g < 50:
@@ -220,6 +221,13 @@ def metrics(gmask, gcat, gdepth, rmask, rcat, rdepth, cats):
         split[c] = {"ref_px": r, "gold_px": g, "inter_px": k,
                     "iou": k / max(r + g - k, 1),
                     "recall": k / max(r, 1), "precision": k / max(g, 1)}
+        # 按类别（参考类别，只算类别一致的像素）的深度误差
+        m = same & (rcat == i)
+        dd_c = np.abs(gdepth[m] - rdepth[m]) * 1000.0
+        if dd_c.size >= 50:
+            per_depth[c] = {"pixels": int(dd_c.size),
+                            "depth_median_mm": float(np.median(dd_c)),
+                            "depth_p95_mm": float(np.percentile(dd_c, 95))}
     return {
         "iou": iou, "category_agreement": cat_agree,
         "both_pixels": int(both.sum()), "reference_pixels": int(rmask.sum()),
@@ -227,6 +235,7 @@ def metrics(gmask, gcat, gdepth, rmask, rcat, rdepth, cats):
         "depth_median_mm": float(np.median(dd)) if dd.size else 0.0,
         "depth_p95_mm": float(np.percentile(dd, 95)) if dd.size else 0.0,
         "category_split": split,
+        "depth_by_category": per_depth,
     }
 
 
@@ -323,23 +332,23 @@ def seam_metrics(frame):
 def render(asset, cam, disp_map=None, steps=None, alpha_map=None,
            normal_mode="keep", rate=1.0):
     cam_q = quantize.quantize_camera(cam, rate=rate)
+    from sru.asset.render import render_kwargs
     return golden.render_stencil(
         np.asarray(asset.control_points, dtype=np.int64),
         asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
         asset.stencil_weights, cam_q, stencil_frac_bits=int(asset.stencil_frac_bits),
         double_sided=np.asarray(asset.patch_double_sided),
         flip=np.asarray(asset.patch_flip), visibility="microquad",
-        disp_map=disp_map,
-        disp_step_q16=(np.asarray(asset.bake_disp_step_q16, dtype=np.int64)
-                       if disp_map is not None else None),
-        alpha_map=alpha_map, alpha_threshold=128,
-        normal_after_disp=normal_mode,
+        **render_kwargs(asset, disp_map=disp_map, alpha_map=alpha_map,
+                        normal_after_disp=normal_mode),
     )
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--budget", type=int, default=5000)
+    ap.add_argument("--asset", type=Path, default=None,
+                    help="资产路径（默认 tmp/mingyue_<budget>.sru）")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     ap.add_argument("--shots", nargs="+", default=["upper", "face", "full"])
     ap.add_argument("--out-dir", type=Path, default=REPO / "docs" / "images")
@@ -347,7 +356,7 @@ def main(argv=None):
     ap.add_argument("--normal-mode", default="keep", choices=["keep", "diff"])
     a = ap.parse_args(argv)
 
-    path = REPO / "tmp" / f"mingyue_{a.budget}.sru"
+    path = a.asset if a.asset is not None else (REPO / "tmp" / f"mingyue_{a.budget}.sru")
     asset = read_sru(path)
     model = load_model(a.model)
     units = build_unit_set(model).units
@@ -448,7 +457,8 @@ def main(argv=None):
     # 按部件拆分的汇总（胸像镜头）
     if "upper" in res["shots"]:
         res["category_split_upper"] = res["shots"]["upper"]["dispcolor"]["category_split"]
-    out = REPO / "tmp" / f"m2_5_eval_{a.budget}.json"
+    out = REPO / "tmp" / (f"m2_5_eval_{a.budget}.json" if a.asset is None
+                          else f"m2_5_eval_{Path(a.asset).stem}.json")
     out.write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"bake storage {res['bake_bytes']} B "
           f"({res['bake_bytes'] * 8 / 1e6:.2f} Mb, {res['bake_bytes'] / 1e6:.2f} MB), "

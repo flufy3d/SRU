@@ -19,6 +19,12 @@ v0.2.3（M2.4e）：
 v0.3.0（M2.5）：
   - 新增 BAKE chunk：每片的位移（8 位）+ 颜色（RGB565）+ alpha（8 位），
     每片独立的分辨率等级（1/2/4/8/16/32/64）；位移每片一个 Q16 步长。
+
+v0.4.1（M2.46）：
+  - 新增可选 DISP_EDGE chunk（M2.44 的「公共边共用位移」表）：每片四条边的边号 /
+    方向 / 钉 0 标志、角点顶点号，边列样本 + 长度 + 步长，顶点样本 + 步长。
+    0.4.0 的资产没有这个块，读出来是 None，渲染走旧模式（边界位移恒 0）。
+    读取端接受 0.2.x / 0.3.x / 0.4.x。
 """
 
 from __future__ import annotations
@@ -33,7 +39,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-FORMAT_VERSION = 0x00040000
+# 0.4.1：新增可选 DISP_EDGE chunk（只加块、不改已有块的布局），旧 0.4.0 资产照常读。
+FORMAT_VERSION = 0x00040001
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -53,6 +60,7 @@ CHUNK_META = 8
 CHUNK_STENCIL = 9
 CHUNK_TRIM = 10
 CHUNK_BAKE = 11
+CHUNK_DISP_EDGE = 12
 
 
 class SruFormatError(Exception):
@@ -119,6 +127,15 @@ class SruAsset:
     bake_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
     # 0 = RGB565 直存；1 = 4x4 块、4 色 + 2 位索引（BC1 式，解码只要移位/加）
     bake_color_mode: int = 0
+    # M2.46：可选的共享边位移块（0.4.1）。None = 0.4.0 资产，渲染走旧模式。
+    # 键与 `dispedge.pack_disp_edge` 一致：patch_edge_id / patch_edge_flip /
+    # patch_edge_pinned / patch_degenerate / patch_corner_vid / edge_cols /
+    # edge_len / edge_step_q16 / vert_disp / vert_step_q16。
+    disp_edge: Optional[dict] = None
+
+    @property
+    def has_disp_edge(self) -> bool:
+        return self.disp_edge is not None
 
     @property
     def num_control_points(self) -> int:
@@ -205,6 +222,28 @@ def _validate(asset: SruAsset) -> None:
                 vals = np.asarray(item.get(key, []), dtype=np.int64).reshape(-1)
                 if vals.size and (vals.min() < -(lim + 1) or vals.max() > lim):
                     raise SruFormatError(f"表情增量 {key} 超出 int16 范围")
+    # 可选共享边块：形状自洽（M2.46）
+    de = asset.disp_edge
+    if de is not None:
+        peid = np.asarray(de["patch_edge_id"])
+        if peid.shape != (P, 4):
+            raise SruFormatError(f"patch_edge_id 必须是 ({P},4)")
+        for name, want in (("patch_edge_flip", (P, 4)), ("patch_edge_pinned", (P, 4)),
+                           ("patch_corner_vid", (P, 4)), ("patch_degenerate", (P,))):
+            if name in de and np.asarray(de[name]).shape != want:
+                raise SruFormatError(f"{name} 形状必须是 {want}")
+        E = int(np.asarray(de["edge_len"]).reshape(-1).size)
+        if np.asarray(de["edge_step_q16"]).reshape(-1).size != E:
+            raise SruFormatError("edge_step_q16 长度必须等于边数")
+        cols = np.asarray(de["edge_cols"])
+        if cols.ndim != 2 or cols.shape[0] != E:
+            raise SruFormatError("edge_cols 必须是 (E,Lmax)")
+        lens = np.asarray(de["edge_len"]).reshape(-1).astype(np.int64)
+        if lens.size and (lens.min() < 1 or lens.max() > cols.shape[1]):
+            raise SruFormatError("edge_len 必须落在 1..Lmax")
+        vd = np.asarray(de["vert_disp"]).reshape(-1)
+        if np.asarray(de["vert_step_q16"]).reshape(-1).size != vd.size:
+            raise SruFormatError("vert_step_q16 长度必须等于顶点样本数")
 
 
 def write_sru(path, asset: SruAsset) -> None:
@@ -390,6 +429,39 @@ def write_sru(path, asset: SruAsset) -> None:
                     parts.append(a.tobytes())
             _write_chunk(f, CHUNK_BAKE, b"".join(parts))
 
+        # DISP_EDGE chunk（M2.46，可选）：公共边共用位移的整数表
+        if asset.disp_edge is not None:
+            de = asset.disp_edge
+            P = int(asset.num_patches)
+            peid = np.asarray(de["patch_edge_id"], dtype=np.int64).reshape(P, 4)
+            pflip = np.asarray(de["patch_edge_flip"], dtype=np.uint8).reshape(P, 4)
+            ppin = np.asarray(de["patch_edge_pinned"], dtype=np.uint8).reshape(P, 4)
+            pdeg = (np.asarray(de.get("patch_degenerate",
+                                      np.zeros(P, dtype=bool)), dtype=np.uint8).reshape(P)
+                    if "patch_degenerate" in de else np.zeros(P, dtype=np.uint8))
+            pcorner = np.asarray(de["patch_corner_vid"], dtype=np.int64).reshape(P, 4)
+            lens = np.asarray(de["edge_len"], dtype=np.int64).reshape(-1)
+            estep = np.asarray(de["edge_step_q16"], dtype=np.int64).reshape(-1)
+            cols = np.asarray(de["edge_cols"], dtype=np.uint8)
+            vdisp = np.asarray(de["vert_disp"], dtype=np.uint8).reshape(-1)
+            vstep = np.asarray(de["vert_step_q16"], dtype=np.int64).reshape(-1)
+            E = int(lens.size)
+            Lmax = int(cols.shape[1]) if cols.ndim == 2 else 0
+            if cols.size and (cols.ndim != 2 or cols.shape[0] != E):
+                raise SruFormatError("edge_cols 形状与边数不一致")
+            if vdisp.size != vstep.size:
+                raise SruFormatError("顶点样本与步长长度不一致")
+            parts = [struct.pack("<IIIII", P, E, Lmax, int(vdisp.size), 0),
+                     peid.astype("<i4").tobytes(),
+                     pflip.tobytes(), ppin.tobytes(), pdeg.tobytes(),
+                     pcorner.astype("<i4").tobytes(),
+                     lens.astype("<u2").tobytes(),
+                     estep.astype("<i4").tobytes(),
+                     (cols.reshape(-1) if cols.size else np.zeros(0, np.uint8)).tobytes(),
+                     vstep.astype("<i4").tobytes(),
+                     vdisp.tobytes()]
+            _write_chunk(f, CHUNK_DISP_EDGE, b"".join(parts))
+
 
 def _bc1_encode(c):
     """(L,L) uint16 RGB565 -> BC1 式块字节（每 4x4 块两个 565 端点 + 2 位索引）。"""
@@ -468,7 +540,8 @@ def read_sru(path) -> SruAsset:
         raise SruFormatError(f"魔数不符: {data[:4]!r}")
     version = struct.unpack("<I", data[4:8])[0]
     # 0.3.0 起仍读 0.2.x 的旧文件（PATCH mode=0/1/2、STENCIL、TRIM 布局未变）。
-    if version != FORMAT_VERSION and (version >> 8) not in (0x200, 0x300):
+    # 0.4.1 只加了可选的 DISP_EDGE 块，0.4.0 照常读。
+    if version != FORMAT_VERSION and (version >> 8) not in (0x200, 0x300, 0x400):
         raise SruFormatError(f"格式版本不符: {version:#x} != {FORMAT_VERSION:#x}")
     # 同 major.minor 的补丁版本可以互读（0.2.1 的 mode=1 文件仍能读）。
     ctrl_frac_bits, ctrl_coord_bits, skin_weight_frac, reserved = struct.unpack("<BBBB", data[8:12])
@@ -511,6 +584,8 @@ def read_sru(path) -> SruAsset:
             chunks[CHUNK_TRIM] = payload
         elif ctype == CHUNK_BAKE:
             chunks[CHUNK_BAKE] = payload
+        elif ctype == CHUNK_DISP_EDGE:
+            chunks[CHUNK_DISP_EDGE] = payload
         elif ctype == CHUNK_TEXTURE:
             texture_raw = payload
         else:
@@ -771,6 +846,47 @@ def read_sru(path) -> SruAsset:
             bake_color.append((np.full(L * L, c[0], np.uint16) if (f & 2) else c).reshape(L, L))
             bake_alpha.append(a.reshape(L, L))
 
+    # DISP_EDGE（M2.46，可选）
+    disp_edge = None
+    if CHUNK_DISP_EDGE in chunks:
+        e = chunks[CHUNK_DISP_EDGE]
+        if len(e) < 20:
+            raise SruFormatError("DISP_EDGE chunk 过短")
+        Pd, Ed, Lmax, Vd, _flags = struct.unpack("<IIIII", e[:20])
+        need = (Pd * 4 * 4 + Pd * 4 + Pd * 4 + Pd + Pd * 4 * 4   # id/flip/pin/deg/corner
+                + Ed * 2 + Ed * 4 + Ed * Lmax + Vd * 4 + Vd)
+        if len(e) < 20 + need:
+            raise SruFormatError("DISP_EDGE 数据不足")
+
+        def _take(dtype, count, off):
+            n = int(count) * np.dtype(dtype).itemsize
+            arr = np.frombuffer(e[off:off + n], dtype=dtype).copy()
+            return arr, off + n
+
+        oo = 20
+        peid, oo = _take("<i4", Pd * 4, oo)
+        pflip, oo = _take(np.uint8, Pd * 4, oo)
+        ppin, oo = _take(np.uint8, Pd * 4, oo)
+        pdeg, oo = _take(np.uint8, Pd, oo)
+        pcorner, oo = _take("<i4", Pd * 4, oo)
+        elen, oo = _take("<u2", Ed, oo)
+        estep, oo = _take("<i4", Ed, oo)
+        ecols, oo = _take(np.uint8, Ed * Lmax, oo)
+        vstep, oo = _take("<i4", Vd, oo)
+        vdisp, oo = _take(np.uint8, Vd, oo)
+        disp_edge = {
+            "patch_edge_id": peid.reshape(Pd, 4).astype(np.int32),
+            "patch_edge_flip": pflip.reshape(Pd, 4).astype(bool),
+            "patch_edge_pinned": ppin.reshape(Pd, 4).astype(bool),
+            "patch_degenerate": pdeg.reshape(Pd).astype(bool),
+            "patch_corner_vid": pcorner.reshape(Pd, 4).astype(np.int32),
+            "edge_cols": ecols.reshape(Ed, Lmax),
+            "edge_len": elen.astype(np.int32),
+            "edge_step_q16": estep.astype(np.int32),
+            "vert_disp": vdisp.astype(np.uint8),
+            "vert_step_q16": vstep.astype(np.int32),
+        }
+
     asset = SruAsset(
         ctrl_frac_bits=int(ctrl_frac_bits),
         ctrl_coord_bits=int(ctrl_coord_bits),
@@ -817,6 +933,7 @@ def read_sru(path) -> SruAsset:
         bake_alpha=bake_alpha,
         bake_flags=bake_flags,
         bake_color_mode=bake_color_mode,
+        disp_edge=disp_edge,
     )
     return asset
 

@@ -141,7 +141,16 @@ def apply_level_floors(levels, vis_edge, categories, floors, always_floor=()):
 def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
                   verbose: bool = False, bake: bool = True,
-                  bake_units=None) -> SruAsset:
+                  bake_units=None, disp_edge: str = "zero") -> SruAsset:
+    """编译整套资产。
+
+    ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
+    - ``"zero"``（默认）：0.4.0 规则，面片四条边上的位移恒为 0，**输出与之前逐位相同**；
+    - ``"shared"``：M2.44/M2.45 的公共边共用位移（`shared_edges=True` + 每片上限规则）。
+    """
+    if disp_edge not in ("zero", "shared"):
+        raise SystemExit(f"未知 --disp-edge {disp_edge!r}（只能是 zero 或 shared）")
+    shared_edges = (disp_edge == "shared")
     units = load_fitted_units(budget, fit=fit)
     model = None
     if not units:
@@ -282,6 +291,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             },
             "rig": rig_meta,
             "bake": bake_meta,
+            "disp_edge": disp_edge,
         },
         stencil_mode=True,
         patch_neighbors=st.patch_neighbors,
@@ -313,7 +323,9 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         C_all = patch_control_points(V, st)
         bake_res = bake_asset(units, C_all, patch_unit, model, levels=levels,
                              budget=budget, verbose=verbose,
-                             only_units=(set(bake_units) if bake_units else None))
+                             only_units=(set(bake_units) if bake_units else None),
+                             shared_edges=shared_edges,
+                             cap_mode=("patch" if shared_edges else None))
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -334,6 +346,14 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         asset.bake_color_mode = 1
         asset.patch_max_displacement = np.rint(
             np.asarray(bake_res.max_disp_mm, dtype=np.float64) * 1e-3 * 4096).astype(np.int32)
+        if shared_edges:
+            from .bake import disp_edge_payload
+            asset.disp_edge = disp_edge_payload(bake_res)
+            asset.metadata["disp_edge_stats"] = {
+                **dict(bake_res.stats.get("disp_edge_stats", {})),
+                "edge_reason": dict(bake_res.stats.get("edge_reason", {})),
+                "edge_maps_written": int(bake_res.stats.get("edge_maps_written", 0)),
+            }
     if rig_obj is not None:
         asset.bone_names = list(rig_obj.bone_names)
         asset.bone_parents = np.asarray(rig_obj.bone_parents, dtype=np.int32)
@@ -374,6 +394,15 @@ def verify_roundtrip(path: Path, asset: SruAsset) -> dict:
             "humanoid": dict(asset.humanoid) == dict(a2.humanoid),
             "spring_data": asset.spring_data == a2.spring_data,
         })
+    if asset.disp_edge is not None:
+        de2 = a2.disp_edge or {}
+        checks["disp_edge"] = (de2 != {} and all(
+            np.array_equal(np.asarray(asset.disp_edge[k]), np.asarray(de2[k]))
+            for k in ("patch_edge_id", "patch_edge_flip", "patch_edge_pinned",
+                      "patch_degenerate", "patch_corner_vid", "edge_cols",
+                      "edge_len", "edge_step_q16", "vert_disp", "vert_step_q16")))
+    elif a2.disp_edge is not None:
+        checks["disp_edge_absent"] = False
     if not all(checks.values()):
         raise RuntimeError(f"资产往返不一致: {checks}")
     return checks
@@ -388,19 +417,29 @@ def main(argv=None):
     ap.add_argument("--bake-units", nargs="*", default=None,
                     help="调试：只烘焙这些单元（其余存常数），用于快速迭代")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
+                    help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
+                         "shared = 公共边共用位移（M2.44/M2.45）")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
     out = a.out or (REPO / "tmp" / f"mingyue_{a.budget}.sru")
     asset = compile_asset(a.budget, fit=not a.no_fit, out=out, rig=not a.no_rig,
                           model_path=a.model, verbose=a.verbose,
-                          bake=not a.no_bake, bake_units=a.bake_units)
+                          bake=not a.no_bake, bake_units=a.bake_units,
+                          disp_edge=a.disp_edge)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
+    de = asset.disp_edge
     print(json.dumps({
         "out": str(out),
         "control_points": asset.num_control_points,
         "patches": asset.num_patches,
+        "disp_edge": a.disp_edge,
+        "disp_edge_bytes": (int(de["edge_len"].sum()) + 4 * int(de["edge_len"].size)
+                            + int(de["vert_disp"].size) + 4 * int(de["vert_step_q16"].size)
+                            + 4 * 4 * int(asset.num_patches) + 5 * int(asset.num_patches))
+        if de is not None else 0,
         "row_templates": len(asset.stencil_weights),
         "bones": len(asset.bone_names),
         "expressions": len(asset.expression_names),
