@@ -64,7 +64,7 @@ CAGE_DEPTH_TOL_M = 0.030
 # 默认尺寸：face/upper 用正方形（原验收镜头是 800x600，脸部特写方形更合适）；
 # 全身镜头按计划允许提高到 1200 高，否则 15903 片在 800x600 里线会连成一片。
 DEFAULT_SIZE = {"upper": (800, 800), "face": (800, 800),
-                "full": (800, 1200), "custom": (800, 800)}
+                "full": (800, 1200), "custom": (800, 800), "back": (800, 1200)}
 
 
 # ---------------------------------------------------------------- 契约函数（测试用）
@@ -519,7 +519,8 @@ def print_stats(name, rows, total_patches, total_px):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="M2.4.1 线框对照")
     ap.add_argument("--assets", nargs="+", required=True)
-    ap.add_argument("--shot", choices=["upper", "face", "full", "custom"], default="face")
+    ap.add_argument("--shot", choices=["upper", "face", "full", "custom", "back"],
+                    default="face")
     ap.add_argument("--fov", type=float, default=25.0)
     ap.add_argument("--cy", type=float, default=1.5)
     ap.add_argument("--cx", type=float, default=0.0)
@@ -545,6 +546,16 @@ def main(argv=None):
         cam = Camera(width=w, height=h, fov_y_deg=args.fov,
                      view=look_at((args.cx, args.cy, 1.45), (args.cx, args.cy, 0.0)))
         shot_desc = f"custom fov={args.fov:g} cx={args.cx:g} cy={args.cy:g}"
+    elif args.shot == "back":
+        # 背面全身：验收「全身」镜头绕角色中轴转 180°（与 m2_52_cmp.py 的 back_full 同向）
+        eye, target, fov = E.PRESETS["full"]
+        eye = np.asarray(eye, np.float64)
+        target = np.asarray(target, np.float64)
+        d = eye - target
+        d[2] = -d[2]
+        cam = Camera(width=w, height=h, fov_y_deg=float(fov),
+                     view=look_at(tuple(target + d), tuple(target)))
+        shot_desc = "back（全身镜头转 180°）"
     else:
         cam = E.make_camera(args.shot, w, h)
         shot_desc = args.shot

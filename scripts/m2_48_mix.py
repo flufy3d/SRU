@@ -5,6 +5,11 @@
 
     {"name": "a", "levels": {"脸皮": 0.8, "衣服-裙摆": 0.8}}
 
+M2.52 起键还可以写到**连通分量**：`{"levels": {"upper_body_Body_p0#0": 0.5}}`
+（`"<单元 safe_name>#<分量号>"`）。分量键的分量用 `scripts/m2_52_comp.py` 的
+`build_component_cage` 减面到该比例，同一单元其余分量原样取出，按原笼的段顺序
+拼回（全部 `existing` 时与原笼逐位相同）。同一个单元不能同时写单元档位与分量档位。
+
 每个档位的笼来自 M2.47 的单零件实验台 `tmp/rd47/shared/<零件>/<档>/cage.npz`
 （只有 vertices / quads / fit_forward_median_mm 三个字段）；档位 1.0 直接沿用
 `tmp/cage_grid/5000` 的现有笼（逐位相同是自检要求）。
@@ -90,9 +95,20 @@ def write_config(cfg: dict) -> Path:
 
 
 def resolve_parts(units, levels: dict):
-    """把配置里的键（类别名或单元 safe_name）解析成 [(键, [单元...], 档位)]。"""
+    """把配置里的键解析成 [(键, [单元...], 档位)]。
+
+    键可以是类别名、单元 `safe_name`，或**分量** `"<单元 safe_name>#<分量号>"`
+    （M2.52）。分量键在 `build_mix` 里单独处理，这里只做合法性检查后原样返回。
+    """
     out = []
     for key, ratio in levels.items():
+        if "#" in str(key):
+            from m2_52_comp import parse_key
+            unit_name, comp = parse_key(key)
+            if not any(u.safe_name == unit_name for u in units):
+                raise SystemExit(f"配置里的分量键 {key!r} 的单元名不存在")
+            out.append((key, [], float(ratio)))
+            continue
         sel = [u for u in units if u.category == key]
         if not sel:
             sel = [u for u in units if u.safe_name == key]
@@ -238,9 +254,19 @@ def build_mix(cfg: dict, cage_root: Path = MIX_CAGE_ROOT,
     by_name = {u.safe_name: u for u in units}
     parts = resolve_parts(units, cfg["levels"])
     chosen = {}
+    comp_chosen = {}
     for key, sel, ratio in parts:
+        if "#" in str(key):
+            from m2_52_comp import parse_key
+            unit_name, comp = parse_key(key)
+            comp_chosen.setdefault((unit_name, int(comp)), float(ratio))
+            continue
         for u in sel:
             chosen[u.safe_name] = ratio
+    for unit_name in {u for u, _c in comp_chosen}:
+        if unit_name in chosen and abs(chosen[unit_name] - 1.0) > 1e-9:
+            raise SystemExit(f"{unit_name} 同时有单元档位 {chosen[unit_name]} 与分量档位；"
+                             f"同一单元只能二选一（分量键用于整单元保持 1.0 的情况）")
 
     if out_cage.exists():
         shutil.rmtree(out_cage)
@@ -269,11 +295,13 @@ def build_mix(cfg: dict, cage_root: Path = MIX_CAGE_ROOT,
               "levels": {}, "units": []}
     model = None
     uset = {}
-    if any(abs(r - 1.0) > 1e-9 for _k, _s, r in parts):
+    if any(abs(r - 1.0) > 1e-9 for _k, _s, r in parts) or comp_chosen:
         from sru.asset.parts import build_unit_set, load_model
         model = load_model(DEFAULT_MODEL)
         uset = {u.safe_name: u for u in build_unit_set(model).units}
     for key, sel, ratio in parts:
+        if "#" in str(key):
+            continue
         label = f"{ratio:.1f}"
         src = RD_ROOT / key / label / "cage.npz"
         if not src.exists():
@@ -360,6 +388,75 @@ def build_mix(cfg: dict, cage_root: Path = MIX_CAGE_ROOT,
                     "cage_rebuild_identical") else "nearest"),
                 "crease_edges": int(len(ce)),
                 "crease_edges_before": int(len(base_ce))})
+    # ---- M2.52：分量级档位（"<单元>#<分量号>"） ----
+    comp_report = {}
+    if comp_chosen:
+        from m2_52_comp import assemble_unit, build_component_cage, comp_current
+        for unit_name in sorted({u for u, _c in comp_chosen}):
+            u = uset.get(unit_name)
+            if u is None:
+                raise SystemExit(f"分量键的单元 {unit_name!r} 在模型里找不到")
+            src_npz = BASE_CAGE / f"{u.safe_name}.npz"
+            if not src_npz.exists():
+                raise SystemExit(f"缺基准笼 {src_npz}")
+            cur = comp_current(src_npz)
+            built = {}
+            detail = {}
+            for (un, ci), ratio in sorted(comp_chosen.items()):
+                if un != unit_name:
+                    continue
+                comp = next((c for c in u.components if int(c.index) == int(ci)), None)
+                if comp is None:
+                    raise SystemExit(f"分量键 {un}#{ci}：单元里没有这个分量")
+                if int(ci) not in cur:
+                    raise SystemExit(f"分量键 {un}#{ci}：现有笼里没有这个分量的段")
+                b = build_component_cage(u, comp, ratio, model,
+                                         cur_points=int(cur[int(ci)]["points"]))
+                if b is None:
+                    raise SystemExit(f"分量键 {un}#{ci} @{ratio}: 建笼失败")
+                built[int(ci)] = (b["vertices"], b["quads"], b["cage_comp"], b["crease_edges"])
+                detail[str(int(ci))] = {
+                    "ratio": float(ratio),
+                    "points_before": int(cur[int(ci)]["points"]),
+                    "quads_before": int(cur[int(ci)]["quads"]),
+                    "points_after": int(len(b["vertices"])),
+                    "quads_after": int(len(b["quads"])),
+                    "target": int(b["target"]), "floor": bool(b["floor"])}
+            v, q, cc, ce, info = assemble_unit(src_npz, built)
+            d = np.load(src_npz)
+            fields = {k: np.asarray(d[k]) for k in d.files}
+            fields["vertices"] = np.asarray(v, np.float64)
+            fields["quads"] = np.asarray(q, np.int32)
+            fields["cage_comp"] = np.asarray(cc, np.int32)
+            fields["crease_edges"] = np.asarray(ce, np.int32).reshape(-1, 2)
+            fields["no_fit"] = np.array(1, np.int8)
+            fields["pin_boundary"] = np.array(0, np.int8)
+            np.savez(out_cage / f"{u.safe_name}.npz", **fields)
+            np.savez(out_fit / f"{u.safe_name}.npz",
+                     vertices=np.asarray(v, np.float64),
+                     quads=np.asarray(q, np.int64),
+                     target=np.array(int(len(v)), np.int32))
+            rows[u.safe_name]["actual"] = int(len(v))
+            rows[u.safe_name]["mix_level"] = 1.0
+            rows[u.safe_name]["mix_key"] = "component"
+            comp_report[u.safe_name] = {
+                "category": u.category, "components": detail,
+                "vertices_before": int(np.asarray(d["vertices"]).shape[0]),
+                "vertices_after": int(len(v)),
+                "quads_before": int(np.asarray(d["quads"]).shape[0]),
+                "quads_after": int(len(q)),
+                "assemble": info}
+            report["units"].append({
+                "safe_name": u.safe_name, "category": u.category, "part": "component",
+                "ratio": 1.0, "components": detail,
+                "vertices_before": comp_report[u.safe_name]["vertices_before"],
+                "vertices_after": int(len(v)),
+                "quads_after": int(len(q)),
+                "cage_comp": "component_rebuilt",
+                "crease_edges": int(len(ce)),
+                "crease_edges_before": int(np.asarray(d["crease_edges"]).size // 2)
+                if "crease_edges" in d.files else 0})
+        report["components"] = comp_report
     (out_cage / "_manifest.json").write_text(
         json.dumps(man, indent=1, ensure_ascii=False), encoding="utf-8")
     tot_v = sum(int(r["actual"]) for r in man["units"])
@@ -373,6 +470,7 @@ def build_mix(cfg: dict, cage_root: Path = MIX_CAGE_ROOT,
         json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     if verbose:
         print(f"[mix] {name}: {len(chosen)} 个单元换档，"
+              f"{len(comp_chosen)} 个分量换档，"
               f"{tot_v} 控制点 / {tot_q} 面片 -> {out_cage}")
     return report
 
@@ -393,6 +491,8 @@ def main(argv=None):
     print(f"[mix] 配置写在 {p}")
     print(json.dumps({k: rep[k] for k in ("name", "control_points", "patches", "levels")},
                      ensure_ascii=False, indent=1))
+    if rep.get("components"):
+        print(json.dumps({"components": rep["components"]}, ensure_ascii=False, indent=1))
     return 0
 
 
