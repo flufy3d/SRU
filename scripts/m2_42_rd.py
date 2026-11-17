@@ -759,7 +759,11 @@ def build_subset_asset(units, model, budget=5000, verbose=False, disp_mode="zero
     res = bakemod.bake_asset(units, C_all, patch_unit, model, levels=levels,
                              budget=budget, verbose=False,
                              shared_edges=(disp_mode == "shared"),
-                             cap_mode=cap_mode)
+                             # 共享边模式与正式资产同一条上限规则（`compile.py` 也是
+                             # `cap_mode="patch"`）：否则实验台的 shared 档不是资产里的
+                             # 那个模式，数字不能用来选档。zero 保持 None（不变）。
+                             cap_mode=(("patch" if disp_mode == "shared" else None)
+                                       if cap_mode is None else cap_mode))
     bake_s = time.time() - t0
     asset.bake_level_log2 = np.log2(res.levels).astype(np.uint8)
     asset.bake_disp_step_q16 = np.asarray(res.step_q16, dtype=np.int32)

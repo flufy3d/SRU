@@ -57,6 +57,12 @@ DISP_CAP_QUANTILE = 99.5    # 每片实际上限 = 该片位移绝对值的该�
 # （三镜头深度 p95 +0.5%~+7%），所以默认仍是 "unit"；边界规则改动后再切换。
 DISP_CAP_MODE = "unit"
 DISP_NOHIT_FALLBACK = True  # 射线打不到的纹素用「最近点距离在法线上的投影」，不记 0
+# M2.47：共享边模式下，位移幅度 ≤ 该点到「另一层」（法线相反的那一面）的距离 × 该比例。
+# 0 = 关闭（默认/旧模式路径不受影响）。1.0 = 「位移不许把这一点送到另一层上」。
+# 薄壳、手指缝、裙摆内外层靠这条上限避免位移挤穿、在轮廓上鼓包（M2.46 手部锯齿）。
+# 取 1.0 而不是更小：0.5 会连带压低鼻/耳/唇这些折片处的合法位移（整套三镜头
+# 深度中位 0.339→0.450 mm，见 M2.47 结果文档第 2.2 节），1.0 只在「已经穿到另一层」时生效。
+DISP_OPP_CAP_RATIO = 1.0
 
 
 PILOT_N = 16                # 先按 16×16 试点，估计位移方差
@@ -572,8 +578,45 @@ def patch_probe_cap_mm(ctrl_pts, frac=DISP_CAP_DIAG_FRAC,
     return float(np.clip(float(frac) * diag * 1000.0, float(lo), float(hi)))
 
 
-def _ray_search(pts, dirs, tris, tree, cap_mm, comp_ids=None, comps=None, bound_pts=None):
+def _opp_layer_dist(pts, dirs, tris, max_mm=20.0, k=12, cos_thresh=-0.3):
+    """每个采样点到「背向的那一层」的最近距离（米；找不到时 +inf）。
+
+    M2.47：薄壳（手、手指、裙摆内外层、发片）上，位移贴图沿法线把表面推出去，
+    如果该处离「另一层」（法线与本片相反的那一面）很近，位移超过层间距离就会
+    把两层挤穿、在轮廓上鼓出包。这里给每个采样点量一个几何尺度：到法线相反
+    的最近三角形的距离。只用几何量，不按单元/类别。
+    """
+    flag = np.asarray(tris, dtype=np.float64)
+    if flag.shape[0] == 0:
+        return np.full(np.asarray(pts).shape[0], np.inf)
+    n_tri = np.cross(flag[:, 1] - flag[:, 0], flag[:, 2] - flag[:, 0])
+    n_tri /= np.maximum(np.linalg.norm(n_tri, axis=1, keepdims=True), 1e-30)
+    tree = cKDTree(flag.mean(axis=1))
+    p = np.asarray(pts, dtype=np.float64)
+    d = np.asarray(dirs, dtype=np.float64)
+    kk = int(min(max(int(k), 1), flag.shape[0]))
+    _dd, ii = tree.query(p, k=kk)
+    if kk == 1:
+        ii = ii[:, None]
+    a = flag[ii][..., 0, :]
+    b = flag[ii][..., 1, :]
+    c = flag[ii][..., 2, :]
+    bary = _closest_bary(p[:, None, :], a, b, c)
+    q = bary[..., 0:1] * a + bary[..., 1:2] * b + bary[..., 2:3] * c
+    dist = np.sqrt(((q - p[:, None, :]) ** 2).sum(-1))
+    opp = np.einsum("kc,krc->kr", d, n_tri[ii]) < float(cos_thresh)
+    lim = float(max_mm) * 1e-3
+    dist = np.where(opp & (dist <= lim), dist, np.inf)
+    return dist.min(axis=1)
+
+
+def _ray_search(pts, dirs, tris, tree, cap_mm, comp_ids=None, comps=None, bound_pts=None,
+                same_face=False):
     """沿 ±dirs 找最近的原始面（|cos|>0.5、半径 cap_mm）。
+
+    `same_face=True` 时要求命中面法线与射线**同向**（`dot > 0.5`），而不是取
+    绝对值：薄壳/相邻手指上，沿法线的射线可能穿过本层直接打到折回去的另一层，
+    那一层的法线与射线相反，位移会是层间厚度量级（M2.47 手部轮廓鼓包）。
 
     返回 (t (K,) 带符号、tri (K,) 全局三角形号、bary (K,3)、hit (K,))。
     """
@@ -613,10 +656,18 @@ def _ray_search(pts, dirs, tris, tree, cap_mm, comp_ids=None, comps=None, bound_
         d = np.asarray(dirs[s:e], dtype=np.float64)
         t1, b1, h1 = ray_triangles(o, d, sub)
         t2, b2, h2 = ray_triangles(o, -d, sub)
-        # 命中面法线与曲面法线夹角 < 60 度（|dot| > 0.5），排除打到侧壁/别的层
-        align = np.abs(np.einsum("rc,tc->rt", d, fn))
-        t1 = np.where(h1 & (t1 >= -1e-6) & (t1 <= cap) & (align > 0.5), t1, np.inf)
-        t2 = np.where(h2 & (t2 >= -1e-6) & (t2 <= cap) & (align > 0.5), -t2, np.inf)
+        if same_face:
+            # M2.47：命中面必须与本片法线同向（去掉 |cos| 的绝对值，避免打到折回的
+            # 另一层/另一侧）。t1 沿 +d，t2 沿 -d（反号使用）。
+            sgn = np.einsum("rc,tc->rt", d, fn)
+            ok1 = sgn > 0.5
+            ok2 = sgn < -0.5
+        else:
+            # 命中面法线与曲面法线夹角 < 60 度（|dot| > 0.5），排除打到侧壁/别的层
+            align = np.abs(np.einsum("rc,tc->rt", d, fn))
+            ok1 = ok2 = align > 0.5
+        t1 = np.where(h1 & (t1 >= -1e-6) & (t1 <= cap) & ok1, t1, np.inf)
+        t2 = np.where(h2 & (t2 >= -1e-6) & (t2 <= cap) & ok2, -t2, np.inf)
         both = np.concatenate([t1, t2], axis=1)
         pick = np.argmin(np.abs(both), axis=1)
         tt = both[np.arange(both.shape[0]), pick]
@@ -674,7 +725,7 @@ def _nohit_projection(pts, dirs, tris, comp_ids=None, comps=None, cap_mm=None):
 def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
                cap_mm=DISP_CAP_MM, tree=None, cap_probe_mm=None,
                nohit_fallback=False, diag=None, dir_sign=-1.0,
-               validate_hits=False):
+               validate_hits=False, same_face_hits=False, opp_cap_ratio=0.0):
     """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。
 
     两段式射线搜索：先用 cap_mm 找（便宜），没打到的点再用 cap_probe_mm 找一遍
@@ -697,13 +748,15 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
     if tree is None:
         tree = cKDTree(tris.mean(axis=1))
     t, tri, bary, hit = _ray_search(pts, dirs, tris, tree, cap_mm,
-                                    comp_ids=comp_ids, comps=comps, bound_pts=ctrl_pts)
+                                    comp_ids=comp_ids, comps=comps, bound_pts=ctrl_pts,
+                                    same_face=same_face_hits)
     cls = np.where(hit, 1, 0).astype(np.int64)
     if cap_probe_mm is not None and cap_probe_mm > cap_mm and (~hit).any():
         miss = np.nonzero(~hit)[0]
         t2, tri2, bary2, hit2 = _ray_search(pts[miss], dirs[miss], tris, tree,
                                             cap_probe_mm,
-                                            comp_ids=comp_ids, comps=comps)
+                                            comp_ids=comp_ids, comps=comps,
+                                            same_face=same_face_hits)
         t[miss] = t2
         tri[miss] = tri2
         bary[miss] = bary2
@@ -727,6 +780,14 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
         if bool(bad.any()):
             disp[bad] = near[bad]
             cls[bad] = 4
+    if float(opp_cap_ratio) > 0.0:
+        # M2.47：位移幅度不得超过该点到「另一层」（法线相反的那一面）距离的一个
+        # 比例。薄壳的折边/手指缝里，沿法线的位移一旦超过层间距离就会挤穿、
+        # 在轮廓上鼓出包；这条上限随「层间距离」自动收紧，厚的地方不起作用。
+        dl = _opp_layer_dist(pts, dirs, tris)
+        lim = float(opp_cap_ratio) * dl
+        if bool((np.abs(disp) > lim).any()):
+            disp = np.clip(disp, -lim, lim)
     if diag is not None:
         diag["cls"] = cls.reshape(n, n)
         diag["d_raw"] = disp.reshape(n, n)
@@ -1237,7 +1298,9 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                        comps, cap_mm=min(DISP_CAP_INITIAL_MM, probe_cap[p]),
                                        tree=c["tree"], cap_probe_mm=probe_cap[p],
                                        nohit_fallback=DISP_NOHIT_FALLBACK, diag=_diag,
-                                       dir_sign=dir_sign, validate_hits=validate_hits)
+                                       dir_sign=dir_sign, validate_hits=validate_hits,
+                                       same_face_hits=shared_edges,
+                                       opp_cap_ratio=(DISP_OPP_CAP_RATIO if shared_edges else 0.0))
         if diag_rays:
             ray_cls[p] = _diag["cls"]
             ray_d16[p] = _diag["d_raw"]
