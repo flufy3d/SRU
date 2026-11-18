@@ -21,18 +21,15 @@ sys.path.insert(0, str(REPO))
 
 
 def map_bytes(asset):
-    """资产 BAKE 块里位移 / 颜色 / alpha 各占多少字节（按 format.write_sru 的存法）。"""
-    P = int(asset.num_patches)
-    lv = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(P)
-    flags = (np.asarray(asset.bake_flags, np.int64).reshape(P)
-             if np.asarray(asset.bake_flags).size else np.zeros(P, np.int64))
-    mode = int(getattr(asset, "bake_color_mode", 0))
-    L2 = lv * lv
-    disp = int(np.where(flags & 1, 1, L2).sum())
-    color = int(np.where(flags & 2, 2, (L2 // 2 if mode else 2 * L2)).sum())
-    alpha = int(np.where(flags & 4, 0, L2).sum())
-    return {"disp": disp, "color": color, "alpha": alpha,
-            "total": disp + color + alpha}
+    """资产 BAKE 块里位移 / 颜色 / alpha 各占多少字节（按 format.write_sru 的存法）。
+
+    M2.58：两张等级表分开算（颜色/alpha 用颜色表、位移用位移表）。
+    """
+    from sru.asset.render import bake_bytes
+    b = bake_bytes(asset)
+    return {"disp": int(b["disp"]), "color": int(b["color"]),
+            "alpha": int(b["alpha"]), "level_tables": int(b["level_tables"]),
+            "total": int(b["disp"] + b["color"] + b["alpha"])}
 
 
 def main(argv=None):

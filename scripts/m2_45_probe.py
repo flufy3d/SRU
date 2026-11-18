@@ -266,7 +266,9 @@ def probe(spec, ratio, mode, want_pixels=True):
     pt = part(spec)
     P = int(a.num_patches)
     comp_of_patch = patch_comp(spec, a)
-    levels = 1 << np.asarray(a.bake_level_log2, np.int64).reshape(-1)
+    # M2.58：按位移等级分组（这个探针只讲位移残差；旧资产两张表相同）
+    from sru.asset.render import patch_levels
+    levels = patch_levels(a)[1].reshape(-1)
     flip = np.asarray(a.patch_flip, np.int64).reshape(-1)
     ds = np.asarray(a.patch_double_sided, np.int64).reshape(-1)
     step_mm = np.asarray(a.bake_disp_step_q16, np.float64).reshape(-1) / 65536.0 * 1000.0

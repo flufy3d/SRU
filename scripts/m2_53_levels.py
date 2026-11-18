@@ -35,7 +35,8 @@ def parse_item(s: str):
 def levels_by_unit(asset_path: Path, cage_dir: Path):
     asset = read_sru(asset_path)
     units = load_units(5000, root=cage_dir)
-    lv = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(-1)
+    # M2.58：这里比的是颜色/alpha 等级表（旧资产与位移同一张）
+    lv = (1 << np.asarray(asset.level_log2_tables()[0], np.int64)).reshape(-1)
     out = {}
     off = 0
     for u in units:

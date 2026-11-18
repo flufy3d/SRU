@@ -368,11 +368,16 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
               f"{bake_res.bytes_full64()} B），等级 {bake_meta['level_hist']}，"
+              f"位移等级 {bake_meta.get('disp_level_hist', bake_meta['level_hist'])}，"
               f"常数片 disp {bake_meta['disp_const_patches']} / "
               f"color {bake_meta['color_const_patches']}，"
               f"无交点 {bake_meta['nohit_frac_mean']:.3f}")
     if bake_res is not None:
-        asset.bake_level_log2 = np.log2(bake_res.levels).astype(np.uint8)
+        asset.bake_level_log2 = np.log2(bake_res.level_color()).astype(np.uint8)
+        # M2.58：位移等级表与颜色表不同时写第二张；相同时保持 None（0.4.1 布局）。
+        _ld = np.log2(bake_res.level_disp()).astype(np.uint8)
+        asset.bake_disp_level_log2 = (
+            None if np.array_equal(asset.bake_level_log2, _ld) else _ld)
         asset.bake_disp_step_q16 = np.asarray(bake_res.step_q16, dtype=np.int32)
         asset.bake_disp = list(bake_res.disp)
         asset.bake_color = list(bake_res.color)
@@ -418,6 +423,12 @@ def verify_roundtrip(path: Path, asset: SruAsset) -> dict:
     checks = {
         "control_points": np.array_equal(np.asarray(asset.control_points), np.asarray(a2.control_points)),
     }
+    if np.asarray(asset.bake_level_log2).size:
+        # M2.58：两张等级表都要往返（0.4.1 布局读回来两张相同）
+        lc, ld = asset.level_log2_tables()
+        c2, d2 = a2.level_log2_tables()
+        checks["bake_levels"] = (np.array_equal(lc, c2) and np.array_equal(ld, d2)
+                                 and lc.size == a2.num_patches)
     if asset.cp_bone_indices is not None and np.asarray(asset.cp_bone_indices).size:
         checks.update({
             "cp_bone_indices": np.array_equal(np.asarray(asset.cp_bone_indices), np.asarray(a2.cp_bone_indices)),
@@ -475,10 +486,16 @@ def main(argv=None):
                     help="intrinsic 颜色内容自适应：最大通道误差（灰度级，默认 8 ≈ RGB565 一步）")
     ap.add_argument("--content-rms", type=float, default=4.0,
                     help="intrinsic 颜色内容自适应：三通道 RMS 误差（灰度级，默认 4）")
+    ap.add_argument("--color-min-level", type=int, default=16,
+                    help="intrinsic 颜色等级下限（只对非常数色片；默认 16，M2.58）")
     ap.add_argument("--disp-max-mm", type=float, default=0.02,
-                    help="intrinsic 位移内容自适应：最大误差（mm，默认 0.02 = 推荐值）")
+                    help="intrinsic 位移内容自适应：95 分位误差上限（mm，默认 0.02）")
     ap.add_argument("--disp-rms-mm", type=float, default=0.006,
-                    help="intrinsic 位移内容自适应：RMS 误差（mm，默认 0.006 = 推荐值）")
+                    help="intrinsic 位移内容自适应：RMS 误差上限（mm，默认 0.006）")
+    ap.add_argument("--disp-quantile", type=float, default=95.0,
+                    help="intrinsic 位移判据的分位数（默认 95）")
+    ap.add_argument("--disp-max-factor", type=float, default=4.0,
+                    help="intrinsic 位移判据：最大误差 ≤ 该系数 × 分位阈值（默认 4）")
     ap.add_argument("--level-max", type=int, default=32,
                     help="intrinsic 规则的等级上限（默认 32；格式最大 64）")
     ap.add_argument("--cage-dir", type=Path, default=None,
@@ -492,7 +509,10 @@ def main(argv=None):
     level_opts = None
     if a.level_rule == "intrinsic":
         level_opts = {"content_max": a.content_max, "content_rms": a.content_rms,
+                      "color_min_level": a.color_min_level,
                       "disp_max_mm": a.disp_max_mm, "disp_rms_mm": a.disp_rms_mm,
+                      "disp_quantile": a.disp_quantile,
+                      "disp_max_factor": a.disp_max_factor,
                       "max_level": a.level_max}
         if a.density is not None:
             level_opts["density"] = float(a.density)

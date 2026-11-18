@@ -743,7 +743,9 @@ class BakeCtx:
         self.part = part
         self.asset = asset
         self.pcomp = pcomp
-        self.levels = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(-1)
+        # M2.58：这里只做位移，等级取位移表（0.5.0 两张表；旧资产两张相同）。
+        from sru.asset.render import patch_levels
+        self.levels = patch_levels(asset)[1].reshape(-1)
         self.no_tris = np.zeros((0, 3, 3))
         self.no_uv = np.zeros((0, 3, 2))
         self.tex = (None, None)

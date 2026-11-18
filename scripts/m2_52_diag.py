@@ -40,6 +40,7 @@ from sru import golden, quantize  # noqa: E402
 from sru.asset import bake as bakemod  # noqa: E402
 from sru.asset.format import read_sru  # noqa: E402
 from sru.asset.parts import build_unit_set, load_model  # noqa: E402
+from sru.asset.render import patch_levels  # noqa: E402
 
 import m2_5_eval as E  # noqa: E402
 import m2_48_eval as E48  # noqa: E402
@@ -237,7 +238,8 @@ def analyze_pair(a_path, b_path, unit_name, shot, out_dir, model_path, extra_pat
         if tag in ("a", "b"):
             off, pcomp = patch_comp_map(asset, unit_name)
             pcomp_full[off:off + len(pcomp)] = pcomp
-        level = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(-1)
+        # M2.58：颜色归因看颜色等级表
+        level = patch_levels(asset)[0].reshape(-1)
         both = keep & rmask & (gcat == rcat)
         best = E48.color_shift_map(rgb, rrgb, rmask, radius=1)
         err = np.where(both & np.isfinite(best), best, np.nan)
@@ -445,7 +447,7 @@ def analyze_pair(a_path, b_path, unit_name, shot, out_dir, model_path, extra_pat
             float(np.percentile(np.abs(sdepth[m] - infos["b"]["gdepth"][m]) * 1000.0, 95)) if m.any() else 0.0)
         res["assembly"]["single_vs_assembled_color_1px"] = float(
             E.color_mae_shift(srgb, infos["b"]["rgb"], m, np.asarray(sfr.depth) != -1, radius=1))
-        lev_s = (1 << np.asarray(sasset.bake_level_log2, np.int64)).reshape(-1)
+        lev_s = patch_levels(sasset)[0].reshape(-1)
         res["assembly"]["level_hist_single"] = {int(k): int(v) for k, v in
                                                 zip(*np.unique(lev_s[sfr.patch_id[sfr.patch_id >= 0]],
                                                                return_counts=True))}
@@ -463,7 +465,7 @@ def analyze_pair(a_path, b_path, unit_name, shot, out_dir, model_path, extra_pat
         e_all = diff2[base_m].mean() if base_m.any() else 0.0
         e2 = diff2[ys, xs]
         pid2 = np.asarray(fr2.patch_id, np.int64)
-        lev2 = (1 << np.asarray(ast.bake_level_log2, np.int64)).reshape(-1)[pid2[ys, xs]]
+        lev2 = patch_levels(ast)[0].reshape(-1)[pid2[ys, xs]]
         res["extra_probe"][tag] = {
             "asset": str(path), "patches": int(ast.num_patches),
             "skirt_color_px_on_all": float(e_all),

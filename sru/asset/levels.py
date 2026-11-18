@@ -11,8 +11,14 @@ M2.55 起（内容自己决定，密度参数不再参与等级）：
     L_ref     = min(L_tex, max_level)          ← 只由内容与贴图决定，与片尺寸无关
     L_color   = 从 L_ref 往下试，取「重建误差仍在阈值内」的最低档
     L_disp    = 16×16 位移试点场的同一种内容自适应（阈值按 mm，从高往低试）
-    L         = max(L_color, L_disp)（格式里位移/颜色/alpha 共用一张等级表，见 bake）
-    L_final   = bake._smooth_levels(L)（单元内相邻片差 ≤ 一档，只升不降）
+    L_color'  = bake._smooth_levels(L_color)（单元内相邻片差 ≤ 一档，只升不降）
+
+M2.58 起格式 0.5.0 的两张等级表分开：位移用 L_disp、颜色/alpha 用 L_color'，
+**不再取 max**（M2.55 3.2 节：共用一张表时颜色要 32 的片把位移也按 32 存，
+这是文件字节的唯一瓶颈）。颜色表另有一个全局下限 `color_min_level`（默认 16，
+只对「不是常数色」的片）：内容判据的阈值是 1 个 RGB565 步，而验收比的是渲染图
+对旧规则的 2% 带，平坦片（脸皮一类）的基线只有 ~1.4 灰度级，没有下限时
+1–8 级的片会把脸部顶到 +2.9%（M2.58 D1 实测）。
 
 M2.53 用「尺寸等级 × 全局密度」给颜色参考封顶，结果小而有细节的片（虹膜 8 mm、
 睫毛、嘴唇、脸皮上的小片）拿不到原贴图的 32，脸部验收镜头颜色比旧规则差 4.9%
@@ -43,8 +49,21 @@ DEFAULTS = {
     "disp_density": None,    # 已不使用（M2.55 起位移等级 = 试点场内容自适应）
     "content_max": 8.0,      # RGB565 最大通道误差上限（灰度级）
     "content_rms": 4.0,      # 三通道 RMS 误差上限（灰度级）
-    "disp_max_mm": 0.02,     # 位移场最大误差上限（mm）
+    # M2.58：**颜色等级下限**（只对「不是常数色」的片生效）。内容判据的阈值是
+    # 「1 个 RGB565 步」，但验收比的是渲染图对旧规则的 2% 带（脸皮这类平坦片的
+    # 基线误差只有 ~1.4 灰度级）。实测（D1）内容判据把 1 896 片降到 1–8 级，
+    # 脸部 +2.9%、嘴部近景 +5.8%，其中 32→2/4 的脸皮片贡献 2.8 万的正增量。
+    # 给「颜色不是常数」的片一个全局下限 16（常数片本来就只存 1 个颜色，不受影响），
+    # 代价约 0.2 MB，把颜色拉回 M2.55 推荐组的水平。
+    "color_min_level": 16,
+    "disp_max_mm": 0.02,     # 位移场**分位数**误差上限（mm，95 分位）
     "disp_rms_mm": 0.006,    # 位移场 RMS 误差上限（mm）
+    # M2.58：位移判据从「最大纹素」改成分位数 + 最大值的宽限。M2.55 实测
+    # 0.02 mm 的纯 max 判据下 96% 的片停在 16 级——16×16 试点场里的个别纹素
+    # （射线命中/未命中、真实高频细节）就把整片顶住。改成「95 分位 ≤ 阈值 且
+    # 最大 ≤ 4×阈值」后，平坦片能落到 2–8，尖刺仍被最大值那一项挡住。
+    "disp_quantile": 95.0,
+    "disp_max_factor": 4.0,
     "max_level": LEVEL_MAX,
     "texel_slack": 4.0,      # uv 密度估计的松弛：宁可高估纹素数（更安全）
 }
@@ -173,11 +192,22 @@ def content_level(ref, max_err: float, rms_err: float, min_level: int = 1) -> in
 
 
 def disp_content_level(d_mm, max_err_mm: float, rms_err_mm: float,
-                       max_level: int = 16) -> int:
+                       max_level: int = 16, quantile: float = 95.0,
+                       max_factor: float = 4.0) -> int:
     """位移场的内容自适应：参考 = 现有的 16×16 试点场（放大到 L 再渲染）。
 
     等级 > 16 时位移并没有更多原始信息（`bake_asset` 一直是从 16×16 试点场放大到
     L 的），所以这里只在 {16,8,4,2,1} 里挑。返回 1 表示整片位移可以存常数。
+
+    M2.58 的判据（三组都满足才降档）：
+
+      - `quantile` 分位的 |重建误差| ≤ `max_err_mm`（默认 95 分位 ≤ 0.02 mm）；
+      - 最大 |重建误差| ≤ `max_factor × max_err_mm`（默认 4×，只放尖刺）；
+      - RMS ≤ `rms_err_mm`。
+
+    只要求「最大误差」时个别纹素（射线命中/未命中、真实高频细节）就把整片钉在
+    16 级（M2.55：96% 的片留在 16）；分位数判据让平坦片真正降下来，`max_factor`
+    仍挡住「降一档就多出很大的局部误差」的情况。
     """
     d = np.asarray(d_mm, dtype=np.float64)
     if d.ndim != 2 or not np.isfinite(d).all():
@@ -187,12 +217,16 @@ def disp_content_level(d_mm, max_err_mm: float, rms_err_mm: float,
     L0 = int(d.shape[0])
     best = min(int(max_level), L0)
     L = best
+    q = float(np.clip(quantile, 0.0, 100.0))
+    max_lim = float(max_err_mm) * float(max_factor)
     while L > 1:
         L = L // 2
         down = _box_downsample(d, L0 // L)
         up = _bilinear_upsample(down, L0)
         e = np.abs(up - d)
-        if float(e.max()) <= float(max_err_mm) and float(np.sqrt((e * e).mean())) <= float(rms_err_mm):
+        if (float(np.percentile(e, q)) <= float(max_err_mm)
+                and float(e.max()) <= max_lim
+                and float(np.sqrt((e * e).mean())) <= float(rms_err_mm)):
             best = L
         else:
             break

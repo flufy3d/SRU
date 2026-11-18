@@ -40,7 +40,7 @@ def _unit(comps, name="synthetic56"):
     return u
 
 
-def _band(n_theta=48, n_z=4, radius=0.060, amp=0.012, pleats=8, height=0.030):
+def _band(n_theta=20, n_z=3, radius=0.060, amp=0.012, pleats=8, height=0.030):
     """一圈带褶的环带（荷叶边 / 袖口花边）：两条边界环，褶子沿径向。"""
     th = np.linspace(0, 2 * np.pi, n_theta, endpoint=False)
     zs = np.linspace(-0.5 * height, 0.5 * height, n_z)
@@ -59,7 +59,7 @@ def _band(n_theta=48, n_z=4, radius=0.060, amp=0.012, pleats=8, height=0.030):
     return V, np.asarray(T, np.int64)
 
 
-def _sphere(n_theta=24, n_phi=10, radius=0.040):
+def _sphere(n_theta=12, n_phi=7, radius=0.040):
     """封闭的球面（小圆件：纽扣、饰扣）。"""
     V, T = [], []
     for ip in range(1, n_phi):

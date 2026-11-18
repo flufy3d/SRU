@@ -638,63 +638,11 @@ def _make_units(V, Q, ce, comp, mesh: ObjMesh, model):
     return units
 
 
-def _patched_probe_cap(cap_max_mm):
-    """临时把 `bake.patch_probe_cap_mm` 的搜索半径上限抬高。
-
-    溟月的 16 mm 上限是按「面片弦误差 ≤ 7 mm」定的（bake.DISP_CAP_MAX_MM）。Spot
-    这种 40–300 片的粗笼，面片到原曲面的中位误差就有十几到二十 mm，16 mm 的射线
-    十有八九打空（实测 40 片 nohit 85%），只能退回「最近点投影」，位移被截短。
-    这里只改上限，其余规则（同向命中、对层上限）不变。返回 restore 函数。
-    """
-    from . import bake as bakemod
-
-    orig = bakemod.patch_probe_cap_mm
-    if not cap_max_mm:
-        return lambda: None
-    hi = float(cap_max_mm)
-
-    def probe(ctrl_pts, frac=bakemod.DISP_CAP_DIAG_FRAC,
-              lo=bakemod.DISP_CAP_MIN_MM, hi_default=None):
-        return orig(ctrl_pts, frac=frac, lo=lo, hi=hi)
-
-    bakemod.patch_probe_cap_mm = probe
-
-    def restore():
-        bakemod.patch_probe_cap_mm = orig
-    return restore
-
-
-def _patched_same_face(enabled: bool):
-    """临时关闭 `bake._ray_search` 的 `same_face` 规则（M2.47 第 1 条）。
-
-    那条规则要求「命中面法线与射线同向」，它隐含「控制笼在曲面内侧」——溟月的
-    开放/薄壳部件成立，通用闭合网格不成立：笼在凹陷处会落到曲面外侧，射线朝内
-    才是最近表面，但命中面法线朝外，`dot > 0.5` 判据把合法命中全丢掉（Spot 180
-    片实测：某片面片命中率 100% -> 4%）。M2.47 的另外两条（命中筛
-    `validate_hits`、位移 ≤ 到另一层距离）只用几何量，仍然生效。
-    """
-    from . import bake as bakemod
-
-    orig = bakemod._ray_search
-    if enabled:
-        return lambda: None
-
-    def search(*args, **kw):
-        kw["same_face"] = False
-        return orig(*args, **kw)
-
-    bakemod._ray_search = search
-
-    def restore():
-        bakemod._ray_search = orig
-    return restore
-
-
 def compile_obj(obj_path, texture_path=None, patches: int = 180, out: Path | None = None,
                 target_extent: float = DEFAULT_EXTENT_M, fit: bool = True,
                 fit_samples: int = 6, fit_iterations: int = 3,
                 disp_edge: str = "shared", level: int = 32,
-                level_rule: str = "uniform", verbose: bool = False,
+                level_rule: str = "intrinsic", verbose: bool = False,
                 source_note: str | None = None, cap_max_mm: float = 48.0,
                 same_face_hits: bool = False):
     """三角网格 OBJ + 贴图 -> SruAsset（并可选写 .sru 与 .cage.npz）。"""
@@ -795,7 +743,7 @@ def compile_obj(obj_path, texture_path=None, patches: int = 180, out: Path | Non
     levels = np.full(P, int(level), dtype=np.int64)
     if level_rule == "intrinsic":
         # M2.55 的内容自适应（compile.py 的 --level-rule intrinsic 走同一条路）。
-        # 默认不用：该模块正在被 M2.55 修改。
+        # M2.58 起这是通用入口的默认规则：不再需要「每片统一 32 级」。
         from .levels import DEFAULTS
 
         levels = np.ones(P, dtype=np.int64)
@@ -803,19 +751,19 @@ def compile_obj(obj_path, texture_path=None, patches: int = 180, out: Path | Non
     else:
         opts = None
     shared = (disp_edge == "shared")
-    restore = _patched_probe_cap(cap_max_mm)
-    restore_sf = _patched_same_face(same_face_hits)
-    try:
-        res = bakemod.bake_asset(units, C_all, patch_unit, model, levels=levels,
-                                 budget=patches, verbose=verbose,
-                                 shared_edges=shared,
-                                 cap_mode=("patch" if shared else None),
-                                 color_mode="nearest", color_sample="base",
-                                 level_rule=("view" if level_rule == "uniform"
-                                            else level_rule), level_opts=opts)
-    finally:
-        restore()
-    asset.bake_level_log2 = np.log2(res.levels).astype(np.uint8)
+    res = bakemod.bake_asset(units, C_all, patch_unit, model, levels=levels,
+                             budget=patches, verbose=verbose,
+                             shared_edges=shared,
+                             cap_mode=("patch" if shared else None),
+                             color_mode="nearest", color_sample="base",
+                             level_rule=("view" if level_rule == "uniform"
+                                        else level_rule), level_opts=opts,
+                             cap_max_mm=cap_max_mm,
+                             same_face_hits=same_face_hits)
+    _lc = np.log2(res.level_color()).astype(np.uint8)
+    _ld = np.log2(res.level_disp()).astype(np.uint8)
+    asset.bake_level_log2 = _lc
+    asset.bake_disp_level_log2 = None if np.array_equal(_lc, _ld) else _ld
     asset.bake_disp_step_q16 = np.asarray(res.step_q16, dtype=np.int32)
     asset.bake_disp = list(res.disp)
     asset.bake_color = list(res.color)
@@ -924,18 +872,17 @@ def compile_ideal_cage(obj_path, control_obj, texture_path=None, out=None,
         stencil_slots=[np.asarray(x, np.int64) for x in (st.row_template_slots or [])],
         stencil_frac_bits=14)
     C_all = patch_control_points(u.vertices, st)
-    restore = _patched_probe_cap(cap_max_mm)
-    restore_sf = _patched_same_face(same_face_hits)
-    try:
-        res = bakemod.bake_asset(units, C_all, np.zeros(P, np.int64), model,
-                                 levels=np.full(P, int(level), np.int64), budget=P,
-                                 verbose=verbose, shared_edges=(disp_edge == "shared"),
-                                 cap_mode=("patch" if disp_edge == "shared" else None),
-                                 color_mode="nearest", color_sample="base")
-    finally:
-        restore()
-        restore_sf()
-    asset.bake_level_log2 = np.log2(res.levels).astype(np.uint8)
+    res = bakemod.bake_asset(units, C_all, np.zeros(P, np.int64), model,
+                             levels=np.full(P, int(level), np.int64), budget=P,
+                             verbose=verbose, shared_edges=(disp_edge == "shared"),
+                             cap_mode=("patch" if disp_edge == "shared" else None),
+                             color_mode="nearest", color_sample="base",
+                             cap_max_mm=cap_max_mm,
+                             same_face_hits=same_face_hits)
+    _lc = np.log2(res.level_color()).astype(np.uint8)
+    _ld = np.log2(res.level_disp()).astype(np.uint8)
+    asset.bake_level_log2 = _lc
+    asset.bake_disp_level_log2 = None if np.array_equal(_lc, _ld) else _ld
     asset.bake_disp_step_q16 = np.asarray(res.step_q16, np.int32)
     asset.bake_disp = list(res.disp)
     asset.bake_color = list(res.color)
@@ -995,7 +942,7 @@ def main(argv=None):
     ap.add_argument("--extent", type=float, default=DEFAULT_EXTENT_M,
                     help="归一化后最长轴的米数（默认 1.6）")
     ap.add_argument("--level", type=int, default=32, help="每片贴图等级（统一）")
-    ap.add_argument("--level-rule", choices=("uniform", "intrinsic"), default="uniform")
+    ap.add_argument("--level-rule", choices=("uniform", "intrinsic"), default="intrinsic")
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="shared")
     ap.add_argument("--no-fit", action="store_true")
     ap.add_argument("--ideal-cage", default=None,

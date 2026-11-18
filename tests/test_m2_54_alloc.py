@@ -104,6 +104,9 @@ def synth(tmp_path_factory):
     mp.setattr(AL, "CAGE_DIR", tmp)
     mp.setattr(C, "CAGE_DIR", tmp)
     mp.setattr(RD, "CAGE_DIR", tmp)
+    # M2.58：候选档位从 10 档缩到 7 档（保留 1.0 附近的三档，ε 二分的单调性与
+    # 守恒断言才成立）。曲线的几何含义不变，setup 从 2.3 s 降到 ~1.4 s。
+    mp.setattr(AL, "LADDER", (0.4, 0.6, 0.8, 1.0, 1.3, 1.8, 2.6))
     curves = {}
     for c in comps:
         rec, _ok = AL.curve_for(unit, c, None, {})

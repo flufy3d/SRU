@@ -90,10 +90,10 @@ DISP_BITS = 8
 
 @dataclass
 class BakeResult:
-    levels: np.ndarray            # (P,) int64，每片贴图边长（1..64）
-    disp: List[np.ndarray]        # 每片 (L,L) uint8，128 = 0
-    color: List[np.ndarray]       # 每片 (L,L) uint16 RGB565
-    alpha: List[np.ndarray]       # 每片 (L,L) uint8
+    levels: np.ndarray            # (P,) int64，每片**颜色/alpha** 贴图边长（1..64）
+    disp: List[np.ndarray]        # 每片 (Ldisp,Ldisp) uint8，128 = 0
+    color: List[np.ndarray]       # 每片 (Lcolor,Lcolor) uint16 RGB565
+    alpha: List[np.ndarray]       # 每片 (Lcolor,Lcolor) uint8
     step_q16: np.ndarray          # (P,) int32，位移每级 Q16 米
     max_disp_mm: np.ndarray       # (P,) float32
     disp_const: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
@@ -104,6 +104,9 @@ class BakeResult:
     probe_cap_mm: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     ray_miss: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     stats: dict = field(default_factory=dict)
+    # M2.58：位移贴图的等级表（与颜色/alpha 那张分开）。None = 与 `levels` 相同。
+    # 默认规则（view）与旧的单表路径都保持 None，写出的资产仍是 0.4.1 布局。
+    disp_levels: Optional[np.ndarray] = None
     # M2.44 可选模式：共享边位移（公共边上位移不为 0）
     edge_table: Optional[dict] = None
     edge_cols: np.ndarray = field(default_factory=lambda: np.zeros((0, 1), np.uint8))
@@ -120,20 +123,33 @@ class BakeResult:
     def num_patches(self) -> int:
         return int(self.levels.shape[0])
 
+    def level_color(self) -> np.ndarray:
+        """(P,) 颜色/alpha 贴图边长。"""
+        return np.asarray(self.levels, dtype=np.int64).reshape(-1)
+
+    def level_disp(self) -> np.ndarray:
+        """(P,) 位移贴图边长（M2.58 起可以比颜色那张小）。"""
+        if self.disp_levels is None:
+            return np.asarray(self.levels, dtype=np.int64).reshape(-1)
+        return np.asarray(self.disp_levels, dtype=np.int64).reshape(-1)
+
     def bytes_by_patch(self) -> np.ndarray:
-        L2 = self.levels.astype(np.int64) ** 2
+        Lc = self.level_color()
+        Ld = self.level_disp()
+        L2c = Lc ** 2
+        L2d = Ld ** 2
         dc = np.asarray(self.disp_const, dtype=bool)
         cc = np.asarray(self.color_const, dtype=bool)
-        if dc.size != L2.size:
-            dc = np.zeros(L2.size, bool)
-        if cc.size != L2.size:
-            cc = np.zeros(L2.size, bool)
+        if dc.size != L2c.size:
+            dc = np.zeros(L2c.size, bool)
+        if cc.size != L2c.size:
+            cc = np.zeros(L2c.size, bool)
         ac = np.asarray(self.alpha_const, dtype=bool)
-        if ac.size != L2.size:
-            ac = np.ones(L2.size, bool)
-        return (np.where(dc, 1, L2)          # 位移 1 B/纹素，常数片 1 B
-                + np.where(cc, 2, L2 * 2)    # 颜色 2 B/纹素
-                + np.where(ac, 1, L2))       # alpha 8 位，常数片 1 B
+        if ac.size != L2c.size:
+            ac = np.ones(L2c.size, bool)
+        return (np.where(dc, 1, L2d)          # 位移 1 B/纹素，常数片 1 B（位移表）
+                + np.where(cc, 2, L2c * 2)    # 颜色 2 B/纹素（颜色表）
+                + np.where(ac, 1, L2c))       # alpha 8 位，常数片 1 B（颜色表）
 
     def total_bytes(self) -> int:
         return int(self.bytes_by_patch().sum())
@@ -142,17 +158,24 @@ class BakeResult:
         return int(self.num_patches * N_MAX * N_MAX * 4)
 
     def dense(self, stride: int = N_MAX):
-        """把每片贴图最近邻放大到 stride×stride，供金模型按 (P,S,S) 采样。"""
+        """把每片贴图最近邻放大到 stride×stride，供金模型按 (P,S,S) 采样。
+
+        位移用位移等级表，颜色/alpha 用颜色等级表（M2.58）。
+        """
         P = self.num_patches
+        Lc = self.level_color()
+        Ld = self.level_disp()
         dm = np.zeros((P, stride, stride), dtype=np.int64)
         cm = np.zeros((P, stride, stride), dtype=np.int64)
         am = np.zeros((P, stride, stride), dtype=np.int64)
         for p in range(P):
-            L = int(self.levels[p])
-            li = (np.arange(stride, dtype=np.int64) * L) // stride
+            ld = int(Ld[p])
+            lc = int(Lc[p])
+            li = (np.arange(stride, dtype=np.int64) * ld) // stride
             dm[p] = self.disp[p][li][:, li].astype(np.int64)
-            cm[p] = self.color[p][li][:, li].astype(np.int64)
-            am[p] = self.alpha[p][li][:, li].astype(np.int64)
+            lj = (np.arange(stride, dtype=np.int64) * lc) // stride
+            cm[p] = self.color[p][lj][:, lj].astype(np.int64)
+            am[p] = self.alpha[p][lj][:, lj].astype(np.int64)
         return dm, cm, am
 
 
@@ -1042,25 +1065,37 @@ def _average_seams(res: BakeResult, units, patch_unit, patch_offsets, do_disp=Tr
             if len(lst) == 2:
                 pairs.append((lst[0], lst[1]))
     n_ok = 0
+    n_ok_disp = 0
     P = int(res.levels.shape[0])
+    Lc = res.level_color()
+    Ld = res.level_disp()
     for (p1, s1, f1), (p2, s2, f2) in pairs:
         if p1 >= P or p2 >= P:
             continue
-        if res.levels[p1] != res.levels[p2]:
+        # M2.58：位移走位移等级表、alpha 走颜色等级表，两张表各自要求两侧同等级。
+        if do_disp and Ld[p1] == Ld[p2]:
+            n = int(Ld[p1])
+            i0, j0 = _edge_index_pairs(n)[s1]
+            i1, j1 = _edge_index_pairs(n)[s2]
+            idx0 = np.stack([i0, j0], axis=-1)
+            idx1 = np.stack([i1, j1], axis=-1)
+            if f1 != f2:
+                idx1 = idx1[::-1]
+            a = res.disp[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
+            b = res.disp[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
+            avg = ((a + b + 1) // 2).astype(np.uint8)
+            res.disp[p1][idx0[:, 0], idx0[:, 1]] = avg
+            res.disp[p2][idx1[:, 0], idx1[:, 1]] = avg
+            n_ok_disp += 1
+        if Lc[p1] != Lc[p2]:
             continue
-        n = int(res.levels[p1])
+        n = int(Lc[p1])
         i0, j0 = _edge_index_pairs(n)[s1]
         i1, j1 = _edge_index_pairs(n)[s2]
         idx0 = np.stack([i0, j0], axis=-1)
         idx1 = np.stack([i1, j1], axis=-1)
         if f1 != f2:
             idx1 = idx1[::-1]
-        if do_disp:
-            a = res.disp[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
-            b = res.disp[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
-            avg = ((a + b + 1) // 2).astype(np.uint8)
-            res.disp[p1][idx0[:, 0], idx0[:, 1]] = avg
-            res.disp[p2][idx1[:, 0], idx1[:, 1]] = avg
         aa = res.alpha[p1][idx0[:, 0], idx0[:, 1]].astype(np.int64)
         bb = res.alpha[p2][idx1[:, 0], idx1[:, 1]].astype(np.int64)
         avga = ((aa + bb + 1) // 2).astype(np.uint8)
@@ -1068,6 +1103,9 @@ def _average_seams(res: BakeResult, units, patch_unit, patch_offsets, do_disp=Tr
         res.alpha[p2][idx1[:, 0], idx1[:, 1]] = avga
         n_ok += 1
     res.stats["seam_pairs"] = n_ok
+    if not np.array_equal(Lc, Ld):
+        # 只有两张表不同（0.5.0 / intrinsic）才写，保证默认 view 路径的 META 逐字节不变。
+        res.stats["seam_pairs_disp"] = n_ok_disp
 
 
 # ---------------------------------------------------------------- 主入口
@@ -1256,16 +1294,21 @@ def _write_edges_into_maps(res, edge_tab, cols, lens, estep, vdisp, vstep):
     会变成一条沿每条公共边的台阶），等级不同时 `_average_seams` 也不处理。
     这里把边列（钉 0 的边取 0）与角点样本写回贴图，使「边界顶点」与「边界内侧
     纹素」读到同一个值。全部按该片自己的 8 位步长量化；需要时把步长抬大一档。
+
+    M2.58：位移贴图用**位移等级表**（`res.level_disp()`），与颜色/alpha 无关。
+    边列长度本身也是两侧片位移等级的最大值（`_build_shared_edge_arrays`），所以
+    相邻片位移等级不同时，等级低的那片只把边列重采样到自己那一圈纹素上。
     """
     from .dispedge import REASON_OK
     P = int(res.levels.shape[0])
+    Ld = res.level_disp()
     peid = np.asarray(edge_tab["patch_edge_id"], np.int64)
     pflip = np.asarray(edge_tab["patch_edge_flip"], bool)
     ppin = np.asarray(edge_tab["patch_edge_pinned"], bool)
     pcorner = np.asarray(edge_tab["patch_corner_vid"], np.int64)
     n_written = 0
     for p in range(P):
-        L = int(res.levels[p])
+        L = int(Ld[p])
         if L < 1:
             continue
         sides = [s for s in range(4) if peid[p, s] >= 0]
@@ -1322,6 +1365,11 @@ def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edg
     M2.45 试过改成「只取属主一侧」（与 fill 的位置复制规则逐位自洽，避免两侧法线
     夹角造成 |d|·sin(θ)/2 的误差），实测反而略差（身体皮肤 0.5 边界残差中位
     0.49→0.55 mm），所以保留了平均。
+
+    M2.58：`levels` 是**位移**等级表。一条共享边的列长度 = 两侧片位移等级的最大值
+    （沿用 0.4.1 的规则；现在两侧的位移等级可以差得比颜色等级更多，所以这条规则
+    更常生效）。等级低的一侧在 `_write_edges_into_maps` 里把同一列重采样进自己的
+    边圈纹素，两边读到的边界位移仍然一致。
     """
     from .dispedge import REASON_OK
     E = int(edge_tab["edge_a"].shape[0])
@@ -1622,20 +1670,28 @@ def _color_from_ref(ref, L):
 def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
                       only_units, comp_cache, color_mode, region_index, opts,
                       d16=None, hit16=None, verbose=False, dump_path=None):
-    """M2.55：每片等级 = max(颜色内容自适应, 位移内容自适应)。
+    """M2.55/M2.58：每片两个等级——颜色内容自适应、位移内容自适应。
 
     - 颜色参考 = 该片在 `min(贴图纹素数上限, max_level)` 上烘出来的颜色。**不再**
       乘尺寸等级/密度：小而有细节的片（虹膜、睫毛、嘴唇）可以直接拿到 32。
     - 位移等级 = 该片的 16×16 试点位移场从高（16）往低试，取「重建误差 ≤ 全局
       毫米阈值」的最低档。平坦片落到 1–4，起伏片保留 8–16。
-    - `_smooth_levels` 抬高等级后，颜色在**最终等级**上重烘（返回 `recolor` 掩码），
-      不再从低分辨率参考放大。
+    - **M2.58 起两张表分开**：格式 0.5.0 允许位移与颜色用不同等级，不再取 max；
+      颜色表过 `_smooth_levels`（只升不降），位移表不过（位移的边界连续性由共享
+      边列保证，不需要相邻片同等级，抬高它只会白花字节）。
+    - 颜色等级还有一个全局下限 `color_min_level`（默认 16，只对非常数色片）：
+      内容判据的 1 个 RGB565 步在「渲染图对旧规则 2% 带」的口径下太松（M2.58 D1：
+      1 896 片被降到 1–8 级，脸部 +2.9%、嘴部近景 +5.8%）。
+    - `_smooth_levels` 抬高颜色等级后，颜色在**最终等级**上重烘（返回 `recolor`
+      掩码），不再从低分辨率参考放大。
     - 全程只读该片自己的控制点、该片区域的贴图与试点场；不用零件名、类别名、
       可见性。位移等级允许随 `--disp-edge` 变（试点场不同），这是允许的：要求的
       不变性只是「改一个单元的笼，别的单元等级不变」。
 
     `d16` / `hit16` 是试点场（米 / 命中掩码），与 `bake_asset` 后面用的同一份；
     `None` 时（只做单元测试）退化为「位移等级 = 1」。
+
+    返回 `(levels_color, ref, Lref, recolor, stats, levels_disp)`。
     """
     from .levels import (content_level, disp_content_level, next_pow2_level,
                          patch_arc_lengths, texel_cap_level)
@@ -1656,7 +1712,7 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
         if only_units is not None and u.safe_name not in only_units:
             Lref[p] = 1
             Lcol[p] = 1
-            levels[p] = 1
+            Ldisp[p] = 1
             continue
         tex = c["tex"][0]
         tw, th = (int(tex.shape[1]), int(tex.shape[0])) if tex is not None else (1, 1)
@@ -1668,6 +1724,11 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
                                  color_mode, region_index)
         ref[p] = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)
         Lc = content_level(rgbf, opts["content_max"], opts["content_rms"])
+        # M2.58：非「常数色」的片给一个全局颜色等级下限（见 levels.DEFAULTS 注释）。
+        # 常数色片（片内每通道极差 ≤ COLOR_CONST_RANGE）只存 1 个颜色，不给下限。
+        rng_ = float(np.max(np.ptp(rgbf.reshape(-1, 3), axis=0))) if rgbf.size else 0.0
+        if rng_ > float(COLOR_CONST_RANGE):
+            Lc = max(int(Lc), int(opts.get("color_min_level", 1)))
         Lcol[p] = int(Lc)
         if d16 is not None:
             d = np.asarray(d16[p], np.float64)
@@ -1675,17 +1736,18 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
                 d = _fill_invalid(d, hit16[p])
             elif hit16 is not None:
                 d = np.zeros_like(d)
-            Ld = disp_content_level(d * 1000.0, opts["disp_max_mm"],
-                                    opts["disp_rms_mm"], max_level=16)
+            Ld = disp_content_level(
+                d * 1000.0, opts["disp_max_mm"], opts["disp_rms_mm"],
+                max_level=16, quantile=opts.get("disp_quantile", 95.0),
+                max_factor=opts.get("disp_max_factor", 4.0))
         else:
             Ld = 1
         Ldisp[p] = int(min(Ld, max_level))
-        levels[p] = int(np.clip(max(Lc, Ld), 1, max_level))
         if verbose and (p + 1) % 2000 == 0:
             print(f"[bake] intrinsic level {p + 1}/{P}")
-    before = {int(k): int(v) for k, v in zip(*np.unique(levels, return_counts=True))}
-    levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit,
-                                                       offsets)
+    before = {int(k): int(v) for k, v in zip(*np.unique(Lcol, return_counts=True))}
+    levels, ldiff_before, ldiff_after = _smooth_levels(np.array(Lcol, dtype=np.int64),
+                                                       units, patch_unit, offsets)
     # 平滑把等级抬到参考等级以上：颜色要在最终等级上重烘（不要放大低分辨率参考）
     recolor = np.asarray(levels) > np.asarray(Lref)
     lref_hist = {int(k): int(v) for k, v in zip(*np.unique(Lref, return_counts=True))}
@@ -1696,7 +1758,9 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
     stats = {
         "rule": "intrinsic",
         "params": {k: opts[k] for k in ("content_max", "content_rms",
+                                        "color_min_level",
                                         "disp_max_mm", "disp_rms_mm",
+                                        "disp_quantile", "disp_max_factor",
                                         "max_level", "texel_slack")},
         "hist_before_smooth": before,
         "hist_reference": lref_hist,
@@ -1706,15 +1770,28 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
         "hist_final": final_hist,
         "recolored_patches": int(recolor.sum()),
         "raised_by_disp": int((np.asarray(levels) > np.asarray(Lcol)).sum()),
+        "disp_levels_are_separate": True,
         "level_diff_before": {str(k): int(v) for k, v in sorted(ldiff_before.items())},
         "level_diff_after": {str(k): int(v) for k, v in sorted(ldiff_after.items())},
     }
     if dump_path:
-        # 诊断：逐片数组写到资产外面（避免把大数组塞进 META 改变字节数）
+        # 诊断：逐片数组写到资产外面（避免把大数组塞进 META 改变字节数）。
+        # d16_mm 是**填充后**的 16×16 试点位移场（mm），供离线重算别的阈值。
+        if d16 is not None:
+            _d16 = np.empty((P, PILOT_N, PILOT_N), np.float32)
+            for p in range(P):
+                d = np.asarray(d16[p], np.float64)
+                if hit16 is not None and bool(np.any(hit16[p])):
+                    d = _fill_invalid(d, hit16[p])
+                elif hit16 is not None:
+                    d = np.zeros_like(d)
+                _d16[p] = d * 1000.0
+        else:
+            _d16 = np.zeros((P, PILOT_N, PILOT_N), np.float32)
         np.savez(str(dump_path), cap=caps, lref=Lref, lcol=Lcol, ldisp=Ldisp,
                  final=np.asarray(levels), recolor=recolor,
-                 au=au, av=av)
-    return levels, ref, Lref, recolor, stats
+                 au=au, av=av, d16_mm=_d16)
+    return levels, ref, Lref, recolor, stats, np.array(Ldisp, dtype=np.int64)
 
 
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
@@ -1722,7 +1799,20 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                only_units=None, shared_edges: bool = False,
                cap_mode=None, diag_rays: bool = False,
                color_mode: str = None, color_sample: str = None,
-               level_rule: str = "view", level_opts: dict | None = None) -> BakeResult:
+               level_rule: str = "view", level_opts: dict | None = None,
+               cap_max_mm: float | None = None,
+               same_face_hits: bool | None = None) -> BakeResult:
+    """烘焙整套资产。
+
+    ``cap_max_mm``（M2.58）：每片位移射线搜索半径的**上限**（mm）。None = 用
+    `DISP_CAP_MAX_MM`（16 mm，溟月面片弦误差 p95 ≈ 7 mm 定的），默认输出逐位不变。
+    粗笼（例如 Spot 40–300 片）面片到原曲面的中位误差就有十几到二十 mm，16 mm 时
+    射线大多打空、只能退回最近点投影，需要把它抬高（M2.57 的通用入口用 48）。
+
+    ``same_face_hits``（M2.58）：`_ray_search` 的「命中面法线必须与射线同向」
+    规则（M2.47 第 1 条）。None = 现状（共享边模式 True、其余 False）；False = 关掉
+    这条规则（闭合网格 / 控制笼在曲面外侧时需要，M2.57 第 2 节第 9 条）。
+    """
     P = int(C_all.shape[0])
     names = unit_name_table(model)
     if color_mode is None:
@@ -1821,6 +1911,9 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     # 两边一起修正后（见 `fill.prepare`）位移沿真法线。
     dir_sign = -1.0
     validate_hits = bool(shared_edges)
+    cap_hi = (float(DISP_CAP_MAX_MM) if cap_max_mm is None else float(cap_max_mm))
+    sfh_patch = bool(shared_edges) if same_face_hits is None else bool(same_face_hits)
+    sfh_unit = False if same_face_hits is None else bool(same_face_hits)
     for p in range(P):
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
         if only_units is not None and u.safe_name not in only_units:
@@ -1839,12 +1932,13 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                            c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
                                            comps, cap_mm=probe_cap[p], tree=c["tree"],
                                            dir_sign=dir_sign,
-                                           validate_hits=validate_hits)
+                                           validate_hits=validate_hits,
+                                           same_face_hits=sfh_unit)
             d16[p] = d
             hit16[p] = hit
             ray_miss[p] = nohit[p] = 1.0 - float(hit.mean())
             continue
-        probe_cap[p] = patch_probe_cap_mm(corners)
+        probe_cap[p] = patch_probe_cap_mm(corners, hi=cap_hi)
         _diag = {} if diag_rays else None
         d, _rgb, _al, hit = bake_patch(C_all[p], PILOT_N, corners,
                                        c["tris"], c["tri_uv"], c["tex"], c["tri_comp"],
@@ -1852,7 +1946,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                        tree=c["tree"], cap_probe_mm=probe_cap[p],
                                        nohit_fallback=DISP_NOHIT_FALLBACK, diag=_diag,
                                        dir_sign=dir_sign, validate_hits=validate_hits,
-                                       same_face_hits=shared_edges,
+                                       same_face_hits=sfh_patch,
                                        opp_cap_ratio=(DISP_OPP_CAP_RATIO if shared_edges else 0.0))
         if diag_rays:
             ray_cls[p] = _diag["cls"]
@@ -1883,16 +1977,17 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     intrinsic_ref = None
     intrinsic_recolor = None
     intrinsic_stats = None
+    disp_levels = levels.copy()
     if level_rule == "intrinsic":
-        # M2.55：内容自适应。颜色参考图烘在 min(贴图纹素数上限, max_level) 上，
-        # 位移等级由该片自己的 16×16 试点场从 16 往低试；平滑抬高等级的片在
-        # 最终等级上重烘颜色。
+        # M2.55/M2.58：内容自适应。颜色参考图烘在 min(贴图纹素数上限, max_level) 上，
+        # 位移等级由该片自己的 16×16 试点场从 16 往低试；平滑抬高颜色等级的片在
+        # 最终等级上重烘颜色。两张等级表分开（0.5.0），不再取 max。
         from .levels import DEFAULTS as _LV_DEFAULTS
         opts = dict(_LV_DEFAULTS)
         opts.update(level_opts or {})
         import os as _os
         _dump = _os.environ.get("SRU_INTRINSIC_DUMP")
-        levels, intrinsic_ref, _lref, intrinsic_recolor, intrinsic_stats = \
+        levels, intrinsic_ref, _lref, intrinsic_recolor, intrinsic_stats, disp_levels = \
             _intrinsic_levels(
                 units, patch_unit, offsets, ctx, C_all, levels, only_units,
                 comp_cache, color_mode, region_index, opts, d16=d16, hit16=hit16,
@@ -1901,6 +1996,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         ldiff_after = {}
     else:
         levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit, offsets)
+        disp_levels = levels.copy()
 
     disp_l: List[np.ndarray] = []
     color_l: List[np.ndarray] = []
@@ -1919,13 +2015,14 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                  if edge_tab is not None else np.zeros(P, dtype=bool))
     for p in range(P):
         L = int(levels[p])
+        Ld = int(disp_levels[p])
         ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
         d0 = d16[p]
         if hit16[p].any():
             d0 = _fill_invalid(d0, hit16[p])
         else:
             d0 = np.zeros_like(d0)
-        d = _upsample(d0, L)
+        d = _upsample(d0, Ld)
         if not shared_edges:
             d = _coons_subtract(d)[0]
         # Coons 修正可能把片内位移放大到原始位移以上（边界值与片心反号时最多 2 倍）。
@@ -2006,7 +2103,8 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                      alpha_const=alpha_const, nohit=nohit.astype(np.float32),
                      disp_cap_mm=cap_patch.astype(np.float32),
                      probe_cap_mm=probe_cap.astype(np.float32),
-                     ray_miss=ray_miss.astype(np.float32))
+                     ray_miss=ray_miss.astype(np.float32),
+                     disp_levels=np.asarray(disp_levels, dtype=np.int64))
     if diag_rays:
         res.ray_cls = ray_cls
         res.ray_d16 = ray_d16
@@ -2017,7 +2115,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         res.stats["color_region"] = region_stats
     if shared_edges and edge_tab is not None:
         cols, lens, estep, vdisp, vstep, est = _build_shared_edge_arrays(
-            edge_tab, np.asarray(levels), edge_lines, corner_val, need_edge)
+            edge_tab, np.asarray(disp_levels), edge_lines, corner_val, need_edge)
         res.edge_table = edge_tab
         res.edge_cols = cols
         res.edge_len = lens
@@ -2087,6 +2185,20 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                            if c["uv_matched"].size else 1.0
                                            for c in ctx.values()])),
     })
+    if not np.array_equal(np.asarray(levels), np.asarray(disp_levels)):
+        # 0.5.0：位移等级表与颜色表不同。只在这种情况下写额外统计，
+        # 保证默认 view 路径的 META 逐字节不变。
+        _Ld = np.asarray(disp_levels, np.int64)
+        res.stats["disp_level_hist"] = {int(L): int((_Ld == L).sum()) for L in LEVELS}
+        res.stats["bytes_disp"] = int(
+            np.where(np.asarray(res.disp_const, bool), 1, _Ld * _Ld).sum())
+    if cap_max_mm is not None:
+        # M2.58：粗笼把每片搜索半径上限抬起来（M2.57 的通用入口用 48 mm）。
+        # 只在显式给参数时写，默认路径的 META 逐字节不变。
+        res.stats["disp_cap_rule"]["max_mm"] = float(cap_max_mm)
+        res.stats["disp_cap_max_mm"] = float(cap_max_mm)
+    if same_face_hits is not None:
+        res.stats["same_face_hits"] = bool(same_face_hits)
     if intrinsic_stats is not None:
         # 只在 intrinsic 规则下写，保证默认（view）资产逐位不变。
         res.stats["level_rule"] = "intrinsic"

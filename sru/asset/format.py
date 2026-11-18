@@ -25,6 +25,19 @@ v0.4.1（M2.46）：
     方向 / 钉 0 标志、角点顶点号，边列样本 + 长度 + 步长，顶点样本 + 步长。
     0.4.0 的资产没有这个块，读出来是 None，渲染走旧模式（边界位移恒 0）。
     读取端接受 0.2.x / 0.3.x / 0.4.x。
+
+v0.5.0（M2.58）：烘焙等级表拆成两张。
+  - 0.4.1 及以前每片只有一张 `level_log2[P]`，位移 / 颜色 / alpha 三张图共用；
+    M2.55 实测这张表必须取 `max(L_color, L_disp)`，颜色要 32 的片把位移也按 32 存，
+    是文件字节的唯一瓶颈。
+  - 0.5.0 的 BAKE chunk（ver=4）在等级表位置写两张：`color_level_log2[P]`（颜色与
+    alpha 用）与 `disp_level_log2[P]`（位移用）；两张表的位宽、取值、`L = 2^v`
+    与 0.4.1 完全相同（u8，0..6）。
+  - **写出时两张表逐片相同就退回 0.4.1 布局**（文件头 0x00040001 + BAKE ver=2/3，
+    单张表），默认等级规则（`view`）因此与 0.4.1 逐字节相同。读取端两种都接受，
+    读到单张表时两张表取同一个值。
+  - 硬件侧每片两个 3 比特等级字段（颜色 / 位移各一，值 0..5 对应 1..32）；文件里
+    仍是 u8，只是有效位 3 位。
 """
 
 from __future__ import annotations
@@ -39,8 +52,12 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 MAGIC = b"SRU\x00"
-# 0.4.1：新增可选 DISP_EDGE chunk（只加块、不改已有块的布局），旧 0.4.0 资产照常读。
-FORMAT_VERSION = 0x00040001
+# 0.5.0：BAKE chunk 的等级表拆成两张（颜色/alpha 一张、位移一张，见文件头注释）。
+# 两张表逐片相同时仍按 0.4.1 写出（单张表），所以默认规则下的输出逐字节不变。
+FORMAT_VERSION = 0x00050000
+FORMAT_VERSION_LEGACY = 0x00040001
+# 读取端接受的 major 版本：0.2 / 0.3 / 0.4 / 0.5
+READABLE_VERSIONS = (0x200, 0x300, 0x400, 0x500)
 
 CTRL_FRAC_BITS_DEFAULT = 12
 SKIN_WEIGHT_FRAC_DEFAULT = 12
@@ -119,7 +136,11 @@ class SruAsset:
     trim_all_keep: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
     trim_data: np.ndarray = field(default_factory=lambda: np.zeros((0, 0, 0), dtype=np.uint8))
     # M2.5：位移/颜色/alpha 烘焙贴图（每片独立等级）。
+    # M2.58（0.5.0）：等级表拆成两张。`bake_level_log2` 是**颜色与 alpha** 用的那张
+    # （0.4.1 及以前唯一的一张），`bake_disp_level_log2` 是**位移**用的那张；
+    # None 表示「与颜色表相同」（旧资产、默认 view 规则）。
     bake_level_log2: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.uint8))
+    bake_disp_level_log2: Optional[np.ndarray] = None
     bake_disp_step_q16: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int32))
     bake_disp: List[np.ndarray] = field(default_factory=list)
     bake_color: List[np.ndarray] = field(default_factory=list)
@@ -140,6 +161,30 @@ class SruAsset:
     @property
     def num_control_points(self) -> int:
         return int(self.control_points.shape[0])
+
+    def level_log2_tables(self):
+        """(颜色/alpha 等级 log2, 位移等级 log2)，各 (P,) int64。
+
+        0.5.0 起两张表分开；`bake_disp_level_log2` 为 None（旧资产 / 默认规则）时
+        两张表取同一个值。两张表都为空时返回两个空数组。
+        """
+        lc = np.asarray(self.bake_level_log2 if self.bake_level_log2 is not None
+                        else np.zeros(0, np.uint8), np.int64).reshape(-1)
+        ld = self.bake_disp_level_log2
+        if ld is None:
+            return lc, lc
+        ld = np.asarray(ld, np.int64).reshape(-1)
+        if lc.size and ld.size != lc.size:
+            raise SruFormatError(
+                f"位移等级表长度 {ld.size} != 颜色等级表 {lc.size}")
+        return lc, ld
+
+    def has_split_levels(self) -> bool:
+        """两张等级表是否逐片不同（即 0.5.0 的写出布局）。"""
+        if not self.bake_disp:
+            return False
+        lc, ld = self.level_log2_tables()
+        return bool(lc.size and not np.array_equal(lc, ld))
 
     @property
     def num_patches(self) -> int:
@@ -222,6 +267,11 @@ def _validate(asset: SruAsset) -> None:
                 vals = np.asarray(item.get(key, []), dtype=np.int64).reshape(-1)
                 if vals.size and (vals.min() < -(lim + 1) or vals.max() > lim):
                     raise SruFormatError(f"表情增量 {key} 超出 int16 范围")
+    # M2.58：两张烘焙等级表形状自洽（0.5.0 起；旧资产两张相同）
+    if asset.bake_disp:
+        lc, ld = asset.level_log2_tables()
+        if lc.size != P or ld.size != P:
+            raise SruFormatError(f"烘焙等级表长度 {lc.size}/{ld.size} != 面片数 {P}")
     # 可选共享边块：形状自洽（M2.46）
     de = asset.disp_edge
     if de is not None:
@@ -251,9 +301,13 @@ def write_sru(path, asset: SruAsset) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     cp = np.asarray(asset.control_points, dtype=np.int64)
+    # M2.58：两张等级表逐片相同时退回 0.4.1 布局（含文件头版本），
+    # 默认规则（view）的输出因此与 0.4.1 逐字节相同。
+    split_levels = asset.has_split_levels()
     with open(path, "wb") as f:
         f.write(MAGIC)
-        f.write(struct.pack("<I", FORMAT_VERSION))
+        f.write(struct.pack("<I", FORMAT_VERSION if split_levels
+                            else FORMAT_VERSION_LEGACY))
         f.write(struct.pack("<BBB", int(asset.ctrl_frac_bits), int(asset.ctrl_coord_bits), int(asset.skin_weight_frac)))
         f.write(b"\x00")  # reserved
         f.write(struct.pack("<II", int(cp.shape[0]), int(asset.num_patches)))
@@ -401,22 +455,30 @@ def write_sru(path, asset: SruAsset) -> None:
         # BAKE chunk (M2.5)：每片位移 + 颜色 + alpha，独立等级
         if asset.bake_disp:
             P = int(asset.num_patches)
-            lv = np.asarray(asset.bake_level_log2, dtype=np.int64).reshape(P)
+            lc, ld = asset.level_log2_tables()
+            if lc.size != P or ld.size != P:
+                raise SruFormatError("BAKE 等级表长度必须等于面片数")
             if len(asset.bake_disp) != P or len(asset.bake_color) != P or len(asset.bake_alpha) != P:
                 raise SruFormatError("BAKE 数组长度必须等于面片数")
             step = np.asarray(asset.bake_disp_step_q16, dtype=np.int64).reshape(P)
             flags = (np.asarray(asset.bake_flags, dtype=np.int64).reshape(P)
                      if np.asarray(asset.bake_flags).size else np.zeros(P, dtype=np.int64))
             cmode = int(getattr(asset, "bake_color_mode", 0))
-            parts = [struct.pack("<BBBB", 3 if cmode else 2, 8, 2 if cmode else 1, 8),
+            # ver=4（0.5.0）：颜色表 + 位移表；ver=2/3（0.4.1）：单张表。
+            ver = 4 if split_levels else (3 if cmode else 2)
+            lv = lc.astype(np.uint8).tobytes()
+            if ver == 4:
+                lv += ld.astype(np.uint8).tobytes()
+            parts = [struct.pack("<BBBB", ver, 8, 2 if cmode else 1, 8),
                      struct.pack("<I", P),
-                     lv.astype(np.uint8).tobytes(), step.astype("<i4").tobytes(),
+                     lv, step.astype("<i4").tobytes(),
                      flags.astype(np.uint8).tobytes()]
             for p in range(P):
-                L = int(1 << int(lv[p]))
-                d = np.asarray(asset.bake_disp[p], dtype=np.uint8).reshape(L, L)
-                c = np.asarray(asset.bake_color[p], dtype=np.uint16).reshape(L, L)
-                a = np.asarray(asset.bake_alpha[p], dtype=np.uint8).reshape(L, L)
+                Lc = int(1 << int(lc[p]))
+                Ld = int(1 << int(ld[p]))
+                d = np.asarray(asset.bake_disp[p], dtype=np.uint8).reshape(Ld, Ld)
+                c = np.asarray(asset.bake_color[p], dtype=np.uint16).reshape(Lc, Lc)
+                a = np.asarray(asset.bake_alpha[p], dtype=np.uint8).reshape(Lc, Lc)
                 fl = int(flags[p])
                 parts.append(d.reshape(-1)[:1].tobytes() if (fl & 1) else d.tobytes())
                 if fl & 2:
@@ -541,7 +603,9 @@ def read_sru(path) -> SruAsset:
     version = struct.unpack("<I", data[4:8])[0]
     # 0.3.0 起仍读 0.2.x 的旧文件（PATCH mode=0/1/2、STENCIL、TRIM 布局未变）。
     # 0.4.1 只加了可选的 DISP_EDGE 块，0.4.0 照常读。
-    if version != FORMAT_VERSION and (version >> 8) not in (0x200, 0x300, 0x400):
+    # 0.5.0 只改了 BAKE 块的等级表（ver=4 两张表），0.2–0.4 照常读。
+    if version != FORMAT_VERSION and version != FORMAT_VERSION_LEGACY \
+            and (version >> 8) not in READABLE_VERSIONS:
         raise SruFormatError(f"格式版本不符: {version:#x} != {FORMAT_VERSION:#x}")
     # 同 major.minor 的补丁版本可以互读（0.2.1 的 mode=1 文件仍能读）。
     ctrl_frac_bits, ctrl_coord_bits, skin_weight_frac, reserved = struct.unpack("<BBBB", data[8:12])
@@ -801,8 +865,9 @@ def read_sru(path) -> SruAsset:
             raise SruFormatError("TRIM 片数与标记不一致")
         trim_data[need] = raw.reshape(-1, N, N)
 
-    # BAKE（M2.5）
+    # BAKE（M2.5；0.5.0 的 ver=4 有两张等级表）
     bake_lv = np.zeros(0, dtype=np.uint8)
+    bake_disp_lv = np.zeros(0, dtype=np.uint8)
     bake_step = np.zeros(0, dtype=np.int32)
     bake_disp, bake_color, bake_alpha = [], [], []
     bake_flags = np.zeros(0, dtype=np.uint8)
@@ -813,38 +878,45 @@ def read_sru(path) -> SruAsset:
             raise SruFormatError("BAKE chunk 过短")
         ver, dbits, cfmt, abits = struct.unpack("<BBBB", b[:4])
         Pb = struct.unpack("<I", b[4:8])[0]
-        if ver not in (1, 2, 3) or dbits != 8 or cfmt not in (1, 2) or abits != 8:
+        if ver not in (1, 2, 3, 4) or dbits != 8 or cfmt not in (1, 2) or abits != 8:
             raise SruFormatError(f"未知 BAKE 版本/格式 {ver}/{dbits}/{cfmt}/{abits}")
         oo = 8
-        need = Pb + 4 * Pb + (Pb if ver >= 2 else 0)
+        n_lv = 2 if ver >= 4 else 1
+        need = n_lv * Pb + 4 * Pb + (Pb if ver >= 2 else 0)
         if oo + need > len(b):
             raise SruFormatError("BAKE 头数据不足")
         bake_lv = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
+        if ver >= 4:
+            bake_disp_lv = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
+        else:
+            # 0.4.1 及以前只有一张表：颜色 / alpha / 位移共用。
+            bake_disp_lv = bake_lv.copy()
         bake_step = np.frombuffer(b[oo:oo + 4 * Pb], dtype="<i4").copy(); oo += 4 * Pb
         if ver >= 2:
             bake_flags = np.frombuffer(b[oo:oo + Pb], dtype=np.uint8).copy(); oo += Pb
         for p in range(Pb):
-            L = int(1 << int(bake_lv[p]))
+            Lc = int(1 << int(bake_lv[p]))
+            Ld = int(1 << int(bake_disp_lv[p]))
             f = int(bake_flags[p]) if ver >= 2 else 0
-            nd = 1 if (f & 1) else L * L
-            nc = 1 if (f & 2) else (((L + 3) // 4) ** 2 * 8 if cfmt == 2 else L * L)
-            na = 0 if (f & 4) else L * L
+            nd = 1 if (f & 1) else Ld * Ld
+            nc = 1 if (f & 2) else (((Lc + 3) // 4) ** 2 * 8 if cfmt == 2 else Lc * Lc)
+            na = 0 if (f & 4) else Lc * Lc
             nc_bytes = nc if (cfmt == 2 and not (f & 2)) else nc * 2
             if oo + nd + nc_bytes + na > len(b):
                 raise SruFormatError("BAKE 数据不足")
             d = np.frombuffer(b[oo:oo + nd], dtype=np.uint8).copy(); oo += nd
             if cfmt == 2 and not (f & 2):
                 raw = np.frombuffer(b[oo:oo + nc], dtype=np.uint8).copy(); oo += nc
-                c = _bc1_decode(raw, L)
+                c = _bc1_decode(raw, Lc)
             else:
                 c = np.frombuffer(b[oo:oo + nc * 2], dtype="<u2").copy(); oo += nc * 2
             a = (np.frombuffer(b[oo:oo + na], dtype=np.uint8).copy()
-                 if na else np.full(L * L, 255, np.uint8)); oo += na
-            bake_disp.append((np.full(L * L, d[0], np.uint8) if (f & 1) else d).reshape(L, L))
-            if ver == 3:
+                 if na else np.full(Lc * Lc, 255, np.uint8)); oo += na
+            bake_disp.append((np.full(Ld * Ld, d[0], np.uint8) if (f & 1) else d).reshape(Ld, Ld))
+            if ver == 3 or (ver == 4 and cfmt == 2):
                 bake_color_mode = 1
-            bake_color.append((np.full(L * L, c[0], np.uint16) if (f & 2) else c).reshape(L, L))
-            bake_alpha.append(a.reshape(L, L))
+            bake_color.append((np.full(Lc * Lc, c[0], np.uint16) if (f & 2) else c).reshape(Lc, Lc))
+            bake_alpha.append(a.reshape(Lc, Lc))
 
     # DISP_EDGE（M2.46，可选）
     disp_edge = None
@@ -927,6 +999,7 @@ def read_sru(path) -> SruAsset:
         trim_all_keep=trim_keep,
         trim_data=trim_data,
         bake_level_log2=bake_lv,
+        bake_disp_level_log2=bake_disp_lv,
         bake_disp_step_q16=bake_step,
         bake_disp=bake_disp,
         bake_color=bake_color,

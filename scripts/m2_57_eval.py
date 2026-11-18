@@ -308,13 +308,8 @@ def geometry(asset, obj, quads, n=8):
 
 
 def byte_stats(asset):
-    lv = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(-1)
-    L2 = lv * lv
-    f = (np.asarray(asset.bake_flags, np.int64).reshape(-1)
-         if np.asarray(asset.bake_flags).size else np.zeros(L2.size, np.int64))
-    disp = int(np.where(f & 1, 1, L2).sum())
-    color = int(np.where(f & 2, 2, 2 * L2).sum())
-    alpha = int(np.where(f & 4, 0, L2).sum())
+    from sru.asset.render import bake_bytes, level_tables
+    b = bake_bytes(asset)
     de = getattr(asset, "disp_edge", None)
     edge = 0
     if de is not None:
@@ -322,12 +317,16 @@ def byte_stats(asset):
                    + np.asarray(de["vert_disp"]).size
                    + 4 * np.asarray(de["vert_step_q16"]).size
                    + 16 * int(asset.num_patches) + 5 * int(asset.num_patches))
+    lc, ld = level_tables(asset)
     return {"control_points_bytes": int(6 * asset.num_control_points),
-            "disp_bytes": disp, "color_bytes": color + alpha,
+            "disp_bytes": int(b["disp"]), "color_bytes": int(b["color"] + b["alpha"]),
             "disp_edge_bytes": edge,
-            "bake_bytes": disp + color + alpha,
+            "level_table_bytes": int(b["level_tables"]),
+            "bake_bytes": int(b["disp"] + b["color"] + b["alpha"]),
             "levels": {int(k): int(v) for k, v in
-                       zip(*np.unique(np.asarray(asset.bake_level_log2), return_counts=True))}}
+                       zip(*np.unique(lc, return_counts=True))},
+            "disp_levels": {int(k): int(v) for k, v in
+                            zip(*np.unique(ld, return_counts=True))}}
 
 
 def aggregate(rows):

@@ -19,7 +19,8 @@ import pytest
 from sru.asset import render as render_mod
 from sru.asset.compile import verify_roundtrip
 from sru.asset.format import (
-    CHUNK_DISP_EDGE, FORMAT_VERSION, SruAsset, read_sru, write_sru)
+    CHUNK_DISP_EDGE, FORMAT_VERSION, FORMAT_VERSION_LEGACY, SruAsset, read_sru,
+    write_sru)
 
 P = 3
 E = 5
@@ -106,8 +107,10 @@ def test_old_asset_without_chunk_reads_none(tmp_path):
 
 
 def test_format_version_is_bumped():
-    assert FORMAT_VERSION == 0x00040001
-    assert FORMAT_VERSION > 0x00040000
+    # M2.58：0.5.0（两张等级表）；两张表相同时仍按 0.4.1 布局写出。
+    assert FORMAT_VERSION == 0x00050000
+    assert FORMAT_VERSION_LEGACY == 0x00040001
+    assert FORMAT_VERSION > FORMAT_VERSION_LEGACY > 0x00040000
 
 
 def test_new_chunk_type_present_in_file(tmp_path):

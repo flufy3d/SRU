@@ -34,6 +34,19 @@ from sru.asset.format import read_sru  # noqa: E402
 from sru.asset.stencil import build_stencils, patch_control_points  # noqa: E402
 
 
+def patch_bytes2(level_color, level_disp, flag, color_mode=1):
+    """M2.58：一个面片在 BAKE 块里实际占的字节（颜色/alpha 用颜色等级、位移用位移等级）。"""
+    L2c = int(level_color) * int(level_color)
+    L2d = int(level_disp) * int(level_disp)
+    d = 1 if (flag & 1) else L2d
+    if flag & 2:
+        c = 2
+    else:
+        c = (L2c // 2 if int(color_mode) else 2 * L2c)   # M2.48 起颜色是 BC1
+    a = 0 if (flag & 4) else L2c
+    return d + c + a
+
+
 def patch_bytes(level, flag, color_mode=1):
     """一个面片在 BAKE 块里实际占的字节（与 format.write_sru 的存法一致）。"""
     L2 = int(level) * int(level)
@@ -105,11 +118,15 @@ def main(argv=None):
     P = int(asset.num_patches)
     if P != len(hidden):
         raise SystemExit(f"面片数不一致：资产 {P} vs 笼 {len(hidden)}")
-    lv = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(P)
+    # M2.58：颜色用颜色等级表、位移用位移等级表（旧资产两张相同）
+    from sru.asset.render import patch_levels
+    lv, lv_d = patch_levels(asset)
+    lv = lv.reshape(P)
+    lv_d = lv_d.reshape(P)
     flags = np.asarray(asset.bake_flags, np.int64).reshape(P)
     cmode = int(getattr(asset, "bake_color_mode", 0))
-    b_now = np.array([patch_bytes(int(lv[p]), int(flags[p]), cmode) for p in range(P)],
-                     dtype=np.int64)
+    b_now = np.array([patch_bytes2(int(lv[p]), int(lv_d[p]), int(flags[p]), cmode)
+                      for p in range(P)], dtype=np.int64)
     b_min = np.array([patch_bytes(1, int(flags[p]), cmode) for p in range(P)],
                      dtype=np.int64)
     save = np.where(hidden, b_now - b_min, 0)

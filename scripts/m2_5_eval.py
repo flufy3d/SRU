@@ -263,29 +263,18 @@ def color_mae_shift(rgb, ref_rgb, mask, ref_mask, radius=1):
 
 
 def dense_maps(asset, stride=64):
-    P = int(asset.num_patches)
-    levels = (1 << np.asarray(asset.bake_level_log2, dtype=np.int64)).reshape(P)
-    dm = np.zeros((P, stride, stride), dtype=np.int64)
-    cm = np.zeros((P, stride, stride), dtype=np.int64)
-    am = np.full((P, stride, stride), 255, dtype=np.int64)
-    for p in range(P):
-        L = int(levels[p])
-        li = (np.arange(stride) * L) // stride
-        dm[p] = np.asarray(asset.bake_disp[p]).reshape(L, L)[li][:, li]
-        cm[p] = np.asarray(asset.bake_color[p]).reshape(L, L)[li][:, li]
-        am[p] = np.asarray(asset.bake_alpha[p]).reshape(L, L)[li][:, li]
-    return dm, cm, am
+    """展开成 (P,stride,stride) 的 (disp, color, alpha)；等级表见 `sru.asset.render`。
+
+    M2.58：位移用位移等级表、颜色/alpha 用颜色等级表（格式 0.5.0 两张表）。
+    """
+    from sru.asset.render import dense_maps as _dense
+    return _dense(asset, stride)
 
 
 def _stored_bytes(asset):
-    lv = (1 << np.asarray(asset.bake_level_log2, dtype=np.int64)).reshape(-1)
-    L2 = lv ** 2
-    f = (np.asarray(asset.bake_flags, dtype=np.int64).reshape(-1)
-         if np.asarray(asset.bake_flags).size else np.zeros(L2.size, np.int64))
-    nd = np.where(f & 1, 1, L2)
-    nc = np.where(f & 2, 1, L2)
-    na = np.where(f & 4, 0, L2)
-    return int((nd + 2 * nc + na).sum())
+    from sru.asset.render import bake_bytes
+    b = bake_bytes(asset)
+    return int(b["disp"] + b["color"] + b["alpha"])
 
 
 def seam_metrics(frame):
@@ -370,6 +359,8 @@ def main(argv=None):
            "bake_bytes": int(_stored_bytes(asset)),
            "level_hist": {int(v): int((np.asarray(asset.bake_level_log2) == v).sum())
                           for v in range(7)},
+           "disp_level_hist": {int(v): int((np.asarray(asset.level_log2_tables()[1]) == v).sum())
+                               for v in range(7)},
            "disp_const": int((np.asarray(asset.bake_flags, dtype=int) & 1).sum())
            if np.asarray(asset.bake_flags).size else 0,
            "color_const": int((np.asarray(asset.bake_flags, dtype=int) & 2).sum())

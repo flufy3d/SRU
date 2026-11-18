@@ -131,7 +131,10 @@ def subset_asset(asset, patch_ids, global_quads):
     sub.patch_material = np.asarray(asset.patch_material).reshape(-1)[pids]
     sub.patch_texture_slot = np.asarray(asset.patch_texture_slot).reshape(-1)[pids]
     sub.patch_max_displacement = np.asarray(asset.patch_max_displacement).reshape(-1)[pids]
-    sub.bake_level_log2 = np.asarray(asset.bake_level_log2).reshape(-1)[pids]
+    sub.bake_level_log2 = np.asarray(asset.level_log2_tables()[0]).reshape(-1)[pids]
+    _ld = asset.level_log2_tables()[1]
+    sub.bake_disp_level_log2 = (None if np.array_equal(
+        np.asarray(asset.level_log2_tables()[0]), _ld) else np.asarray(_ld).reshape(-1)[pids])
     sub.bake_flags = np.asarray(asset.bake_flags).reshape(-1)[pids]
     sub.bake_disp_step_q16 = np.asarray(asset.bake_disp_step_q16).reshape(-1)[pids]
     sub.bake_disp = [asset.bake_disp[int(p)] for p in pids]

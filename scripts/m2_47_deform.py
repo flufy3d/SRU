@@ -66,7 +66,9 @@ class DispSampler:
 
     def __init__(self, asset):
         self.P = int(asset.num_patches)
-        self.L = np.maximum(1, 1 << np.asarray(asset.bake_level_log2, np.int64).reshape(-1))
+        # M2.58：位移取样器只读位移等级表
+        from sru.asset.render import patch_levels
+        self.L = np.maximum(1, patch_levels(asset)[1].reshape(-1))
         step = np.asarray(asset.bake_disp_step_q16, np.float64).reshape(-1) / 65536.0
         self.maps = [(np.asarray(asset.bake_disp[p], np.float64) - 128.0) * step[p]
                      for p in range(self.P)]

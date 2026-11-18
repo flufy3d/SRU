@@ -72,8 +72,10 @@ def main(argv=None):
 
     pid_s = np.asarray(fr_s.patch_id, np.int64)
     pid_f = np.asarray(fr_f.patch_id, np.int64)
-    lv_s = (1 << np.asarray(sub.bake_level_log2, np.int64))
-    lv_f = (1 << np.asarray(full.bake_level_log2, np.int64))
+    # M2.58：颜色比较用颜色等级表（旧资产两张表相同）
+    from sru.asset.render import patch_levels
+    lv_s = patch_levels(sub)[0]
+    lv_f = patch_levels(full)[0]
     cs = np.asarray(sub.bake_flags, np.int64) & 2 > 0
     cf = np.asarray(full.bake_flags, np.int64) & 2 > 0
 

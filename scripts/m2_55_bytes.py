@@ -29,15 +29,10 @@ from sru.asset.format import read_sru  # noqa: E402
 
 
 def bytes_now(asset):
-    P = int(asset.num_patches)
-    lv = (1 << np.asarray(asset.bake_level_log2, np.int64)).reshape(P)
-    flags = np.asarray(asset.bake_flags, np.int64).reshape(P)
-    mode = int(getattr(asset, "bake_color_mode", 0))
-    L2 = lv * lv
-    disp = int(np.where(flags & 1, 1, L2).sum())
-    color = int(np.where(flags & 2, 2, (L2 // 2 if mode else 2 * L2)).sum())
-    alpha = int(np.where(flags & 4, 0, L2).sum())
-    return disp, color, alpha
+    """当前资产的实际拆分（M2.58 起格式 0.5.0 已经各用各的表）。"""
+    from sru.asset.render import bake_bytes
+    b = bake_bytes(asset)
+    return int(b["disp"]), int(b["color"]), int(b["alpha"])
 
 
 def bytes_split(asset, lcol, ldisp):
@@ -69,15 +64,14 @@ def main(argv=None):
     split = ds + cs + as_ + ltab
     out = {
         "tag": tag, "asset": str(a.asset), "patches": int(asset.num_patches),
-        "shared_table": {"disp": dn, "color": cn, "alpha": an, "total": now},
-        "separate_tables": {"disp": ds, "color": cs, "alpha": as_,
-                            "level_table_extra": ltab, "total": split},
-        "saving_bytes": now - split,
-        "saving_pct": 100.0 * (now - split) / max(now, 1),
+        "actual_split": {"disp": dn, "color": cn, "alpha": an, "total": now},
+        "estimate_from_dump": {"disp": ds, "color": cs, "alpha": as_,
+                               "level_table_extra": ltab, "total": split},
+        "estimate_minus_actual": split - now,
         "file_bytes_now": int(a.asset.stat().st_size),
-        "file_bytes_if_separate_est": int(a.asset.stat().st_size) - (now - split),
-        "note": ("L_color 用平滑前的 lcol；常数片标记沿用最终等级下的结果，"
-                 "因此是偏乐观的估计（真实值会略大几万字节）。"),
+        "note": ("M2.58 起格式 0.5.0 已经各用各的表，actual_split 是资产里的真实拆分；"
+                 "estimate_from_dump 是 M2.55 的估算（lcol 用平滑前的值、常数片标记"
+                 "沿用最终等级），只留作对照。"),
         "level_hist_final": {int(k): int(v) for k, v in zip(*np.unique(final,
                                                                     return_counts=True))},
         "level_hist_color": {int(k): int(v) for k, v in zip(*np.unique(lcol,

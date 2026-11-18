@@ -37,8 +37,9 @@ def main(argv=None):
     ap.add_argument("--extent", type=float, default=generic.DEFAULT_EXTENT_M,
                     help="归一化后最长轴的米数（默认 1.6）")
     ap.add_argument("--level", type=int, default=32, help="统一贴图等级（默认 32）")
-    ap.add_argument("--level-rule", choices=("uniform", "intrinsic"), default="uniform",
-                    help="uniform（默认，统一 --level）；intrinsic 走 M2.55 的内容自适应")
+    ap.add_argument("--level-rule", choices=("uniform", "intrinsic"), default="intrinsic",
+                    help="intrinsic（默认，M2.58 起：该片自己的内容自适应）；"
+                         "uniform 走统一 --level（M2.57 的旧行为）")
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="shared")
     ap.add_argument("--no-fit", action="store_true", help="跳过最小二乘拟合")
     ap.add_argument("--ideal-cage", default=None,
