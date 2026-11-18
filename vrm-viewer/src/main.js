@@ -103,6 +103,10 @@ const SHADOW_BOX = shadowParam('shadowbox', 2.2);
 const SHADOW_NORMAL_BIAS = shadowParam('shadownormalbias', 0.01);
 const SHADOW_BIAS = shadowParam('shadowbias', -0.0004);
 const SHADOW_RADIUS = shadowParam('shadowradius', 1);
+// M4.2 final-image only (`?keyonly=1`, default off): hide the fill/rim/hemisphere
+// lights so the key light's shadow is visible in the coloured render. The default
+// path is unchanged.
+const KEY_ONLY = VIEW_PARAMS.get('keyonly') === '1';
 
 // ---------------------------------------------------------------- renderer
 
@@ -193,6 +197,11 @@ const shadowVisMaterial = SHADOW_VIS
   ? new THREE.MeshLambertMaterial({ color: 0xffffff })
   : null;
 if (SHADOW_VIS) {
+  hemi.visible = false;
+  fill.visible = false;
+  rim.visible = false;
+}
+if (KEY_ONLY) {
   hemi.visible = false;
   fill.visible = false;
   rim.visible = false;

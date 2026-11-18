@@ -93,9 +93,10 @@ SHADOW_MARGIN_Q12 = 64        # 位移余量 16 mm
 SHADOW_DIST_M = 80.0          # 光源相机到视锥中心的距离（长焦近似正交）
 NORM_ONE = 1 << 14
 
-# 默认偏移 / 滤波（第 3 节的折中曲线选定）
-DEFAULT_CONST_BIAS_LSB = 2    # 0.49 mm
-DEFAULT_PCF = 3               # 3×3
+# 默认偏移 / 滤波（收尾节：同源真值 + 查看器面积比选定）
+DEFAULT_CONST_BIAS_LSB = 4    # 0.98 mm = 1024² 纹素的一半
+DEFAULT_PCF = 2               # 2×2 双线性足迹（见下）
+DEFAULT_BILINEAR = True       # 亚纹素权重；关掉退回「整数纹素 + 3×3 最近邻」
 
 
 def _tan_lut() -> np.ndarray:
@@ -115,6 +116,7 @@ _VIS_TABLE = {
     1: (256, 0),
     4: tuple(int(np.rint(256.0 * (4 - c) / 4.0)) for c in range(5)),
     9: tuple(int(np.rint(256.0 * (9 - c) / 9.0)) for c in range(10)),
+    25: tuple(int(np.rint(256.0 * (25 - c) / 25.0)) for c in range(26)),
 }
 
 
@@ -282,13 +284,20 @@ class LightDepth:
 
 
 def render_light_depth(asset, ctrl_q12, frustum: ShadowFrustum, *,
-                       disp_map=None, g_px: int = 16, alpha_map=None,
+                       disp_map=None, g_px: int = 16, chord_px: float | None = None,
+                       stitch: bool = True, alpha_map=None,
                        alpha_threshold: int = 128,
                        normal_after_disp: str = "keep") -> LightDepth:
     """用金模型按光源相机再渲一遍，只取深度。
 
     `g_px` 是微四边形的目标间距（像素）：相机通道默认 4，光源通道用 16，
     即**每方向四分之一密度**（规范第 2 节的 `g`，1/4 线性密度 ⇒ 1/16 采样数）。
+    `chord_px` 是叠在 `g_px` 上的**弦高准则**（光源视角的像素，Q4 内部转换）：
+    每段微四边形边相对真实三次曲线的偏差不超过它。`g_px` 只能保证**平**面片
+    的间距，一块 1×1 的弯曲发片在光源视角下会退化成四点平面，轮廓变成折线，
+    投影到脸上就是一排齿；弦高准则按曲率补切，平的大片仍然 1×1。
+    默认 `None`（不叠），与之前的输出逐位相同。
+    `stitch` 是相邻子片公共边的缝合扇形开关（与相机通道同一套，默认开）。
     只调 `golden.render_stencil` 的参数，不改它的代码。
     """
     from .asset.render import render_kwargs
@@ -303,13 +312,16 @@ def render_light_depth(asset, ctrl_q12, frustum: ShadowFrustum, *,
         stencil_frac_bits=int(asset.stencil_frac_bits),
         double_sided=np.asarray(asset.patch_double_sided),
         flip=np.asarray(asset.patch_flip), visibility="microquad",
-        g_px=int(g_px), **kw)
+        g_px=int(g_px), chord_px=chord_px, fill_stitch=bool(stitch), **kw)
     depth_q12 = np.asarray(frame.depth, dtype=np.int64) >> SHADOW_DEPTH_SHIFT
     z = depth_q12 - int(frustum.depth_base_q12)
     z = np.where(np.asarray(frame.depth, dtype=np.int64) < 0, 0xFFFF,
                  np.clip(z, 0, SHADOW_DEPTH_MAX)).astype(np.uint16)
     stats = dict(frame.stats or {})
     stats["shadow_g_px"] = int(g_px)
+    stats["shadow_chord_px_x100"] = (0 if chord_px is None
+                                     else int(round(float(chord_px) * 100)))
+    stats["shadow_stitch"] = bool(stitch)
     stats["shadow_res"] = int(frustum.res)
     stats["shadow_covered"] = int((z != 0xFFFF).sum())
     return LightDepth(depth=z, frustum=frustum, stats=stats)
@@ -324,7 +336,8 @@ class ShadowParams:
 
     const_bias_lsb: int = DEFAULT_CONST_BIAS_LSB
     slope: bool = True
-    pcf: int = DEFAULT_PCF            # 1 / 2 / 3
+    pcf: int = DEFAULT_PCF            # 1 / 2 / 3 / 5
+    bilinear: bool = DEFAULT_BILINEAR  # 2×2 双线性足迹（pcf=2 时生效）
     key_only: bool = True
 
 
@@ -333,6 +346,8 @@ def _pcf_offsets(pcf: int):
         return [(0, 0)]
     if pcf == 2:
         return [(-1, -1), (0, -1), (-1, 0), (0, 0)]
+    if pcf >= 5:
+        return [(dx, dy) for dy in (-2, -1, 0, 1, 2) for dx in (-2, -1, 0, 1, 2)]
     return [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
 
 
@@ -434,26 +449,52 @@ def query(frame, cam_q12, light: LightDepth, params: ShadowParams | None = None)
         tan_q8 = xp.asarray(TAN_LUT, dtype=xp.int64)[ndl_q8]
         bias = bias + xp.right_shift(tan_q8 * int(fr.texel_q12), 8)
 
-    # --- 3×3 / 2×2 PCF ---
+    # --- 滤波：2×2 双线性足迹（默认）或整数纹素 PCF ---
     zq = d_light - int(fr.depth_base_q12)                # 与阴影图同刻度
     dmap = xp.asarray(light.depth, dtype=xp.int64).reshape(-1)
-    offs = _pcf_offsets(int(params.pcf))
-    taps = len(offs)
-    shadowed = xp.zeros((h, w), dtype=xp.int64)
     hit = xp.zeros((h, w), dtype=xp.bool_)
-    for ox, oy in offs:
-        xi = xp.clip(px_l + ox * 256, 0, (fr.res - 1) * 256)
-        yi = xp.clip(py_l + oy * 256, 0, (fr.res - 1) * 256)
-        inside = ((px_l + ox * 256 >= 0) & (px_l + ox * 256 < fr.res * 256)
-                  & (py_l + oy * 256 >= 0) & (py_l + oy * 256 < fr.res * 256))
-        hit = hit | inside
-        xi = xp.right_shift(xi, 8)
-        yi = xp.right_shift(yi, 8)
-        zmap = dmap[yi * fr.res + xi]
-        occ = (zmap != 0xFFFF) & (zq > zmap + bias) & inside
-        shadowed = shadowed + occ.astype(xp.int64)
+    if bool(params.bilinear) and int(params.pcf) == 2:
+        # 以像素的连续纹素坐标为中心取 2×2 个纹素、按亚纹素位置加权（权重和
+        # 恒为 256²，所以没有除法）。整数纹素 + 最近邻取样会在 1 个纹素的台阶
+        # 上产生整块跳变；双线性权重把台阶摊到纹素内部，边界随亚纹素位置连续
+        # 移动。代价 4 次比较 + 4 次乘法，比 3×3 的 9 次比较 + 查表还便宜。
+        qx = px_l - 128
+        qy = py_l - 128
+        x0 = xp.right_shift(qx, 8)
+        y0 = xp.right_shift(qy, 8)
+        fx = qx & 255
+        fy = qy & 255
+        acc = xp.zeros((h, w), dtype=xp.int64)
+        for gx, wx in ((0, 256 - fx), (1, fx)):
+            for gy, wy in ((0, 256 - fy), (1, fy)):
+                tx = x0 + gx
+                ty = y0 + gy
+                inside = (tx >= 0) & (tx < fr.res) & (ty >= 0) & (ty < fr.res)
+                hit = hit | inside
+                xi = xp.clip(tx, 0, fr.res - 1)
+                yi = xp.clip(ty, 0, fr.res - 1)
+                zmap = dmap[yi * fr.res + xi]
+                occ = (zmap != 0xFFFF) & (zq > zmap + bias) & inside
+                acc = acc + occ.astype(xp.int64) * (wx * wy)
+        # 65536 = 256²；全亮时 (65536 - 0) >> 8 = 256
+        vis = xp.right_shift(65536 - acc, 8)
+    else:
+        offs = _pcf_offsets(int(params.pcf))
+        taps = len(offs)
+        shadowed = xp.zeros((h, w), dtype=xp.int64)
+        for ox, oy in offs:
+            xi = xp.clip(px_l + ox * 256, 0, (fr.res - 1) * 256)
+            yi = xp.clip(py_l + oy * 256, 0, (fr.res - 1) * 256)
+            inside = ((px_l + ox * 256 >= 0) & (px_l + ox * 256 < fr.res * 256)
+                      & (py_l + oy * 256 >= 0) & (py_l + oy * 256 < fr.res * 256))
+            hit = hit | inside
+            xi = xp.right_shift(xi, 8)
+            yi = xp.right_shift(yi, 8)
+            zmap = dmap[yi * fr.res + xi]
+            occ = (zmap != 0xFFFF) & (zq > zmap + bias) & inside
+            shadowed = shadowed + occ.astype(xp.int64)
+        vis = xp.asarray(_VIS_TABLE[taps], dtype=xp.int64)[shadowed]
 
-    vis = xp.asarray(_VIS_TABLE[taps], dtype=xp.int64)[shadowed]
     vis = xp.where(covered, vis, xp.int64(256))
     return vis, hit
 

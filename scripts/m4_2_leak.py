@@ -89,6 +89,14 @@ def diff_image(truth, ours):
 
 
 def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(description="M4.2 同源真值漏光/假暗")
+    ap.add_argument("--biases", default="2,4,8,16")
+    ap.add_argument("--crop-bias", type=int, default=SH.DEFAULT_CONST_BIAS_LSB)
+    ap.add_argument("--reuse-truth", action="store_true",
+                    help="复用 tmp/m42/leak_truth_*.npy（同一 4096²/g=2/bias8 真值）")
+    args = ap.parse_args(argv)
+    biases = [int(x) for x in args.biases.split(",") if x.strip()]
     sc = M.Scene()
     size = (800, 600)
     res_list = (512, 1024, 2048)
@@ -103,52 +111,72 @@ def main(argv=None) -> int:
         regions = region_masks(sc, frame)
         region_lit = cov & (ndl > 26)
 
-        tfr = SH.fit_light_camera(sc.ctrl, M.key_dir(0, 0), 4096)
-        tlight = SH.render_light_depth(sc.asset, sc.ctrl, tfr, disp_map=sc.dm,
-                                       g_px=2)
-        tparams = SH.ShadowParams(const_bias_lsb=8, pcf=1)
-        tvis, thit = SH.query(frame, camq, tlight, tparams)
-        tvis = np.asarray(tvis)
-        truth = (tvis < 128) & region_lit
-        truth_info[tag] = {"res": 4096, "g_px": 2, "bias_lsb": 8,
-                           "covered_px": int(region_lit.sum()),
-                           "truth_shadow_px": int(truth.sum()),
-                           "truth_shadow_frac": float(truth.sum()
-                                                       / max(region_lit.sum(), 1))}
+        tp = OUT / f"leak_truth_{tag}.npy"
+        if args.reuse_truth and tp.exists():
+            truth = np.load(tp)
+            truth_info[tag] = {"res": 4096, "g_px": 2, "bias_lsb": 8,
+                               "reused": True,
+                               "covered_px": int(region_lit.sum()),
+                               "truth_shadow_px": int(truth.sum()),
+                               "truth_shadow_frac": float(truth.sum()
+                                                           / max(region_lit.sum(), 1))}
+        else:
+            tfr = SH.fit_light_camera(sc.ctrl, M.key_dir(0, 0), 4096)
+            tlight = SH.render_light_depth(sc.asset, sc.ctrl, tfr, disp_map=sc.dm,
+                                           g_px=2)
+            tparams = SH.ShadowParams(const_bias_lsb=8, pcf=1, bilinear=False)
+            tvis, thit = SH.query(frame, camq, tlight, tparams)
+            tvis = np.asarray(tvis)
+            truth = (tvis < 128) & region_lit
+            truth_info[tag] = {"res": 4096, "g_px": 2, "bias_lsb": 8,
+                               "covered_px": int(region_lit.sum()),
+                               "truth_shadow_px": int(truth.sum()),
+                               "truth_shadow_frac": float(truth.sum()
+                                                           / max(region_lit.sum(), 1))}
+            np.save(tp, truth)
         print(tag, truth_info[tag], flush=True)
 
         for res in res_list:
             fr = SH.fit_light_camera(sc.ctrl, M.key_dir(0, 0), res)
             light = SH.render_light_depth(sc.asset, sc.ctrl, fr, disp_map=sc.dm,
                                           g_px=16)
-            vis, hit = SH.query(frame, camq, light, SH.ShadowParams())
-            ours = (np.asarray(vis) < 128) & region_lit
-            row = {"camera": tag, "res": res, "bias_lsb": 2, "pcf": 3,
-                   "lexel_mm": fr.texel_q12 * 1000.0 / 4096.0}
-            for name, mask in regions.items():
-                if name == "disp_mm":
-                    continue
-                reg = region_lit & mask
-                leak = truth & ~ours & reg
-                false = ours & ~truth & reg
-                row[name] = {
-                    "px": int(reg.sum()),
-                    "leak_px": int(leak.sum()),
-                    "leak_frac": float(leak.sum() / max(int((truth & reg).sum()), 1)),
-                    "false_px": int(false.sum()),
-                    "false_frac": float(false.sum()
-                                        / max(int((~truth & reg).sum()), 1)),
-                }
-            rows.append(row)
-            print(json.dumps(row), flush=True)
-            if tag in ("upper",):
-                np.save(OUT / f"leak_truth_{tag}.npy", truth)
-                np.save(OUT / f"leak_ours_{res}.npy", ours)
-                np.save(OUT / f"leak_disp_{tag}.npy", regions["disp_mm"])
-            if tag in ("face", "skirt") and res == 1024:
-                np.save(OUT / f"leak_truth_{tag}.npy", truth)
-                np.save(OUT / f"leak_ours_{tag}.npy", ours)
-                np.save(OUT / f"leak_seam_{tag}.npy", regions["seam"])
+            for bias in biases:
+                vis, hit = SH.query(frame, camq, light,
+                                    SH.ShadowParams(const_bias_lsb=bias))
+                ours = (np.asarray(vis) < 128) & region_lit
+                row = {"camera": tag, "res": res, "bias_lsb": bias,
+                       "pcf": SH.DEFAULT_PCF, "bilinear": SH.DEFAULT_BILINEAR,
+                       "lexel_mm": fr.texel_q12 * 1000.0 / 4096.0,
+                       "samples": int(light.stats.get("samples", 0))}
+                for name, mask in regions.items():
+                    if name == "disp_mm":
+                        continue
+                    reg = region_lit & mask
+                    leak = truth & ~ours & reg
+                    false = ours & ~truth & reg
+                    row[name] = {
+                        "px": int(reg.sum()),
+                        "leak_px": int(leak.sum()),
+                        "leak_frac": float(leak.sum()
+                                           / max(int((truth & reg).sum()), 1)),
+                        "false_px": int(false.sum()),
+                        "false_frac": float(false.sum()
+                                            / max(int((~truth & reg).sum()), 1)),
+                    }
+                rows.append(row)
+                print(json.dumps({k: row[k] for k in
+                                  ("camera", "res", "bias_lsb", "samples")}
+                                 | {"leak_frac": row["all"]["leak_frac"],
+                                    "false_frac": row["all"]["false_frac"]}),
+                      flush=True)
+                if tag == "upper" and res == 1024:
+                    np.save(OUT / f"leak_ours_b{bias}.npy", ours)
+                if tag in ("face", "skirt") and res == 1024 \
+                        and bias == args.crop_bias:
+                    np.save(OUT / f"leak_ours_{tag}.npy", ours)
+                    np.save(OUT / f"leak_seam_{tag}.npy", regions["seam"])
+            if tag == "upper":
+                np.save(OUT / "leak_disp_upper.npy", regions["disp_mm"])
     (OUT / "leak.json").write_text(
         json.dumps({"truth": truth_info, "rows": rows}, indent=2),
         encoding="utf-8")
@@ -163,7 +191,9 @@ def main(argv=None) -> int:
         o = (ours[box[1]:box[3], box[0]:box[2]] * 255).astype(np.uint8)
         d = diff_image(truth, ours)[box[1]:box[3], box[0]:box[2]]
         panel([np.repeat(t[..., None], 3, 2), np.repeat(o[..., None], 3, 2), d],
-              ["truth (4096, g=2)", "SRU 1024 (bias 2)", "red=leak blue=false"],
+              ["truth (4096, g=2)",
+               f"SRU 1024 (bias {args.crop_bias}, {SH.DEFAULT_PCF}×{SH.DEFAULT_PCF} bilinear)",
+               "red=leak blue=false"],
               IMAGES / f"m4_2_{name}.png",
               f"camera {tag}  crop {box}")
     print("wrote", OUT / "leak.json")

@@ -271,10 +271,11 @@ def cmd_sweep(sc: Scene, args) -> int:
                             "boundary_p95_px": m["boundary_p95_px"],
                             "area_ratio": m["pixels_a"] / max(m["pixels_b"], 1),
                             "viewer_mask_px": m["pixels_b"]})
-                # 同时给出默认偏移 2 LSB 的数字（同一张阴影图，只改查询）
+                # 同时给出旧默认偏移 2 LSB + 3×3 最近邻的数字（对照）
                 vis0 = np.asarray(SH.query(frame, camq, light,
                                            SH.ShadowParams(const_bias_lsb=2,
-                                                           pcf=3))[0])
+                                                           pcf=3,
+                                                           bilinear=False))[0])
                 m0 = mask_metrics((vis0 < 128) & region, (vv < 0.5) & region)
                 row.update({"iou_bias2": m0["iou"],
                             "boundary_mean_px_bias2": m0["boundary_mean_px"],

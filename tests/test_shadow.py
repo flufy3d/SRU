@@ -174,3 +174,71 @@ def test_cpu_cuda_bit_identical():
         assert np.array_equal(np.asarray(hit_cpu), np.asarray(xp.asnumpy(hit_gpu)))
     finally:
         xp.set_backend("cpu")
+
+
+# ---- M4.2 收尾：锯齿来源的最小复现 ----------------------------------------
+
+
+def curved_strip_depth(fr, res, top=0.4, amp=0.04, period=0.30, half=0.05):
+    """解析光源深度：平面上方一条**弯曲的窄条**（正弦中心线）。
+
+    深度图本身是平滑的（没有面片折线、也没有按 g 切分），所以查询结果里
+    出现的齿只可能来自取样滤镜，不可能是「光源通道切分太粗」。
+    返回 (LightDepth, 解析覆盖掩码)。
+    """
+    rows = np.arange(res)[:, None] + 0.5
+    cols = np.arange(res)[None, :] + 0.5
+    su = (fr.uc_q12 + (cols - res / 2) * fr.texel_q12) / 4096.0
+    sv = (fr.vc_q12 + (res / 2 - rows) * fr.texel_q12) / 4096.0
+    u = fr.u_q12 / 4096.0
+    v = fr.v_q12 / 4096.0
+    x = su * u[0] + sv * v[0]
+    z = su * u[2] + sv * v[2]
+    inside = np.abs(x - amp * np.sin(2 * np.pi * z / period)) <= half
+    depth_m = fr.dist_q12 / 4096.0 - np.where(inside, top, 0.0)
+    z16 = np.rint(depth_m * 4096.0).astype(np.int64) - fr.depth_base_q12
+    return (shadow.LightDepth(depth=np.clip(z16, 0, 65534).astype(np.uint16),
+                              frustum=fr, stats={}), inside)
+
+
+def test_curved_strip_edge_teeth_and_bilinear_fix():
+    """弯曲窄条在平面上的影子：整数纹素最近邻出齿，2×2 双线性把齿削平。
+
+    齿深 = 「我们」的阴影边界到解析边界（真值）的距离，像素；分辨率取
+    32²（=10.7 相机像素/纹素）是为了让齿在 96×72 的画面里看得清。
+    """
+    from scipy.ndimage import binary_erosion, distance_transform_edt
+
+    size = (96, 72)
+    cam = Camera(width=size[0], height=size[1], fov_y_deg=50.0,
+                 view=look_at((0.0, 0.6, 0.0), (0.0, 0.0, 0.0),
+                              up=(0.0, 0.0, -1.0)))
+    frame, camq = plane_frame(cam, 0.6, size[1], size[0])
+    res = 32
+    fr = shadow.fit_light_camera(corner_points(), UP, res, dist_m=20.0)
+    light, _ = curved_strip_depth(fr, res)
+    pos, cov = shadow.world_position(frame, camq)
+    w = np.asarray(pos, np.float64) / 4096.0
+    analytic = cov & (np.abs(w[..., 0]
+                             - 0.04 * np.sin(2 * np.pi * w[..., 2] / 0.30)) <= 0.05)
+    edge_a = analytic & ~binary_erosion(analytic)
+
+    def dev(params):
+        vis = np.asarray(shadow.query(frame, camq, light, params)[0])
+        ours = (vis < 128) & cov
+        edge_o = ours & ~binary_erosion(ours)
+        d = distance_transform_edt(~edge_a)[edge_o]
+        return int((ours ^ analytic).sum()), float(np.percentile(d, 90)), float(d.max())
+
+    old_diff, old_p90, old_max = dev(
+        shadow.ShadowParams(const_bias_lsb=0, slope=False, pcf=3, bilinear=False))
+    new_diff, new_p90, new_max = dev(shadow.ShadowParams(
+        const_bias_lsb=0, slope=False))          # 默认 = 2×2 双线性
+    assert old_p90 > 4.0, (old_diff, old_p90)    # 最近邻：齿 ≈ 半个纹素以上
+    assert new_p90 <= 3.5 and new_max < old_max
+    assert new_diff < old_diff * 0.6
+    # 1 点取样比 3×3 最近邻略好，但仍明显差于双线性
+    one_diff, one_p90, _ = dev(shadow.ShadowParams(
+        const_bias_lsb=0, slope=False, pcf=1, bilinear=False))
+    assert new_diff < one_diff and new_p90 < one_p90
+
