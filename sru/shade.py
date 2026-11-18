@@ -290,23 +290,28 @@ def _normalize_q14(v: np.ndarray) -> np.ndarray:
     return np.rint(v / (n if n > 0 else 1.0) * NORM_ONE).astype(np.int64)
 
 
-def viewer_lights(view_q12: np.ndarray, yaw_deg: float = 0.0) -> Lights:
+def viewer_lights(view_q12: np.ndarray, yaw_deg: float = 0.0,
+                  pitch_deg: float = 0.0) -> Lights:
     """查看器灯光 -> 视图空间整数灯光。
 
     `yaw_deg` 只把 **key 光** 绕世界 Y 轴转（查看器的 `?lightyaw=` 参数同一规则），
     用来验证明暗交界跟着光走；fill/rim 与半球光不转。三盏一起转会互相抵消，
     画面几乎不变（实测四个角度平均只差 0.9–1.7），所以扫描只转 key。
+    `pitch_deg` 是在 yaw 之后绕世界 X 轴转同一个位置（M4.2 的俯仰扫描，查看器
+    `?lightpitch=`）；默认 0 时与之前逐位相同。
     """
     view = np.asarray(view_q12, dtype=np.float64)[:3, :3] / float(1 << 12)
     c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
     rot = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+    cp, sp = np.cos(np.radians(pitch_deg)), np.sin(np.radians(pitch_deg))
+    rot_p = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]])
     dirs, weights = [], []
     for li, (pos, col, inten) in enumerate(zip(VIEWER_LIGHT_POS, VIEWER_LIGHT_COLOR,
                                                VIEWER_LIGHT_INTENSITY)):
         p = np.asarray(pos, dtype=np.float64)
         p = p / np.linalg.norm(p)
         if li == 0:
-            p = rot @ p
+            p = rot_p @ (rot @ p)
         dirs.append(_normalize_q14(view @ p))
         weights.append(np.clip(np.rint(_viewer_color(col) * float(inten) / np.pi
                                        * COL_ONE), 0, 1 << 20).astype(np.int64))
@@ -405,7 +410,7 @@ def _edges(depth_q12, n_q14, covered, xp):
 
 def _shade_core(frame, color_map, table: ShadeTable, patch_material,
                 lights: Lights, camera, unlit_eyes: bool, do_outline: bool,
-                background: int, xp):
+                background: int, xp, shadow=None, shadow_light: int = 0):
     gb = frame.gbuffer
     d = golden.unpack_gbuffer(gb)
     depth16 = xp.asarray(d["depth"], dtype=xp.int64)
@@ -454,6 +459,10 @@ def _shade_core(frame, color_map, table: ShadeTable, patch_material,
             n_q14[..., 0] * dl[0] + n_q14[..., 1] * dl[1]
             + n_q14[..., 2] * dl[2], 12)
         sh = _shading_q8(dot_q16, a_q16, inv, xp)                  # Q8
+        if shadow is not None and li == int(shadow_light):
+            # MToon：shadow 乘在 **toon 阶跃** 上（`getShading` 里 `shading *= shadow`），
+            # 不是乘在灯光颜色上。Q8×Q8 -> Q8，shadow=256 时逐位不变。
+            sh = xp.right_shift(sh * shadow, 8)
         k = shade_mul + xp.right_shift((256 - shade_mul) * sh[..., None], 8)
         wgt = light_w[li]
         direct = direct + xp.right_shift(k * wgt, 8)               # Q12
@@ -529,11 +538,14 @@ def _shade_core(frame, color_map, table: ShadeTable, patch_material,
 
 
 def shade(frame, color_map, table: Optional[ShadeTable], patch_material,
-          lights: Lights, camera, *, unlit_eyes: bool = True,
+          lights: Lights, camera, *, unlit_eyes: bool = False,
           outline: bool = True, background: int = 235,
-          return_stroke: bool = False):
+          shadow=None, shadow_light: int = 0, return_stroke: bool = False):
     """G-buffer -> 8 位 RGB。没有材质表时走旧的平光路径（逐位相同）。
 
+    `shadow` 是 M4.2 的可见性，Q8（0..256，`sru.shadow.query` 的输出），形状
+    (H, W)；`shadow=None`（默认）时与 M4.1 逐位相同。只有 `shadow_light` 那一盏
+    方向光（默认 0 = key）受它影响，乘在 toon 阶跃上（见 `_shade_core`）。
     返回 (rgb, stroke)；`return_stroke=False` 时只返回 rgb。
     """
     if table is None or not table.has_table or patch_material is None:
@@ -542,9 +554,11 @@ def shade(frame, color_map, table: Optional[ShadeTable], patch_material,
             return rgb, np.zeros(rgb.shape[:2], dtype=bool)
         return rgb
     xp = _xp.pick_arrs(frame.gbuffer, color_map, patch_material)
+    sh = None if shadow is None else xp.asarray(shadow, dtype=xp.int64)
     rgb, stroke = _shade_core(frame, color_map, table, patch_material, lights,
                               camera, bool(unlit_eyes), bool(outline),
-                              int(background), xp)
+                              int(background), xp, shadow=sh,
+                              shadow_light=int(shadow_light))
     rgb = _xp.asnumpy(rgb)
     stroke = _xp.asnumpy(stroke)
     return (rgb, stroke) if return_stroke else rgb

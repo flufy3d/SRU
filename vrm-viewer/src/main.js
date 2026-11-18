@@ -78,6 +78,15 @@ let captureActive = false;
 // (absent/0) leaves the viewer exactly as before.
 const VIEW_PARAMS = new URLSearchParams(location.search);
 const LIGHT_YAW_DEG = Number(VIEW_PARAMS.get('lightyaw') || 0);
+// M4.2 reference only: `?shadow=1` turns on three.js shadow mapping for the key
+// light (4096² map) so the viewer can produce a shadow reference image. Absent or
+// any other value leaves the renderer exactly as before (no shadow map, same
+// shaders), so the default frames are byte-identical.
+const SHADOW_ON = VIEW_PARAMS.get('shadow') === '1';
+const SHADOW_MAP_SIZE = 4096;
+// `lightpitch` rotates the key light about the world X axis after the yaw
+// (M4.2 elevation sweep); absent/0 leaves the lights untouched.
+const LIGHT_PITCH_DEG = Number(VIEW_PARAMS.get('lightpitch') || 0);
 
 // ---------------------------------------------------------------- renderer
 
@@ -93,6 +102,10 @@ renderer.toneMapping = THREE.NoToneMapping;
 renderer.setClearColor(0x000000, 0);
 stage.prepend(renderer.domElement);
 renderer.domElement.tabIndex = 0;
+if (SHADOW_ON) {
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+}
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(30, 1, 0.01, 50);
@@ -112,16 +125,45 @@ const rim = new THREE.DirectionalLight(0xffb7e0, 1.25);
 rim.position.set(0.4, 2.2, -2.8);
 scene.add(rim);
 
-if (Number.isFinite(LIGHT_YAW_DEG) && LIGHT_YAW_DEG !== 0) {
-  const a = (LIGHT_YAW_DEG * Math.PI) / 180;
-  const c = Math.cos(a);
-  const s = Math.sin(a);
-  // Only the key light is yawed: the sweep is meant to show the terminator
-  // moving, and rotating all three lights at once nearly cancels out.
-  {
-    const { x, y, z } = key.position;
-    key.position.set(c * x + s * z, y, -s * x + c * z);
+if ((Number.isFinite(LIGHT_YAW_DEG) && LIGHT_YAW_DEG !== 0)
+    || (Number.isFinite(LIGHT_PITCH_DEG) && LIGHT_PITCH_DEG !== 0)) {
+  let { x, y, z } = key.position;
+  // Only the key light is yawed/pitched: the sweep is meant to show the
+  // terminator moving, and rotating all three lights at once nearly cancels out.
+  if (Number.isFinite(LIGHT_YAW_DEG) && LIGHT_YAW_DEG !== 0) {
+    const a = (LIGHT_YAW_DEG * Math.PI) / 180;
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    [x, z] = [c * x + s * z, -s * x + c * z];
   }
+  if (Number.isFinite(LIGHT_PITCH_DEG) && LIGHT_PITCH_DEG !== 0) {
+    const a = (LIGHT_PITCH_DEG * Math.PI) / 180;
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    [y, z] = [c * y - s * z, s * y + c * z];
+  }
+  key.position.set(x, y, z);
+}
+
+if (SHADOW_ON) {
+  // Only the key light casts: it is the one the SRU shadow pass models. The
+  // shadow camera is fitted to the character (spans y 0..1.8 m), so the target
+  // is lifted to the chest and the ortho box is 2.8 m wide -> 0.68 mm/texel at
+  // 4096². `normalBias` is three.js' normal offset, `bias` the constant one.
+  key.castShadow = true;
+  key.target.position.set(0, 0.9, 0);
+  scene.add(key.target);
+  key.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+  key.shadow.camera.left = -1.4;
+  key.shadow.camera.right = 1.4;
+  key.shadow.camera.top = 1.4;
+  key.shadow.camera.bottom = -1.4;
+  key.shadow.camera.near = 0.5;
+  key.shadow.camera.far = 20;
+  key.shadow.camera.updateProjectionMatrix();
+  key.shadow.bias = -0.0004;
+  key.shadow.normalBias = 0.01;
+  key.shadow.radius = 1;
 }
 
 const clock = new THREE.Clock();
@@ -451,6 +493,16 @@ async function loadVrm(url, label = 'DeepSeek-chan.vrm') {
     document.querySelector('#pose-button').textContent = '姿态：自然';
 
     scene.add(vrm.scene);
+    if (SHADOW_ON) {
+      // `?shadow=1` reference mode only: the character both casts and receives
+      // the key light's shadow (MToon's RE_Direct_MToon takes `receiveShadow`).
+      vrm.scene.traverse((obj) => {
+        if (obj.isMesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
+    }
     state.sceneRest = {
       position: vrm.scene.position.clone(),
       quaternion: vrm.scene.quaternion.clone(),
