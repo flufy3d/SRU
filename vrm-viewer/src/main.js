@@ -83,10 +83,26 @@ const LIGHT_YAW_DEG = Number(VIEW_PARAMS.get('lightyaw') || 0);
 // any other value leaves the renderer exactly as before (no shadow map, same
 // shaders), so the default frames are byte-identical.
 const SHADOW_ON = VIEW_PARAMS.get('shadow') === '1';
-const SHADOW_MAP_SIZE = 4096;
+const SHADOW_MAP_SIZE = Number(VIEW_PARAMS.get('shadowmapsize') || 4096);
 // `lightpitch` rotates the key light about the world X axis after the yaw
 // (M4.2 elevation sweep); absent/0 leaves the lights untouched.
 const LIGHT_PITCH_DEG = Number(VIEW_PARAMS.get('lightpitch') || 0);
+// M4.2 diagnosis only (`?shadow=1&shadowvis=1`): render the key light's shadow
+// visibility itself (white = lit, black = shadowed) instead of the shaded
+// colour, so the reference mask is not derived from a tiny brightness
+// difference. `shadowtargety` / `shadowbox` / `shadownormalbias` /
+// `shadowbias` / `shadowradius` let the comparison align the reference-side
+// settings to the SRU model without touching the default render.
+function shadowParam(name, fallback) {
+  const value = Number(VIEW_PARAMS.get(name));
+  return Number.isFinite(value) && VIEW_PARAMS.has(name) ? value : fallback;
+}
+const SHADOW_VIS = SHADOW_ON && VIEW_PARAMS.get('shadowvis') === '1';
+const SHADOW_TARGET_Y = shadowParam('shadowtargety', 0.0);
+const SHADOW_BOX = shadowParam('shadowbox', 2.2);
+const SHADOW_NORMAL_BIAS = shadowParam('shadownormalbias', 0.01);
+const SHADOW_BIAS = shadowParam('shadowbias', -0.0004);
+const SHADOW_RADIUS = shadowParam('shadowradius', 1);
 
 // ---------------------------------------------------------------- renderer
 
@@ -99,6 +115,9 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
+// The shadow-visibility debug image is a linear 0..1 mask; skip the sRGB
+// transfer so 255 * shadowMask maps directly to pixel values.
+if (SHADOW_VIS) renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 renderer.setClearColor(0x000000, 0);
 stage.prepend(renderer.domElement);
 renderer.domElement.tabIndex = 0;
@@ -151,19 +170,32 @@ if (SHADOW_ON) {
   // is lifted to the chest and the ortho box is 2.8 m wide -> 0.68 mm/texel at
   // 4096². `normalBias` is three.js' normal offset, `bias` the constant one.
   key.castShadow = true;
-  key.target.position.set(0, 0.9, 0);
+  key.target.position.set(0, SHADOW_TARGET_Y, 0);
   scene.add(key.target);
   key.shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
-  key.shadow.camera.left = -1.4;
-  key.shadow.camera.right = 1.4;
-  key.shadow.camera.top = 1.4;
-  key.shadow.camera.bottom = -1.4;
+  key.shadow.camera.left = -SHADOW_BOX;
+  key.shadow.camera.right = SHADOW_BOX;
+  key.shadow.camera.top = SHADOW_BOX;
+  key.shadow.camera.bottom = -SHADOW_BOX;
   key.shadow.camera.near = 0.5;
   key.shadow.camera.far = 20;
   key.shadow.camera.updateProjectionMatrix();
-  key.shadow.bias = -0.0004;
-  key.shadow.normalBias = 0.01;
-  key.shadow.radius = 1;
+  key.shadow.bias = SHADOW_BIAS;
+  key.shadow.normalBias = SHADOW_NORMAL_BIAS;
+  key.shadow.radius = SHADOW_RADIUS;
+}
+
+// `shadowvis` debug material: a plain white Lambert surface lit by the key
+// light only. The capture saves the same frame with `castShadow` off as
+// `<name>_0000_lit.png`; the ratio of the two (linear output) is the shadow
+// visibility itself, without relying on ShadowMaterial's alpha blending.
+const shadowVisMaterial = SHADOW_VIS
+  ? new THREE.MeshLambertMaterial({ color: 0xffffff })
+  : null;
+if (SHADOW_VIS) {
+  hemi.visible = false;
+  fill.visible = false;
+  rim.visible = false;
 }
 
 const clock = new THREE.Clock();
@@ -1181,9 +1213,31 @@ function renderCaptureFrame() {
   updateCamera(state.motion);
   state.vrm.update(0);
   renderer.setRenderTarget(null);
-  renderer.setClearColor(0xebebeb, 1);
-  renderer.render(scene, camera);
-  const color = renderer.domElement.toDataURL('image/png');
+  let color;
+  let lit = null;
+  if (SHADOW_VIS) {
+    const oldOverride = scene.overrideMaterial;
+    const oldBackground = scene.background;
+    const oldClear = new THREE.Color();
+    renderer.getClearColor(oldClear);
+    scene.overrideMaterial = shadowVisMaterial;
+    scene.background = new THREE.Color(0xffffff);
+    renderer.setClearColor(0xffffff, 1);
+    key.castShadow = true;
+    renderer.render(scene, camera);
+    color = renderer.domElement.toDataURL('image/png');
+    key.castShadow = false;
+    renderer.render(scene, camera);
+    lit = renderer.domElement.toDataURL('image/png');
+    key.castShadow = true;
+    scene.overrideMaterial = oldOverride;
+    scene.background = oldBackground;
+    renderer.setClearColor(oldClear, 1);
+  } else {
+    renderer.setClearColor(0xebebeb, 1);
+    renderer.render(scene, camera);
+    color = renderer.domElement.toDataURL('image/png');
+  }
   const oldOverride = scene.overrideMaterial;
   const oldBackground = scene.background;
   const oldClear = new THREE.Color();
@@ -1196,7 +1250,7 @@ function renderCaptureFrame() {
   scene.overrideMaterial = oldOverride;
   scene.background = oldBackground;
   renderer.setClearColor(oldClear, 1);
-  return { color, mask };
+  return { color, mask, lit };
 }
 
 function dataUrlBlob(url) {
@@ -1269,9 +1323,12 @@ async function runCapture() {
       stepTo(index);
       seekClip(index);
     }
-    const { color, mask } = renderCaptureFrame();
+    const { color, mask, lit } = renderCaptureFrame();
     const stateJson = headState();
     await capturePost(`${name}_${String(index).padStart(4, '0')}.png`, dataUrlBlob(color));
+    if (lit) {
+      await capturePost(`${name}_${String(index).padStart(4, '0')}_lit.png`, dataUrlBlob(lit));
+    }
     await capturePost(`${name}_${String(index).padStart(4, '0')}_mask.png`, dataUrlBlob(mask));
     await capturePost(`${name}_${String(index).padStart(4, '0')}.json`,
       new Blob([JSON.stringify({ index, fps, ...stateJson })], { type: 'application/json' }));

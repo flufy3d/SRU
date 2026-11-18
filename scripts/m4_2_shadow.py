@@ -248,26 +248,43 @@ def cmd_sweep(sc: Scene, args) -> int:
     frame, camq = sc.camera_pass(cam)
     params = SH.ShadowParams(const_bias_lsb=args.bias, pcf=args.pcf,
                              slope=not args.no_slope)
+    from m4_2_diag import viewer_visibility
     rows, tiles = [], []
     for pitch in SWEEP_PITCH:
         for yaw in SWEEP_YAW:
+            ndl = ndl_q8(frame, yaw, pitch)
+            cov = np.asarray(frame.depth) != -1
+            region = cov & (ndl > 26)
             frustum, light = sc.shadow(camq, yaw, pitch, args.res, params)
             im = sc.images(frame, camq, light, yaw, pitch, params)
-            gmask = diff_mask(im["shadow"], im["no_shadow"])
-            name = f"m42_s{pitch:+03d}_y{yaw:03d}"
-            v1 = load_viewer(args.viewer_dir, name)
-            v0 = load_viewer(args.viewer_dir, f"{name}_off")
+            vis = np.asarray(im["vis"])
+            gmask = vis < 128
+            name = f"m42s_{'p' if pitch >= 0 else 'm'}{abs(pitch):02d}_y{yaw:03d}"
+            vv = viewer_visibility(args.viewer_dir, name)
             row = {"yaw": yaw, "pitch": pitch,
-                   "golden_mask_px": int(gmask.sum()),
+                   "golden_mask_px": int((gmask & region).sum()),
                    "light_samples": int(light.stats.get("samples", 0))}
-            if v1 is not None and v0 is not None:
-                vmask = diff_mask(v1, v0)
-                row.update(mask_metrics(gmask, vmask))
-                row["viewer_mask_px"] = int(vmask.sum())
+            if vv is not None:
+                m = mask_metrics(gmask & region, (vv < 0.5) & region)
+                row.update({"iou": m["iou"],
+                            "boundary_mean_px": m["boundary_mean_px"],
+                            "boundary_p95_px": m["boundary_p95_px"],
+                            "area_ratio": m["pixels_a"] / max(m["pixels_b"], 1),
+                            "viewer_mask_px": m["pixels_b"]})
+                # 同时给出默认偏移 2 LSB 的数字（同一张阴影图，只改查询）
+                vis0 = np.asarray(SH.query(frame, camq, light,
+                                           SH.ShadowParams(const_bias_lsb=2,
+                                                           pcf=3))[0])
+                m0 = mask_metrics((vis0 < 128) & region, (vv < 0.5) & region)
+                row.update({"iou_bias2": m0["iou"],
+                            "boundary_mean_px_bias2": m0["boundary_mean_px"],
+                            "area_ratio_bias2": m0["pixels_a"]
+                            / max(m0["pixels_b"], 1)})
             else:
                 row["iou"] = None
             rows.append(row)
-            tiles.append(im["shadow"])
+            vis_show = np.where(region, vis, 256)
+            tiles.append(np.repeat(SH.to_u8(vis_show)[..., None], 3, axis=2))
             print(json.dumps(row, ensure_ascii=False), flush=True)
     (OUT / "sweep.json").write_text(json.dumps(rows, indent=2, ensure_ascii=False),
                                     encoding="utf-8")
@@ -277,7 +294,8 @@ def cmd_sweep(sc: Scene, args) -> int:
         sheet.paste(Image.fromarray(np.asarray(img, np.uint8)),
                     ((i % 8) * tw, (i // 8) * th))
     if not args.no_panel:
-        sheet.save(IMAGES / "m4_2_sweep_sheet.png", optimize=True, compress_level=9)
+        sheet.resize((1920, 540), Image.LANCZOS).save(
+            IMAGES / "m4_2_sweep.png", optimize=True, compress_level=9)
     frames = [Image.fromarray(np.asarray(im, np.uint8)).resize((320, 240),
                                                                Image.LANCZOS)
               for im in tiles]
