@@ -251,3 +251,160 @@ iFacialMocap 的 `_L/_R` 后缀由 `_arkit_key` 转成 ARKit 的 `Left/Right` �
 
 `python scripts/m3_3_render_clip.py --frames 12 --no-video`：12 帧跑完，控制点更新每帧 7.6 毫秒，金模型渲染每帧约 9.3 秒
 （旧资产约 3 秒一帧；面片数从约 4000 涨到 12973）。
+
+## 2026-11-18 收尾
+
+资产：`tmp/mingyue_5000.sru`（16128 片 / 19446 点，格式 0.5.0），金模型统一经
+`sru.asset.render.render_kwargs` 读位移与烘焙色。查看器截图走浏览器 capture 模式
+（`?capture=1`，见 `vrm-viewer/src/main.js`）POST 到 `scripts/m3_3_shot_server.py`；
+这是仓库里第一次有「查看器逐帧落盘」的脚本，M2.5/M2.6 的参考图其实是离线原网格
+光栅（`scripts/m2_5_eval.py::rasterize_ref`），不是查看器截图，本轮沿用同一台
+无人值守浏览器（cloudcli-browser）并把落盘接口补上。
+
+### A.1 逐帧画面并排
+
+```bash
+# 金模型（8 帧/段，800×600，cuda，位移+烘焙色）
+.venv/Scripts/python.exe scripts/m3_3_render_clip.py --clip look_around \
+  --frames 120 --picks 0,17,34,51,68,85,102,119 --size 800 600 --textured \
+  --backend cuda --save-masks --camera 0 1.50 0.55 0 1.50 0 25 \
+  --out-dir tmp/m3b/gold_look_face --image-dir tmp/m3b/gold_look_face
+.venv/Scripts/python.exe scripts/m3_3_render_clip.py --clip blink_talk ...同上...
+# 查看器：浏览器打开
+# http://127.0.0.1:5173/?capture=1&clip=/m3/look_around.motion.json&frames=0,17,...\
+#   &cam=0,1.50,0.55,0,1.50,0,25&w=800&h=600&name=look_around&pose=tpose
+# 数字与并排图
+.venv/Scripts/python.exe scripts/m3_3_side_by_side.py --clip look_around --tag look_around ...
+```
+
+机位用 M2.5 的 **face** 预设 `(0,1.50,0.55)->(0,1.50,0) fov 25`，查看器统一
+`pose=tpose`（金模型是静止 T-pose；查看器默认「自然垂手」会多出 30° 手臂差）。
+片段的 `cam_*` 三维在两边都置零，相机口径单列在 M3.5 B.2。
+
+| 片段 | 帧 | IoU 最小 / 平均 | 头部朝向差 | 表情权重最大差 | 嘴部区域像素差 | 眼部区域像素差 |
+|---|---|---:|---:|---:|---:|---:|
+| look_around | 0,17,34,51,68,85,102,119 | **0.9966 / 0.9990** | 0.048° | 4.86e-7 | 23.54 | 22.85 |
+| blink_talk | 同上 | **0.9932 / 0.9939** | 0.048° | 4.51e-7 | 24.16 | 23.24 |
+
+M2.5 的轮廓门槛 **IoU ≥ 0.98**，两段都过。嘴/眼像素差是两边原样 RGB 的平均绝对差：
+查看器有 3 盏灯 + 半球光，金模型是 `ambient=255` 的平光，所以这个数包含着色差，
+不是色差指标的 8。头部朝向从两边骨骼矩阵读：金模型取
+`pose[head]·rest[head]^-1`，查看器取 head 世界四元数相对加载时 rest 四元数。
+0.048° 是常数，来源是 VRM 归一化骨骼 rest 与资产 rest 的基差，不是运动差
+（骨骼**位置**逐位相同，见下）。表情权重最大差 5e-7，来源是 float32。
+
+**嘴部可见机位的补充**：上面 M2.5 face 机位把嘴裁在画面下缘。为了给嘴/眼数字，
+另拍了正常头肩机位 `(0,1.47,0.95)->(0,1.47,0) fov 32`：blink_talk 第 34 帧
+IoU **0.9686**、嘴部 MAE 23.00、眼部 22.81；look_around 第 0 帧 IoU 0.9966 不适用该机位。
+换成 `0.75 m` / `0.68 m` 也分别是 0.9674 / 0.9702。**这两个数低于 0.98**，原因不是
+运动：把摇摆骨骼关掉（`spring=0`）仍是 0.9764；M2.5 静态 upper 机位对同一资产是
+0.9859。低在**头发/衣服的轮廓近似**（原网格 vs 16128 片面片），不是帧间动作。
+因此主验收用 M2.5 的 face 机位（过 0.98），嘴部可见机位的 IoU 如实记为未过。
+
+并排图（每帧左查看器 / 右金模型）：
+
+- `tmp/m3b/side_frames/m3_3_side_look_around_<帧>.png`（未入库）、`..._sheet.png`
+- `tmp/m3b/side_frames/m3_3_side_blink_talk_<帧>.png`（未入库）、`..._sheet.png`
+- GIF：`tmp/m3b/m3_3_side_look_around.gif`、`tmp/m3b/m3_3_side_blink_talk.gif`
+
+### A.2 iPad 协议、映射与链路
+
+**协议有两条，都是 App 原生格式（不是自定义 JSON）：**
+
+| App | 端口 | 包格式 | 实现 |
+|---|---|---|---|
+| iFacialMocap v1/v2 | UDP **49983** | 文本，`name-value|...|=head#ex,ey,ez,px,py,pz|rightEye#...|leftEye#...|`；v2（App 1.1.8+）用 `&` 分隔名字和值；参数 0–100，角度为度。官方：<https://www.ifacialmocap.com/for-developer/>（2026-11-18 查阅） | `parse_ifacialmocap`，支持 `-`/`&`、前导 `?`、`sru_meta-<seq>,<sent_ms>`（本桥测延迟用，App 不会发） |
+| Live Link Face（Epic，UE 5） | UDP **11111** | 二进制 v6，大端：`u8 version=6 | i32 device_id_len | device_id | i32 subject_len | subject | u32 frame | f32 subframe | u32 fps_num | u32 fps_den | u8 count | f32 × count`；count=61（52 ARKit + HeadYaw/Pitch/Roll + 6 个眼角度）。字段顺序来自公开反序列化实现 <https://github.com/aelzeiny/Animoji/blob/main/livelink.py>（它引用 `AppleARKitLiveLinkSource.cpp`，2026-11-18 查阅） | `parse_livelink_udp`，`parse_packet` 按首字节 6 自动识别 |
+
+`--protocol livelink` 现在指 Live Link Face 原生 UDP；旧的「JSON 化 CSV 字段」保留为
+`--protocol livelink-json`（只用于旧测试，不再作为 App 格式声明）。
+
+**52 ARKit → Motion State v0 18 维**（沿用 `sru.motion.arkit_to_motion`，与
+`docs/spec/motion-state-v0.md` 第 3 节同一张表；Live Link 的 61 个 float 前 52 个按
+`ARKIT_52` 顺序，索引 52/53/54 是 HeadYaw/Pitch/Roll）：
+
+| 目标维 | 来源 |
+|---|---|
+| `head_yaw/pitch/roll` | 头部角 /30、/20、/20，clamp；iFacialMocap 的 Euler X/Y/Z 映射到 `(yaw,pitch,roll)=(Y,X,Z)`，Live Link 直接取索引 52/53/54 |
+| `eye_blink_l/r` | `eyeBlinkLeft/Right` |
+| `eye_gaze_x` | `0.5*(eyeLookInLeft+eyeLookOutRight)-0.5*(eyeLookOutLeft+eyeLookInRight)` |
+| `eye_gaze_y` | `0.5*(eyeLookUpLeft+eyeLookUpRight)-0.5*(eyeLookDownLeft+eyeLookDownRight)` |
+| `brow_raise` | `browInnerUp+0.5*(browOuterUpLeft+browOuterUpRight)`，clamp |
+| `brow_furrow` | `0.5*(browDownLeft+browDownRight)` |
+| `mouth_open` | `jawOpen` |
+| `mouth_smile` | `0.5*(mouthSmileLeft+mouthSmileRight)` |
+| `mouth_frown` | `0.5*(mouthFrownLeft+mouthFrownRight)` |
+| `mouth_o` | `mouthFunnel` |
+| `mouth_u` | `mouthPucker` |
+| `mouth_close` | `mouthClose` |
+| `cam_*` | 运行时 CLI/滑条，不从 iPad 来 |
+
+**模拟发送端**：`scripts/m3_3_fake_ipad.py`，60 Hz，四段各 2 s（眨眼、张嘴、微笑、转头），
+支持 `--protocol ifacialmocap|livelink`、`--drop-every`、`--reorder-every`、`--log`。
+
+```bash
+# 终端 1：截图 sink（查看器 capture/live 钩子 POST 到这里）
+.venv/Scripts/python.exe scripts/m3_3_shot_server.py --port 8898 --out-dir tmp/m3b/capture
+# 终端 2：桥（同时落盘收到的 Motion State）
+.venv/Scripts/python.exe -m sru.ipad --source udp --protocol ifacialmocap \
+  --udp-port 49983 --ws-port 8765 --fps 24 --seconds 24 \
+  --record tmp/m3b/ipad_record.motion.json
+# 浏览器：http://127.0.0.1:5173/?ws=8765&snap=1
+# 终端 3：60 Hz 模拟 iPad
+.venv/Scripts/python.exe scripts/m3_3_fake_ipad.py --protocol ifacialmocap \
+  --seconds 8 --log tmp/m3b/live_send.json
+```
+
+
+**整条链路实测**（8 s 发送，`--source udp --protocol ifacialmocap --fps 24 --ws-port 8765`）：
+
+| 项 | 结果 |
+|---|---|
+| 发送 | 480 包（60 Hz × 8 s） |
+| UDP 接收 | **480 包，seq 缺口 0，乱序 0**；UDP+解析延迟中位 **0.04 ms**、p95 **2.52 ms**（单独 3 s 测） |
+| 桥输出 | 193 条（24 fps 定速广播；60→24 的帧是**按设计丢弃**，不是网络丢包），seq 缺口 0/乱序 0 |
+| 查看器收到 | 143 条（含下面断线重连的两段），画面有响应；4 张截图见下 |
+| 端到端延迟（发送时间戳 → 查看器 `Date.now()`） | 中位 **146.4 ms**、p95 **188.5 ms**（不带截图钩子；带 `snap=1` 的 8 s 跑为 256.9 / 517.6 ms，PNG 编码拖慢浏览器事件循环） |
+| 故意丢包/乱序 | `--drop-every 50 --reorder-every 70`：生成 300、发出 295，桥报 **缺口 7、乱序 2**，广播不中断 |
+| 断线重连 | 停桥后查看器 2 s 重试；第二次桥启动后从 seq=1 重新收到，样本在 8.7 s 后恢复（143 条样本中第 71 条起为第二段） |
+
+端到端 146 ms 比 UDP 段高两个数量级，瓶颈是浏览器事件循环 + 24 fps 桥 + PNG 截图，
+不是 UDP。要压到 50 ms 以内需要把桥改成 60 fps 直发、查看器用 OffscreenCanvas/Worker；
+本轮没有改。
+
+**4 张查看器截图**（正常查看器，`?ws=8765&snap=1`，由页面自己 POST PNG）：
+
+- `docs/images/m3_3_ipad_live_blink.png`（闭眼）
+- `docs/images/m3_3_ipad_live_mouth.png`（张嘴）
+- `docs/images/m3_3_ipad_live_smile.png`（微笑）
+- `docs/images/m3_3_ipad_live_turn.png`（转头）
+
+**金模型回放**：桥 `--record tmp/m3b/ipad_record.motion.json` 落盘 193 帧（24 fps），
+再用 `scripts/m3_3_render_clip.py --clip tmp/m3b/ipad_record.motion.json --picks 0,28,...,192`
+渲 8 帧（800×600、位移+色），联系表 `docs/images/m3_3_ipad_gold_sheet.png`。
+
+**真机接入步骤**（未实测，供用户以后试）：
+
+1. iPad 装 **iFacialMocap**（App Store）。手机与 PC 同一局域网。
+2. App → 齿轮 → Destination Settings：IP 填 PC 的局域网地址（`ipconfig` 的 IPv4），
+   Port 填 **49983**，Protocol 选 **UDP**；打开 tracking 页面开始发送。
+3. PC 防火墙放行入站 UDP **49983**（iFacialMocap）/ **11111**（Live Link Face），
+   以及 TCP **8765**（WebSocket，仅本机可只放行 127.0.0.1）。
+4. PC 跑 `.venv/Scripts/python.exe -m sru.ipad --source udp --protocol ifacialmocap --udp-port 49983 --ws-port 8765`，
+   浏览器开 `http://127.0.0.1:5173/?ws=8765`。
+5. Live Link Face：App → Live Link → 添加目标 IP/端口 11111，打开 Live；PC 用
+   `--protocol livelink --udp-port 11111`。头部角度的单位和符号仍需真机对照一次
+   （公开反序列化只给出字段顺序，没有单位说明；本实现按度处理）。
+
+### 本轮没做到
+
+1. 真机 iPad 仍未测（用户 2026-11-18 决定只打通连线）。
+2. 嘴部可见机位的 IoU 0.968–0.970 低于 0.98，原因是静态头发/衣服轮廓；M2.5 face
+   机位过线。
+3. 端到端 146 ms 偏高，见上。
+
+### 全量测试
+
+`python -m pytest -q --durations=10`：**486 passed，69.69 s**（安静机器；浏览器/Vite
+还在跑时同一套测试是 230 s，测试本身没变慢）。新增 `tests/test_m3_finish.py` 5 条
+0.06 s，覆盖两种协议、模拟发送端往返、相机/root 定点与 v0 逐位不变。

@@ -35,3 +35,4 @@ Thumbs.db
 # VRM viewer
 vrm-viewer/node_modules/
 vrm-viewer/dist/
+vrm-viewer/public/m3/

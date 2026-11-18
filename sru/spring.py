@@ -365,8 +365,17 @@ class SpringSimulator:
 
     def _recompute_descendants(self, pose: np.ndarray) -> None:
         rig = self.rig
+        # Only bones below a simulated joint need to follow the moved joint.
+        # Recomputing *every* non-joint bone would overwrite the v1 body
+        # rotations on spine/neck/arms with their rest transforms.
+        spring = set(rig.joints)
+        descendant = set()
         for b in rig.order:
-            if b == rig.head or b in rig.joints:
+            p = int(rig.parents[b])
+            if p in spring or p in descendant:
+                descendant.add(b)
+        for b in rig.order:
+            if b not in descendant or b in spring:
                 continue
             p = int(rig.parents[b])
             pose[b] = rig.rel[b] if p < 0 else pose[p] @ rig.rel[b]

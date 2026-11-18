@@ -204,12 +204,30 @@ M2.3 需要的 Blender：本机有 4.5 LTS（`D:/Tools/blender-4.5.16-windows-x6
 | 编号 | 里程碑 | 产出 | 验收 |
 |---|---|---|---|
 | M3.1 | 控制点更新 | 2026-11-18（M2.63，新正式资产）：画面响应 **18/18**、定点-浮点最大 0.1577 mm、45 个取值 128.9 s（与旧正式资产逐位相同，见 M2.62 第 2.1 节）。✅ 2026-11-14（与查看器的逐像素对比未做）：`sru/motion.py`（主机端 18 维 → 表情权重与蒙皮矩阵）与 `sru/control_update.py`（全整数的表情增量加线性混合蒙皮）；画面响应 18/18，查看器内置审计同为 18/18；每帧约 23.7 万次乘加，4 个乘法器占一帧周期的 2.4%。遗留：表情增量在片上还是主机端做需定；mouth_smile、mouth_frown 幅度偏弱。见 `docs/results/m3_1_control_update.md`。原定产出：骨骼矩阵 + 表情权重 → 控制点位置的定点模型（对应硬件的乘加阵列）；18 维映射沿用 `docs/spec/vrm-motion-bridge-v0.md` | 沿用查看器的方法逐维验证，18/18 有响应；与查看器同参数画面逐维对比 |
-| M3.2 | 摇摆骨骼 | 部分完成 2026-11-14：`sru/spring.py` 按 three-vrm 同一公式实现，固定 60 Hz 步长、确定性；静止不漂移、长时间有界、碰撞残留 0.84 毫米；转头片段里发束滞后摆动。与 three-vrm 的逐帧对照（2026-11-15）：单次碰撞推出口径下预热差 0.0004 毫米，运动中 10–14 毫米（three-vrm 的骨长随上一帧变化，本实现用恒定骨长）；默认迭代碰撞到收敛，与 three-vrm 差可达 119 毫米但不穿模。胸部碰撞体把前发推出约 19 厘米是模型自带设置，查看器同样如此。裙子在只有头部骨骼的 Motion State v0 下不会动（留到 M3.5）。见 `docs/results/m3_2_spring_bones.md`。原定产出：40 条链、11 个碰撞体在主机端算出骨骼矩阵 | 转头时头发、裙子摆动，头发不穿胸 |
-| M3.3 | 片段回放与 iPad | 2026-11-18（M2.63，新正式资产）：90 帧 `look_around`、800×600、cuda、单进程，平均渲染 **1.290 s/帧**、控制点更新 9.96 ms、摇摆骨骼 91.8 ms、总 133.5 s（`tmp/g3_video_m262/m3_3_clip.json`；位移模式的固有代价，≈ 旧资产 0.87 s/帧的 1.49 倍）。部分完成 2026-11-14：三段内置片段，金模型逐帧渲染（约 3 秒一帧）；`sru/ipad.py` 经 WebSocket 向查看器广播，查看器加了 `?ws=` 输入通道；查看器与金模型的表情权重和头部旋转最大差 3e-8。未做：真机 iPad；两边逐帧画面并排。见 `docs/results/m3_3_clip_playback.md`。原定产出：金模型离线渲染 Motion State 片段成视频；`sru/ipad.py` 经本地 WebSocket 桥同时驱动查看器 | 同一段片段在查看器和金模型里动作一致；iPad 实时驱动查看器 |
+| M3.2 | 摇摆骨骼 | ✅ 2026-11-18 收尾（资产 `tmp/mingyue_5000.sru`）：裙摆 8 条链在 body_twist 下末端最大位移 **123.49 mm**（最小 32.20 mm），8 帧并排；头发 3567 个控制点到 chest 碰撞体最小有符号距离 **-124.87 mm**（代理体积内），正面子集 -61.90 mm，但特写画面无可见穿胸（关节口径仍 -0.841 mm、0 超过 1 mm）；弹簧每帧 **100.43 ms**（p95 110.46）。修了 `_recompute_descendants` 覆盖身体旋转的 bug。见 `docs/results/m3_2_spring_bones.md` 收尾节。部分完成 2026-11-14：`sru/spring.py` 按 three-vrm 同一公式实现，固定 60 Hz 步长、确定性；静止不漂移、长时间有界、碰撞残留 0.84 毫米；转头片段里发束滞后摆动。与 three-vrm 的逐帧对照（2026-11-15）：单次碰撞推出口径下预热差 0.0004 毫米，运动中 10–14 毫米（three-vrm 的骨长随上一帧变化，本实现用恒定骨长）；默认迭代碰撞到收敛，与 three-vrm 差可达 119 毫米但不穿模。胸部碰撞体把前发推出约 19 厘米是模型自带设置，查看器同样如此。裙子在只有头部骨骼的 Motion State v0 下不会动（留到 M3.5）。**2026-11-18 已用 body_twist 的 root 偏航驱动裙链，见收尾节。** 见 `docs/results/m3_2_spring_bones.md`。原定产出：40 条链、11 个碰撞体在主机端算出骨骼矩阵 | 转头时头发、裙子摆动，头发不穿胸 |
+| M3.3 | 片段回放与 iPad | ✅ 2026-11-18 收尾（资产 `tmp/mingyue_5000.sru`）：look_around / blink_talk 各 8 帧并排，M2.5 face 机位 IoU **0.9932–0.9990**（线 0.98）、头部朝向差 0.048°、表情权重差 4.9e-7；嘴部可见机位 IoU 0.968–0.970 未过（静态头发/衣服轮廓，非运动）。iPad 用 iFacialMocap 原生 UDP 49983 + 新实现的 Live Link Face 原生 UDP 11111（包 v6，61 float）；模拟发送端 480 包，UDP 0 丢包/0 乱序，桥 24 fps、查看器端到端中位 146.4 ms / p95 188.5 ms，断线 2 s 重连、故意丢包/乱序计数正确；真机未测（用户决定）。见 `docs/results/m3_3_clip_playback.md` 收尾节。2026-11-18（M2.63）：90 帧 `look_around`、800×600、cuda、单进程，平均渲染 **1.290 s/帧**、控制点更新 9.96 ms、摇摆骨骼 91.8 ms、总 133.5 s（`tmp/g3_video_m262/m3_3_clip.json`；位移模式的固有代价，≈ 旧资产 0.87 s/帧的 1.49 倍）。部分完成 2026-11-14：三段内置片段，金模型逐帧渲染（约 3 秒一帧）；`sru/ipad.py` 经 WebSocket 向查看器广播，查看器加了 `?ws=` 输入通道；查看器与金模型的表情权重和头部旋转最大差 3e-8。未做：真机 iPad；两边逐帧画面并排。**2026-11-18 已补逐帧并排，真机仍按用户决定跳过。** 见 `docs/results/m3_3_clip_playback.md`。原定产出：金模型离线渲染 Motion State 片段成视频；`sru/ipad.py` 经本地 WebSocket 桥同时驱动查看器 | 同一段片段在查看器和金模型里动作一致；iPad 实时驱动查看器 |
 | M3.4 | 运动中的接缝与孔洞 | 2026-11-18（M2.63，新正式资产、抽样 400×300）：内部孔洞最大 **0.0141%**（线 0.05%）、轮廓平均偏移 0.073 px、公共边 187 400 行 **0 不一致**；脚本加 `--disp` 读位移后内部孔洞 **0.0345%**、偏移 **0.156 px**、公共边仍 0 不一致（参考仍是未位移的面片曲面）。✅ 2026-11-15（抽样、400×300）：四段片段抽样帧上内部孔洞率最大 0.024%（线 0.05%），轮廓平均偏移最大 0.10 像素（线 0.25）；变形后相邻面片公共边逐位相同；未动面片的闪烁像素为 0。运动比静止高 0.003 个百分点，绝对线通过。见 `docs/results/m3_4_motion_holes.md`。原定产出：在片段上逐帧统计孔洞率和接缝 | 全片段孔洞率不高于 M1.3 的静态结果 |
-| M3.5 | 身体动作 | 部分完成 2026-11-15：`docs/spec/motion-state-v1.md`（v0 的严格超集，追加可选的 body、root、camera）；躯干、颈、上臂、前臂共 6 组通道，查看器与金模型同一张表，骨骼旋转最大差 1e-8；v0 片段逐位不变；定点位宽不需加。查看器的片段文件回放已接 body（2026-11-16，与 WebSocket 同帧结果四元数差 0）。未做：没有浏览器画面并排；root 与相机六自由度只有数据通路。见 `docs/results/m3_5_body_motion.md`。原定产出：Motion State 升版本，启用预留的身体骨骼和六自由度相机字段；查看器和金模型同步支持 | 一段身体动作片段在两边一致；版本号按规范升级 |
+| M3.5 | 身体动作 | 待用户定 2026-11-18 收尾（两段各有 1 帧轮廓重合度略低于 0.98 线，其余达到）（资产 `tmp/mingyue_5000.sru`）：body_twist 3 s（spine 扭转/点头/抬臂/屈肘 + root 偏航）8 帧，骨骼世界位置与查看器 **0.0 mm**，轮廓 IoU 0.9785–0.9836（平均 0.9815，7/8 帧 ≥0.98）；root + 相机六自由度 body_orbit 6 帧 IoU 0.9793–0.9831（平均 0.9812）；相机/root 定点位宽写入 motion-state-v1 **1.1.0** 第 6 节（位置 Q12、角度 Q16、fov Q8，v0 逐位不变）；body_twist 带位移内部孔洞 0.0299%（线 0.05%）、轮廓 0.154 px（线 0.25）、公共边 0 不一致。见 `docs/results/m3_5_body_motion.md` 收尾节。部分完成 2026-11-15：`docs/spec/motion-state-v1.md`（v0 的严格超集，追加可选的 body、root、camera）；躯干、颈、上臂、前臂共 6 组通道，查看器与金模型同一张表，骨骼旋转最大差 1e-8；v0 片段逐位不变；定点位宽不需加。查看器的片段文件回放已接 body（2026-11-16，与 WebSocket 同帧结果四元数差 0）。未做：没有浏览器画面并排；root 与相机六自由度只有数据通路。**2026-11-18 已补：浏览器并排、root/相机接到两边渲染，见收尾节。** 见 `docs/results/m3_5_body_motion.md`。原定产出：Motion State 升版本，启用预留的身体骨骼和六自由度相机字段；查看器和金模型同步支持 | 一段身体动作片段在两边一致；版本号按规范升级 |
 
 **关卡 G3（M3 后）**：运动中是否有可见接缝、孔洞或蒙皮错误。
+
+G3 用户评审材料（2026-11-18）：
+
+- 视频 / GIF：`tmp/m3b/m3_3_side_look_around.gif`、`tmp/m3b/m3_3_side_blink_talk.gif`、
+  `tmp/m3b/m3_3_side_body_twist.gif`、`tmp/m3b/m3_3_side_body_twist_spring.gif`、
+  `tmp/m3b/m3_3_side_body_orbit.gif`、`tmp/m3b/m3_3_side_hair_chest.gif`、
+  `tmp/m3b/m3_3_ipad_gold_sheet.png` 对应的 `tmp/m3b/gold_ipad/m3_3_clip.gif`。
+- 并排联系表：`docs/images/m3_3_side_look_around_sheet.png`、
+  `m3_3_side_blink_talk_sheet.png`、`m3_3_side_body_twist_sheet.png`、
+  `m3_3_side_body_twist_spring_sheet.png`、`m3_3_side_body_orbit_sheet.png`。
+- 逐帧并排：`tmp/m3b/side_frames/m3_3_side_<片段>_<帧>.png`（未入库）。
+- 特写：`docs/images/m3_3_side_hair_chest_0027.png`（头发/胸）、
+  `docs/images/m3_5_elbow_closeup.png`（右肘弯曲）、
+  `docs/images/m3_4_body_holes_bust.png` / `..._full.png`（孔洞掩码）。
+- iPad 链路：`docs/images/m3_3_ipad_live_{blink,mouth,smile,turn}.png` +
+  `docs/images/m3_3_ipad_gold_sheet.png`。
+- 数字：`tmp/m3b/m3_3_side_*.json`、`tmp/m3b/m3_2_followup.json`、
+  `tmp/m3b/m3_4_body/m3_4_motion_holes.json`、`tmp/m3b/capture/latency.jsonl`。
 
 ### M4 材质、光照、阴影
 

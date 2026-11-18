@@ -43,6 +43,7 @@ SIZE = (400, 300)
 CAMS = {
     "bust": ((0.0, 1.35, 1.45), (0.0, 1.30, 0.0), 30.0),
     "face": ((0.0, 1.47, 0.95), (0.0, 1.47, 0.0), 32.0),
+    "full": ((0.0, 0.90, 3.40), (0.0, 0.90, 0.0), 30.0),
 }
 
 
@@ -76,11 +77,13 @@ def signed_distance(mask):
 
 
 def clip_frames(name: str):
-    """返回 (motions (T,18), fps, label)。turn 是本轮 M3.2 的 90 帧转头+低头。"""
+    """返回 (motions, fps, label, body, root)；turn 是本轮 M3.2 的 90 帧转头+低头。"""
     if name == "turn":
-        return np.stack([S2.clip_motion(i) for i in range(90)]), 24.0, "turn"
-    motion, fps, _ = clips.clip_argument(name)
-    return motion, fps, name
+        return np.stack([S2.clip_motion(i) for i in range(90)]), 24.0, "turn", None, None
+    motion, fps, meta = clips.clip_argument(name)
+    body = np.asarray(meta["body"], dtype=np.float64) if meta.get("body") else None
+    root = meta.get("root")
+    return motion, fps, name, body, root
 
 
 def make_camera(name: str) -> Camera:
@@ -293,15 +296,19 @@ def main(argv=None) -> int:
     t_all = time.perf_counter()
 
     for clip_name in args.clips:
-        motions, fps, label = clip_frames(clip_name)
+        motions, fps, label, body_frames, root_frames = clip_frames(clip_name)
         sim = SP.SpringSimulator(srig)
         first = np.asarray(motions[0], dtype=np.float64)
         for _ in range(120):
-            sim.advance(first, 1.0 / 60.0)
+            sim.advance(first, 1.0 / 60.0,
+                        body=body_frames[0] if body_frames is not None else None,
+                        root=root_frames[0] if root_frames is not None else None)
         skins, cps, deltas = [], [], [0.0]
         for f in range(len(motions)):
             m = np.asarray(motions[f], dtype=np.float64)
-            skin = sim.advance(m, 1.0 / 60.0)
+            body = body_frames[f] if body_frames is not None else None
+            root = root_frames[f] if root_frames is not None else None
+            skin = sim.advance(m, 1.0 / 60.0, body=body, root=root)
             weights = M.expression_weight_vector(m, asset.expression_names)
             wq = M.quantize_expression_weights(weights)
             rot, trans = M.quantize_skin_matrices(skin)

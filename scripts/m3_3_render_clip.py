@@ -82,8 +82,56 @@ def limit_numeric_threads(threads: int = WORKER_THREADS) -> None:
 
 def bust_camera(size) -> Camera:
     """片段相机。串行和子进程都调它，保证两边构型完全一样。"""
-    return Camera(width=int(size[0]), height=int(size[1]), fov_y_deg=BUST_CAM[2],
-                  view=look_at(BUST_CAM[0], BUST_CAM[1]))
+    cam = Camera(width=int(size[0]), height=int(size[1]), fov_y_deg=BUST_CAM[2],
+                 view=look_at(BUST_CAM[0], BUST_CAM[1]))
+    cam.base_eye = np.asarray(BUST_CAM[0], dtype=np.float64)
+    cam.base_target = np.asarray(BUST_CAM[1], dtype=np.float64)
+    return cam
+
+
+def make_camera(size, camera_spec=None) -> Camera:
+    """固定相机；camera_spec = (ex,ey,ez,tx,ty,tz,fov)。"""
+    if camera_spec is None:
+        return bust_camera(size)
+    ex, ey, ez, tx, ty, tz, fov = [float(x) for x in camera_spec]
+    cam = Camera(width=int(size[0]), height=int(size[1]), fov_y_deg=fov,
+                 view=look_at((ex, ey, ez), (tx, ty, tz)))
+    cam.base_eye = np.array([ex, ey, ez], dtype=np.float64)
+    cam.base_target = np.array([tx, ty, tz], dtype=np.float64)
+    return cam
+
+
+def frame_camera(motion, frame, meta, size, base_cam, use_motion_camera=False):
+    """片段的逐帧相机（与查看器 capture 模式同一套语义）。"""
+    cam = base_cam
+    eye0 = np.asarray(getattr(base_cam, "base_eye", base_cam_eye_target(base_cam)[0]),
+                      dtype=np.float64)
+    target0 = np.asarray(getattr(base_cam, "base_target", base_cam_eye_target(base_cam)[1]),
+                         dtype=np.float64)
+    camera_frames = meta.get("camera") if meta else None
+    if camera_frames:
+        entry = camera_frames[int(frame) % len(camera_frames)]
+        eye, target, fov = M.camera_from_v1(entry, eye0, target0)
+        if not fov:
+            fov = base_cam.fov_y_deg
+        cam = Camera(width=int(size[0]), height=int(size[1]), fov_y_deg=float(fov),
+                     view=look_at(eye, target))
+    elif use_motion_camera:
+        eye, target = M.camera_from_motion(motion, eye0, target0)
+        cam = Camera(width=int(size[0]), height=int(size[1]), fov_y_deg=base_cam.fov_y_deg,
+                     view=look_at(eye, target))
+    cam.base_eye = eye0
+    cam.base_target = target0
+    return cam
+
+
+def base_cam_eye_target(cam: Camera):
+    """从视图矩阵还原 (eye, target)；相机总是以 +Y 为上、看向 -Z 前方。"""
+    view = np.asarray(cam.view, dtype=np.float64)
+    rot = view[:3, :3]
+    eye = -rot.T @ view[:3, 3]
+    target = eye - rot[2, :3]  # 视图 -Z 方向 = 第三行取反
+    return np.asarray(eye, dtype=np.float64), np.asarray(target, dtype=np.float64)
 
 
 def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
@@ -116,53 +164,78 @@ def total_frames(motion, limit=None) -> int:
     return int(motion.shape[0]) if limit is None else min(int(limit), int(motion.shape[0]))
 
 
-def control_frames(asset, data, pose, rig, motion, fps, limit=None):
+def control_frames(asset, data, pose, rig, motion, fps, limit=None, meta=None,
+                   size=SIZE, base_cam=None, use_motion_camera=False, picks=None,
+                   use_spring=True):
     """父进程串行跑弹簧模拟和控制点更新（有帧间状态，不能并行）。
 
-    yield (frame, ctrl, spring_s, control_update_s)，按原帧序。串行和并行两条路
-    都用它，模拟部分只有一份实现。
+    yield (frame, ctrl, spring_s, control_update_s, camera)，按原帧序。串行和并行
+    两条路都用它，模拟部分只有一份实现。`picks` 只影响出图，不影响弹簧状态；
+    `use_spring=False` 时用 mesh rest（不做摇摆骨骼），用来单独量身体形变。
     """
     sim = SP.SpringSimulator(rig)
+    body_frames = meta.get("body") if meta else None
+    root_frames = meta.get("root") if meta else None
     # 用片段第一帧做预热，避免开场从 mesh rest 跳到碰撞平衡。
     first = np.asarray(motion[0], dtype=np.float64)
-    for _ in range(WARMUP):
-        sim.advance(first, 1.0 / 60.0)
+    first_body = body_frames[0] if body_frames is not None else None
+    first_root = root_frames[0] if root_frames is not None else None
+    if use_spring:
+        for _ in range(WARMUP):
+            sim.advance(first, 1.0 / 60.0, body=first_body, root=first_root)
 
     dt = 1.0 / float(fps)
+    if base_cam is None:
+        base_cam = make_camera(size)
+    picks = None if picks is None else set(int(x) for x in picks)
     for frame in range(total_frames(motion, limit)):
         m = np.asarray(motion[frame], dtype=np.float64)
+        body = body_frames[frame] if body_frames is not None else None
+        root = root_frames[frame] if root_frames is not None else None
         t0 = time.perf_counter()
-        skin = pose.skin_matrices_float(m, sim, dt)
+        if use_spring:
+            skin = pose.skin_matrices_float(m, sim, dt, body=body, root=root)
+        else:
+            skin = pose.pose_world(m, body=body, root=root) @ pose.ibm
         t1 = time.perf_counter()
         weights = M.expression_weight_vector(m, asset.expression_names)
         weights_q = M.quantize_expression_weights(weights)
         rot, trans = M.quantize_skin_matrices(skin)
         ctrl = C.update(data, weights_q, rot, trans)
         t2 = time.perf_counter()
-        yield frame, ctrl, t1 - t0, t2 - t1
+        if picks is not None and frame not in picks:
+            continue
+        cam = frame_camera(m, frame, meta, size, base_cam, use_motion_camera)
+        yield frame, ctrl, t1 - t0, t2 - t1, cam
 
 
 def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
-                    limit=None, maps=None) -> tuple[list[dict], float]:
+                    limit=None, maps=None, meta=None, base_cam=None,
+                    use_motion_camera=False, picks=None,
+                    save_masks=False, use_spring=True) -> tuple[list[dict], float]:
     """串行渲染（--workers 1 走这里，输出与并行化之前逐像素一致）。"""
-    cam = bust_camera(size)
     out_dir.mkdir(parents=True, exist_ok=True)
     t_wall = time.perf_counter()
     rows = []
     total = total_frames(motion, limit)
-    for frame, ctrl, spring_s, control_s in control_frames(
-            asset, data, pose, rig, motion, fps, limit):
+    for frame, ctrl, spring_s, control_s, cam in control_frames(
+            asset, data, pose, rig, motion, fps, limit, meta=meta, size=size,
+            base_cam=base_cam, use_motion_camera=use_motion_camera, picks=picks,
+            use_spring=use_spring):
         t_render = time.perf_counter()
         image = render_frame_image(asset, ctrl, cam, maps)
         render_s = time.perf_counter() - t_render
         path = out_dir / f"frame_{frame:04d}.png"
         Image.fromarray(image).save(path)
+        if save_masks:
+            mask = (np.any(image != 235, axis=2).astype(np.uint8) * 255)
+            Image.fromarray(mask).save(out_dir / f"frame_{frame:04d}_mask.png")
         rows.append({"frame": frame, "image": str(path),
                      "spring_s": round(spring_s, 5),
                      "control_update_s": round(control_s, 5),
                      "render_s": round(render_s, 5),
                      "total_s": round(spring_s + control_s + render_s, 5)})
-        if frame % 10 == 0 or frame == total - 1:
+        if frame % 10 == 0 or frame >= total - 1:
             print(f"  frame {frame + 1}/{total} "
                   f"update {control_s * 1000:.2f} ms render {render_s:.2f} s", flush=True)
     return rows, time.perf_counter() - t_wall
@@ -171,6 +244,12 @@ def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
 # --------------------------------------------------------------------------- #
 # 并行：每个子进程各读一次资产，任务只有 ctrl 和输出路径
 # --------------------------------------------------------------------------- #
+
+
+def _camera_eye_target(cam: Camera):
+    eye, target = base_cam_eye_target(cam)
+    return (float(eye[0]), float(eye[1]), float(eye[2]),
+            float(target[0]), float(target[1]), float(target[2]))
 
 
 def _worker_init(asset_path: str, size, textured: bool) -> None:
@@ -186,22 +265,24 @@ def _worker_init(asset_path: str, size, textured: bool) -> None:
         dm, cm, _am = E.dense_maps(asset)
         maps = (dm, cm)
     _WORKER.clear()
-    _WORKER.update(asset=asset, maps=maps, cam=bust_camera(size))
+    _WORKER.update(asset=asset, maps=maps, cam=make_camera(size), size=tuple(int(x) for x in size))
 
 
 def _render_frame_task(job):
-    """子进程任务：(frame, ctrl, png 路径) -> (frame, render_s)。"""
-    frame, ctrl, path = job
+    """子进程任务：(frame, ctrl, png 路径, 相机参数) -> (frame, render_s)。"""
+    frame, ctrl, path, cam_spec = job
     t0 = time.perf_counter()
-    image = render_frame_image(_WORKER["asset"], ctrl, _WORKER["cam"], _WORKER["maps"])
+    cam = _WORKER["cam"] if cam_spec is None else make_camera(_WORKER["size"], cam_spec)
+    image = render_frame_image(_WORKER["asset"], ctrl, cam, _WORKER["maps"])
     render_s = time.perf_counter() - t0
     Image.fromarray(image).save(path)
     return frame, render_s
 
 
 def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, size,
-                             out_dir, limit=None, textured=False, workers=1
-                             ) -> tuple[list[dict], float]:
+                             out_dir, limit=None, textured=False, workers=1,
+                             meta=None, base_cam=None, use_motion_camera=False,
+                             picks=None, use_spring=True) -> tuple[list[dict], float]:
     """父进程串行模拟，子进程池出图。返回 (rows, wall_seconds)。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     total = total_frames(motion, limit)
@@ -210,10 +291,14 @@ def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, si
     def jobs():
         # 生成器按帧序生产任务，imap 的喂料线程边生产边派发：
         # 父进程跑模拟的同时子进程在载入资产/出图。
-        for frame, ctrl, spring_s, control_s in control_frames(
-                asset, data, pose, rig, motion, fps, limit):
+        for frame, ctrl, spring_s, control_s, cam in control_frames(
+                asset, data, pose, rig, motion, fps, limit, meta=meta, size=size,
+                base_cam=base_cam, use_motion_camera=use_motion_camera, picks=picks,
+                use_spring=use_spring):
             stamps[frame] = (spring_s, control_s)
-            yield frame, ctrl, str(out_dir / f"frame_{frame:04d}.png")
+            cam_spec = None if cam is None else (
+                *_camera_eye_target(cam), float(cam.fov_y_deg))
+            yield frame, ctrl, str(out_dir / f"frame_{frame:04d}.png"), cam_spec
 
     limit_numeric_threads(WORKER_THREADS)
     ctx = mp.get_context("spawn")
@@ -246,7 +331,8 @@ def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, si
 def make_sheet(rows, fps, path: Path, columns: int = 4):
     picks = np.linspace(0, len(rows) - 1, 8).round().astype(int).tolist()
     picks = list(dict.fromkeys(picks))
-    w, h = SIZE
+    first = Image.open(rows[0]["image"])
+    w, h = first.size
     pad = 18
     cols = min(columns, len(picks))
     rws = int(np.ceil(len(picks) / cols))
@@ -283,8 +369,19 @@ def main(argv=None) -> int:
     ap.add_argument("--clip", default="look_around",
                     help="内置片段名（blink_talk / look_around / expression_combo）或 JSON")
     ap.add_argument("--frames", type=int, default=90, help="最多渲染帧数")
+    ap.add_argument("--picks", default=None,
+                    help="只渲染这些帧号（逗号分隔）；弹簧仍逐帧推进")
+    ap.add_argument("--camera", type=float, nargs=7, default=None,
+                    metavar=("EX", "EY", "EZ", "TX", "TY", "TZ", "FOV"),
+                    help="固定相机；缺省用片段相机 BUST_CAM")
+    ap.add_argument("--motion-camera", action="store_true",
+                    help="18 维的 cam_orbit_* / cam_distance 也进渲染相机（与查看器同式）")
     ap.add_argument("--size", type=int, nargs=2, default=SIZE, metavar=("W", "H"))
     ap.add_argument("--no-video", action="store_true")
+    ap.add_argument("--save-masks", action="store_true",
+                    help="同时写 frame_XXXX_mask.png（非背景掩码，给并排对比用）")
+    ap.add_argument("--no-spring", action="store_true",
+                    help="不跑摇摆骨骼（mesh rest），用来单独量身体形变")
     ap.add_argument("--gif-width", type=int, default=200)
     ap.add_argument("--textured", action="store_true",
                     help="用烘焙的位移和颜色贴图出图（默认按类别着色）")
@@ -311,7 +408,15 @@ def main(argv=None) -> int:
         args.workers = 1
 
     motion, fps, meta = clips.clip_argument(args.clip)
-    print(f"clip {args.clip}: {motion.shape[0]} frames @ {fps:g} fps", flush=True)
+    if meta.get("body") is not None:
+        meta["body"] = np.asarray(meta["body"], dtype=np.float64)
+    picks = None
+    if args.picks:
+        picks = [int(x) for x in args.picks.split(",") if x.strip() != ""]
+    base_cam = make_camera(tuple(args.size), args.camera)
+    print(f"clip {args.clip}: {motion.shape[0]} frames @ {fps:g} fps, "
+          f"body={meta.get('body') is not None}, root={'root' in meta}, "
+          f"camera={'camera' in meta}, picks={picks}", flush=True)
     asset = read_sru(args.asset)
     data = C.ControlUpdateData.from_asset(asset)
     pose = M.PoseRig.from_asset(asset)
@@ -326,7 +431,9 @@ def main(argv=None) -> int:
               f"子进程各读一次资产出图", flush=True)
         rows, wall = render_sequence_parallel(
             args.asset, asset, data, pose, rig, motion, fps, tuple(args.size),
-            frame_dir, limit=args.frames, textured=args.textured, workers=args.workers)
+            frame_dir, limit=args.frames, textured=args.textured, workers=args.workers,
+            meta=meta, base_cam=base_cam, use_motion_camera=args.motion_camera, picks=picks,
+            use_spring=not args.no_spring)
     else:
         maps = None
         if args.textured:
@@ -334,7 +441,11 @@ def main(argv=None) -> int:
             dm, cm, _am = E.dense_maps(asset)
             maps = (dm, cm)
         rows, wall = render_sequence(asset, data, pose, rig, motion, fps, tuple(args.size),
-                                     frame_dir, limit=args.frames, maps=maps)
+                                     frame_dir, limit=args.frames, maps=maps, meta=meta,
+                                     base_cam=base_cam,
+                                     use_motion_camera=args.motion_camera, picks=picks,
+                                     save_masks=args.save_masks,
+                                     use_spring=not args.no_spring)
     total = time.perf_counter() - t0
 
     gif = None

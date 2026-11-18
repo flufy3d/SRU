@@ -290,6 +290,13 @@ EXPR_WEIGHT_FRAC_BITS = 16  # 表情权重：无符号 Q1.16，值域 [0, 65536]
 ROT_FRAC_BITS = 14          # 蒙皮矩阵旋转：有符号 Q2.14（int16，±2）
 TRANS_FRAC_BITS = 20        # 蒙皮矩阵平移：有符号 Q12.20（int32，±2048 m）
 CTRL_FRAC_BITS = 12         # 笼顶点 / 输出控制点：有符号 Q12（int16，±8 m）
+# v1 camera / root 的定点接口（motion-state-v1 §6）。相机最终仍走
+# quantize.quantize_camera 的 Q12 视图矩阵；这里只规定输入的量化步长。
+CAMERA_POS_FRAC_BITS = 12    # 位置：Q12，0.244 mm
+CAMERA_ANGLE_FRAC_BITS = 16  # 欧拉角：Q16 度，1.53e-5 度
+CAMERA_FOV_FRAC_BITS = 8     # 视场角：Q8 度，0.0039 度
+ROOT_POS_FRAC_BITS = 12      # 根节点平移：Q12，0.244 mm
+ROOT_ANGLE_FRAC_BITS = 16    # 根节点欧拉角：Q16 度
 
 # 定点控制点更新相对浮点参考的误差上界（见 docs/spec/fixed-point-v0.md「控制点更新」）：
 #   输出量化 0.5 ulp Q12 = 0.1221 mm
@@ -455,6 +462,32 @@ def camera_from_v1(camera, base_eye, base_target):
     offset = eye - target
     R = _euler_world([("x", float(rot[0])), ("y", float(rot[1])), ("z", float(rot[2]))])
     return target + R @ offset + pos, target + pos, float(camera.get("fov_deg", 0.0) or 0.0)
+
+
+def quantize_v1_camera(camera) -> dict:
+    """v1 camera -> 定点参数（motion-state-v1 §6）。
+
+    position Q12 / rotation_euler Q16 度 / fov_deg Q8 度。数值是整数，供硬件
+    接口使用；最终视图矩阵仍由 `quantize.quantize_camera` 量化到 Q12。
+    """
+    pos = np.asarray(camera.get("position", [0, 0, 0]), dtype=np.float64)
+    rot = np.asarray(camera.get("rotation_euler", [0, 0, 0]), dtype=np.float64)
+    fov = float(camera.get("fov_deg", 0.0) or 0.0)
+    return {
+        "position_q12": round_half_up(pos * float(1 << CAMERA_POS_FRAC_BITS)).astype(np.int64),
+        "rotation_q16_deg": round_half_up(rot * float(1 << CAMERA_ANGLE_FRAC_BITS)).astype(np.int64),
+        "fov_q8_deg": int(round_half_up(np.asarray([fov]) * float(1 << CAMERA_FOV_FRAC_BITS))[0]),
+    }
+
+
+def quantize_v1_root(root) -> dict:
+    """v1 root -> 定点参数（motion-state-v1 §6）：位置 Q12、欧拉角 Q16 度。"""
+    pos = np.asarray(root.get("position", [0, 0, 0]), dtype=np.float64)
+    rot = np.asarray(root.get("rotation_euler", [0, 0, 0]), dtype=np.float64)
+    return {
+        "position_q12": round_half_up(pos * float(1 << ROOT_POS_FRAC_BITS)).astype(np.int64),
+        "rotation_q16_deg": round_half_up(rot * float(1 << ROOT_ANGLE_FRAC_BITS)).astype(np.int64),
+    }
 
 
 @dataclass

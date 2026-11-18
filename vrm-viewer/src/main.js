@@ -12,6 +12,7 @@ import {
   clampMotion,
   formatValue,
   interpolateBody,
+  interpolatePose,
   motionToArray,
   motionToObject,
   neutralMotion,
@@ -48,6 +49,10 @@ const auditRun = document.querySelector('#audit-run');
 const state = {
   motion: neutralMotion(),
   body: null,
+  root: null,
+  cameraV1: null,
+  sceneRest: null,
+  baseFov: 30,
   vrm: null,
   bridge: null,
   modelName: '',
@@ -66,6 +71,7 @@ let toastTimer = 0;
 let activeTimer = 0;
 let fpsAccum = 0;
 let fpsFrames = 0;
+let captureActive = false;
 
 // ---------------------------------------------------------------- renderer
 
@@ -213,6 +219,8 @@ function resetMotion({ notify = true } = {}) {
   // Clear a body pose that came from clip playback; a body fed over the
   // WebSocket belongs to that channel and is left alone.
   if (state.clip?.body) state.body = null;
+  if (state.clip?.root) state.root = null;
+  if (state.clip?.camera) state.cameraV1 = null;
   state.clipPos = 0;
   state.playing = false;
   updatePlayButton();
@@ -277,17 +285,90 @@ function togglePose() {
 
 // ---------------------------------------------------------------- camera
 
+const cameraDebug = {
+  fixed: null,      // {eye:[3], target:[3], fov}
+  useMotion: false, // apply the 18 camera dims around `fixed`
+  baseRest: null,   // rest head world quaternion for head-orientation metrics
+};
+
+function applyV1Camera(eye, target, fov) {
+  let e = new THREE.Vector3(...eye);
+  let t = new THREE.Vector3(...target);
+  let f = fov;
+  const v1 = state.cameraV1;
+  if (v1) {
+    const pos = new THREE.Vector3(...(v1.position ?? [0, 0, 0]));
+    const rot = v1.rotation_euler ?? [0, 0, 0];
+    const m = new THREE.Matrix4().makeRotationFromEuler(
+      new THREE.Euler(rot[0] * DEG, rot[1] * DEG, rot[2] * DEG, 'XYZ'),
+    );
+    e = t.clone().add(e.clone().sub(t).applyMatrix4(m)).add(pos);
+    t = t.clone().add(pos);
+    if (typeof v1.fov_deg === 'number' && v1.fov_deg > 0) f = v1.fov_deg;
+  }
+  return { eye: e, target: t, fov: f };
+}
+
 function updateCamera(motion = state.motion) {
+  if (cameraDebug.fixed) {
+    const { eye, target, fov } = cameraDebug.fixed;
+    let e = new THREE.Vector3(...eye);
+    let t = new THREE.Vector3(...target);
+    if (cameraDebug.useMotion) {
+      // Same semantics as sru.motion.camera_from_motion (M3.3 camera baseline).
+      const az = -motion[15] * 20 * DEG;
+      const el = motion[16] * 15 * DEG;
+      const radius = e.distanceTo(t);
+      const baseAz = Math.atan2(e.x - t.x, e.z - t.z);
+      const baseEl = Math.asin(Math.max(-1, Math.min(1, (e.y - t.y) / radius)));
+      const r = radius * (1 + 0.15 * motion[17]);
+      e = new THREE.Vector3(
+        t.x + r * Math.cos(baseEl + el) * Math.sin(baseAz + az),
+        t.y + r * Math.sin(baseEl + el),
+        t.z + r * Math.cos(baseEl + el) * Math.cos(baseAz + az),
+      );
+    }
+    const applied = applyV1Camera([e.x, e.y, e.z], [t.x, t.y, t.z], fov);
+    camera.position.copy(applied.eye);
+    camera.lookAt(applied.target);
+    camera.fov = applied.fov;
+    camera.updateProjectionMatrix();
+    return;
+  }
   const az = -motion[15] * 20 * DEG;
   const el = motion[16] * 15 * DEG;
   const radius = state.baseDistance * (1 + 0.15 * motion[17]);
   const t = state.headTarget;
-  camera.position.set(
+  const eye = new THREE.Vector3(
     t.x + radius * Math.cos(el) * Math.sin(az),
     t.y + radius * Math.sin(el),
     t.z + radius * Math.cos(el) * Math.cos(az),
   );
-  camera.lookAt(t);
+  const applied = applyV1Camera([eye.x, eye.y, eye.z], [t.x, t.y, t.z],
+    state.cameraV1 ? camera.fov : state.baseFov);
+  camera.position.copy(applied.eye);
+  camera.lookAt(applied.target);
+  camera.fov = applied.fov;
+  camera.updateProjectionMatrix();
+}
+
+function applyRoot() {
+  if (!state.vrm) return;
+  const rest = state.sceneRest ?? {
+    position: new THREE.Vector3(),
+    quaternion: new THREE.Quaternion(),
+  };
+  const root = state.root;
+  const rq = new THREE.Quaternion();
+  if (root) {
+    const rot = root.rotation_euler ?? [0, 0, 0];
+    rq.setFromEuler(new THREE.Euler(rot[0] * DEG, rot[1] * DEG, rot[2] * DEG, 'XYZ'));
+    const pos = root.position ?? [0, 0, 0];
+    state.vrm.scene.position.set(rest.position.x + pos[0], rest.position.y + pos[1], rest.position.z + pos[2]);
+  } else {
+    state.vrm.scene.position.copy(rest.position);
+  }
+  state.vrm.scene.quaternion.copy(rq).multiply(rest.quaternion);
 }
 
 function frameModel(vrm) {
@@ -352,9 +433,19 @@ async function loadVrm(url, label = 'DeepSeek-chan.vrm') {
     document.querySelector('#pose-button').textContent = '姿态：自然';
 
     scene.add(vrm.scene);
+    state.sceneRest = {
+      position: vrm.scene.position.clone(),
+      quaternion: vrm.scene.quaternion.clone(),
+    };
     frameModel(vrm);
     state.bridge.apply(state.motion);
     vrm.update(0);
+    vrm.scene.updateMatrixWorld(true);
+    if (state.bridge.head) {
+      const q = new THREE.Quaternion();
+      state.bridge.head.getWorldQuaternion(q);
+      cameraDebug.baseRest = q;
+    }
 
     const info = state.bridge.getStatus();
     const expCount = vrm.expressionManager?.expressions.length ?? 0;
@@ -406,6 +497,8 @@ function loadClip(payload, name = 'clip.json') {
     fps: parsed.fps,
     frames: parsed.frames,
     body: parsed.body,
+    root: parsed.root,
+    camera: parsed.camera,
     source: parsed.source,
   };
   state.clipPos = 0;
@@ -424,6 +517,8 @@ function loadClip(payload, name = 'clip.json') {
   } else if (previousHadBody) {
     state.body = null;
   }
+  state.root = parsed.root ? interpolatePose(parsed.root, 0, 0, 0) : null;
+  state.cameraV1 = parsed.camera ? interpolatePose(parsed.camera, 0, 0, 0) : null;
   applyMotion(parsed.frames[0]);
   updatePlayButton();
   showToast(`片段已载入：${name}`);
@@ -452,6 +547,8 @@ function seekClip(frame) {
   const index = Math.round(state.clipPos);
   applyMotion(state.clip.frames[index]);
   if (state.clip.body) state.body = interpolateBody(state.clip.body, index, index, 0);
+  if (state.clip.root) state.root = interpolatePose(state.clip.root, index, index, 0);
+  if (state.clip.camera) state.cameraV1 = interpolatePose(state.clip.camera, index, index, 0);
   clipScrub.value = String(Math.round(state.clipPos));
   updatePlayButton();
 }
@@ -479,6 +576,8 @@ function advanceClip(dt) {
   // v1 body follows the same interpolation and the same bridge path as the
   // 18 dims; v0 clips have no bodyFrames and leave state.body untouched.
   if (state.clip.body) state.body = interpolateBody(state.clip.body, i0, i1, t);
+  if (state.clip.root) state.root = interpolatePose(state.clip.root, i0, i1, t);
+  if (state.clip.camera) state.cameraV1 = interpolatePose(state.clip.camera, i0, i1, t);
   syncUi();
   clipScrub.value = String(i0);
 }
@@ -802,6 +901,10 @@ window.addEventListener('keydown', (event) => {
 // 每条消息 {"motion":[18 个数]} 直接写入滑条状态；不改渲染/映射。
 let externalSocket = null;
 let externalFrame = 0;
+let externalLastSeq = null;
+let externalGaps = 0;
+let externalReordered = 0;
+let externalSnapCount = 0;
 
 function externalStatus(text) {
   if (statusEl) statusEl.textContent = text;
@@ -818,8 +921,43 @@ function connectExternalMotion(url) {
       const values = Array.isArray(payload) ? payload : payload.motion;
       if (!Array.isArray(values) || values.length !== 18) return;
       pauseClip();
+      if (payload.root) state.root = { ...payload.root };
+      if (payload.camera) state.cameraV1 = { ...payload.camera };
       applyMotion(values, { body: payload.body ?? null });
+      if (payload.seq !== undefined) {
+        if (externalLastSeq !== null) {
+          if (payload.seq > externalLastSeq + 1) externalGaps += payload.seq - externalLastSeq - 1;
+          else if (payload.seq <= externalLastSeq) externalReordered += 1;
+        }
+        externalLastSeq = payload.seq;
+      }
       externalFrame += 1;
+      const params = new URLSearchParams(location.search);
+      const save = params.get('save') || 'http://127.0.0.1:8898';
+      if (payload.sent_ms !== undefined) {
+        fetch(`${save}/latency`, {
+          method: 'POST',
+          body: JSON.stringify({
+            seq: payload.seq, sent_ms: payload.sent_ms, recv_ms: Date.now(),
+            frame: payload.frame, rx: externalFrame,
+            gaps: externalGaps, reordered: externalReordered,
+          }),
+          mode: 'no-cors',
+        }).catch(() => {});
+      }
+      if (params.has('snap') && externalFrame % 20 === 0) {
+        window.setTimeout(() => {
+          renderer.render(scene, camera);
+          externalSnapCount += 1;
+          const data = renderer.domElement.toDataURL('image/png');
+          const bin = atob(data.split(',')[1]);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+          fetch(`${save}/save?name=live_${String(externalSnapCount).padStart(2, '0')}`, {
+            method: 'POST', body: new Blob([bytes], { type: 'image/png' }), mode: 'no-cors',
+          }).catch(() => {});
+        }, 30);
+      }
       if (externalFrame % 24 === 0) {
         externalStatus(`外部 Motion State：${url} · ${externalFrame} 帧`);
       }
@@ -844,10 +982,12 @@ if (wsParam) {
 
 function frame() {
   requestAnimationFrame(frame);
+  if (captureActive) return;
   const dt = Math.min(clock.getDelta(), 0.1);
   advanceClip(dt);
 
   if (state.vrm && state.bridge) {
+    applyRoot();
     state.bridge.apply(state.motion, state.body);
     updateCamera(state.motion);
     state.vrm.update(dt);
@@ -865,6 +1005,214 @@ function frame() {
 
 frame();
 
+// ------------------------------------------------------- offline capture (M3.3/M3.5)
+// Query-driven, deterministic renderer used only for reference comparisons:
+//   ?capture=1&clip=/m3/body_twist.motion.json&frames=0,10,...&cam=ex,ey,ez,tx,ty,tz,fov
+//   &w=800&h=600&pose=tpose&save=http://127.0.0.1:8898&name=body_twist
+// Every requested frame is rendered to a PNG and POSTed to the local saver,
+// together with a JSON state (head world rotation, expression weights).
+const captureParams = new URLSearchParams(location.search);
+const CAPTURE = captureParams.has('capture');
+const SAVE_URL = captureParams.get('save') || 'http://127.0.0.1:8898';
+
+function capturePost(name, blob) {
+  return fetch(`${SAVE_URL}/save?name=${encodeURIComponent(name)}`, {
+    method: 'POST',
+    body: blob,
+    mode: 'no-cors',
+  }).catch(() => {});
+}
+
+function setCaptureLayout(w, h) {
+  document.body.classList.add('capture-mode');
+  document.body.style.margin = '0';
+  document.body.style.background = '#ebebeb';
+  stage.style.position = 'fixed';
+  stage.style.left = '0';
+  stage.style.top = '0';
+  stage.style.width = `${w}px`;
+  stage.style.height = `${h}px`;
+  stage.style.margin = '0';
+  stage.style.padding = '0';
+  stage.style.border = '0';
+  stage.style.background = '#ebebeb';
+  for (const el of document.querySelectorAll('header, footer, aside, .panel, #controls, #presets, #clip-panel')) {
+    el.style.display = 'none';
+  }
+  renderer.setPixelRatio(1);
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+
+function headState() {
+  const head = state.bridge?.head;
+  if (!head || !cameraDebug.baseRest) return null;
+  state.vrm.scene.updateMatrixWorld(true);
+  const qWorld = new THREE.Quaternion();
+  head.getWorldQuaternion(qWorld);
+  const rel = qWorld.multiply(cameraDebug.baseRest.clone().invert());
+  const m = new THREE.Matrix4().makeRotationFromQuaternion(rel);
+  const em = state.bridge?.expressionManager;
+  const weights = {};
+  for (const name of [
+    'detail_blink_L', 'detail_blink_R', 'detail_brow_surprised', 'detail_brow_angry',
+    'detail_aa', 'detail_happy_mouth', 'detail_sad_mouth', 'detail_oh', 'detail_ou',
+    'detail_ih', 'lookLeft', 'lookRight', 'lookUp', 'lookDown',
+  ]) {
+    weights[name] = em?.getValue(name) ?? 0;
+  }
+  return {
+    head_rot: [m.elements[0], m.elements[1], m.elements[2],
+               m.elements[4], m.elements[5], m.elements[6],
+               m.elements[8], m.elements[9], m.elements[10]],
+    camera_pos: [camera.position.x, camera.position.y, camera.position.z],
+    camera_target: (() => {
+      const d = new THREE.Vector3();
+      camera.getWorldDirection(d);
+      return [camera.position.x + d.x, camera.position.y + d.y, camera.position.z + d.z];
+    })(),
+    camera_fov: camera.fov,
+    head_pos: (() => { const p = new THREE.Vector3(); head.getWorldPosition(p); return [p.x, p.y, p.z]; })(),
+    body_pos: Object.fromEntries([
+      'spine', 'neck', 'leftUpperArm', 'rightUpperArm',
+      'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
+    ].map((name) => {
+      const node = state.bridge?.vrm?.humanoid?.getNormalizedBoneNode(name);
+      if (!node) return [name, null];
+      const p = new THREE.Vector3();
+      node.getWorldPosition(p);
+      return [name, [p.x, p.y, p.z]];
+    })),
+    eye_pos: ['leftEye', 'rightEye'].map((name) => {
+      const node = state.bridge?.vrm?.humanoid?.getNormalizedBoneNode(name);
+      if (!node) return null;
+      const p = new THREE.Vector3();
+      node.getWorldPosition(p);
+      const v = p.clone().applyMatrix4(camera.matrixWorldInverse);
+      const z = -v.z;
+      const w = renderer.domElement.width;
+      const h = renderer.domElement.height;
+      const fx = camera.projectionMatrix.elements[0];
+      const fy = camera.projectionMatrix.elements[5];
+      return [w / 2 + fx * v.x / z * w / 2, h / 2 - fy * v.y / z * h / 2, z];
+    }),
+    weights,
+    motion: motionToArray(state.motion),
+    body: state.body,
+    root: state.root,
+    camera: state.cameraV1,
+  };
+}
+
+function renderCaptureFrame() {
+  applyRoot();
+  state.bridge.apply(state.motion, state.body);
+  updateCamera(state.motion);
+  state.vrm.update(0);
+  renderer.setRenderTarget(null);
+  renderer.setClearColor(0xebebeb, 1);
+  renderer.render(scene, camera);
+  const color = renderer.domElement.toDataURL('image/png');
+  const oldOverride = scene.overrideMaterial;
+  const oldBackground = scene.background;
+  const oldClear = new THREE.Color();
+  renderer.getClearColor(oldClear);
+  scene.overrideMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  scene.background = new THREE.Color(0x000000);
+  renderer.setClearColor(0x000000, 1);
+  renderer.render(scene, camera);
+  const mask = renderer.domElement.toDataURL('image/png');
+  scene.overrideMaterial = oldOverride;
+  scene.background = oldBackground;
+  renderer.setClearColor(oldClear, 1);
+  return { color, mask };
+}
+
+function dataUrlBlob(url) {
+  const [head, body] = url.split(',');
+  const mime = head.match(/data:([^;]+)/)?.[1] || 'image/png';
+  const bin = atob(body);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+async function runCapture() {
+  captureActive = true;
+  const w = Number(captureParams.get('w') || 800);
+  const h = Number(captureParams.get('h') || 600);
+  const name = captureParams.get('name') || 'capture';
+  const frameText = captureParams.get('frames') || '0';
+  const indices = frameText.split(',').map((x) => Math.max(0, Number(x) || 0));
+  const cam = (captureParams.get('cam') || '').split(',').map(Number);
+  setCaptureLayout(w, h);
+  if (captureParams.get('pose') === 'tpose') state.bridge.setPose('tpose');
+  if (cam.length >= 7) {
+    cameraDebug.fixed = { eye: cam.slice(0, 3), target: cam.slice(3, 6), fov: cam[6] };
+    cameraDebug.useMotion = captureParams.get('motion_camera') === '1';
+  }
+  const clipUrl = captureParams.get('clip');
+  if (clipUrl) {
+    const response = await fetch(clipUrl);
+    if (!response.ok) throw new Error(`clip ${clipUrl}: ${response.status}`);
+    loadClip(await response.text(), clipUrl.split('/').pop());
+    pauseClip();
+  }
+  // Warm up spring bones exactly like the golden renderer: 120 fixed 1/60 s
+  // steps on the first frame, then 1/60 substeps between clip frames.
+  const useSpring = captureParams.get('spring') !== '0';
+  const fps = state.clip?.fps ?? 24;
+  const first = state.clip?.frames?.[0] ?? state.motion;
+  applyMotion(first);
+  if (state.clip?.body) state.body = interpolateBody(state.clip.body, 0, 0, 0);
+  if (state.clip?.root) state.root = interpolatePose(state.clip.root, 0, 0, 0);
+  if (state.clip?.camera) state.cameraV1 = interpolatePose(state.clip.camera, 0, 0, 0);
+  for (let i = 0; i < 120; i += 1) {
+    if (!useSpring) break;
+    state.bridge.apply(state.motion, state.body);
+    state.vrm.update(1 / 60);
+  }
+  let cursor = 0;
+  const stepTo = (target) => {
+    if (!useSpring) { cursor = target; return; }
+    while (cursor < target) {
+      const i0 = cursor;
+      const i1 = i0 + 1;
+      const frames = state.clip.frames;
+      for (let s = 0; s < 4; s += 1) {
+        const t = (s + 1) / 4;
+        const a = frames[i0 % frames.length];
+        const b = frames[i1 % frames.length];
+        for (let d = 0; d < DIM_NAMES.length; d += 1) state.motion[d] = a[d] + (b[d] - a[d]) * t;
+        if (state.clip.body) state.body = interpolateBody(state.clip.body, i0, i1, t);
+        if (state.clip.root) state.root = interpolatePose(state.clip.root, i0, i1, t);
+        if (state.clip.camera) state.cameraV1 = interpolatePose(state.clip.camera, i0, i1, t);
+        state.bridge.apply(state.motion, state.body);
+        state.vrm.update(1 / 60);
+      }
+      cursor += 1;
+    }
+  };
+  for (const index of indices) {
+    if (state.clip) {
+      stepTo(index);
+      seekClip(index);
+    }
+    const { color, mask } = renderCaptureFrame();
+    const stateJson = headState();
+    await capturePost(`${name}_${String(index).padStart(4, '0')}.png`, dataUrlBlob(color));
+    await capturePost(`${name}_${String(index).padStart(4, '0')}_mask.png`, dataUrlBlob(mask));
+    await capturePost(`${name}_${String(index).padStart(4, '0')}.json`,
+      new Blob([JSON.stringify({ index, fps, ...stateJson })], { type: 'application/json' }));
+  }
+  const done = document.createElement('div');
+  done.id = 'capture-done';
+  done.textContent = `CAPTURE_DONE ${name} ${indices.length} frames`;
+  document.body.appendChild(done);
+}
+
+
 // Load the bundled model if it is present. A missing file (404) is a normal
 // first-run state: show the drop zone instead of a scary error.
 setLoading(true, '正在查找 DeepSeek-chan.vrm', 'public/DeepSeek-chan.vrm');
@@ -874,6 +1222,9 @@ fetch(DEFAULT_VRM_URL, { method: 'HEAD' })
     if (!response.ok || type.includes('text/html')) throw new Error(`${response.status}`);
     setLoading(false);
     return loadVrm(DEFAULT_VRM_URL, 'DeepSeek-chan.vrm');
+  })
+  .then(() => {
+    if (CAPTURE) runCapture().catch((error) => console.error('capture failed', error));
   })
   .catch(() => {
     setLoading(false);
@@ -906,6 +1257,18 @@ window.__SRU_VIEWER__ = {
   setDim(name, value) {
     const index = DIM_NAMES.indexOf(name);
     if (index >= 0) setDim(index, value, { manual: true });
+  },
+  setCamera(eye, target, fov) {
+    cameraDebug.fixed = { eye, target, fov };
+  },
+  setRoot(root) {
+    state.root = root;
+  },
+  setCameraV1(cameraV1) {
+    state.cameraV1 = cameraV1;
+  },
+  get headState() {
+    return headState();
   },
   reset: resetMotion,
   loadClip,

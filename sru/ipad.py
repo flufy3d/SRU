@@ -1,16 +1,25 @@
 """iPad face-capture receivers for SRU.
 
-Supports:
-- iFacialMocap v1/v2 text protocol, default UDP port 49983. Format documented at
-  https://www.ifacialmocap.com/for-developer/ (accessed 2026-11-14):
-  `name-value|...|= head#ex,ey,ez,px,py,pz|rightEye#...|leftEye#...|`,
-  parameters 0–100 (divided by 100 here), angles in degrees.
-- Live Link Face: this bridge accepts JSON whose field names are the CSV export
-  columns (`FaceBlendShape.*`, `HeadYaw/Pitch/Roll`). Live Link Face's real-time
-  UDP framing is not publicly documented, so this JSON framing is bridge-defined
-  and marked "待真机校准" in docs/results/m3_3_clip_playback.md.
+Supports three wire formats:
 
-Both are converted to Motion State v0 (18 dims). The camera dims are supplied
+- **iFacialMocap v1/v2** text protocol, default UDP port 49983. Format documented at
+  https://www.ifacialmocap.com/for-developer/ (accessed 2026-11-18):
+  `name-value|...|=head#ex,ey,ez,px,py,pz|rightEye#...|leftEye#...|`,
+  parameters 0–100 (divided by 100 here), angles in degrees.  The v2 variant
+  introduced with app 1.1.8 uses `&` instead of `-` between name and value.
+- **Live Link Face native UDP** (Epic's iPhone app), default port 11111.
+  Packet version 6, big-endian:
+  `u8 version | i32 device_id_len | device_id | i32 subject_len | subject |
+    u32 frame | f32 subframe | u32 fps_num | u32 fps_den | u8 count |
+    f32 count*4` (61 floats: 52 ARKit blendshapes + head yaw/pitch/roll +
+  six eye angles).  Layout transcribed from the public Unreal Engine source
+  reference and the `aelzeiny/Animoji` deserializer:
+  https://github.com/aelzeiny/Animoji/blob/main/livelink.py (accessed 2026-11-18),
+  which cites `AppleARKitLiveLinkSource.cpp`.  No packet-order guessing.
+- **Live Link Face JSON** (bridge-defined, kept for the M3.3 tests): field names
+  are the CSV export columns (`FaceBlendShape.*`, `HeadYaw/Pitch/Roll`).
+
+All are converted to Motion State v0 (18 dims). The camera dims are supplied
 by the runtime UI, not by the iPad. M3.3 adds a WebSocket broadcaster so the
 viewer can be driven with `?ws=<port>`.
 """
@@ -20,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,6 +43,16 @@ from .motion import ARKIT_52, arkit_to_motion
 LIVELINK_PORT = 11111
 IFACIALMOCAP_PORT = 49983
 IFACIALMOCAP_MAGIC = "iFacialMocap_sahuasouryya9218sauhuiayeta91555dy3719"
+
+# Live Link Face packet version and the 61-curve order (52 ARKit + 9 pose
+# curves).  Source: aelzeiny/Animoji `livelink.py`, which follows
+# `AppleARKitLiveLinkSource.cpp` (UE 5).
+LIVELINK_PACKET_VERSION = 6
+LIVELINK_CURVES: tuple[str, ...] = ARKIT_52 + (
+    "HeadYaw", "HeadPitch", "HeadRoll",
+    "LeftEyeYaw", "LeftEyePitch", "LeftEyeRoll",
+    "RightEyeYaw", "RightEyePitch", "RightEyeRoll",
+)
 
 
 _ARKIT_LOWER = {name.lower(): name for name in ARKIT_52}
@@ -66,9 +86,26 @@ class FacePacket:
     head_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
     timestamp: float = field(default_factory=time.time)
     source: str = "unknown"
+    seq: int | None = None
+    sent_ms: float | None = None
+    received_ms: float = field(default_factory=lambda: time.time() * 1000.0)
 
     def motion(self, camera: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> np.ndarray:
         return arkit_to_motion(self.arkit, head_deg=self.head_deg, camera=camera)
+
+
+def _parse_meta(text: str) -> tuple[int | None, float | None]:
+    """Optional bridge metadata `sru_meta-<seq>,<sent_ms>` (ignored by the app)."""
+    for token in text.replace("&", "-").split("|"):
+        token = token.strip().lstrip("?")
+        if token.startswith("sru_meta"):
+            try:
+                _name, value = token.rsplit("-", 1)
+                seq_text, sent_text = value.split(",")[:2]
+                return int(seq_text), float(sent_text)
+            except (ValueError, IndexError):
+                return None, None
+    return None, None
 
 
 def parse_livelink(payload: Mapping) -> FacePacket:
@@ -88,11 +125,64 @@ def parse_livelink(payload: Mapping) -> FacePacket:
         elif name in ("HeadYaw", "HeadPitch", "HeadRoll"):
             head[("HeadYaw", "HeadPitch", "HeadRoll").index(name)] = number
     timestamp = float(payload.get("Timestamp", payload.get("Time", time.time())))
-    return FacePacket(arkit=arkit, head_deg=tuple(head), timestamp=timestamp, source="livelink")
+    seq = payload.get("Seq", payload.get("seq"))
+    sent = payload.get("SentMs", payload.get("sent_ms"))
+    return FacePacket(arkit=arkit, head_deg=tuple(head), timestamp=timestamp, source="livelink",
+                      seq=int(seq) if seq is not None else None,
+                      sent_ms=float(sent) if sent is not None else None)
+
+
+def parse_livelink_udp(data: bytes) -> FacePacket:
+    """Parse Epic Live Link Face's native UDP packet (version 6, big-endian).
+
+    Raises ValueError on a truncated / unknown packet instead of returning a
+    half-filled frame, so the bridge can count malformed packets.
+    """
+    offset = 0
+
+    def unpack(fmt: str):
+        nonlocal offset
+        size = struct.calcsize(">" + fmt)
+        if offset + size > len(data):
+            raise ValueError("truncated Live Link packet")
+        values = struct.unpack_from(">" + fmt, data, offset)
+        offset += size
+        return values
+
+    (version,) = unpack("B")
+    if version != LIVELINK_PACKET_VERSION:
+        raise ValueError(f"unsupported Live Link packet version {version}")
+    (device_len,) = unpack("i")
+    if not 0 <= device_len <= 4096 or offset + device_len > len(data):
+        raise ValueError("bad device id length")
+    offset += device_len
+    (subject_len,) = unpack("i")
+    if not 0 <= subject_len <= 4096 or offset + subject_len > len(data):
+        raise ValueError("bad subject length")
+    offset += subject_len
+    frame_number, _subframe, _fps_num, _fps_den = unpack("IfII")
+    (count,) = unpack("B")
+    if count not in (52, 61):
+        raise ValueError(f"unexpected Live Link curve count {count}")
+    if offset + count * 4 > len(data):
+        raise ValueError("truncated Live Link curve array")
+    values = np.frombuffer(data, dtype=">f4", count=count, offset=offset)
+    curve = {name: float(values[i]) for i, name in enumerate(LIVELINK_CURVES[:count])}
+
+    arkit = {name: curve[name] for name in ARKIT_52 if name in curve}
+    head = (curve.get("HeadYaw", 0.0), curve.get("HeadPitch", 0.0), curve.get("HeadRoll", 0.0))
+    return FacePacket(arkit=arkit, head_deg=head, timestamp=time.time(), source="livelink-udp",
+                      seq=int(frame_number))
 
 
 def parse_ifacialmocap(text: str) -> FacePacket:
-    """Parse the pipe / dash format documented by iFacialMocap."""
+    """Parse the pipe / dash format documented by iFacialMocap.
+
+    Handles both the v1/v2 `name-value` and the Facemotion3d `name&value`
+    separators and strips the optional leading `?` seen in the official
+    sample.  `sru_meta-<seq>,<sent_ms>` is a bridge-only extension used by the
+    fake sender for latency / loss measurements; the app never sends it.
+    """
     arkit: dict[str, float] = {}
     head = [0.0, 0.0, 0.0]
     timestamp = time.time()
@@ -101,12 +191,12 @@ def parse_ifacialmocap(text: str) -> FacePacket:
         if not part:
             continue
         if part.startswith("="):
-            body = part[1:]
+            body = part[1:].strip()
             if "#" not in body:
                 continue
-            kind, values = body.split("#", 1)
+            kind, raw = body.split("#", 1)
             nums = []
-            for v in values.split(","):
+            for v in raw.replace("&", ",").split(","):
                 try:
                     nums.append(float(v))
                 except ValueError:
@@ -115,9 +205,13 @@ def parse_ifacialmocap(text: str) -> FacePacket:
                 # iFacialMocap sends Euler X, Y, Z. Map to our (yaw, pitch, roll).
                 head = [nums[1], nums[0], nums[2]]
             continue
-        if "-" not in part:
+        token = part.lstrip("?")
+        if "&" in token and ("-" not in token or token.index("&") < token.index("-")):
+            name, value = token.rsplit("&", 1)
+        elif "-" in token:
+            name, value = token.rsplit("-", 1)
+        else:
             continue
-        name, value = part.rsplit("-", 1)
         try:
             number = float(value)
         except ValueError:
@@ -125,14 +219,21 @@ def parse_ifacialmocap(text: str) -> FacePacket:
         name = _arkit_key(name)
         if name in ARKIT_52:
             arkit[name] = number / 100.0
-    return FacePacket(arkit=arkit, head_deg=tuple(head), timestamp=timestamp, source="ifacialmocap")
+    seq, sent_ms = _parse_meta(text)
+    return FacePacket(arkit=arkit, head_deg=tuple(head), timestamp=timestamp,
+                      source="ifacialmocap", seq=seq, sent_ms=sent_ms)
 
 
 def parse_packet(data: bytes, protocol: str = "auto") -> FacePacket:
     text = data.decode("utf-8", errors="replace").strip()
     if protocol == "auto":
-        protocol = "livelink" if text.startswith("{") else "ifacialmocap"
+        if data[:1] == bytes([LIVELINK_PACKET_VERSION]):
+            protocol = "livelink"
+        else:
+            protocol = "livelink-json" if text.startswith("{") else "ifacialmocap"
     if protocol == "livelink":
+        return parse_livelink_udp(data)
+    if protocol == "livelink-json":
         return parse_livelink(json.loads(text))
     return parse_ifacialmocap(text)
 
@@ -151,6 +252,9 @@ class UDPFaceReceiver:
         self._stop = threading.Event()
         self.packet_count = 0
         self.last_error: str | None = None
+        self.seq_gaps = 0
+        self.reordered = 0
+        self._last_seq: int | None = None
 
     def start(self) -> "UDPFaceReceiver":
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -169,6 +273,14 @@ class UDPFaceReceiver:
                 data, _addr = self._sock.recvfrom(65535)
                 packet = parse_packet(data, self.protocol)
                 with self._lock:
+                    if packet.seq is not None and self._last_seq is not None:
+                        if packet.seq > self._last_seq + 1:
+                            self.seq_gaps += int(packet.seq - self._last_seq - 1)
+                        elif packet.seq <= self._last_seq:
+                            self.reordered += 1
+                    if packet.seq is not None and (self._last_seq is None
+                                                   or packet.seq > self._last_seq):
+                        self._last_seq = packet.seq
                     self._latest = packet
                     self.packet_count += 1
             except socket.timeout:
@@ -199,7 +311,7 @@ def _test_sender(port: int, protocol: str, seconds: float) -> None:
         t = time.time() - t0
         smile = 0.5 + 0.5 * np.sin(t * 2.0)
         open_ = 0.5 + 0.5 * np.sin(t * 1.3)
-        if protocol == "livelink":
+        if protocol == "livelink-json":
             payload = {
                 "Timestamp": time.time(),
                 "FaceBlendShape.MouthSmileLeft": smile,
@@ -210,11 +322,26 @@ def _test_sender(port: int, protocol: str, seconds: float) -> None:
                 "HeadRoll": 3.0 * np.sin(t * 0.7),
             }
             data = json.dumps(payload).encode("utf-8")
+        elif protocol == "livelink":
+            values = np.zeros(len(LIVELINK_CURVES), dtype=">f4")
+            values[ARKIT_52.index("mouthSmileLeft")] = smile
+            values[ARKIT_52.index("mouthSmileRight")] = smile
+            values[ARKIT_52.index("jawOpen")] = open_
+            values[52] = 10.0 * np.sin(t)
+            values[53] = 5.0 * np.cos(t)
+            values[54] = 3.0 * np.sin(t * 0.7)
+            ident = b"sru-test".decode()
+            hdr = struct.pack(">Bi", LIVELINK_PACKET_VERSION, len(ident)) + ident.encode()
+            hdr += struct.pack(">i", 5) + b"SRU00"
+            hdr += struct.pack(">IfII", n, 0.0, 60, 1)
+            data = hdr + bytes([len(LIVELINK_CURVES)]) + values.tobytes()
         else:
+            seq = n
             data = (
                 f"mouthSmile_L-{smile*100:.1f}|mouthSmile_R-{smile*100:.1f}|"
-                f"jawOpen-{open_*100:.1f}|= "  # iFacialMocap inserts a space in "= head"
-                f"head#{5*np.cos(t):.2f},{10*np.sin(t):.2f},{3*np.sin(t*0.7):.2f},0,0,0|"
+                f"jawOpen-{open_*100:.1f}|= head#"  # iFacialMocap inserts a space in "= head"
+                f"{5*np.cos(t):.2f},{10*np.sin(t):.2f},{3*np.sin(t*0.7):.2f},0,0,0|"
+                f"sru_meta-{seq},{time.time()*1000.0:.1f}|"
             ).encode("utf-8")
         sock.sendto(data, ("127.0.0.1", port))
         n += 1
@@ -228,11 +355,12 @@ def _test_sender(port: int, protocol: str, seconds: float) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def motion_message(motion, fps: float, frame: int, source: str = "bridge") -> str:
+def motion_message(motion, fps: float, frame: int, source: str = "bridge",
+                   seq: int | None = None, sent_ms: float | None = None) -> str:
     """查看器入口接受的最小消息：{"motion": [18]}，附带帧号/来源便于调试。"""
     from .motion import DIM_NAMES
 
-    return json.dumps({
+    payload = {
         "type": "motion-state-v0",
         "version": "0.1.0",
         "fps": float(fps),
@@ -240,7 +368,12 @@ def motion_message(motion, fps: float, frame: int, source: str = "bridge") -> st
         "source": source,
         "dims": list(DIM_NAMES),
         "motion": [round(float(x), 6) for x in np.asarray(motion).reshape(-1)],
-    }, ensure_ascii=False)
+    }
+    if seq is not None:
+        payload["seq"] = int(seq)
+    if sent_ms is not None:
+        payload["sent_ms"] = float(sent_ms)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 class MotionBroadcaster:
@@ -343,34 +476,49 @@ def run_bridge(args) -> int:
     t_end = time.time() + args.seconds if args.seconds > 0 else None
     frame = 0
     last_packet = None
-    t0 = time.time()
+    next_t = time.time()
+    recorded: list[np.ndarray] = []
     try:
         while t_end is None or time.time() < t_end:
+            now = time.time()
             packet = receiver.latest()
-            if packet is not None and packet is not last_packet:
+            if packet is not None and packet is not last_packet and now >= next_t:
                 last_packet = packet
                 motion_now = packet.motion(camera=camera)
-                clients = broadcaster.broadcast(motion_message(motion_now, fps, frame, packet.source))
+                clients = broadcaster.broadcast(
+                    motion_message(motion_now, fps, frame, packet.source,
+                                   seq=packet.seq, sent_ms=packet.sent_ms))
+                recorded.append(np.asarray(motion_now, dtype=np.float32).copy())
                 if args.print:
-                    print(f"{frame:5d} clients={clients} {np.round(motion_now[:15], 3).tolist()}",
+                    print(f"{frame:5d} clients={clients} seq={packet.seq} "
+                          f"{np.round(motion_now[:15], 3).tolist()}",
                           flush=True)
                 frame += 1
-            delay = t0 + frame * period - time.time()
+                next_t += period
+                if next_t < now - period:
+                    next_t = now + period
+            delay = next_t - time.time()
             if delay > 0:
-                time.sleep(delay)
+                time.sleep(min(delay, 0.01))
     except KeyboardInterrupt:
         pass
     finally:
         receiver.stop()
         broadcaster.stop()
-    print(f"packets {receiver.packet_count}, broadcast {broadcaster.sent} messages", flush=True)
+    if args.record and recorded:
+        from .clips import write_clip
+        write_clip(args.record, np.stack(recorded), fps=fps, name="ipad_record")
+        print(f"recorded {len(recorded)} frames -> {args.record}", flush=True)
+    print(f"packets {receiver.packet_count}, broadcast {broadcaster.sent} messages, "
+          f"udp_seq_gaps {receiver.seq_gaps}, udp_reordered {receiver.reordered}", flush=True)
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SRU iPad face capture receiver")
     parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--protocol", choices=["auto", "livelink", "ifacialmocap"], default="auto")
+    parser.add_argument("--protocol", choices=["auto", "livelink", "livelink-json", "ifacialmocap"],
+                        default="auto")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="桥运行秒数，0 = 一直运行")
     parser.add_argument("--test-sender", action="store_true", help="send synthetic packets to localhost")
@@ -385,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=float, default=24.0)
     parser.add_argument("--camera", type=float, nargs=3, default=None)
     parser.add_argument("--print", action="store_true", help="打印每帧参数")
+    parser.add_argument("--record", type=Path, default=None,
+                        help="把 UDP 源收到的 Motion State 序列写成片段 JSON")
     args = parser.parse_args(argv)
 
     if args.replay:
@@ -397,19 +547,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.test_sender:
-        protocol = "livelink" if args.protocol == "auto" else args.protocol
-        port = args.port or (LIVELINK_PORT if protocol == "livelink" else IFACIALMOCAP_PORT)
+        protocol = "livelink-json" if args.protocol == "auto" else args.protocol
+        port = args.port or (LIVELINK_PORT if protocol in ("livelink", "livelink-json")
+                             else IFACIALMOCAP_PORT)
         _test_sender(port, protocol, args.seconds or 3.0)
         return 0
 
     if args.source == "udp":
-        protocol = "livelink" if args.protocol == "auto" else args.protocol
+        protocol = "livelink-json" if args.protocol == "auto" else args.protocol
         args.udp_port = args.udp_port or args.port or (
-            LIVELINK_PORT if protocol == "livelink" else IFACIALMOCAP_PORT)
+            LIVELINK_PORT if protocol in ("livelink", "livelink-json") else IFACIALMOCAP_PORT)
+        args.protocol = protocol
     if args.source == "clip" or args.ws_port >= 0:
         return run_bridge(args)
 
-    protocol = "livelink" if args.protocol == "auto" else args.protocol
+    protocol = "livelink-json" if args.protocol == "auto" else args.protocol
     port = args.port or (LIVELINK_PORT if protocol == "livelink" else IFACIALMOCAP_PORT)
     receiver = UDPFaceReceiver(port, protocol).start()
     print(f"listening on udp:{port} ({protocol}); Ctrl+C to stop")

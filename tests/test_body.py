@@ -73,7 +73,7 @@ def test_body_clamp_ranges():
 
 def test_body_clip_format_v1():
     motion, fps, meta = clips.read_clip(CLIP)
-    assert meta.get("version") == "1.0.0"
+    assert meta.get("version") in ("1.0.0", "1.1.0")
     assert meta.get("type") == "motion-state-v1"
     body = np.asarray(meta["body"], dtype=np.float64)
     assert body.shape == (motion.shape[0], 6, 6)

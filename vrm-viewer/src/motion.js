@@ -176,7 +176,46 @@ export function parseMotionPayload(payload) {
     return Array.from(clampMotion(Array.from(row)));
   });
 
-  return { fps: Math.max(1, fps), frames: rows, body: parseBodyFrames(rawBody, rows.length), source };
+  return {
+    fps: Math.max(1, fps),
+    frames: rows,
+    body: parseBodyFrames(rawBody, rows.length),
+    root: parsePoseFrames(data?.root, rows.length, 'root'),
+    camera: parsePoseFrames(data?.camera, rows.length, 'camera'),
+    source,
+  };
+}
+
+function parsePoseFrames(raw, frameCount, label) {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || !raw.length) return null;
+  const frames = raw.length === frameCount && !Array.isArray(raw[0]?.[0]) && typeof raw[0] === 'object'
+    ? raw
+    : (frameCount === 1 ? [raw] : null);
+  if (!frames || frames.length !== frameCount) {
+    throw new Error(`${label} 有 ${raw.length} 项，motion 有 ${frameCount} 帧`);
+  }
+  return frames.map((item) => ({ ...item }));
+}
+
+export function interpolatePose(frames, i0, i1, t) {
+  if (!frames) return null;
+  const a = frames[i0 % frames.length] ?? {};
+  if (!(t > 0)) return { ...a };
+  const b = frames[i1 % frames.length] ?? a;
+  const out = {};
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const va = a[key];
+    const vb = b[key];
+    if (Array.isArray(va)) {
+      out[key] = va.map((value, i) => value + (((vb?.[i] ?? value) - value) * t));
+    } else if (typeof va === 'number' && typeof vb === 'number') {
+      out[key] = va + (vb - va) * t;
+    } else {
+      out[key] = va;
+    }
+  }
+  return out;
 }
 
 function parseBodyFrames(rawBody, frameCount) {

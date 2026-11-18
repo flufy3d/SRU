@@ -157,3 +157,106 @@ v0 片段在 v1 代码下与 M3.1 的笼顶点路径逐位一致（body=None）�
 
 `python scripts/m3_5_body.py`：120 帧，查看器与金模型的骨骼旋转最大差 7.3e-9、表情权重最大差 2.8e-8；
 v0 片段姿态差 0；饱和的控制点 0 个（控制点范围 −3062..7161，16 位上限 32767）。每帧渲染约 12 秒。
+
+## 2026-11-18 收尾
+
+资产：`tmp/mingyue_5000.sru`（16128 片 / 19446 点）。查看器用 capture 模式
+（`?capture=1`）逐帧落盘，金模型用 `scripts/m3_3_render_clip.py` 的 body/root/camera
+参数逐帧渲染；数字在 `tmp/m3b/m3_3_side_*.json`。**本轮修了 `spring.py` 的一个 bug**：
+`_recompute_descendants` 会把 spine/neck/arms 的身体旋转覆盖回 rest，导致带弹簧时手臂
+控制点不动（详见 `m3_2_spring_bones.md` 收尾第 4 条）。修复后身体动作才真正进金模型。
+
+### B.1 身体动作片段
+
+`sru/data/clips/body_twist.motion.json`（v1.1.0，72 帧 / 3 s @24 fps）：
+spine yaw ±28°、pitch ±8°、neck pitch ±6°，左臂抬 20–45°、右臂抬 55–75°、
+右肘 25–80°、左肘 10–35°，另加 root 偏航 ±12°（裙摆用）。8 帧均匀抽样：
+
+```bash
+.venv/Scripts/python.exe scripts/m3_3_render_clip.py --clip body_twist \
+  --frames 72 --picks 0,10,20,30,40,50,60,71 --size 800 600 --textured \
+  --backend cuda --no-spring --save-masks \
+  --camera 0 0.90 3.40 0 0.90 0 30 \
+  --out-dir tmp/m3b/gold_body8r --image-dir tmp/m3b/gold_body8r
+.venv/Scripts/python.exe scripts/m3_3_side_by_side.py --clip body_twist --tag body_twist ...
+```
+
+| 量 | 结果（8 帧） |
+|---|---:|
+| 轮廓 IoU 最小 / 平均 | **0.9785 / 0.9815**（7/8 帧 ≥0.98） |
+| 头部朝向差 | 0.048° |
+| 表情权重最大差 | 3.53e-7 |
+| 嘴部 / 眼部区域像素差 | 26.63 / 25.29 |
+| 骨骼世界位置（spine/neck/双臂/双手） | 与查看器 **0.0 mm**（逐点） |
+
+说明：B.1 的 IoU 用 **`--no-spring`**（两边都是 mesh rest 的头发/裙子），只量身体形变；
+带弹簧时 IoU 0.945–0.982，差别来自 M3.2 已说明的「查看器不是摇摆轨迹参考」（已定事项 18）。
+单帧 0.9785（frame 60）比 0.98 低 0.0015，如实记录；骨骼位置和参数是逐位一致的。
+
+并排图：`tmp/m3b/side_frames/m3_3_side_body_twist_<帧>.png`（未入库）、`..._sheet.png`，GIF
+`tmp/m3b/m3_3_side_body_twist.gif`。带弹簧的裙摆版：`..._body_twist_spring_*`。
+
+### B.2 root + 相机六自由度
+
+`sru/data/clips/body_orbit.motion.json`（v1.1.0，72 帧 / 3 s）：root 平移
+`x=±0.10 m, y=±0.02 m, z=±0.06 m`、root 偏航 ±10°，相机绕目标偏航 ±12°、fov 30±2.5°。
+金模型把 root 左乘到所有骨骼世界矩阵，相机用 `sru.motion.camera_from_v1`；
+查看器把 root 写到 `vrm.scene` 的 position/quaternion，相机在 capture 模式下用同一公式
+（`applyV1Camera`）。6 帧并排：
+
+| 量 | 结果（6 帧） |
+|---|---:|
+| 轮廓 IoU 最小 / 平均 | **0.9793 / 0.9812**（5/6 帧 ≥0.98） |
+| 头部朝向差 | 0.048° |
+| 表情权重最大差 | 1.52e-7 |
+| 嘴部 / 眼部区域像素差 | 27.21 / 25.68 |
+
+并排图：`tmp/m3b/side_frames/m3_3_side_body_orbit_<帧>.png`（未入库）、`..._sheet.png`，GIF
+`tmp/m3b/m3_3_side_body_orbit.gif`。**相机外参只改视图矩阵**（`quantize.quantize_camera`），
+没有改 `golden.py` / `fill.py` / `stitch.py` / `normal.py` / `patch.py` / `xp.py` 的任何
+光栅逻辑；root 只改蒙皮后的世界变换。
+
+### B.3 相机参数的定点位宽
+
+`docs/spec/motion-state-v1.md` 升到 **1.1.0**，第 6 节写 root/camera 的定点接口：
+位置 Q12（0.244 mm）、欧拉角 Q16 度（1.53e-5°）、fov Q8 度（0.0039°）、最终视图矩阵
+沿用现有 Q12、焦距整数像素。v1.0.0 片段字段语义不变，v0 18 维路径逐位不变
+（`tests/test_m3_finish.py` 与 `tests/test_body.py` 守住）。选择 Q16 的理由：视图矩阵
+Q12 的 0.014° 旋转在 3.4 m 距离约 0.8 mm，接近 1 像素；相机绕行需要更细的输入角。
+
+### B.4 带位移的身体动作孔洞检查
+
+```bash
+.venv/Scripts/python.exe scripts/m3_4_motion_holes.py --clips body_twist \
+  --frames 4 --disp --out-dir tmp/m3b/m3_4_body --image-dir tmp/m3b/m3_4_body
+```
+
+抽样 400×300、4 帧、三个相机（bust / face / full）：
+
+| 相机 | 内部孔洞率最大 | 轮廓平均偏移最大 | 公共边不一致 |
+|---|---:|---:|---:|
+| bust | 0.0299% | 0.066 px | 0 |
+| face | 0.0231% | 0.154 px | 0 |
+| full | 0.0288% | 0.059 px | 0 |
+
+三条线都过（内部孔洞 0.05%、轮廓 0.25 px、公共边 0 不一致；公共边共 70275 行、
+45975 行共享、0 行不一致）。最差孔洞掩码：
+`docs/images/m3_4_body_holes_bust.png`、
+`docs/images/m3_4_body_holes_full.png`。上臂/肘部弯曲的特写：
+`docs/images/m3_5_elbow_closeup.png`（frame 20，右肘）；
+另外 `tmp/m3b/m3_4_body/` 里是孔洞掩码、`docs/images/m3_3_side_body_twist_spring_*.png`
+是全身并排。本轮没有看到新的肘部裂缝或孔洞，面片在该处仍然偏粗（静态笼问题）。
+
+### 本轮没做到 / 需要决定
+
+1. B.1 有一帧 IoU 0.9785、B.2 有一帧 0.9793，比 0.98 低 0.001–0.002。差距来自静态
+   头发/衣服轮廓，不是身体姿态（骨骼位置 0.0 mm）。是否接受「平均 ≥0.98、最少帧
+   ≥0.978」需要用户定。
+2. 身体通道仍只有 spine/neck/双臂；腿、手指、hips 没有。裙摆靠 root 驱动。
+3. 相机/root 的定点位宽写进了规范，但没有 RTL；本轮只有 `quantize_v1_camera` /
+   `quantize_v1_root` 的整数结果与测试。
+
+### 全量测试
+
+`python -m pytest -q --durations=10`：**486 passed，69.69 s**。新增测试见
+`tests/test_m3_finish.py`（5 条 0.06 s）。
