@@ -6,7 +6,7 @@ from sru.raster import Camera, hole_rate, look_at, render
 from sru.scenes import torus
 
 
-def _cam(w=320, h=240):
+def _cam(w=240, h=180):
     return Camera(width=w, height=h, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
 
 

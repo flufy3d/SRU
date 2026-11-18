@@ -150,7 +150,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   bake_units=None, disp_edge: str = "zero",
                   cage_dir: Path | None = None, fit_dir: Path | None = None,
                   color_mode: str = "nearest", color_sample: str = "base",
-                  level_rule: str = "view", level_opts: dict | None = None) -> SruAsset:
+                  level_rule: str = "view", level_opts: dict | None = None,
+                  edge_clamp_mm: float | None = None) -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
@@ -363,7 +364,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                              shared_edges=shared_edges,
                              cap_mode=("patch" if shared_edges else None),
                              color_mode=color_mode, color_sample=color_sample,
-                             level_rule=level_rule, level_opts=in_level_opts)
+                             level_rule=level_rule, level_opts=in_level_opts,
+                             edge_clamp_mm=edge_clamp_mm)
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -474,6 +476,9 @@ def main(argv=None):
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
                     help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
                          "shared = 公共边共用位移（M2.44/M2.45）")
+    ap.add_argument("--edge-clamp-mm", type=float, default=None,
+                    help="共享边模式下把每片最外一圈夹到里面一圈 ±该容差（mm）；"
+                         "默认 None = 不做（输出逐位不变），M2.62")
     ap.add_argument("--level-rule", choices=("view", "intrinsic"), default="view",
                     help="每片贴图等级规则：view = 三个预设镜头的可见包围盒 + 类别下限"
                          "（默认，输出逐位不变）；intrinsic = 只由该片自己的几何与贴图/"
@@ -524,7 +529,7 @@ def main(argv=None):
                           disp_edge=a.disp_edge, cage_dir=a.cage_dir,
                           fit_dir=a.fit_dir, color_mode=a.color_mode,
                           color_sample=a.color_sample, level_rule=a.level_rule,
-                          level_opts=level_opts)
+                          level_opts=level_opts, edge_clamp_mm=a.edge_clamp_mm)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     de = asset.disp_edge

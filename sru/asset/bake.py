@@ -957,7 +957,8 @@ def _nohit_projection(pts, dirs, tris, comp_ids=None, comps=None, cap_mm=None):
 def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
                cap_mm=DISP_CAP_MM, tree=None, cap_probe_mm=None,
                nohit_fallback=False, diag=None, dir_sign=-1.0,
-               validate_hits=False, same_face_hits=False, opp_cap_ratio=0.0):
+               validate_hits=False, same_face_hits=False, opp_cap_ratio=0.0,
+               hit_proj_tol_mm=None):
     """烘焙一片，返回 (disp_m (n,n), rgb (n,n,3), alpha (n,n), hit (n,n))。
 
     两段式射线搜索：先用 cap_mm 找（便宜），没打到的点再用 cap_probe_mm 找一遍
@@ -1008,7 +1009,14 @@ def bake_patch(C, n, ctrl_pts, tris, tri_uv, tex, comp_ids=None, comps=None,
         # 距离；这些纹素改用最近点在法线上的投影（与 nohit 回退同一个公式）。
         near = _nohit_projection(pts, dirs, tris, comp_ids=comp_ids, comps=comps,
                                  cap_mm=None)
-        bad = np.abs(disp) > 1.5 * np.abs(near) + 0.5e-3
+        if hit_proj_tol_mm is None:
+            bad = np.abs(disp) > 1.5 * np.abs(near) + 0.5e-3
+        else:
+            # M2.62：更紧的口径——命中距离与最近点投影的**差**超过该容差就换成投影。
+            # 空手部实测：贴近轮廓处射线沿极限法线擦过曲面、打到 1–5 mm 外，
+            # 误差（对「本来该落在原曲面上」的偏差）是片内的 6 倍，也是每片沿
+            # 轮廓鼓包的来源。容差是几何量（mm），不按零件名。
+            bad = np.abs(disp - near) > float(hit_proj_tol_mm) * 1e-3
         if bool(bad.any()):
             disp[bad] = near[bad]
             cls[bad] = 4
@@ -1794,6 +1802,24 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
     return levels, ref, Lref, recolor, stats, np.array(Ldisp, dtype=np.int64)
 
 
+def _clamp_edge_rings(d, tol_mm: float):
+    """M2.62：把一片位移贴图的最外一圈夹到「里面一圈」的 ±tol（逐点）。
+
+    `d` 是内部格点 (v,u)，单位米。边界那一圈是共享边列/角点样本的唯一来源；
+    实测手部边界圈的位移误差是片内的 6 倍（p95 0.90 对 0.13 mm），整片沿轮廓
+    鼓包就来自这里，而边界值与内圈在同一参数上应该连续。
+    """
+    tol = float(tol_mm) * 1e-3
+    d = np.array(d, dtype=np.float64, copy=True)
+    for (oi, ii) in (((slice(None), 0), (slice(None), 1)),
+                     ((slice(None), -1), (slice(None), -2)),
+                     ((0, slice(None)), (1, slice(None))),
+                     ((-1, slice(None)), (-2, slice(None)))):
+        inner = d[ii]
+        d[oi] = np.clip(d[oi], inner - tol, inner + tol)
+    return d
+
+
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True,
                only_units=None, shared_edges: bool = False,
@@ -1801,7 +1827,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                color_mode: str = None, color_sample: str = None,
                level_rule: str = "view", level_opts: dict | None = None,
                cap_max_mm: float | None = None,
-               same_face_hits: bool | None = None) -> BakeResult:
+               same_face_hits: bool | None = None,
+               edge_clamp_mm: float | None = None,
+               hit_proj_tol_mm: float | None = None,
+               proj_iters: int = 0) -> BakeResult:
     """烘焙整套资产。
 
     ``cap_max_mm``（M2.58）：每片位移射线搜索半径的**上限**（mm）。None = 用
@@ -1812,6 +1841,11 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     ``same_face_hits``（M2.58）：`_ray_search` 的「命中面法线必须与射线同向」
     规则（M2.47 第 1 条）。None = 现状（共享边模式 True、其余 False）；False = 关掉
     这条规则（闭合网格 / 控制笼在曲面外侧时需要，M2.57 第 2 节第 9 条）。
+
+    ``edge_clamp_mm``（M2.62）：共享边模式下，把每片最外一圈夹到「里面一圈」的
+    取值范围 ±该容差。None = 不做（默认，输出逐位不变）。边界圈是边列/角点样本的
+    唯一来源，实测它在贴近轮廓处的误差比片内大一个量级（0.90 对 0.13 mm p95），
+    直接落成每个面片沿轮廓的一个小鼓包。
     """
     P = int(C_all.shape[0])
     names = unit_name_table(model)
@@ -1951,6 +1985,23 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         if diag_rays:
             ray_cls[p] = _diag["cls"]
             ray_d16[p] = _diag["d_raw"]
+        if proj_iters and shared_edges:
+            # M2.62：把「位移后点落在原曲面上」迭代到位。第一段估计（射线/最近点投影）
+            # 只是一阶量：笼面法线与该点到曲面的连线有夹角 θ 时，残差 = |cp-S|·sinθ，
+            # 实测每片偏 0.2 mm（p50）到 0.74 mm（p95），整片一起偏 -> 轮廓上每片一个包。
+            # 每迭代一次把残差沿法线补回去，二次收敛。
+            _S, _du, _dv = patch_grid(C_all[p], PILOT_N)
+            _n = float(dir_sign) * _unit_normals(_du, _dv).reshape(-1, 3)
+            _pts = _S.reshape(-1, 3)
+            _d = np.asarray(d, np.float64).reshape(-1).copy()
+            for _it in range(int(proj_iters)):
+                _P = _pts + _d[:, None] * _n
+                _proj = _nohit_projection(_P, _n, c["tris"], comp_ids=c["tri_comp"],
+                                          comps=comps, cap_mm=None)
+                _d = _d + _proj
+                if float(np.max(np.abs(_proj))) < 1e-5:
+                    break
+            d = _d.reshape(PILOT_N, PILOT_N)
         # 每片实际上限 = 该片位移绝对值的分位数（去 0.5% 的离群尖刺），夹到探测半径。
         # 8 位量化：step = max|d|/127，量化误差 ≤ max|d|/254（≤0.3 mm @ 64 mm），
         # 所以「上限」不是精度瓶颈，只是防离群/防打穿。
@@ -2032,6 +2083,14 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             lim = min(lim, float(np.max(np.abs(d0))))
         if per_patch:
             d = np.clip(d, -lim, lim)
+        if shared_edges and edge_clamp_mm is not None and float(edge_clamp_mm) > 0.0 and Ld > 1:
+            # M2.62：外一圈（边列/角点的来源）夹到「里面一圈」的取值范围。
+            # 空手部实测：片内位移的误差 p95 0.13 mm，而边界 0.90 mm——射线在贴近
+            # 轮廓处擦过曲面打到远处（61% 的试点纹素是 nohit 回退），边界那一圈
+            # 的估计误差比内圈大一个量级。边界值必须与内圈连续，否则每片在轮廓上
+            # 各自鼓起一个包。夹的是「不许比相邻内圈超出 tol」，不是压平。
+            tol = float(edge_clamp_mm)
+            d = _clamp_edge_rings(d, tol)
         coons_amp.append(float(np.max(np.abs(d))) / max(float(np.max(np.abs(d0))), 1e-12)
                          if np.any(d0) else 1.0)
         p2p = float(np.ptp(d)) * 1000.0

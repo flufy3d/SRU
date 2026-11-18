@@ -70,9 +70,11 @@ def cube_sphere(n=28, radius=1.0):
 
 def test_cube_sphere_chord_collapse():
     t0 = time.time()
-    v, q = cube_sphere(14)
+    # M2.62：14 → 12 细分（规模缩小，断言的几何含义不变：闭合、弦覆盖两次、
+    # 目标 300 ±20%、无翻面、顶点还在球面附近）。call 时间 4.0 s → ~2.3 s。
+    v, q = cube_sphere(12)
     n_faces = len(q)
-    assert n_faces == 6 * 14 * 14
+    assert n_faces == 6 * 12 * 12
     # 拓扑：每个面恰好两次弦覆盖，全部闭合
     chords = QO.trace_chords(q)
     covered = sum(len(c["faces"]) for c in chords)
