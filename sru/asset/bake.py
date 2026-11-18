@@ -1621,72 +1621,100 @@ def _color_from_ref(ref, L):
 
 def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
                       only_units, comp_cache, color_mode, region_index, opts,
-                      verbose=False):
-    """M2.53：每片等级 = max(颜色内容自适应, 位移尺寸等级)。
+                      d16=None, hit16=None, verbose=False, dump_path=None):
+    """M2.55：每片等级 = max(颜色内容自适应, 位移内容自适应)。
 
-    颜色参考 = 该片在 min(尺寸等级, 原贴图纹素数上限) 上烘出来的颜色；
-    从这一档往下试，取重建误差在阈值内的最低档。位移等级只由该片的弧长 ×
-    `disp_density` 定（不读位移试点场）：这样等级不会随 `--disp-edge` 变，
-    减点配置之间也可以逐片比较。全程只读该片自己的控制点、该片区域的贴图。
+    - 颜色参考 = 该片在 `min(贴图纹素数上限, max_level)` 上烘出来的颜色。**不再**
+      乘尺寸等级/密度：小而有细节的片（虹膜、睫毛、嘴唇）可以直接拿到 32。
+    - 位移等级 = 该片的 16×16 试点位移场从高（16）往低试，取「重建误差 ≤ 全局
+      毫米阈值」的最低档。平坦片落到 1–4，起伏片保留 8–16。
+    - `_smooth_levels` 抬高等级后，颜色在**最终等级**上重烘（返回 `recolor` 掩码），
+      不再从低分辨率参考放大。
+    - 全程只读该片自己的控制点、该片区域的贴图与试点场；不用零件名、类别名、
+      可见性。位移等级允许随 `--disp-edge` 变（试点场不同），这是允许的：要求的
+      不变性只是「改一个单元的笼，别的单元等级不变」。
+
+    `d16` / `hit16` 是试点场（米 / 命中掩码），与 `bake_asset` 后面用的同一份；
+    `None` 时（只做单元测试）退化为「位移等级 = 1」。
     """
-    from .levels import (content_level, next_pow2_level, patch_arc_lengths,
-                         texel_cap_level)
+    from .levels import (content_level, disp_content_level, next_pow2_level,
+                         patch_arc_lengths, texel_cap_level)
 
     P = int(len(levels))
-    base = np.asarray(levels, dtype=np.int64).copy()
     max_level = int(opts.get("max_level", N_MAX))
     uv_ratio = _unit_uv_area_per_mm2(ctx)
     au, av = patch_arc_lengths(C_all)
-    disp_density = opts.get("disp_density")
-    if disp_density is None:
-        disp_density = opts["density"]
-    Ldisp = np.minimum(16, next_pow2_level(float(disp_density) * np.maximum(au, av), 16))
-    ref = [None] * P
+    caps = np.zeros(P, dtype=np.int64)
     Lref = np.zeros(P, dtype=np.int64)
-    size_hist = np.zeros(P, dtype=np.int64)
+    Lcol = np.zeros(P, dtype=np.int64)
+    Ldisp = np.ones(P, dtype=np.int64)
+    ref = [None] * P
     for p in range(P):
         ui = int(patch_unit[p])
         u = units[ui]
         c = ctx[ui]
-        Lsize = int(base[p])
-        size_hist[p] = Lsize
         if only_units is not None and u.safe_name not in only_units:
-            Lref[p] = Lsize
+            Lref[p] = 1
+            Lcol[p] = 1
+            levels[p] = 1
             continue
         tex = c["tex"][0]
         tw, th = (int(tex.shape[1]), int(tex.shape[0])) if tex is not None else (1, 1)
-        cap = int(texel_cap_level(au[p], av[p], uv_ratio.get(ui, 0.0), tw, th,
-                                  max_level, opts.get("texel_slack", 4.0)))
-        Lr = max(1, min(Lsize, cap, max_level))
+        caps[p] = int(texel_cap_level(au[p], av[p], uv_ratio.get(ui, 0.0), tw, th,
+                                      max_level, opts.get("texel_slack", 4.0)))
+        Lr = int(min(max(int(caps[p]), 1), max_level))
         Lref[p] = Lr
         rgbf = _bake_color_float(p, ui, u, c, C_all, Lr, offsets, comp_cache,
                                  color_mode, region_index)
         ref[p] = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)
         Lc = content_level(rgbf, opts["content_max"], opts["content_rms"])
-        levels[p] = int(np.clip(max(Lc, int(Ldisp[p])), 1, max_level))
+        Lcol[p] = int(Lc)
+        if d16 is not None:
+            d = np.asarray(d16[p], np.float64)
+            if hit16 is not None and bool(np.any(hit16[p])):
+                d = _fill_invalid(d, hit16[p])
+            elif hit16 is not None:
+                d = np.zeros_like(d)
+            Ld = disp_content_level(d * 1000.0, opts["disp_max_mm"],
+                                    opts["disp_rms_mm"], max_level=16)
+        else:
+            Ld = 1
+        Ldisp[p] = int(min(Ld, max_level))
+        levels[p] = int(np.clip(max(Lc, Ld), 1, max_level))
         if verbose and (p + 1) % 2000 == 0:
             print(f"[bake] intrinsic level {p + 1}/{P}")
     before = {int(k): int(v) for k, v in zip(*np.unique(levels, return_counts=True))}
     levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit,
                                                        offsets)
+    # 平滑把等级抬到参考等级以上：颜色要在最终等级上重烘（不要放大低分辨率参考）
+    recolor = np.asarray(levels) > np.asarray(Lref)
     lref_hist = {int(k): int(v) for k, v in zip(*np.unique(Lref, return_counts=True))}
-    size_hist_d = {int(k): int(v) for k, v in zip(*np.unique(size_hist, return_counts=True))}
+    cap_hist = {int(k): int(v) for k, v in zip(*np.unique(caps, return_counts=True))}
+    col_hist = {int(k): int(v) for k, v in zip(*np.unique(Lcol, return_counts=True))}
+    disp_hist = {int(k): int(v) for k, v in zip(*np.unique(Ldisp, return_counts=True))}
     final_hist = {int(k): int(v) for k, v in zip(*np.unique(levels, return_counts=True))}
     stats = {
         "rule": "intrinsic",
-        "params": {k: opts[k] for k in ("density", "disp_density", "content_max",
-                                        "content_rms", "disp_max_mm", "disp_rms_mm",
+        "params": {k: opts[k] for k in ("content_max", "content_rms",
+                                        "disp_max_mm", "disp_rms_mm",
                                         "max_level", "texel_slack")},
         "hist_before_smooth": before,
         "hist_reference": lref_hist,
-        "hist_size": size_hist_d,
+        "hist_texel_cap": cap_hist,
+        "hist_color": col_hist,
+        "hist_disp": disp_hist,
         "hist_final": final_hist,
-        "lowered_from_size": int((levels < size_hist).sum()),
-        "raised_by_disp": int((levels > np.minimum(size_hist, max_level)).sum()),
+        "recolored_patches": int(recolor.sum()),
+        "raised_by_disp": int((np.asarray(levels) > np.asarray(Lcol)).sum()),
         "level_diff_before": {str(k): int(v) for k, v in sorted(ldiff_before.items())},
         "level_diff_after": {str(k): int(v) for k, v in sorted(ldiff_after.items())},
     }
-    return levels, ref, Lref, stats
+    if dump_path:
+        # 诊断：逐片数组写到资产外面（避免把大数组塞进 META 改变字节数）
+        np.savez(str(dump_path), cap=caps, lref=Lref, lcol=Lcol, ldisp=Ldisp,
+                 final=np.asarray(levels), recolor=recolor,
+                 au=au, av=av)
+    return levels, ref, Lref, recolor, stats
 
 
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
@@ -1853,16 +1881,22 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         levels = (1 << np.clip(log2, 0, 6)).astype(np.int64)
     levels = np.clip(np.asarray(levels, dtype=np.int64), 1, N_MAX)
     intrinsic_ref = None
+    intrinsic_recolor = None
     intrinsic_stats = None
     if level_rule == "intrinsic":
-        # M2.53：内容自适应。颜色参考图先烘在 min(尺寸等级, 原贴图纹素数上限) 上，
-        # 之后每片按阈值降档；位移等级由它自己的 16×16 试点场定。
+        # M2.55：内容自适应。颜色参考图烘在 min(贴图纹素数上限, max_level) 上，
+        # 位移等级由该片自己的 16×16 试点场从 16 往低试；平滑抬高等级的片在
+        # 最终等级上重烘颜色。
         from .levels import DEFAULTS as _LV_DEFAULTS
         opts = dict(_LV_DEFAULTS)
         opts.update(level_opts or {})
-        levels, intrinsic_ref, _lref, intrinsic_stats = _intrinsic_levels(
-            units, patch_unit, offsets, ctx, C_all, levels, only_units,
-            comp_cache, color_mode, region_index, opts, verbose=verbose)
+        import os as _os
+        _dump = _os.environ.get("SRU_INTRINSIC_DUMP")
+        levels, intrinsic_ref, _lref, intrinsic_recolor, intrinsic_stats = \
+            _intrinsic_levels(
+                units, patch_unit, offsets, ctx, C_all, levels, only_units,
+                comp_cache, color_mode, region_index, opts, d16=d16, hit16=hit16,
+                verbose=verbose, dump_path=(Path(_dump) if _dump else None))
         ldiff_before = {}
         ldiff_after = {}
     else:
@@ -1945,7 +1979,11 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             color_l.append(None)
             color_pending.append(p)
         else:
-            if intrinsic_ref is not None and intrinsic_ref[p] is not None:
+            if (intrinsic_recolor is not None and bool(intrinsic_recolor[p])):
+                # M2.55：平滑把等级抬到参考等级以上 -> 在最终等级上重烘
+                cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,
+                                            color_mode, region_index)
+            elif intrinsic_ref is not None and intrinsic_ref[p] is not None:
                 cmap, cc = _encode_color_map(_color_from_ref(intrinsic_ref[p], L), L)
             else:
                 cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,

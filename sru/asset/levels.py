@@ -1,22 +1,32 @@
-"""M2.53：每片贴图等级只由**该片自己**决定（`--level-rule intrinsic`）。
+"""M2.53/M2.55：每片贴图等级只由**该片自己**决定（`--level-rule intrinsic`）。
 
 老规则（`compile.visible_levels`）把控制笼在三个胸像/脸部/全身镜头里渲染一遍，按
 每片可见像素包围盒的边长定等级，再乘一张按零件类别名写的下限表。它的等级取决于
 别的零件挡不挡它，所以任何减点配置都会让没减过的零件等级跳档（M2.52 4.5 节：
-摇摆束 +17、丝带 +19 个孤立色点，两者根本没减点）。本模块给出替代规则：
+摇摆束 +17、丝带 +19 个孤立色点，两者根本没减点）。本模块给出替代规则。
 
-    L_size    = 2^ceil(log2(密度 × max(两个方向的弧长 mm)))，夹在 [1, max_level]
+M2.55 起（内容自己决定，密度参数不再参与等级）：
+
     L_tex     = 原贴图在这片上覆盖的纹素数上限（uv 面积 × 贴图分辨率）
-    L_content = 从 min(L_size, L_tex) 起往下试，取「双线性重建误差仍在阈值内」的最低档
-    L_color   = min(L_size, L_tex, L_content)
-    L_disp    = 16×16 位移试点场的同一种内容自适应（阈值按 mm）
-    最终 L    = max(L_color, L_disp)（格式里位移/颜色/alpha 共用一张等级表，见 bake）
+    L_ref     = min(L_tex, max_level)          ← 只由内容与贴图决定，与片尺寸无关
+    L_color   = 从 L_ref 往下试，取「重建误差仍在阈值内」的最低档
+    L_disp    = 16×16 位移试点场的同一种内容自适应（阈值按 mm，从高往低试）
+    L         = max(L_color, L_disp)（格式里位移/颜色/alpha 共用一张等级表，见 bake）
+    L_final   = bake._smooth_levels(L)（单元内相邻片差 ≤ 一档，只升不降）
+
+M2.53 用「尺寸等级 × 全局密度」给颜色参考封顶，结果小而有细节的片（虹膜 8 mm、
+睫毛、嘴唇、脸皮上的小片）拿不到原贴图的 32，脸部验收镜头颜色比旧规则差 4.9%
+（M2.55 B 的逐像素归因：92.6% 的正增量来自 32→16 的片，虹膜一片就占 35%）。
+M2.55 把参考等级改成「贴图纹素数上限」，片尺寸与全局密度不再进规则。
 
 所有输入都是该片自己的 16 个控制点、该片对应的原贴图区域与位移试点场，不出现
-零件名、类别名、分量号，也不看别的零件挡不挡它。
+零件名、类别名、分量号，也不看别的零件挡不挡它。改一个单元的笼不会影响别的单元
+（`_smooth_levels` 只在同一单元的相邻片之间配对）。
 
 阈值单位：RGB565 一个量化步 ≈ 255/31 = 8.23 个灰度级（R/B 5 位）；默认
 `content_max = 8.0`（约 1 步）、`content_rms = 4.0`（约 0.5 步）。位移阈值单位 mm。
+位移等级允许随 `--disp-edge` 变（zero / shared 的试点场不同）：要求的不变性只是
+「改一个单元的笼，别的单元的等级不变」，不是「两种位移模式下等级相同」。
 """
 
 from __future__ import annotations
@@ -26,14 +36,15 @@ import numpy as np
 LEVEL_MAX = 32
 RGB565_STEP = 255.0 / 31.0
 
-# 内容自适应默认参数（全局，只有这两个阈值 + 一个密度是真正的旋钮）。
+# 内容自适应默认参数（全局，只有这几个阈值是真正的旋钮）。
 DEFAULTS = {
-    "density": 1.0,          # 纹素 / mm（compile 会覆盖）
-    "disp_density": None,    # 位移等级的纹素 / mm；None = 与 density 相同
+    # M2.55：density / disp_density 不再参与等级（保留键只为读旧的统计/CLI 兼容）。
+    "density": 1.0,          # 已不使用（M2.55 起颜色参考 = 贴图纹素数上限）
+    "disp_density": None,    # 已不使用（M2.55 起位移等级 = 试点场内容自适应）
     "content_max": 8.0,      # RGB565 最大通道误差上限（灰度级）
     "content_rms": 4.0,      # 三通道 RMS 误差上限（灰度级）
-    "disp_max_mm": 0.10,     # （诊断用）位移场最大误差上限（mm）
-    "disp_rms_mm": 0.03,     # （诊断用）位移场 RMS 误差上限（mm）
+    "disp_max_mm": 0.02,     # 位移场最大误差上限（mm）
+    "disp_rms_mm": 0.006,    # 位移场 RMS 误差上限（mm）
     "max_level": LEVEL_MAX,
     "texel_slack": 4.0,      # uv 密度估计的松弛：宁可高估纹素数（更安全）
 }
@@ -73,9 +84,24 @@ def next_pow2_level(need, max_level: int = LEVEL_MAX) -> np.ndarray:
 
 
 def size_levels(C, density: float, max_level: int = LEVEL_MAX) -> np.ndarray:
-    """按「两个方向弧长 × 全局目标纹素密度」定等级（只依赖该片几何）。"""
+    """按「两个方向弧长 × 全局目标纹素密度」定等级。
+
+    M2.55 起 intrinsic 规则**不再使用**它（颜色参考 = 贴图纹素数上限，位移等级 =
+    试点场内容自适应）；保留给旧的诊断脚本与 `compile` 的默认占位值。
+    """
     au, av = patch_arc_lengths(C)
     return next_pow2_level(float(density) * np.maximum(au, av), max_level)
+
+
+def reference_level(cap: np.ndarray, max_level: int = LEVEL_MAX) -> np.ndarray:
+    """颜色内容参考的等级：`min(贴图纹素数上限, max_level)`。
+
+    M2.55 的关键改动：**不再**与片的尺寸等级取 min。小片（虹膜、睫毛、嘴唇上的
+    小片）在贴图上覆盖的纹素数可能不比大片少，内容该拿 32 就拿 32；密度参数与
+    片尺寸都不进这个式子。
+    """
+    cap = np.asarray(cap, np.int64)
+    return np.clip(cap, 1, int(max_level)).astype(np.int64)
 
 
 def texel_cap_level(au_mm, av_mm, uv_area_per_mm2, tex_w: int, tex_h: int,

@@ -87,3 +87,52 @@ def test_default_level_rule_is_view():
     assert sig.parameters["level_opts"].default is None
     assert C.BAKE_LEVEL_MAX == 32
     assert "脸皮" in C.BAKE_LEVEL_FLOORS
+
+
+# ------------------------------------------------------------------ M2.55
+def test_disp_content_adapts_to_the_field():
+    """平坦位移 → 低等级；起伏 / 棋盘 → 高等级；阈值越松等级不升。"""
+    ii, jj = np.meshgrid(np.arange(16), np.arange(16), indexing="ij")
+    flat = np.zeros((16, 16))
+    ramp = (ii / 15.0) * 0.10            # 平滑斜面：0.1 mm 起伏
+    bumpy = np.where(((ii + jj) % 2) > 0, 0.5, -0.5)
+    assert LV.disp_content_level(flat, 0.05, 0.02) == 1
+    assert LV.disp_content_level(ramp, 0.05, 0.02) <= 4
+    assert LV.disp_content_level(bumpy, 0.05, 0.02) == 16
+    loose = LV.disp_content_level(ramp, 0.20, 0.10)
+    tight = LV.disp_content_level(ramp, 0.02, 0.01)
+    assert 1 <= loose <= LV.disp_content_level(ramp, 0.05, 0.02) <= tight <= 16
+
+
+def test_small_patch_can_reach_its_texel_cap():
+    """小片（5 mm）只要贴图上有纹素，参考等级就能到 32 —— 不被片尺寸压住。
+
+    `texel_cap_level` 的输入是片尺寸（mm）、该单元「uv 面积 / 三维面积」的比例、
+    贴图分辨率；`reference_level` 只做 min(cap, max_level)，与密度/尺寸无关。
+    """
+    cap = int(LV.texel_cap_level(5.0, 5.0, 16.0, 2048, 2048, 32, slack=4.0))
+    assert cap == 32
+    assert int(LV.reference_level(np.array([cap]), 32)[0]) == 32
+    # 同样大小但贴图几乎没有纹素（低频 uv、小贴图）：上限跟着内容走，不被尺寸抬起来
+    cap_lo = int(LV.texel_cap_level(5.0, 5.0, 0.01, 16, 16, 32, slack=4.0))
+    assert cap_lo < cap
+    assert int(LV.reference_level(np.array([cap_lo]), 32)[0]) == cap_lo
+
+
+def test_smoothing_does_not_cross_units():
+    """改一个单元的笼：只有同一单元内的等级可能被平滑带动，别的单元逐片不变。"""
+    from sru.asset.bake import _smooth_levels
+    # 每个单元两片，共享一条边 (1,4)
+    q = np.array([[0, 1, 4, 3], [1, 2, 5, 4]], dtype=np.int64)
+    u0 = type("U", (), {"quads": q})()
+    u1 = type("U", (), {"quads": q})()
+    offsets = np.array([0, 2], dtype=np.int64)
+    # 单元 0 内 16 / 1 -> 抬到 16 / 8；单元 1 两片都是 32，不该被单元 0 拉低
+    base = np.array([16, 1, 32, 32], dtype=np.int64)
+    out, _b, _a = _smooth_levels(base, [u0, u1], np.array([0, 0, 1, 1]), offsets)
+    assert list(map(int, out)) == [16, 8, 32, 32]
+    # 只改单元 0 的等级，单元 1 逐片不变
+    base2 = base.copy()
+    base2[:2] = [32, 1]
+    out2, _b, _a = _smooth_levels(base2, [u0, u1], np.array([0, 0, 1, 1]), offsets)
+    assert list(map(int, out2[2:])) == [32, 32]

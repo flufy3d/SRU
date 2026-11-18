@@ -338,13 +338,12 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         C_all = patch_control_points(V, st)
         in_level_opts = None
         if level_rule == "intrinsic":
-            # M2.53：只依赖该片几何的尺寸等级；内容自适应在 `bake_asset` 里做
-            # （需要该片自己的颜色参考 / 位移试点场）。
-            from .levels import DEFAULTS, size_levels
+            # M2.55：等级完全由该片自己的内容决定（颜色参考 = 贴图纹素数上限，
+            # 位移 = 试点场内容自适应），这里只给占位值；内容自适应在 `bake_asset` 里做。
+            from .levels import DEFAULTS
             in_level_opts = dict(DEFAULTS)
             in_level_opts.update(level_opts or {})
-            levels = size_levels(C_all, float(in_level_opts["density"]),
-                                 int(in_level_opts["max_level"]))
+            levels = np.ones(int(asset.num_patches), dtype=np.int64)
         else:
             levels = visible_levels(asset)
             # 类别下限（只对可见片）与等级上限，控制存储
@@ -469,17 +468,17 @@ def main(argv=None):
                          "（默认，输出逐位不变）；intrinsic = 只由该片自己的几何与贴图/"
                          "位移内容决定（M2.53，不使用零件名）")
     ap.add_argument("--density", type=float, default=None,
-                    help="intrinsic 规则的全局目标纹素密度（纹素 / mm）；默认按资产尺寸估")
+                    help="（已不使用，M2.55 起颜色参考 = 贴图纹素数上限）保留只为命令行兼容")
     ap.add_argument("--disp-density", type=float, default=None,
-                    help="intrinsic 规则的位移等级密度（纹素 / mm）；默认与 --density 相同")
+                    help="（已不使用，M2.55 起位移等级 = 试点场内容自适应）保留只为命令行兼容")
     ap.add_argument("--content-max", type=float, default=8.0,
                     help="intrinsic 颜色内容自适应：最大通道误差（灰度级，默认 8 ≈ RGB565 一步）")
     ap.add_argument("--content-rms", type=float, default=4.0,
                     help="intrinsic 颜色内容自适应：三通道 RMS 误差（灰度级，默认 4）")
-    ap.add_argument("--disp-max-mm", type=float, default=0.10,
-                    help="intrinsic 位移内容自适应：最大误差（mm，默认 0.10）")
-    ap.add_argument("--disp-rms-mm", type=float, default=0.03,
-                    help="intrinsic 位移内容自适应：RMS 误差（mm，默认 0.03）")
+    ap.add_argument("--disp-max-mm", type=float, default=0.02,
+                    help="intrinsic 位移内容自适应：最大误差（mm，默认 0.02 = 推荐值）")
+    ap.add_argument("--disp-rms-mm", type=float, default=0.006,
+                    help="intrinsic 位移内容自适应：RMS 误差（mm，默认 0.006 = 推荐值）")
     ap.add_argument("--level-max", type=int, default=32,
                     help="intrinsic 规则的等级上限（默认 32；格式最大 64）")
     ap.add_argument("--cage-dir", type=Path, default=None,

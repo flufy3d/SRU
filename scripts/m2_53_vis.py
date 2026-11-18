@@ -94,8 +94,8 @@ def main(argv=None):
     hidden = np.zeros(len(C), dtype=bool)
     for p in range(len(C)):
         net = C[p]
-        pts = np.concatenate([net[0, 0], net[0, -1], net[-1, -1], net[-1, 0],
-                              net.reshape(-1, 3).mean(axis=0)[None]], axis=0)
+        pts = np.stack([net[0, 0], net[0, -1], net[-1, -1], net[-1, 0],
+                        net.reshape(-1, 3).mean(axis=0)], axis=0)
         ui = int(patch_unit[p])
         _d, j = trees[ui].query(pts, k=1)
         gid = np.unique(np.asarray(j, np.int64) + tri_base[ui])
