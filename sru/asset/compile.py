@@ -149,7 +149,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   verbose: bool = False, bake: bool = True,
                   bake_units=None, disp_edge: str = "zero",
                   cage_dir: Path | None = None, fit_dir: Path | None = None,
-                  color_mode: str = "nearest", color_sample: str = "base") -> SruAsset:
+                  color_mode: str = "nearest", color_sample: str = "base",
+                  level_rule: str = "view", level_opts: dict | None = None) -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
@@ -161,11 +162,17 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
 
     ``color_sample``：颜色取在哪个位置上（M2.50）。``"base"``（默认）= 未位移的面片
     曲面点，输出逐位不变；``"displaced"`` = 位移后该 (u,v) 实际落到的点。
+
+    ``level_rule``：每片贴图等级怎么定（M2.53）。``"view"``（默认）= 三个预设镜头的
+    可见像素包围盒 + 类别下限表（输出逐位不变）；``"intrinsic"`` = 只由该片自己的
+    几何与贴图/位移内容决定（`sru.asset.levels`），不使用任何零件名。
     """
     if disp_edge not in ("zero", "shared"):
         raise SystemExit(f"未知 --disp-edge {disp_edge!r}（只能是 zero 或 shared）")
     if color_sample not in ("base", "displaced"):
         raise SystemExit(f"未知 --color-sample {color_sample!r}（只能是 base 或 displaced）")
+    if level_rule not in ("view", "intrinsic"):
+        raise SystemExit(f"未知 --level-rule {level_rule!r}（只能是 view 或 intrinsic）")
     shared_edges = (disp_edge == "shared")
     units = load_fitted_units(budget, fit=fit, cage_dir=cage_dir, fit_dir=fit_dir)
     model = None
@@ -308,6 +315,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             "rig": rig_meta,
             "bake": bake_meta,
             "disp_edge": disp_edge,
+            **({"level_rule": level_rule} if level_rule != "view" else {}),
             **({"cage_dir": str(cage_dir)} if cage_dir is not None else {}),
             **({"fit_dir": str(fit_dir)} if fit_dir is not None else {}),
         },
@@ -327,24 +335,36 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
     if bake:
         from .bake import bake_asset
         from .stencil import patch_control_points
-        levels = visible_levels(asset)
-        # 类别下限（只对可见片）与等级上限，控制存储
-        floors = BAKE_LEVEL_FLOORS
-        vis = np.asarray(getattr(asset, "_vis_edge", np.zeros(int(asset.num_patches))), dtype=np.int64)
-        cat_of_patch = [units[int(i)].category for i in patch_unit]
-        # 三个预设镜头都看不到、但近景（张嘴表情）会看到的片：下限不受可见性限制。
-        # 口内-舌在闭嘴的预设镜头里可见边长为 0（等级 1 = 整片一个常数色），
-        # 张嘴近景上就成了逐片色块（M2.36 第 4 节的斜向色带）。
-        levels = apply_level_floors(levels, vis, cat_of_patch, floors,
-                                    always_floor=("口内-舌",))
-        levels = np.minimum(levels, BAKE_LEVEL_MAX)
         C_all = patch_control_points(V, st)
+        in_level_opts = None
+        if level_rule == "intrinsic":
+            # M2.53：只依赖该片几何的尺寸等级；内容自适应在 `bake_asset` 里做
+            # （需要该片自己的颜色参考 / 位移试点场）。
+            from .levels import DEFAULTS, size_levels
+            in_level_opts = dict(DEFAULTS)
+            in_level_opts.update(level_opts or {})
+            levels = size_levels(C_all, float(in_level_opts["density"]),
+                                 int(in_level_opts["max_level"]))
+        else:
+            levels = visible_levels(asset)
+            # 类别下限（只对可见片）与等级上限，控制存储
+            floors = BAKE_LEVEL_FLOORS
+            vis = np.asarray(getattr(asset, "_vis_edge", np.zeros(int(asset.num_patches))),
+                             dtype=np.int64)
+            cat_of_patch = [units[int(i)].category for i in patch_unit]
+            # 三个预设镜头都看不到、但近景（张嘴表情）会看到的片：下限不受可见性限制。
+            # 口内-舌在闭嘴的预设镜头里可见边长为 0（等级 1 = 整片一个常数色），
+            # 张嘴近景上就成了逐片色块（M2.36 第 4 节的斜向色带）。
+            levels = apply_level_floors(levels, vis, cat_of_patch, floors,
+                                        always_floor=("口内-舌",))
+            levels = np.minimum(levels, BAKE_LEVEL_MAX)
         bake_res = bake_asset(units, C_all, patch_unit, model, levels=levels,
                              budget=budget, verbose=verbose,
                              only_units=(set(bake_units) if bake_units else None),
                              shared_edges=shared_edges,
                              cap_mode=("patch" if shared_edges else None),
-                             color_mode=color_mode, color_sample=color_sample)
+                             color_mode=color_mode, color_sample=color_sample,
+                             level_rule=level_rule, level_opts=in_level_opts)
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -444,6 +464,24 @@ def main(argv=None):
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
                     help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
                          "shared = 公共边共用位移（M2.44/M2.45）")
+    ap.add_argument("--level-rule", choices=("view", "intrinsic"), default="view",
+                    help="每片贴图等级规则：view = 三个预设镜头的可见包围盒 + 类别下限"
+                         "（默认，输出逐位不变）；intrinsic = 只由该片自己的几何与贴图/"
+                         "位移内容决定（M2.53，不使用零件名）")
+    ap.add_argument("--density", type=float, default=None,
+                    help="intrinsic 规则的全局目标纹素密度（纹素 / mm）；默认按资产尺寸估")
+    ap.add_argument("--disp-density", type=float, default=None,
+                    help="intrinsic 规则的位移等级密度（纹素 / mm）；默认与 --density 相同")
+    ap.add_argument("--content-max", type=float, default=8.0,
+                    help="intrinsic 颜色内容自适应：最大通道误差（灰度级，默认 8 ≈ RGB565 一步）")
+    ap.add_argument("--content-rms", type=float, default=4.0,
+                    help="intrinsic 颜色内容自适应：三通道 RMS 误差（灰度级，默认 4）")
+    ap.add_argument("--disp-max-mm", type=float, default=0.10,
+                    help="intrinsic 位移内容自适应：最大误差（mm，默认 0.10）")
+    ap.add_argument("--disp-rms-mm", type=float, default=0.03,
+                    help="intrinsic 位移内容自适应：RMS 误差（mm，默认 0.03）")
+    ap.add_argument("--level-max", type=int, default=32,
+                    help="intrinsic 规则的等级上限（默认 32；格式最大 64）")
     ap.add_argument("--cage-dir", type=Path, default=None,
                     help="笼目录（默认 tmp/cage_grid/<budget>；M2.48 的混合档位用）")
     ap.add_argument("--fit-dir", type=Path, default=None,
@@ -452,12 +490,22 @@ def main(argv=None):
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
     out = a.out or (REPO / "tmp" / f"mingyue_{a.budget}.sru")
+    level_opts = None
+    if a.level_rule == "intrinsic":
+        level_opts = {"content_max": a.content_max, "content_rms": a.content_rms,
+                      "disp_max_mm": a.disp_max_mm, "disp_rms_mm": a.disp_rms_mm,
+                      "max_level": a.level_max}
+        if a.density is not None:
+            level_opts["density"] = float(a.density)
+        if a.disp_density is not None:
+            level_opts["disp_density"] = float(a.disp_density)
     asset = compile_asset(a.budget, fit=not a.no_fit, out=out, rig=not a.no_rig,
                           model_path=a.model, verbose=a.verbose,
                           bake=not a.no_bake, bake_units=a.bake_units,
                           disp_edge=a.disp_edge, cage_dir=a.cage_dir,
                           fit_dir=a.fit_dir, color_mode=a.color_mode,
-                          color_sample=a.color_sample)
+                          color_sample=a.color_sample, level_rule=a.level_rule,
+                          level_opts=level_opts)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     de = asset.disp_edge

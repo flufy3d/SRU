@@ -1,0 +1,173 @@
+"""M2.53：每片贴图等级只由**该片自己**决定（`--level-rule intrinsic`）。
+
+老规则（`compile.visible_levels`）把控制笼在三个胸像/脸部/全身镜头里渲染一遍，按
+每片可见像素包围盒的边长定等级，再乘一张按零件类别名写的下限表。它的等级取决于
+别的零件挡不挡它，所以任何减点配置都会让没减过的零件等级跳档（M2.52 4.5 节：
+摇摆束 +17、丝带 +19 个孤立色点，两者根本没减点）。本模块给出替代规则：
+
+    L_size    = 2^ceil(log2(密度 × max(两个方向的弧长 mm)))，夹在 [1, max_level]
+    L_tex     = 原贴图在这片上覆盖的纹素数上限（uv 面积 × 贴图分辨率）
+    L_content = 从 min(L_size, L_tex) 起往下试，取「双线性重建误差仍在阈值内」的最低档
+    L_color   = min(L_size, L_tex, L_content)
+    L_disp    = 16×16 位移试点场的同一种内容自适应（阈值按 mm）
+    最终 L    = max(L_color, L_disp)（格式里位移/颜色/alpha 共用一张等级表，见 bake）
+
+所有输入都是该片自己的 16 个控制点、该片对应的原贴图区域与位移试点场，不出现
+零件名、类别名、分量号，也不看别的零件挡不挡它。
+
+阈值单位：RGB565 一个量化步 ≈ 255/31 = 8.23 个灰度级（R/B 5 位）；默认
+`content_max = 8.0`（约 1 步）、`content_rms = 4.0`（约 0.5 步）。位移阈值单位 mm。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+LEVEL_MAX = 32
+RGB565_STEP = 255.0 / 31.0
+
+# 内容自适应默认参数（全局，只有这两个阈值 + 一个密度是真正的旋钮）。
+DEFAULTS = {
+    "density": 1.0,          # 纹素 / mm（compile 会覆盖）
+    "disp_density": None,    # 位移等级的纹素 / mm；None = 与 density 相同
+    "content_max": 8.0,      # RGB565 最大通道误差上限（灰度级）
+    "content_rms": 4.0,      # 三通道 RMS 误差上限（灰度级）
+    "disp_max_mm": 0.10,     # （诊断用）位移场最大误差上限（mm）
+    "disp_rms_mm": 0.03,     # （诊断用）位移场 RMS 误差上限（mm）
+    "max_level": LEVEL_MAX,
+    "texel_slack": 4.0,      # uv 密度估计的松弛：宁可高估纹素数（更安全）
+}
+
+
+def _bernstein(n: int) -> np.ndarray:
+    t = np.linspace(0.0, 1.0, int(n))
+    return np.stack([(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3],
+                    axis=1)
+
+
+def patch_arc_lengths(C, n: int = 12):
+    """每片两个参数方向的弧长（mm），按该方向的 4 条等参线取最大值。
+
+    `C` 是 (P,4,4,3) 的 Bézier 控制点（`stencil.patch_control_points`），坐标单位
+    是米（资产/控制笼的约定），返回 mm。全部用弦长和近似：n=12 时对 1 mm 级的片
+    误差 < 0.5%。只读该片自己的控制点。
+    """
+    C = np.asarray(C, dtype=np.float64).reshape(-1, 4, 4, 3)
+    B = _bernstein(n)
+    # 沿第一个下标（u）变化，第二个下标固定为 4 条控制行
+    Su = np.einsum("ti,pijk->ptjk", B, C)         # (P,n,4,3)
+    du = np.linalg.norm(np.diff(Su, axis=1), axis=-1).sum(axis=1)   # (P,4)
+    au = du.max(axis=1)
+    # 沿第二个下标（v）变化，第一个下标固定为 4 条控制列
+    Sv = np.einsum("sj,pijk->psik", B, C)         # (P,n,4,3)
+    dv = np.linalg.norm(np.diff(Sv, axis=1), axis=-1).sum(axis=1)
+    av = dv.max(axis=1)
+    return au * 1000.0, av * 1000.0
+
+
+def next_pow2_level(need, max_level: int = LEVEL_MAX) -> np.ndarray:
+    """最小的 2 的幂 ≥ need（need ≤ 1 时给 1），夹在 [1, max_level]。"""
+    need = np.maximum(np.asarray(need, dtype=np.float64), 1.0)
+    k = np.ceil(np.log2(need)).astype(np.int64)
+    return np.clip(np.left_shift(1, k), 1, int(max_level)).astype(np.int64)
+
+
+def size_levels(C, density: float, max_level: int = LEVEL_MAX) -> np.ndarray:
+    """按「两个方向弧长 × 全局目标纹素密度」定等级（只依赖该片几何）。"""
+    au, av = patch_arc_lengths(C)
+    return next_pow2_level(float(density) * np.maximum(au, av), max_level)
+
+
+def texel_cap_level(au_mm, av_mm, uv_area_per_mm2, tex_w: int, tex_h: int,
+                    max_level: int = LEVEL_MAX, slack: float = 4.0) -> np.ndarray:
+    """原贴图在这片上能提供的纹素数上限（只依赖该片的尺寸与该单元贴图）。
+
+    uv 面积 ≈ 片面积（用两个方向的弧长之积近似，偏大 ⇒ 偏安全）× 该单元
+    「uv 面积 / 三维面积」的中位比例；`slack` 再给一层余量（uv 畸变、跨接缝）。
+    没有贴图的单元（1×1 常数色）自然落到等级 1。
+    """
+    texels = (np.asarray(au_mm, np.float64) * np.asarray(av_mm, np.float64)
+              * float(uv_area_per_mm2) * max(int(tex_w), 1) * max(int(tex_h), 1)
+              * float(slack))
+    return next_pow2_level(np.sqrt(np.maximum(texels, 1.0)), max_level)
+
+
+def _box_downsample(a: np.ndarray, f: int) -> np.ndarray:
+    a = np.asarray(a, dtype=np.float64)
+    f = int(f)
+    if f <= 1:
+        return a.copy()
+    h, w = a.shape[:2]
+    if a.ndim == 2:
+        return a.reshape(h // f, f, w // f, f).mean(axis=(1, 3))
+    return a.reshape(h // f, f, w // f, f, a.shape[2]).mean(axis=(1, 3))
+
+
+def _bilinear_upsample(a: np.ndarray, L: int) -> np.ndarray:
+    """(n,n[,c]) 双线性放大到 L×L（与渲染器的双线性取样同一种插值）。"""
+    a = np.asarray(a, dtype=np.float64)
+    n = int(a.shape[0])
+    L = int(L)
+    if n == L:
+        return a.copy()
+    x = np.linspace(0.0, n - 1.0, L)
+    x0 = np.floor(x).astype(np.int64)
+    x1 = np.minimum(x0 + 1, n - 1)
+    fx = x - x0
+    if a.ndim == 2:
+        tmp = a[x0] * (1 - fx)[:, None] + a[x1] * fx[:, None]
+        return tmp[:, x0] * (1 - fx)[None, :] + tmp[:, x1] * fx[None, :]
+    tmp = a[x0] * (1 - fx)[:, None, None] + a[x1] * fx[:, None, None]
+    return tmp[:, x0] * (1 - fx)[None, :, None] + tmp[:, x1] * fx[None, :, None]
+
+
+def content_level(ref, max_err: float, rms_err: float, min_level: int = 1) -> int:
+    """把最高等级烘出来的颜色当参考，取「重建误差仍在阈值内的最低等级」。
+
+    从 `L0/2` 起逐个降档：把参考图箱式降采样到 L，再双线性放大回 L0，比较最大
+    通道误差与 RMS。第一个不满足阈值的档位就停（不再往下试），所以结果是
+    「从高往低连续可接受」的最低档。
+    """
+    ref = np.asarray(ref, dtype=np.float64)
+    L0 = int(ref.shape[0])
+    best = L0
+    L = L0
+    while L > int(min_level):
+        L = L // 2
+        if L < 1:
+            break
+        down = _box_downsample(ref, L0 // L)
+        up = _bilinear_upsample(down, L0)
+        d = np.abs(up - ref)
+        if float(d.max()) <= float(max_err) and float(np.sqrt((d * d).mean())) <= float(rms_err):
+            best = L
+        else:
+            break
+    return int(best)
+
+
+def disp_content_level(d_mm, max_err_mm: float, rms_err_mm: float,
+                       max_level: int = 16) -> int:
+    """位移场的内容自适应：参考 = 现有的 16×16 试点场（放大到 L 再渲染）。
+
+    等级 > 16 时位移并没有更多原始信息（`bake_asset` 一直是从 16×16 试点场放大到
+    L 的），所以这里只在 {16,8,4,2,1} 里挑。返回 1 表示整片位移可以存常数。
+    """
+    d = np.asarray(d_mm, dtype=np.float64)
+    if d.ndim != 2 or not np.isfinite(d).all():
+        return int(max_level)
+    if float(np.max(np.abs(d))) <= 1e-9:
+        return 1
+    L0 = int(d.shape[0])
+    best = min(int(max_level), L0)
+    L = best
+    while L > 1:
+        L = L // 2
+        down = _box_downsample(d, L0 // L)
+        up = _bilinear_upsample(down, L0)
+        e = np.abs(up - d)
+        if float(e.max()) <= float(max_err_mm) and float(np.sqrt((e * e).mean())) <= float(rms_err_mm):
+            best = L
+        else:
+            break
+    return int(best)

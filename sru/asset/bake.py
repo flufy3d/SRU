@@ -1464,11 +1464,12 @@ def displaced_color_points(C, L, disp_map, step, patch_id, disp_edge=None):
     return S, nrm, P.reshape(L, L, 3)
 
 
-def _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
-                     region_index):
-    """一个面片的颜色贴图（**未位移**曲面点上的最近点取色，M2.40 以来的做法）。
+def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
+                      region_index):
+    """一个面片的颜色格点（**未位移**曲面点上的最近点取色，float RGB）。
 
-    返回 (RGB565 (L,L), 是否常数色片)。与原来的内联代码逐位相同。
+    与 M2.40 以来的内联代码逐位相同，只是把「取样」与「编码」拆开：
+    M2.53 的 intrinsic 等级规则要拿最高等级的颜色当参考，先要 float。
     """
     # 格点按金模型的取样约定取参数 i/L（见 patch_grid_color_points）。
     S = patch_grid_color_points(C_all[p], int(L))
@@ -1478,7 +1479,18 @@ def _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
     uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8,
                     inset=COLOR_UV_INSET_TEXELS / float(tw))
     rgb, _a = _sample_tex(c["tex"], uv)
-    return _encode_color_map(rgb.astype(np.float64), int(L))
+    return rgb.reshape(int(L), int(L), 3).astype(np.float64)
+
+
+def _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
+                     region_index):
+    """一个面片的颜色贴图（**未位移**曲面点上的最近点取色，M2.40 以来的做法）。
+
+    返回 (RGB565 (L,L), 是否常数色片)。与原来的内联代码逐位相同。
+    """
+    rgbf = _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache,
+                             color_mode, region_index)
+    return _encode_color_map(rgbf, int(L))
 
 
 def _bake_displaced_colors(res: BakeResult, units, patch_unit, offsets, ctx, C_all,
@@ -1571,11 +1583,118 @@ def _bake_displaced_colors(res: BakeResult, units, patch_unit, offsets, ctx, C_a
     }
 
 
+def _unit_uv_area_per_mm2(ctx):
+    """每个单元的「uv 面积 / 三维面积」中位比例（只在 intrinsic 规则里用）。
+
+    用于把一片的三维尺寸换算成它在原贴图上覆盖的纹素数上限。只用该单元自己的
+    原三角形与 UV，不需要逐片查询。
+    """
+    out = {}
+    for ui, c in ctx.items():
+        ct = np.asarray(c["col_tris"], dtype=np.float64)
+        cu = np.asarray(c["col_uv"], dtype=np.float64)
+        if ct.shape[0] == 0 or cu.shape[0] == 0:
+            out[ui] = 0.0
+            continue
+        a3 = 0.5 * np.linalg.norm(
+            np.cross(ct[:, 1] - ct[:, 0], ct[:, 2] - ct[:, 0]), axis=1)
+        e1 = cu[:, 1] - cu[:, 0]
+        e2 = cu[:, 2] - cu[:, 0]
+        auv = 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0])
+        m = a3 > 1e-12
+        out[ui] = float(np.median(auv[m] / a3[m])) if bool(m.any()) else 0.0
+    return out
+
+
+def _color_from_ref(ref, L):
+    """把最高等级的颜色参考图重采样到等级 L（降档箱式平均，升档双线性）。"""
+    ref = np.asarray(ref)
+    L0 = int(ref.shape[0])
+    L = int(L)
+    if L == L0:
+        return ref.astype(np.float64)
+    if L < L0:
+        return _downsample(ref.astype(np.float64), L0 // L)
+    from .levels import _bilinear_upsample
+    return _bilinear_upsample(ref.astype(np.float64), L)
+
+
+def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
+                      only_units, comp_cache, color_mode, region_index, opts,
+                      verbose=False):
+    """M2.53：每片等级 = max(颜色内容自适应, 位移尺寸等级)。
+
+    颜色参考 = 该片在 min(尺寸等级, 原贴图纹素数上限) 上烘出来的颜色；
+    从这一档往下试，取重建误差在阈值内的最低档。位移等级只由该片的弧长 ×
+    `disp_density` 定（不读位移试点场）：这样等级不会随 `--disp-edge` 变，
+    减点配置之间也可以逐片比较。全程只读该片自己的控制点、该片区域的贴图。
+    """
+    from .levels import (content_level, next_pow2_level, patch_arc_lengths,
+                         texel_cap_level)
+
+    P = int(len(levels))
+    base = np.asarray(levels, dtype=np.int64).copy()
+    max_level = int(opts.get("max_level", N_MAX))
+    uv_ratio = _unit_uv_area_per_mm2(ctx)
+    au, av = patch_arc_lengths(C_all)
+    disp_density = opts.get("disp_density")
+    if disp_density is None:
+        disp_density = opts["density"]
+    Ldisp = np.minimum(16, next_pow2_level(float(disp_density) * np.maximum(au, av), 16))
+    ref = [None] * P
+    Lref = np.zeros(P, dtype=np.int64)
+    size_hist = np.zeros(P, dtype=np.int64)
+    for p in range(P):
+        ui = int(patch_unit[p])
+        u = units[ui]
+        c = ctx[ui]
+        Lsize = int(base[p])
+        size_hist[p] = Lsize
+        if only_units is not None and u.safe_name not in only_units:
+            Lref[p] = Lsize
+            continue
+        tex = c["tex"][0]
+        tw, th = (int(tex.shape[1]), int(tex.shape[0])) if tex is not None else (1, 1)
+        cap = int(texel_cap_level(au[p], av[p], uv_ratio.get(ui, 0.0), tw, th,
+                                  max_level, opts.get("texel_slack", 4.0)))
+        Lr = max(1, min(Lsize, cap, max_level))
+        Lref[p] = Lr
+        rgbf = _bake_color_float(p, ui, u, c, C_all, Lr, offsets, comp_cache,
+                                 color_mode, region_index)
+        ref[p] = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)
+        Lc = content_level(rgbf, opts["content_max"], opts["content_rms"])
+        levels[p] = int(np.clip(max(Lc, int(Ldisp[p])), 1, max_level))
+        if verbose and (p + 1) % 2000 == 0:
+            print(f"[bake] intrinsic level {p + 1}/{P}")
+    before = {int(k): int(v) for k, v in zip(*np.unique(levels, return_counts=True))}
+    levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit,
+                                                       offsets)
+    lref_hist = {int(k): int(v) for k, v in zip(*np.unique(Lref, return_counts=True))}
+    size_hist_d = {int(k): int(v) for k, v in zip(*np.unique(size_hist, return_counts=True))}
+    final_hist = {int(k): int(v) for k, v in zip(*np.unique(levels, return_counts=True))}
+    stats = {
+        "rule": "intrinsic",
+        "params": {k: opts[k] for k in ("density", "disp_density", "content_max",
+                                        "content_rms", "disp_max_mm", "disp_rms_mm",
+                                        "max_level", "texel_slack")},
+        "hist_before_smooth": before,
+        "hist_reference": lref_hist,
+        "hist_size": size_hist_d,
+        "hist_final": final_hist,
+        "lowered_from_size": int((levels < size_hist).sum()),
+        "raised_by_disp": int((levels > np.minimum(size_hist, max_level)).sum()),
+        "level_diff_before": {str(k): int(v) for k, v in sorted(ldiff_before.items())},
+        "level_diff_after": {str(k): int(v) for k, v in sorted(ldiff_after.items())},
+    }
+    return levels, ref, Lref, stats
+
+
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True,
                only_units=None, shared_edges: bool = False,
                cap_mode=None, diag_rays: bool = False,
-               color_mode: str = None, color_sample: str = None) -> BakeResult:
+               color_mode: str = None, color_sample: str = None,
+               level_rule: str = "view", level_opts: dict | None = None) -> BakeResult:
     P = int(C_all.shape[0])
     names = unit_name_table(model)
     if color_mode is None:
@@ -1726,12 +1845,28 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         if verbose and (p + 1) % 2000 == 0:
             print(f"[bake] pilot {p + 1}/{P}")
 
+    if level_rule not in ("view", "intrinsic"):
+        raise SystemExit(f"未知等级规则 {level_rule!r}（只能是 view 或 intrinsic）")
     if levels is None:
         area = screen_area_all(C_all)
         log2 = np.ceil(np.log2(np.maximum(np.sqrt(np.maximum(area, 0.0)), 1.0))).astype(np.int64)
         levels = (1 << np.clip(log2, 0, 6)).astype(np.int64)
     levels = np.clip(np.asarray(levels, dtype=np.int64), 1, N_MAX)
-    levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit, offsets)
+    intrinsic_ref = None
+    intrinsic_stats = None
+    if level_rule == "intrinsic":
+        # M2.53：内容自适应。颜色参考图先烘在 min(尺寸等级, 原贴图纹素数上限) 上，
+        # 之后每片按阈值降档；位移等级由它自己的 16×16 试点场定。
+        from .levels import DEFAULTS as _LV_DEFAULTS
+        opts = dict(_LV_DEFAULTS)
+        opts.update(level_opts or {})
+        levels, intrinsic_ref, _lref, intrinsic_stats = _intrinsic_levels(
+            units, patch_unit, offsets, ctx, C_all, levels, only_units,
+            comp_cache, color_mode, region_index, opts, verbose=verbose)
+        ldiff_before = {}
+        ldiff_after = {}
+    else:
+        levels, ldiff_before, ldiff_after = _smooth_levels(levels, units, patch_unit, offsets)
 
     disp_l: List[np.ndarray] = []
     color_l: List[np.ndarray] = []
@@ -1810,8 +1945,11 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             color_l.append(None)
             color_pending.append(p)
         else:
-            cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,
-                                        color_mode, region_index)
+            if intrinsic_ref is not None and intrinsic_ref[p] is not None:
+                cmap, cc = _encode_color_map(_color_from_ref(intrinsic_ref[p], L), L)
+            else:
+                cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,
+                                            color_mode, region_index)
             color_const[p] = cc
             color_l.append(cmap)
         if c["opaque"]:
@@ -1911,6 +2049,10 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                            if c["uv_matched"].size else 1.0
                                            for c in ctx.values()])),
     })
+    if intrinsic_stats is not None:
+        # 只在 intrinsic 规则下写，保证默认（view）资产逐位不变。
+        res.stats["level_rule"] = "intrinsic"
+        res.stats["intrinsic_levels"] = intrinsic_stats
     if color_sample == "displaced":
         # 位移贴图到这里才是渲染时读到的样子（存储顺序 + 量化 + 边写回），
         # 颜色因此放到最后烘：每个纹素在它**渲染时会落到的三维点**上取色。
