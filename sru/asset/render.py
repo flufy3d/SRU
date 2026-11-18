@@ -1,7 +1,7 @@
 """读资产 -> 金模型渲染参数的统一入口（M2.46）。
 
-资产 0.4.1 起可以带一个可选的共享边位移块（`CHUNK_DISP_EDGE`，见
-`docs/spec/draft-shared-edge-displacement.md`）。带这个块时，边界顶点的位移不再恒为 0，
+资产 0.4.1 起可以带一个可选的共享边位移块（`CHUNK_DISP_EDGE`，规则见原语规范
+`docs/spec/primitive-fd-bicubic-v0.md` 第 14 节，0.6.0 定稿）。带这个块时，边界顶点的位移不再恒为 0，
 而是读每条笼边共用的一列样本；不带时报文里 `disp_edge=None`，渲染走 0.4.0 的旧模式
 （与之前逐位相同）。
 
@@ -69,6 +69,30 @@ def dense_maps(asset, stride: int = 64):
         cm[p] = np.asarray(asset.bake_color[p]).reshape(lc, lc)[lj][:, lj]
         am[p] = np.asarray(asset.bake_alpha[p]).reshape(lc, lc)[lj][:, lj]
     return dm, cm, am
+
+
+def dense_disp(asset, stride: int = 64):
+    """只展开位移贴图：`(P, stride, stride)` uint8，与 `dense_maps` 的第一项逐位相同。
+
+    按等级分组批量重采样（不为 1.6 万片写 Python 循环），给只要位移的脚本用
+    （例如 M3.4 的 `--disp`）：内存是 `dense_maps` 的三分之一。
+    """
+    P = int(asset.num_patches)
+    _lc, ld = level_tables(asset)
+    dm = np.zeros((P, int(stride), int(stride)), dtype=np.uint8)
+    if P == 0:
+        return dm
+    li = {int(lv): (np.arange(int(stride), dtype=np.int64) * (1 << int(lv))) // int(stride)
+          for lv in np.unique(ld)}
+    for lv, idx in li.items():
+        sel = np.nonzero(ld == lv)[0]
+        if sel.size == 0:
+            continue
+        L = 1 << int(lv)
+        tiles = np.asarray([asset.bake_disp[int(p)] for p in sel],
+                           dtype=np.uint8).reshape(sel.size, L, L)
+        dm[sel] = tiles[:, idx][:, :, idx]
+    return dm
 
 
 def bake_bytes(asset) -> dict:

@@ -62,6 +62,7 @@ def _last_json_line(text: str):
 
 
 def run_one(cfg: dict, prefix: str = "m248_", disp_edge: str = "shared",
+            level_rule: str = "view",
             rig: bool = True, views=None, shots=("upper", "face", "full"),
             orbit: bool = True, baseline: str | None = None,
             skip_eval: bool = False, timeout: int = 7200,
@@ -85,6 +86,7 @@ def run_one(cfg: dict, prefix: str = "m248_", disp_edge: str = "shared",
     asset = ASSET_DIR / f"{prefix}{name}.sru"
     cmd = [PY, "-X", "utf8", "-m", "sru.asset.compile", "--budget",
            str(cfg.get("budget", MX.BUDGET)), "--disp-edge", disp_edge,
+           "--level-rule", level_rule,
            "--cage-dir", str(cage_dir), "--fit-dir", str(fit_dir), "--out", str(asset)]
     if not rig:
         cmd.append("--no-rig")
@@ -137,6 +139,9 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--prefix", default="m248_")
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="shared")
+    ap.add_argument("--level-rule", choices=("view", "intrinsic"), default="view",
+                    help="等级规则：view（默认，复现 M2.48 的历史数字；M2.63 起 compile 的"
+                         "默认已改为 intrinsic，这里显式传以保持实验可复现）")
     ap.add_argument("--no-rig", action="store_true")
     ap.add_argument("--views", nargs="+", default=None)
     ap.add_argument("--shots", nargs="+", default=["upper", "face", "full"])
@@ -151,7 +156,8 @@ def main(argv=None):
     t0 = time.time()
 
     def job(cfg):
-        return run_one(cfg, prefix=a.prefix, disp_edge=a.disp_edge, rig=not a.no_rig,
+        return run_one(cfg, prefix=a.prefix, disp_edge=a.disp_edge,
+                       level_rule=a.level_rule, rig=not a.no_rig,
                        views=a.views, shots=tuple(a.shots), orbit=not a.no_orbit,
                        baseline=a.baseline, mix=not a.skip_mix)
 

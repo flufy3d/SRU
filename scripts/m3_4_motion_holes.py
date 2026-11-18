@@ -3,12 +3,17 @@
 
   python scripts/m3_4_motion_holes.py                # 4 段片段 x 2 镜头 x 4 帧
   python scripts/m3_4_motion_holes.py --frames 3
+  python scripts/m3_4_motion_holes.py --disp         # 读资产的位移贴图/边列再渲染（M2.63）
 
 口径（计划书「七、已定事项」第 16 条）：
   (a) 内部孔洞率（参考覆盖但金模型没写、且不在参考轮廓一圈上）< 0.05%
   (b) 轮廓相对像素中心口径参考帧的平均有符号偏移 <= 0.25 像素
 参考是**同一帧、同一组变形后的面片**的理想渲染（sru.reference.render_reference_centers），
 不是原网格。分辨率 400×300（计划书写 800×600，见结果文档的偏差说明），相机为胸像和脸部。
+
+位移口径（M2.63）：默认**不读**资产里的位移贴图与共享边块，量的是几何 + 模板 + 缝合；
+加 `--disp` 后经 `sru.asset.render.render_kwargs` 把位移与公共边样本传进金模型，参考仍是
+未位移的面片曲面（带位移时孔洞率会系统性地高一点，两个数字要并排看）。
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 from sru import clips, control_update as C, golden, motion as M, quantize, reference, spring as SP
 from sru.asset.format import read_sru
+from sru.asset.render import dense_disp, render_kwargs
 from sru.raster import Camera, look_at
 import m3_2_spring as S2
 import m3_1_dims as S1
@@ -186,13 +192,14 @@ def frame_metrics(asset, frame, ref, camera) -> dict:
     }
 
 
-def render_gold(asset, ctrl_q, camera, cam_q):
+def render_gold(asset, ctrl_q, camera, cam_q, disp_kw=None):
     frame = golden.render_stencil(
         np.asarray(ctrl_q, dtype=np.int64), asset.patch_neighbors,
         asset.patch_row_template, asset.patch_row_local, asset.stencil_weights,
         cam_q, stencil_frac_bits=int(asset.stencil_frac_bits),
         double_sided=np.asarray(asset.patch_double_sided),
-        flip=np.asarray(asset.patch_flip))
+        flip=np.asarray(asset.patch_flip),
+        **(disp_kw or {}))
     return frame
 
 
@@ -207,7 +214,8 @@ def reference_for(asset, ctrl_q, camera, cam_q, terms):
     return Cq, ref
 
 
-def temporal_stability(asset, data, pose_rig, srig, motions, camera, cam_q, terms):
+def temporal_stability(asset, data, pose_rig, srig, motions, camera, cam_q, terms,
+                      disp_kw=None):
     """相邻帧：控制点没动的区域内 G-buffer 是否逐位不变。"""
     sim = SP.SpringSimulator(srig)
     first = np.asarray(motions[0], dtype=np.float64)
@@ -222,7 +230,7 @@ def temporal_stability(asset, data, pose_rig, srig, motions, camera, cam_q, term
         wq = M.quantize_expression_weights(weights)
         rot, trans = M.quantize_skin_matrices(skin)
         cp = C.update(data, wq, rot, trans)
-        frame = render_gold(asset, cp, camera, cam_q)
+        frame = render_gold(asset, cp, camera, cam_q, disp_kw)
         frames.append(frame)
         cps.append(cp)
     result = {"pairs": [], "static_region_pixels": 0, "static_region_changed": 0,
@@ -262,11 +270,17 @@ def main(argv=None) -> int:
     ap.add_argument("--frames", type=int, default=4, help="每段每镜头的抽样帧数")
     ap.add_argument("--clips", nargs="+", default=["turn", "look_around", "blink_talk", "expression_combo"])
     ap.add_argument("--asset", type=Path, default=ASSET)
+    ap.add_argument("--disp", action="store_true",
+                    help="读资产的位移贴图与共享边块再渲染（经 sru.asset.render.render_kwargs）；"
+                         "默认不读位移（只量几何 + 模板 + 缝合），M2.63")
     ap.add_argument("--out-dir", type=Path, default=REPO / "tmp")
     ap.add_argument("--image-dir", type=Path, default=REPO / "docs" / "images")
     args = ap.parse_args(argv)
 
     asset = read_sru(args.asset)
+    disp_kw = None
+    if args.disp:
+        disp_kw = render_kwargs(asset, disp_map=dense_disp(asset))
     data = C.ControlUpdateData.from_asset(asset)
     pose_rig = M.PoseRig.from_asset(asset)
     srig = SP.SpringRig(pose_rig, asset.spring_data, asset.bone_nodes)
@@ -274,7 +288,7 @@ def main(argv=None) -> int:
     groups = row_groups(asset, terms[0], terms[1])
     report = {"asset": str(args.asset), "size": list(SIZE), "frames_per_clip": args.frames,
               "clips": {}, "common_rows": {"rows_checked": 0, "shared_rows": 0, "mismatched": 0},
-              "temporal": {}}
+              "temporal": {}, "disp": bool(args.disp)}
     worst_frames = []
     t_all = time.perf_counter()
 
@@ -308,7 +322,7 @@ def main(argv=None) -> int:
             rows = []
             for f in picks:
                 t0 = time.perf_counter()
-                frame = render_gold(asset, cps[f], camera, cam_q)
+                frame = render_gold(asset, cps[f], camera, cam_q, disp_kw)
                 Cq, ref = reference_for(asset, cps[f], camera, cam_q, terms)
                 metrics = frame_metrics(asset, frame, ref, camera)
                 metrics["frame"] = int(f)
@@ -331,7 +345,7 @@ def main(argv=None) -> int:
             camera = make_camera("bust")
             cam_q = quantize.quantize_camera(camera, rate=1.0)
             report["temporal"][clip_name] = temporal_stability(
-                asset, data, pose_rig, srig, motions, camera, cam_q, terms)
+                asset, data, pose_rig, srig, motions, camera, cam_q, terms, disp_kw)
         report["clips"][clip_name] = clip_report
         print(f"[{clip_name}] done", flush=True)
 

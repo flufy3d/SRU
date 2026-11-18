@@ -80,13 +80,22 @@ def test_disp_level_flat_and_bumpy():
     assert LV.disp_content_level(ramp, 0.1, 0.03) < 16
 
 
-def test_default_level_rule_is_view():
-    """默认规则仍是 view（逐位不变的默认输出），intrinsic 只在显式选择时启用。"""
+def test_default_level_rule_is_intrinsic():
+    """M2.63 起默认规则是 intrinsic（正式资产按它编）；view 改为显式选。
+    默认输出从「与 m247_shared.sru 逐字节相同」变成「与 m2.62 的正式资产逐字节相同」。"""
     sig = inspect.signature(C.compile_asset)
-    assert sig.parameters["level_rule"].default == "view"
+    assert sig.parameters["level_rule"].default == "intrinsic"
     assert sig.parameters["level_opts"].default is None
     assert C.BAKE_LEVEL_MAX == 32
     assert "脸皮" in C.BAKE_LEVEL_FLOORS
+
+
+def test_old_rules_still_reachable():
+    """旧模式（zero/view）保留为显式参数，用于复现旧资产。"""
+    sig = inspect.signature(C.compile_asset)
+    assert sig.parameters["disp_edge"].default == "shared"
+    doc = C.compile_asset.__doc__ or ""
+    assert "zero" in doc and "view" in doc
 
 
 # ------------------------------------------------------------------ M2.55

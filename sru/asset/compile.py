@@ -147,26 +147,28 @@ def apply_level_floors(levels, vis_edge, categories, floors, always_floor=()):
 def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   rig: bool = True, model_path: Path | None = None,
                   verbose: bool = False, bake: bool = True,
-                  bake_units=None, disp_edge: str = "zero",
+                  bake_units=None, disp_edge: str = "shared",
                   cage_dir: Path | None = None, fit_dir: Path | None = None,
                   color_mode: str = "nearest", color_sample: str = "base",
-                  level_rule: str = "view", level_opts: dict | None = None,
+                  level_rule: str = "intrinsic", level_opts: dict | None = None,
                   edge_clamp_mm: float | None = None) -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
-    - ``"zero"``（默认）：0.4.0 规则，面片四条边上的位移恒为 0，**输出与之前逐位相同**；
-    - ``"shared"``：M2.44/M2.45 的公共边共用位移（`shared_edges=True` + 每片上限规则）。
+    - ``"shared"``（**默认，M2.63 起**）：公共边共用位移（M2.44/M2.45），产出与正式资产
+      同一份（chunk 逐位相同，差别只有 META 里记录的源目录，见 M2.63 结果文档）；
+    - ``"zero"``：0.4.0 的旧模式，面片四条边上的位移恒为 0（规范 14.8 的兼容路径），
+      重编旧资产要显式传它，并配合 `--level-rule view` 与旧笼目录。
 
     ``cage_dir`` / ``fit_dir``：读哪个笼目录与拟合目录（M2.48 的逐零件混合档位）。
-    默认 `tmp/cage_grid/<budget>` / `tmp/fit/<budget>`，默认输出逐位不变。
+    默认 `tmp/cage_grid/<budget>` / `tmp/fit/<budget>`。
 
     ``color_sample``：颜色取在哪个位置上（M2.50）。``"base"``（默认）= 未位移的面片
     曲面点，输出逐位不变；``"displaced"`` = 位移后该 (u,v) 实际落到的点。
 
-    ``level_rule``：每片贴图等级怎么定（M2.53）。``"view"``（默认）= 三个预设镜头的
-    可见像素包围盒 + 类别下限表（输出逐位不变）；``"intrinsic"`` = 只由该片自己的
-    几何与贴图/位移内容决定（`sru.asset.levels`），不使用任何零件名。
+    ``level_rule``：每片贴图等级怎么定（M2.53/M2.63）。``"intrinsic"``（**默认**）=
+    只由该片自己的几何与贴图/位移内容决定（`sru.asset.levels`），不使用任何零件名；
+    ``"view"`` = 三个预设镜头的可见像素包围盒 + 类别下限表（旧规则，要复现旧资产时显式传）。
     """
     if disp_edge not in ("zero", "shared"):
         raise SystemExit(f"未知 --disp-edge {disp_edge!r}（只能是 zero 或 shared）")
@@ -473,16 +475,17 @@ def main(argv=None):
     ap.add_argument("--color-sample", choices=("base", "displaced"), default="base",
                     help="取色位置：base（默认，未位移曲面，逐位不变）/ "
                          "displaced（位移后该 (u,v) 实际落到的点，M2.50）")
-    ap.add_argument("--disp-edge", choices=("zero", "shared"), default="zero",
-                    help="位移边界模式：zero = 0.4.0 规则（默认，输出逐位不变）；"
-                         "shared = 公共边共用位移（M2.44/M2.45）")
+    ap.add_argument("--disp-edge", choices=("zero", "shared"), default="shared",
+                    help="位移边界模式：shared = 公共边共用位移（默认，M2.63 起的正式资产）；"
+                         "zero = 0.4.0 旧规则（面片边界位移恒 0，复现旧资产时显式传）")
     ap.add_argument("--edge-clamp-mm", type=float, default=None,
                     help="共享边模式下把每片最外一圈夹到里面一圈 ±该容差（mm）；"
                          "默认 None = 不做（输出逐位不变），M2.62")
-    ap.add_argument("--level-rule", choices=("view", "intrinsic"), default="view",
-                    help="每片贴图等级规则：view = 三个预设镜头的可见包围盒 + 类别下限"
-                         "（默认，输出逐位不变）；intrinsic = 只由该片自己的几何与贴图/"
-                         "位移内容决定（M2.53，不使用零件名）")
+    ap.add_argument("--level-rule", choices=("view", "intrinsic"), default="intrinsic",
+                    help="每片贴图等级规则：intrinsic = 只由该片自己的几何与贴图/"
+                         "位移内容决定（默认，M2.63 起，不使用零件名）；"
+                         "view = 三个预设镜头的可见包围盒 + 类别下限（旧规则，"
+                         "复现旧资产时显式传）")
     ap.add_argument("--density", type=float, default=None,
                     help="（已不使用，M2.55 起颜色参考 = 贴图纹素数上限）保留只为命令行兼容")
     ap.add_argument("--disp-density", type=float, default=None,
