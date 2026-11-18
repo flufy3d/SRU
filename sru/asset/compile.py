@@ -151,7 +151,8 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   cage_dir: Path | None = None, fit_dir: Path | None = None,
                   color_mode: str = "nearest", color_sample: str = "base",
                   level_rule: str = "intrinsic", level_opts: dict | None = None,
-                  edge_clamp_mm: float | None = None) -> SruAsset:
+                  edge_clamp_mm: float | None = None,
+                  shade_mtoon: bool = False) -> SruAsset:
     """编译整套资产。
 
     ``disp_edge`` 选择烘焙的位移边界模式（写进资产的 DISP_EDGE 块）：
@@ -216,14 +217,33 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
             + f"（共 {report['nonmanifold_count']} 片）；笼拓扑必须先在建笼阶段清理")
     ctrl_q = np.rint(V * (1 << 12)).astype(np.int64)
 
-    # 每片材质：按单元类别合并成少量材质表
+    # 每片材质：按单元类别合并成少量材质表。PATCH 的 material 号就是这张表
+    # 的下标；M4.1 的 `--shade-mtoon` 只换表的内容，不改面片号和 PATCH 字节。
     cats = sorted({u.category for u in units})
     cat_id = {c: i for i, c in enumerate(cats)}
     mat_ids = np.array([cat_id[units[i].category] for i in patch_unit], dtype=np.int32)
     materials = []
-    for c in cats:
-        r, g, b = CATEGORY_COLOR.get(c, (128, 128, 128))
-        materials.append({"category": c, "color": [int(r), int(g), int(b)]})
+    write_version = None
+    if shade_mtoon:
+        if model is None:
+            from .vrm import load_vrm
+            mp = Path(model_path) if model_path is not None else DEFAULT_MODEL
+            if not mp.exists():
+                raise SystemExit(f"找不到模型 {mp}；--shade-mtoon 需要读 MToon 参数")
+            model = load_vrm(mp)
+        from .shade_table import build_shade_materials
+        from ..shade import runtime_params
+        materials = build_shade_materials(model, units, cats)
+        for row in materials:
+            row["runtime"] = runtime_params(row)
+        from .format import FORMAT_VERSION_MATERIAL
+        write_version = FORMAT_VERSION_MATERIAL
+        print(f"[compile] shade-mtoon: {len(materials)} 个材质行，"
+              f"PATCH material 号不变，文件版本 0.5.1")
+    else:
+        for c in cats:
+            r, g, b = CATEGORY_COLOR.get(c, (128, 128, 128))
+            materials.append({"category": c, "color": [int(r), int(g), int(b)]})
 
     # M2.4e：裁剪距离场（离线烘焙；不增加控制点）
     from .trim import TRIM_N_DEFAULT, TRIM_RANGE_MM, TRIM_TAU_MM, bake_unit
@@ -417,7 +437,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         asset.expr_frac_bits = int(rig_obj.expr_frac_bits)
         asset.spring_data = rig_obj.spring_data
     if out is not None:
-        write_sru(out, asset)
+        write_sru(out, asset, version=write_version)
     return asset
 
 
@@ -478,6 +498,9 @@ def main(argv=None):
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="shared",
                     help="位移边界模式：shared = 公共边共用位移（默认，M2.63 起的正式资产）；"
                          "zero = 0.4.0 旧规则（面片边界位移恒 0，复现旧资产时显式传）")
+    ap.add_argument("--shade-mtoon", action="store_true",
+                    help="MATERIAL 写 MToon 派生参数与运行时定点表（格式 0.5.1）；"
+                         "默认不写，输出与之前逐字节相同")
     ap.add_argument("--edge-clamp-mm", type=float, default=None,
                     help="共享边模式下把每片最外一圈夹到里面一圈 ±该容差（mm）；"
                          "默认 None = 不做（输出逐位不变），M2.62")
@@ -532,7 +555,8 @@ def main(argv=None):
                           disp_edge=a.disp_edge, cage_dir=a.cage_dir,
                           fit_dir=a.fit_dir, color_mode=a.color_mode,
                           color_sample=a.color_sample, level_rule=a.level_rule,
-                          level_opts=level_opts, edge_clamp_mm=a.edge_clamp_mm)
+                          level_opts=level_opts, edge_clamp_mm=a.edge_clamp_mm,
+                          shade_mtoon=a.shade_mtoon)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)
     de = asset.disp_edge

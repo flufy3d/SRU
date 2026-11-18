@@ -73,6 +73,12 @@ let fpsAccum = 0;
 let fpsFrames = 0;
 let captureActive = false;
 
+// Capture/URL parameters are parsed once and reused below. `lightyaw` rotates the
+// key directional light around world Y for the M4.1 lighting sweep; the default
+// (absent/0) leaves the viewer exactly as before.
+const VIEW_PARAMS = new URLSearchParams(location.search);
+const LIGHT_YAW_DEG = Number(VIEW_PARAMS.get('lightyaw') || 0);
+
 // ---------------------------------------------------------------- renderer
 
 const renderer = new THREE.WebGLRenderer({
@@ -105,6 +111,18 @@ scene.add(fill);
 const rim = new THREE.DirectionalLight(0xffb7e0, 1.25);
 rim.position.set(0.4, 2.2, -2.8);
 scene.add(rim);
+
+if (Number.isFinite(LIGHT_YAW_DEG) && LIGHT_YAW_DEG !== 0) {
+  const a = (LIGHT_YAW_DEG * Math.PI) / 180;
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  // Only the key light is yawed: the sweep is meant to show the terminator
+  // moving, and rotating all three lights at once nearly cancels out.
+  {
+    const { x, y, z } = key.position;
+    key.position.set(c * x + s * z, y, -s * x + c * z);
+  }
+}
 
 const clock = new THREE.Clock();
 
@@ -1011,7 +1029,7 @@ frame();
 //   &w=800&h=600&pose=tpose&save=http://127.0.0.1:8898&name=body_twist
 // Every requested frame is rendered to a PNG and POSTed to the local saver,
 // together with a JSON state (head world rotation, expression weights).
-const captureParams = new URLSearchParams(location.search);
+const captureParams = VIEW_PARAMS;
 const CAPTURE = captureParams.has('capture');
 const SAVE_URL = captureParams.get('save') || 'http://127.0.0.1:8898';
 

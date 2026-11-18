@@ -1,10 +1,17 @@
 # SRU 资产格式 v0（asset-format-v0）
 
-版本：`0.5.0`  
+版本：`0.5.1`
+
 日期：2026-11-18  
-状态：M2.58 更新（0.5.0）：BAKE chunk 的等级表拆成两张——颜色/alpha 一张、位移一张
+状态：M4.1 更新（0.5.1）：MATERIAL chunk 在每行里增加 MToon 派生参数
+（`mtoon`）与运行时定点参数（`runtime`，第 8 节）。PATCH 的 `material`
+号不变（仍是每片的材质表下标），块的布局不变；只有 `--shade-mtoon`
+编译时写 0.5.1，默认仍写 0.5.0，读取端接受 0.2.x–0.5.x。
+
+历史：M2.58 更新（0.5.0）：BAKE chunk 的等级表拆成两张——颜色/alpha 一张、位移一张
 （第 16 节）。两张表逐片相同时仍按 0.4.1 布局写出，所以默认规则的文件与 0.4.1
-逐字节相同；读取端接受 0.2.x–0.5.x。  
+逐字节相同。
+
 历史：M2.5 更新（0.3.0）：新增 **BAKE chunk**（每片位移 8 位 + 颜色 RGB565 + alpha 8 位，
 每片独立分辨率等级 1/2/4/8/16/32/64）。新增 **PATCH mode=2**：邻域按「角点 → 各角点一环」的规范角色顺序排列，
 行局部索引移到 STENCIL 模板表里，不再逐片存；mode=1（0.2.0/0.2.1）仍可读。
@@ -24,7 +31,7 @@
 | 偏移 | 字段 | 类型 | 说明 |
 |---|---|---|---|
 | 0 | magic | 4 bytes | `SRU\0` (0x00555253) |
-| 4 | format_version | u32 | `0x00030000`（0.3.0；同 major.minor 的 0.3.x 可互读） |
+| 4 | format_version | u32 | `0x00050000`（0.5.0）；M4.1 的材质表写 `0x00050001`。同 major.minor 的补丁版本可互读 |
 | 8 | ctrl_frac_bits | u8 | 控制点小数位（默认 12） |
 | 9 | ctrl_coord_bits | u8 | 控制点坐标位宽（默认 16） |
 | 10 | skin_weight_frac | u8 | 蒙皮权重小数位（默认 12） |
@@ -202,18 +209,84 @@ v0.2.1：
 
 ## 8. 材质表（MATERIAL chunk, type=6，JSON）
 
-v0 定义字段，M4 使用；v0 先留默认值。每项示例：
+### 8.1 默认（0.5.0 及以前）的最小字段
 
 ```json
-{"category": "skin", "alpha_mode": "OPAQUE", "double_sided": true,
- "base_color_factor": [0.8, 0.8, 0.8, 1.0],
- "shade_color_factor": [0.5, 0.5, 0.5],
- "shading_shift": 0.0, "shading_toony": 0.9,
- "outline_mode": "none", "outline_width": 0.0}
+{"category": "skin", "color": [224, 170, 150]}
 ```
 
-- `category`：skin/hair/eye/cloth/accessory 等，用于 M4 选择着色电路。
-- MToon 派生参数以浮点存储（主机端），运行时 M4 转定点。
+`category` 是编译器给单元类别的名字；`color` 只用于按类别上色的调试图。
+没有 `mtoon` / `runtime` 字段的资产**必须**走着色前的旧平光路径，行为与
+加入 0.5.1 之前逐位相同（`sru.shade.table_from_asset` 返回 `None`）。
+
+### 8.2 0.5.1：MToon 参数与运行时定点表
+
+`compile --shade-mtoon`（或 `scripts/m4_1_make_asset.py`）把每行写成：
+
+```json
+{
+  "index": 4, "name": "Material_hair", "category": "头发-主发块",
+  "shade_class": "hair",
+  "unit_names": ["hair_main_Hair_p0", "..."],
+  "mtoon": {
+    "base_color_factor": [1, 1, 1],
+    "shade_color_factor": [0.64, 0.64, 0.64],
+    "base_color_texture": 4, "shade_multiply_texture": 4,
+    "shade_is_base_texture": true,
+    "shade_over_base_linear": [0.64, 0.64, 0.64],
+    "shading_shift": 0.0, "shading_toony": 0.9,
+    "rim_color": [0, 0, 0], "rim_fresnel_power": 1.0,
+    "rim_lift": 0.0, "rim_lighting_mix": 0.0,
+    "matcap_texture": null, "matcap_factor": [1, 1, 1],
+    "outline_width_mode": "none", "outline_width": 0.0,
+    "outline_color": [0, 0, 0], "outline_lighting_mix": 1.0,
+    "emissive_factor": [0, 0, 0], "emissive_strength": 1.0,
+    "alpha_mode": "OPAQUE", "double_sided": true,
+    "uv_animation": {"scroll_x": 0, "scroll_y": 0, "rotation": 0}
+  },
+  "runtime": {
+    "class_id": 1, "flags": 0,
+    "shade_mul_q8": [164, 164, 164],
+    "shading_a_q16": -6554, "shading_inv": 327685,
+    "rim_color_q12": [0, 0, 0], "rim_power": 1,
+    "rim_lift_q8": 0, "rim_mix_q8": 0,
+    "outline_color_q12": [0, 0, 0], "outline_mix_q8": 256,
+    "emissive_q12": [0, 0, 0]
+  }
+}
+```
+
+- `category` 仍是单元的类别名；`shade_class` 是着色电路用的四类之一
+  （`skin` / `hair` / `eye` / `cloth`，其余 `other`），由
+  `sru.asset.shade_table.classify_text` 的关键词规则得出：先看单元类别名，再看
+  VRM 材质名。规则是名称关键词表，不按溟月的零件名写例外。溟月的眼睛没有独立
+  材质（眼白/虹膜/高光与脸皮共用 `Material_head.001`），所以只能在资产里按单元
+  类别把这三行标成 `eye`；换模型时如果 VRM 本身有眼睛材质，名称关键词会直接命中。
+- `mtoon` 保存 VRM 的原始参数（主机端浮点，便于复查和换算法）；`runtime` 是
+  `sru.shade.runtime_params` 转出的整数，M5 的 RTL 参数表直接吃这些整数：
+  - `shade_mul_q8`：线性空间 `shadeColor / diffuseColor`，Q8（256 = 1.0）。
+    溟月所有材质的 `shadeMultiplyTexture` 与底色贴图是同一张，所以这是精确的；
+    不同时这一版退化成每通道常数，`flags` 的 bit3 置 1（`SHADE_MAP_APPROX`）。
+  - `shading_a_q16 = round((toony - 1 - shift) · 65536)`，
+    `shading_inv = round(2^32 / ((2-2·toony)·65536))`；运行时
+    `shading_q8 = clip(((N·L_q16 - a_q16)·inv) >> 24, 0, 256)`，无除法。
+  - `rim_*`：Q12 颜色、整数幂 1..8、Q8 lift/mix。
+  - `outline_*`：Q12 颜色、Q8 lighting mix；`flags` bit2 是描边开关
+    （`outlineWidthMode != none && outlineWidthFactor > 0`）。
+  - `flags`：bit0 不受光照（眼睛/自发光）、bit1 边缘光、bit2 描边、
+    bit3 阴影贴图近似、bit4 UV 动画（本版未实现）。
+- **存储**：PATCH 的 `material` 号不变，因此 PATCH 逐字节不变；MATERIAL 从
+  1,337 B（24 行最小字段）增到 33,666 B（24 行完整参数），文件 +32,329 B。
+  第二张阴影色烘焙贴图按同一 BC1 格式要 **5.91 MB**（`bake_bytes` 的 color
+  项），按 1 B/纹素也要约 5.9 MB；每材质系数只要 3 B。溟月的阴影贴图与底色
+  贴图相同，系数法没有精度损失，所以选系数法。
+- **兼容**：0.5.1 只改 MATERIAL 的 JSON 内容，块的 type/length/CRC 规则不变。
+  读取端按 `(version >> 8) == 0x500` 接受 0.5.0/0.5.1；旧读取器不认识 JSON 里
+  多出来的字段，仍能读 `category` / `color`（如果有）并按旧方式显示。
+- **不能走 `read_sru` + `write_sru` 重写**：BAKE 的 BC1 颜色块读出来会解码成
+  RGB565，再写回时重新选端点，内容等价但字节会变。M4.1 的
+  `scripts/m4_1_make_asset.py` 直接改文件头和 MATERIAL chunk，其余 chunk
+  原样复制，便于逐字节对账。
 
 ## 9. 摇摆骨骼与碰撞体（SPRING chunk, type=7，JSON）
 

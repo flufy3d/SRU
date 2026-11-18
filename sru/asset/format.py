@@ -56,6 +56,9 @@ MAGIC = b"SRU\x00"
 # 两张表逐片相同时仍按 0.4.1 写出（单张表），所以默认规则下的输出逐字节不变。
 FORMAT_VERSION = 0x00050000
 FORMAT_VERSION_LEGACY = 0x00040001
+# 0.5.1（M4.1）：MATERIAL 块带 MToon 参数与运行时定点参数，PATCH 的 material
+# 号仍指材质表。块的布局没有变，旧读取器照常读；版本号只用来标记语义。
+FORMAT_VERSION_MATERIAL = 0x00050001
 # 读取端接受的 major 版本：0.2 / 0.3 / 0.4 / 0.5
 READABLE_VERSIONS = (0x200, 0x300, 0x400, 0x500)
 
@@ -296,7 +299,7 @@ def _validate(asset: SruAsset) -> None:
             raise SruFormatError("vert_step_q16 长度必须等于顶点样本数")
 
 
-def write_sru(path, asset: SruAsset) -> None:
+def write_sru(path, asset: SruAsset, version: int | None = None) -> None:
     _validate(asset)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -304,10 +307,14 @@ def write_sru(path, asset: SruAsset) -> None:
     # M2.58：两张等级表逐片相同时退回 0.4.1 布局（含文件头版本），
     # 默认规则（view）的输出因此与 0.4.1 逐字节相同。
     split_levels = asset.has_split_levels()
+    if version is None:
+        version = FORMAT_VERSION if split_levels else FORMAT_VERSION_LEGACY
+    elif version not in (FORMAT_VERSION, FORMAT_VERSION_MATERIAL,
+                         FORMAT_VERSION_LEGACY):
+        raise SruFormatError(f"未知写出格式版本 {version:#x}")
     with open(path, "wb") as f:
         f.write(MAGIC)
-        f.write(struct.pack("<I", FORMAT_VERSION if split_levels
-                            else FORMAT_VERSION_LEGACY))
+        f.write(struct.pack("<I", version))
         f.write(struct.pack("<BBB", int(asset.ctrl_frac_bits), int(asset.ctrl_coord_bits), int(asset.skin_weight_frac)))
         f.write(b"\x00")  # reserved
         f.write(struct.pack("<II", int(cp.shape[0]), int(asset.num_patches)))
