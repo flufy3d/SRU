@@ -4,7 +4,7 @@
 冻结日期：2026-11-11  
 状态：冻结。任何字段增删、顺序变化、范围变化都必须升版本号。
 
-> 2026-11-14：项目转为 SRU 后本规范继续有效，实现位于 `sru/motion.py`。表中「Blender 驱动」一栏、
+> 2026-11-14：项目转为 SRU 后本规范继续有效，实现位于 `sru/rig/motion.py`。表中「Blender 驱动」一栏、
 > 「速度」一节和第 4–6 节描述的是已归档的灰模与神经网络后端（标签 `neural-a-stage-final`），
 > 只作为各维语义的参考；当前后端是第 7 节的 VRM 映射。
 
@@ -74,7 +74,7 @@ velocity[t] = (motion[t] - motion[t-1]) * (24 / fps)
 
 ## 3. ARKit 52 → 18 映射
 
-`sru/motion.py` 中的 `arkit_to_motion()` 实现下表。输入同时包含 52 个 blendshape 和可选的头部角度（度）。
+`sru/rig/motion.py` 中的 `arkit_to_motion()` 实现下表。输入同时包含 52 个 blendshape 和可选的头部角度（度）。
 
 | 目标维 | 来源 |
 |---|---|
@@ -124,8 +124,8 @@ velocity[t] = (motion[t] - motion[t-1]) * (24 / fps)
 
 ## 5. 验收脚本
 
-- `python -m sru.motion --selftest`：检查维度顺序、范围、ARKit 映射、速度计算。
-- `python -m sru.motion --arkit-csv <csv> --out <npz>`：ARKit 录制文件转 18 维序列。
+- `python -m sru.rig.motion --selftest`：检查维度顺序、范围、ARKit 映射、速度计算。
+- `python -m sru.rig.motion --arkit-csv <csv> --out <npz>`：ARKit 录制文件转 18 维序列。
 
 
 ## 6. 实现补充：Blender 世界轴手性
@@ -135,11 +135,11 @@ velocity[t] = (motion[t] - motion[t-1]) * (24 / fps)
 因此：
 
 - 训练数据 / 学生模型 / 运行时看到的 `+head_yaw` 等语义是 spec 定义的“角色向右转”等，方向正确。
-- 如果新的后端直接调用 `motion_to_blender()`，必须同样应用 `BONE_SIGN`，或使用 `sru.motion` 中未来新增的 `motion_to_backend()` 语义接口。
+- 如果新的后端直接调用 `motion_to_blender()`，必须同样应用 `BONE_SIGN`，或使用 `sru.rig.motion` 中未来新增的 `motion_to_backend()` 语义接口。
 - 本节只是澄清，不改变 18 维字段、顺序或范围，版本仍为 `0.1.0`。
 
 ## 7. VRM 后端（2026-11-13 新增）
 
 18 维到 VRM 1.0 的表情/骨骼/相机映射见
 [`vrm-motion-bridge-v0.md`](vrm-motion-bridge-v0.md)。该后端不改变本节字段和范围；
-查看器实现位于 `vrm-viewer/`，`params.npz` 可用 `scripts/export_motion_clip.py` 转成回放 JSON。
+查看器实现位于 `vrm-viewer/`，`params.npz` 可用 `tools/export_motion_clip.py` 转成回放 JSON。

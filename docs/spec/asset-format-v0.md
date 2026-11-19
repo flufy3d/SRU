@@ -51,7 +51,7 @@
 
 - 溟月包围盒约 1.5 m 高；控制点坐标以模型中心为原点，最大偏移 < 1 m，远在 ±8 m 范围内。
 - M2.4 精度目标：脸部中位误差 < 0.5 mm。Q12 分辨率 0.244 mm < 0.5 mm，满足。
-- 与 golden 里视图空间 Q12 的关系：golden 的世界控制点 `ctrl_world_q` 也是 Q12（`sru.quantize.CTRL_FRAC_BITS = 12`），但用 32 位存储。资产用 16 位是其**截短副本**，要求所有控制点坐标在 int16 范围内（运行时由编译器保证）；读回后符号扩展为 int64，与 golden 直接使用的整数**逐位相同**（不再经过浮点量化）。这就是 M2.2「关键一致性」的实现：资产的定点格式与 `quantize_scene` 的量化规则是同一个函数（`CTRL_FRAC_BITS=12`）。
+- 与 golden 里视图空间 Q12 的关系：golden 的世界控制点 `ctrl_world_q` 也是 Q12（`sru.core.quantize.CTRL_FRAC_BITS = 12`），但用 32 位存储。资产用 16 位是其**截短副本**，要求所有控制点坐标在 int16 范围内（运行时由编译器保证）；读回后符号扩展为 int64，与 golden 直接使用的整数**逐位相同**（不再经过浮点量化）。这就是 M2.2「关键一致性」的实现：资产的定点格式与 `quantize_scene` 的量化规则是同一个函数（`CTRL_FRAC_BITS=12`）。
 
 ## 4. 面片表（PATCH chunk, type=2）
 
@@ -217,11 +217,11 @@ v0.2.1：
 
 `category` 是编译器给单元类别的名字；`color` 只用于按类别上色的调试图。
 没有 `mtoon` / `runtime` 字段的资产**必须**走着色前的旧平光路径，行为与
-加入 0.5.1 之前逐位相同（`sru.shade.table_from_asset` 返回 `None`）。
+加入 0.5.1 之前逐位相同（`sru.shading.shade.table_from_asset` 返回 `None`）。
 
 ### 8.2 0.5.1：MToon 参数与运行时定点表
 
-`compile --shade-mtoon`（或 `scripts/m4_1_make_asset.py`）把每行写成：
+`compile --shade-mtoon`（或 `tools/make_shade_asset.py`）把每行写成：
 
 ```json
 {
@@ -263,7 +263,7 @@ v0.2.1：
   材质（眼白/虹膜/高光与脸皮共用 `Material_head.001`），所以只能在资产里按单元
   类别把这三行标成 `eye`；换模型时如果 VRM 本身有眼睛材质，名称关键词会直接命中。
 - `mtoon` 保存 VRM 的原始参数（主机端浮点，便于复查和换算法）；`runtime` 是
-  `sru.shade.runtime_params` 转出的整数，M5 的 RTL 参数表直接吃这些整数：
+  `sru.shading.shade.runtime_params` 转出的整数，M5 的 RTL 参数表直接吃这些整数：
   - `shade_mul_q8`：线性空间 `shadeColor / diffuseColor`，Q8（256 = 1.0）。
     溟月所有材质的 `shadeMultiplyTexture` 与底色贴图是同一张，所以这是精确的；
     不同时这一版退化成每通道常数，`flags` 的 bit3 置 1（`SHADE_MAP_APPROX`）。
@@ -285,7 +285,7 @@ v0.2.1：
   多出来的字段，仍能读 `category` / `color`（如果有）并按旧方式显示。
 - **不能走 `read_sru` + `write_sru` 重写**：BAKE 的 BC1 颜色块读出来会解码成
   RGB565，再写回时重新选端点，内容等价但字节会变。M4.1 的
-  `scripts/m4_1_make_asset.py` 直接改文件头和 MATERIAL chunk，其余 chunk
+  `tools/make_shade_asset.py` 直接改文件头和 MATERIAL chunk，其余 chunk
   原样复制，便于逐字节对账。
 
 ### 8.3 0.5.2（M4.4）：alphaMode / alphaCutoff 与贴图 alpha
@@ -465,7 +465,7 @@ u8  alpha[L*L]
   `P += (d_q16 * n) >> 14`（三次乘法）。每次位移的范围是 `±127*step`。
 - 颜色读数：G-buffer 的 u8/v8 双线性采样，亚纹素权重 `(u8*L) & 255`。
 - 固定 64×64 × 4 B = 16 KB/片时 3625 片要 58 MB；分级后实测见
-  `docs/results/m2_5_bake.md`。
+  `docs/asset-compiler.md`。
 - 旧读取器遇到未知 chunk 11 会按 CRC 跳过，仍能渲染无位移版本。
 
 ## 16. BAKE chunk v2（0.5.0，M2.58）：颜色 / alpha 与位移各一张等级表

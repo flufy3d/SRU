@@ -66,7 +66,7 @@ humanoid 骨骼的静止世界位置；`q = qY(yaw) · qX(pitch) · qZ(roll)`，
 
 左右符号：角色面向 +Z、+Y 向上时，左臂静止沿 +X、右臂沿 -X。
 抬臂 `+raise`：左臂绕 Z 正转、右臂绕 Z 负转；前摆 `+forward`：左臂绕 Y 负转、右臂绕 Y 正转；
-屈肘 `+bend`：左前臂绕 Y 负转、右前臂绕 Y 正转。实现见 `sru.motion.body_rotations` 与
+屈肘 `+bend`：左前臂绕 Y 负转、右前臂绕 Y 正转。实现见 `sru.rig.motion.body_rotations` 与
 `vrm-viewer/src/vrmBridge.js` 的 `BODY_BINDINGS`，两边用同一张表。
 
 **第一代不启用 `hips`**：裙子挂在 `hips` 下，只转 `spine` 不会让裙链摆动。需要裙摆响应时
@@ -92,7 +92,7 @@ humanoid 骨骼的静止世界位置；`q = qY(yaw) · qX(pitch) · qZ(roll)`，
 ## 6. root / camera 的定点接口（1.1.0）
 
 `root` 和 `camera` 在主机端仍以浮点 JSON 传递；进入硬件接口前按下面的步长量化。
-量化一律「向最近舍入、半数向上」，与 `sru.motion.round_half_up` 相同。
+量化一律「向最近舍入、半数向上」，与 `sru.rig.motion.round_half_up` 相同。
 
 | 量 | 定点 | 分辨率 | 范围 / 说明 |
 |---|---|---|---|
@@ -109,5 +109,5 @@ humanoid 骨骼的静止世界位置；`q = qY(yaw) · qX(pitch) · qZ(roll)`，
 放大到 1 像素附近，Q16 的 1.5e-5° 远小于此。`camera` / `root` 只影响视图矩阵和
 蒙皮后的世界变换，不改变面片、切分或填充的位宽；v0 路径不经过这些量化，逐位不变。
 
-实现：`sru.motion.quantize_v1_camera` / `quantize_v1_root`；测试
+实现：`sru.rig.motion.quantize_v1_camera` / `quantize_v1_root`；测试
 `tests/test_m3_finish.py` 检查 Q12/Q16/Q8 步长与 v0 逐位不变。

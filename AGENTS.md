@@ -1,13 +1,14 @@
 # 给实现代理的工作约定
 
-你在 SRU 仓库里按 [`docs/SRU-总体计划书.md`](docs/SRU-总体计划书.md) 实现某个里程碑。开工前读计划书对应的小节和
-[`docs/spec/primitive-fd-bicubic-v0.md`](docs/spec/primitive-fd-bicubic-v0.md)。
+你在 SRU 仓库里按 [`docs/SRU-总体计划书.md`](docs/SRU-总体计划书.md) 实现某个里程碑。开工前读计划书对应的小节、
+[`docs/spec/primitive-fd-bicubic-v0.md`](docs/spec/primitive-fd-bicubic-v0.md)，以及对应子系统的现状文档
+（[`docs/overview.md`](docs/overview.md) 里有索引）。
 
 ## 做什么
 
 - 一次只做被指派的那个里程碑编号（例如 M1.1）。它的「产出」和「验收」两栏就是任务范围。
 - 验收里的每个数字都要实测。达不到就如实写达到了多少，不要改验收标准。
-- 发现计划书或规范有错（公式、预算、依赖顺序），在结果文档里写明，并单独提出，不要悄悄绕过。
+- 发现计划书或规范有错（公式、预算、依赖顺序），在对应子系统的现状文档里写明，并单独提出，不要悄悄绕过。
 
 ## 怎么做
 
@@ -29,7 +30,7 @@
   圆环（约 500 万采样点）几秒内。
 - 同一帧被多个测试用到时，用 `scope="session"` 的 fixture 渲染一次后共享；只验证逻辑、不验证验收数字的测试
   用小分辨率（例如 200×150）。
-- 确实要跑很久的实验放在 `scripts/`，不放进 `tests/`。
+- 确实要跑很久的实验放在 `tmp/` 或分支里，不放进 `tests/`，也不进 `tools/`。
 
 ## 不要做
 
@@ -42,8 +43,14 @@
 
 ## 交付
 
-- 结果文档写到 `docs/results/`，文件名以里程碑编号开头（`m1_1_teapot.md`）。内容：一句话结论、运行命令、
-  实测数字、图片、没做到的部分。
+- 工作结果写进对应子系统的现状文档：`docs/overview.md`、`golden-model.md`、`asset-compiler.md`、
+  `animation.md`、`shading-shadow.md`、`acceptance.md`、`hardware-budget.md`、`reference-viewer.md`。
+  需要新文档时按子系统命名（例如 `texture-streaming.md`，仍放在 `docs/` 下），**不要按里程碑编号建结果文档**。
+  内容：一句话结论、运行命令、实测数字（注明日期）、图片、没做到的部分。
+- 实验脚本放 `tmp/` 或分支里，不进 `tools/`。`tools/` 只放可重复运行的构建/验收工具。
+- 测试按被测模块/子系统命名（`tests/test_cage_alloc.py`、`tests/test_shading.py`），文件名不出现里程碑编号。
+- 改动后核对基线：全量 `python -m pytest` 通过；动了资产编译默认值就重编正式资产并核对
+  MD5 `f399d243c28851d43e8111feb4805bf7`（见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md) 第 4 节）。
 - 完成后更新 `README.md` 的状态表和计划书里对应里程碑的状态。
 - 提交信息：摘要行一句话说清改了什么，细节放正文短要点；不加任何 AI 署名行。
 
@@ -54,4 +61,4 @@
 - 溟月模型：`../deepseek-chan-vrm/DeepSeek-chan.vrm`。
 - 临时输出放 `tmp/`（已忽略）。
 - 目前没有装 RTL 仿真器和 Quartus；M5.0 负责装仿真器，Quartus 由用户负责。
-- M5 起在另一台机器上做；溟月的资产和控制笼不在仓库里，要单独拷到 `tmp/`，见 [`docs/M5-交接.md`](docs/M5-交接.md)。
+- M5 起在另一台机器上做；溟月的资产和控制笼不在仓库里，要单独拷到 `tmp/`，见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md)。

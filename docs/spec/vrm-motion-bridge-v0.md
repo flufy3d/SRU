@@ -22,7 +22,7 @@ VRM 表情 + humanoid 骨骼 + 相机
 
 ## 2. 契约
 
-- 18 维字段名、顺序、范围与 `sru/motion.py`、`docs/spec/motion-state-v0.md` **完全一致**。
+- 18 维字段名、顺序、范围与 `sru/rig/motion.py`、`docs/spec/motion-state-v0.md` **完全一致**。
 - `MOTION_VERSION` 仍为 `0.1.0`；本桥接不新增、不删除维度。
 - 表情类维度在驱动层 clamp 到 `[0, 1]`；负值按 0。
 - 相机三维仍由运行时提供，不从 ARKit 来。
@@ -70,7 +70,7 @@ w'_d / w'_e = w_d / w_e                         组内比例不变
 
 即 `S > 1` 时整组乘以 `1/S`，归一化后合计恰为 1；`S ≤ 1` 时逐位不变。眨眼、眉毛、视线、
 头部和相机维度不参与，也不受影响。归一化在 `max` 合并到表情目标之前完成，Python
-（`sru/motion.py` 的 `expression_weights`）与查看器（`vrmBridge.js` 的 `apply`）用同一公式、
+（`sru/rig/motion.py` 的 `expression_weights`）与查看器（`vrmBridge.js` 的 `apply`）用同一公式、
 同一求和顺序；Python 侧用 float64 计算（不经过 `clamp_motion` 的 float32 中转），与 JS double
 逐位一致。实测 `mouth_open 0.48` / `mouth_smile 0.98` / `mouth_o 0.87` 两边都得到
 `detail_aa 0.20600858369098712`、`detail_happy_mouth 0.4206008583690987`、
@@ -150,10 +150,10 @@ Motion State v0 没有身体通道，原始 VRM 是 T-pose。查看器默认把 
 }
 ```
 
-`scripts/export_motion_clip.py` 把现有 `params.npz` 转成第三种：
+`tools/export_motion_clip.py` 把现有 `params.npz` 转成第三种：
 
 ```bash
-python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
+python tools/export_motion_clip.py data/pool512/combo_test/combo_000037 \
   --out vrm-viewer/public/samples/combo_000037.motion.json
 ```
 
@@ -164,5 +164,5 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 - 18 维全部在查看器中可写、可读、可导出。
 - 18 维响应验证：逐维推到极值，与中性帧比较 256×256 渲染的 RGB 差。
 - DeepSeek-chan 上 **18/18** 维有可测响应（2026-11-13 修复视线与领口宝石之后）。
-- 详细数字、截图和运行方式见 `docs/results/vrm_viewer.md`。
+- 详细数字、截图和运行方式见 `docs/reference-viewer.md`。
 - 模型许可：CC BY-NC-SA 4.0；模型文件不进入本仓库。
