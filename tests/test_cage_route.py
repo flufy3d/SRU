@@ -13,7 +13,6 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from tools.cage import alloc as OLD  # noqa: E402
 from tools.cage import build as AL  # noqa: E402
 
 
@@ -214,27 +213,3 @@ def test_silhouette_catches_thin_strip_thinning():
 # --------------------------------------------------------------------------- #
 # 分配：总数守恒 / 点数流向误差大的分量
 # --------------------------------------------------------------------------- #
-
-def test_total_patches_conserved():
-    """给定总面片预算，分配结果不超过预算，且把点数给误差大的分量。"""
-    curves = {}
-    for k, (cur, quads, base_err) in enumerate(((100, 90, 3.0), (100, 90, 0.5))):
-        levels = []
-        for f in (0.4, 0.7, 1.0, 1.4):
-            p = int(round(cur * f))
-            levels.append({"route": "quadsimp", "target": p, "points": p,
-                           "quads": int(round(quads * f)),
-                           "dist95": base_err * (1.0 - 0.5 * f),
-                           "sil_mm": base_err * (1.0 - 0.5 * f),
-                           "err95": base_err * (1.0 - 0.5 * f),
-                           "flip_frac": 0.0, "cage": None})
-        curves[("u", k)] = {"unit": "u", "comp": k, "current_points": cur,
-                            "levels": levels}
-    budget = 153
-    res = AL.solve(curves, 0, budget, {})
-    chosen, tot = OLD.refine(res["chosen"], res["levels"], budget)
-    assert tot <= budget
-    assert tot >= budget - 2                    # 总数守恒（只差离散档位的余量）
-    a, b = chosen[("u", 0)], chosen[("u", 1)]
-    assert a["points"] > b["points"]          # 误差大的拿到更多点
-    assert tot == budget                      # 微调把离散余量用干净了

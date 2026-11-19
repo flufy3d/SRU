@@ -1,0 +1,2679 @@
+{
+ "schema": 1,
+ "description": "正式资产（tmp/mingyue_5000.sru, MD5 f399d243c28851d43e8111feb4805bf7）控制笼的重建配置。只含名字与数字，不含任何顶点/面片几何。",
+ "model": "../deepseek-chan-vrm/DeepSeek-chan.vrm",
+ "budget": 5000,
+ "old_cage_dir": "tmp/cage_quad/5000",
+ "official_totals": {
+  "units": 90,
+  "control_points": 19446,
+  "quads": 16128,
+  "asset_md5": "f399d243c28851d43e8111feb4805bf7"
+ },
+ "build": {
+  "tier": {
+   "keep": {
+    "face_skin_Head_p0": 1393,
+    "face_nose_Head_p0": 7,
+    "face_unknown_Head_p0": 14,
+    "face_forehead_Head_p0": 117,
+    "face_ear_Head_p0_xpos": 32,
+    "body_skin_Body_p3": 250
+   },
+   "eyes": {
+    "eyewhite_Head_p0_xneg": 55,
+    "eyewhite_Head_p0_xpos": 55,
+    "iris_Head_p0_xneg": 34,
+    "iris_Head_p0_xpos": 34,
+    "eyehi_Head_p0_xneg": 4,
+    "eyehi_Head_p0_xneg_2": 4,
+    "eyehi_Head_p0_xpos": 4,
+    "eyehi_Head_p0_xpos_2": 4
+   },
+   "mouth_parts": {
+    "mouth_inner_Head_p1": 110,
+    "mouth_teeth_Head_p2": 92,
+    "mouth_tongue_Head_p3": 35,
+    "mouth_lip_Head_p4": 44
+   },
+   "upper": 700,
+   "qs_groups": [
+    {
+     "categories": [
+      "头发-主发块",
+      "头发-摇摆束"
+     ],
+     "points": 6000
+    },
+    {
+     "categories": [
+      "配饰-鲸尾",
+      "配饰-丝带",
+      "衣服-下身",
+      "配饰",
+      "头部-后脑皮肤"
+     ],
+     "points": 1200
+    },
+    {
+     "categories": [
+      "衣服-裙摆"
+     ],
+     "points": 1500
+    },
+    {
+     "categories": [
+      "衣服-上身"
+     ],
+     "points": 1800
+    },
+    {
+     "categories": [
+      "口内-唇"
+     ],
+     "points": 160
+    },
+    {
+     "categories": [
+      "口内-内壁"
+     ],
+     "points": 170
+    },
+    {
+     "categories": [
+      "口内-牙"
+     ],
+     "points": 110
+    },
+    {
+     "categories": [
+      "口内-舌"
+     ],
+     "points": 60
+    },
+    {
+     "categories": [
+      "眼睛-眼白"
+     ],
+     "points": 110
+    },
+    {
+     "categories": [
+      "脸部-耳朵"
+     ],
+     "points": 250
+    },
+    {
+     "categories": [
+      "身体皮肤"
+     ],
+     "points": 900
+    },
+    {
+     "categories": [
+      "睫毛"
+     ],
+     "points": 160
+    },
+    {
+     "categories": [
+      "眉毛"
+     ],
+     "points": 120
+    },
+    {
+     "categories": [
+      "脸皮"
+     ],
+     "points": 1800
+    }
+   ]
+  },
+  "thresholds": {
+   "CREASE_ANGLE": 50.0,
+   "CREASE_MIN_RATIO": 0.3,
+   "CREASE_MAX_VERTS": 150,
+   "BLOB_DIAG": 0.045,
+   "BLOB_TINY_DIAG": 0.015,
+   "BLOB_MIN_VERTS": 20,
+   "BLOB_MAX_OPEN": 16,
+   "DRUM_DIAG": 0.2,
+   "DRUM_MAX_VERTS": 300,
+   "DRUM_CONVEXITY": 0.75,
+   "FACET_ANGLE": 10.0,
+   "FACET_MAX_VERTS": 60,
+   "FACET_RATIO": 0.7,
+   "RUFFLE_DIV": 4,
+   "RUFFLE_MAX": 700,
+   "RUFFLE_MIN_VERTS": 400,
+   "RUFFLE_TRIAL_FRAC": 0.12,
+   "RUFFLE_STALL": 1.8,
+   "RUFFLE_DIHEDRAL": 25.0,
+   "RIM_DIV": 6,
+   "SMALL_PART_DIAG": 0.06,
+   "SMALL_PART_MAX": 24,
+   "SMALL_PART_TARGET": 12,
+   "QS_MAX_TAU": 0.005,
+   "BOUNDARY_FIT_OTHER": true,
+   "BOUNDARY_FIT_KEEP": true,
+   "LIP_UNDERLAP_MM": 1.0,
+   "LIP_UNDERLAP_DEPTH_MM": 0.3,
+   "LIP_UNDERLAP_TOL_MM": 2.0
+  },
+  "weights": {
+   "VIS_WEIGHT": {
+    "头发-主发块": 3.2,
+    "头发-摇摆束": 1.0,
+    "衣服-上身": 1.0,
+    "衣服-裙摆": 0.5,
+    "衣服-下身": 0.35,
+    "配饰": 1.0,
+    "配饰-丝带": 1.0,
+    "配饰-鲸尾": 0.6,
+    "身体皮肤": 1.0,
+    "头部-后脑皮肤": 1.0,
+    "口内-内壁": 0.35,
+    "口内-牙": 0.35,
+    "口内-舌": 0.35,
+    "口内-唇": 1.0
+   },
+   "QUADSIMP_DEFAULT": [
+    "头发-主发块",
+    "头发-摇摆束",
+    "衣服-裙摆",
+    "配饰-鲸尾",
+    "配饰-丝带",
+    "衣服-下身",
+    "配饰"
+   ],
+   "QS_KEEP_RUFFLE": [
+    [
+     "head_back_Head_p0",
+     1
+    ],
+    [
+     "upper_body_Body_p0",
+     6
+    ]
+   ],
+   "QS_SOLO_TARGET": {
+    "head_back_Head_p0#1": 900
+   },
+   "QS_NO_CREASE": [
+    [
+     "head_back_Head_p0",
+     1
+    ]
+   ]
+  },
+  "env": {
+   "SRU_RUFFLE_DIV": 4,
+   "SRU_RUFFLE_MAX": 700,
+   "SRU_LIP_UNDERLAP_MM": 1.0,
+   "SRU_LIP_UNDERLAP_DEPTH_MM": 0.3,
+   "SRU_LIP_UNDERLAP_TOL_MM": 2.0
+  }
+ },
+ "fit": {
+  "n_samples": 8,
+  "iterations": 4,
+  "z_clamp_mm": 0.3
+ },
+ "units": [
+  {
+   "safe_name": "upper_body_Body_p0",
+   "category": "衣服-上身",
+   "group": "upper",
+   "source": "base",
+   "method": "blob+faceted+quadsimp+rim(ruffle)+sheet(ruffle)",
+   "budget_target": 700,
+   "control_points": 4668,
+   "quads": 4152,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 13,
+     "points": 13
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 18,
+     "points": 18
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 1402,
+     "points": 1402
+    },
+    {
+     "comp": 5,
+     "route": "quadsimp",
+     "target": 167,
+     "points": 167
+    },
+    {
+     "comp": 7,
+     "route": "quadsimp",
+     "target": 159,
+     "points": 159
+    },
+    {
+     "comp": 8,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 8,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 18,
+     "route": "quadsimp",
+     "target": 24,
+     "points": 24
+    },
+    {
+     "comp": 6,
+     "route": "quadsimp",
+     "target": 834,
+     "points": 834
+    },
+    {
+     "comp": 8,
+     "route": "faceted",
+     "target": 36,
+     "points": 36
+    },
+    {
+     "comp": 8,
+     "route": "faceted",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 13,
+     "route": "faceted",
+     "target": 48,
+     "points": 48
+    },
+    {
+     "comp": 1,
+     "route": "rim(ruffle)",
+     "target": 117,
+     "points": 117
+    },
+    {
+     "comp": 2,
+     "route": "rim(ruffle)",
+     "target": 117,
+     "points": 117
+    },
+    {
+     "comp": 3,
+     "route": "rim(ruffle)",
+     "target": 252,
+     "points": 252
+    },
+    {
+     "comp": 4,
+     "route": "rim(ruffle)",
+     "target": 252,
+     "points": 252
+    },
+    {
+     "comp": 8,
+     "route": "sheet(ruffle)",
+     "target": 285,
+     "points": 285
+    },
+    {
+     "comp": 9,
+     "route": "blob",
+     "target": 98,
+     "points": 98
+    },
+    {
+     "comp": 10,
+     "route": "blob",
+     "target": 98,
+     "points": 98
+    },
+    {
+     "comp": 11,
+     "route": "blob",
+     "target": 98,
+     "points": 98
+    },
+    {
+     "comp": 12,
+     "route": "blob",
+     "target": 98,
+     "points": 98
+    },
+    {
+     "comp": 14,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 14,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 14,
+     "route": "blob",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 14,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 15,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 15,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 15,
+     "route": "blob",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 15,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 16,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 16,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 16,
+     "route": "blob",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 16,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 17,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 17,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 19,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 20,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 21,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 22,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 24,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 25,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 26,
+     "route": "blob",
+     "target": 26,
+     "points": 26
+    },
+    {
+     "comp": 27,
+     "route": "blob",
+     "target": 8,
+     "points": 8
+    }
+   ]
+  },
+  {
+   "safe_name": "lower_body_Body_p1",
+   "category": "衣服-下身",
+   "group": "skirt",
+   "source": "replace",
+   "method": "blob+quadsimp",
+   "budget_target": 105,
+   "control_points": 598,
+   "quads": 548,
+   "components": [
+    {
+     "comp": 5,
+     "route": "blob",
+     "blob_level": 2,
+     "target": 26,
+     "points": 26,
+     "quads": 24
+    },
+    {
+     "comp": 6,
+     "route": "blob",
+     "blob_level": 2,
+     "target": 26,
+     "points": 26,
+     "quads": 24
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 205,
+     "points": 205,
+     "quads": 188
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 147,
+     "points": 147,
+     "quads": 138
+    },
+    {
+     "comp": 3,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 8,
+     "points": 8,
+     "quads": 3
+    },
+    {
+     "comp": 4,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 21,
+     "points": 21,
+     "quads": 12
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 165,
+     "points": 165,
+     "quads": 159
+    }
+   ]
+  },
+  {
+   "safe_name": "accessory_Body_p2",
+   "category": "配饰",
+   "group": "accessory",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 35,
+   "quads": 28,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 35,
+     "points": 35
+    }
+   ]
+  },
+  {
+   "safe_name": "body_skin_Body_p3",
+   "category": "身体皮肤",
+   "group": "body",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 250,
+   "control_points": 762,
+   "quads": 646,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 68,
+     "points": 68
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 193,
+     "points": 193
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "target": 210,
+     "points": 210
+    },
+    {
+     "comp": 3,
+     "route": "quadsimp",
+     "target": 102,
+     "points": 102
+    },
+    {
+     "comp": 4,
+     "route": "quadsimp",
+     "target": 107,
+     "points": 107
+    },
+    {
+     "comp": 5,
+     "route": "quadsimp",
+     "target": 19,
+     "points": 19
+    },
+    {
+     "comp": 6,
+     "route": "quadsimp",
+     "target": 17,
+     "points": 17
+    },
+    {
+     "comp": 7,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 7,
+     "route": "quadsimp",
+     "target": 18,
+     "points": 18
+    },
+    {
+     "comp": 8,
+     "route": "quadsimp",
+     "target": 16,
+     "points": 16
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_main_Hair_p0",
+   "category": "头发-主发块",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 54,
+   "control_points": 1792,
+   "quads": 1532,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 802,
+     "points": 802
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 984,
+     "points": 984
+    }
+   ]
+  },
+  {
+   "safe_name": "face_skin_Head_p0",
+   "category": "脸皮",
+   "group": "face",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 1393,
+   "control_points": 1796,
+   "quads": 1759,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 1796,
+     "points": 1796
+    }
+   ]
+  },
+  {
+   "safe_name": "face_forehead_Head_p0",
+   "category": "脸部-额头",
+   "group": "face",
+   "source": "base",
+   "method": "keep+pin",
+   "budget_target": 117,
+   "control_points": 117,
+   "quads": 87,
+   "components": [
+    {
+     "comp": -1,
+     "route": "keep+pin",
+     "target": 117,
+     "points": 117
+    }
+   ]
+  },
+  {
+   "safe_name": "face_ear_Head_p0_xpos",
+   "category": "脸部-耳朵",
+   "group": "face",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 32,
+   "control_points": 242,
+   "quads": 226,
+   "components": [
+    {
+     "comp": 3,
+     "route": "quadsimp",
+     "target": 242,
+     "points": 242
+    }
+   ]
+  },
+  {
+   "safe_name": "face_nose_Head_p0",
+   "category": "脸部-鼻子",
+   "group": "face",
+   "source": "base",
+   "method": "keep+pin",
+   "budget_target": 7,
+   "control_points": 7,
+   "quads": 3,
+   "components": [
+    {
+     "comp": -1,
+     "route": "keep+pin",
+     "target": 7,
+     "points": 7
+    }
+   ]
+  },
+  {
+   "safe_name": "head_back_Head_p0",
+   "category": "头部-后脑皮肤",
+   "group": "body",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 866,
+   "quads": 833,
+   "components": [
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 864,
+     "points": 864
+    }
+   ]
+  },
+  {
+   "safe_name": "face_unknown_Head_p0",
+   "category": "脸部-未识别",
+   "group": "face",
+   "source": "base",
+   "method": "keep+pin",
+   "budget_target": 13,
+   "control_points": 13,
+   "quads": 5,
+   "components": [
+    {
+     "comp": -1,
+     "route": "keep+pin",
+     "target": 13,
+     "points": 13
+    }
+   ]
+  },
+  {
+   "safe_name": "eyewhite_Head_p0_xneg",
+   "category": "眼睛-眼白",
+   "group": "eyes",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 55,
+   "control_points": 127,
+   "quads": 119,
+   "components": [
+    {
+     "comp": 5,
+     "route": "quadsimp",
+     "target": 127,
+     "points": 127
+    }
+   ]
+  },
+  {
+   "safe_name": "iris_Head_p0_xneg",
+   "category": "眼睛-虹膜",
+   "group": "eyes",
+   "source": "base",
+   "method": "template",
+   "budget_target": 34,
+   "control_points": 33,
+   "quads": 24,
+   "components": [
+    {
+     "comp": 7,
+     "route": "template",
+     "target": 34,
+     "points": 33
+    }
+   ]
+  },
+  {
+   "safe_name": "eyehi_Head_p0_xneg",
+   "category": "眼睛-高光",
+   "group": "eyes",
+   "source": "base",
+   "method": "quad",
+   "budget_target": 4,
+   "control_points": 4,
+   "quads": 1,
+   "components": [
+    {
+     "comp": 13,
+     "route": "quad",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "eyehi_Head_p0_xneg_2",
+   "category": "眼睛-高光",
+   "group": "eyes",
+   "source": "base",
+   "method": "quad",
+   "budget_target": 4,
+   "control_points": 4,
+   "quads": 1,
+   "components": [
+    {
+     "comp": 18,
+     "route": "quad",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "eyewhite_Head_p0_xpos",
+   "category": "眼睛-眼白",
+   "group": "eyes",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 55,
+   "control_points": 146,
+   "quads": 136,
+   "components": [
+    {
+     "comp": 4,
+     "route": "quadsimp",
+     "target": 146,
+     "points": 146
+    }
+   ]
+  },
+  {
+   "safe_name": "iris_Head_p0_xpos",
+   "category": "眼睛-虹膜",
+   "group": "eyes",
+   "source": "base",
+   "method": "template",
+   "budget_target": 34,
+   "control_points": 33,
+   "quads": 24,
+   "components": [
+    {
+     "comp": 6,
+     "route": "template",
+     "target": 34,
+     "points": 33
+    }
+   ]
+  },
+  {
+   "safe_name": "eyehi_Head_p0_xpos",
+   "category": "眼睛-高光",
+   "group": "eyes",
+   "source": "base",
+   "method": "quad",
+   "budget_target": 4,
+   "control_points": 4,
+   "quads": 1,
+   "components": [
+    {
+     "comp": 12,
+     "route": "quad",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "eyehi_Head_p0_xpos_2",
+   "category": "眼睛-高光",
+   "group": "eyes",
+   "source": "base",
+   "method": "quad",
+   "budget_target": 4,
+   "control_points": 4,
+   "quads": 1,
+   "components": [
+    {
+     "comp": 17,
+     "route": "quad",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "brow_Head_p0_xneg",
+   "category": "眉毛",
+   "group": "brow_lash",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 57,
+   "quads": 45,
+   "components": [
+    {
+     "comp": 9,
+     "route": "quadsimp",
+     "target": 57,
+     "points": 57
+    }
+   ]
+  },
+  {
+   "safe_name": "brow_Head_p0_xpos",
+   "category": "眉毛",
+   "group": "brow_lash",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 61,
+   "quads": 48,
+   "components": [
+    {
+     "comp": 8,
+     "route": "quadsimp",
+     "target": 61,
+     "points": 61
+    }
+   ]
+  },
+  {
+   "safe_name": "lash_Head_p0_xneg",
+   "category": "睫毛",
+   "group": "brow_lash",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 75,
+   "quads": 54,
+   "components": [
+    {
+     "comp": 11,
+     "route": "quadsimp",
+     "target": 75,
+     "points": 75
+    }
+   ]
+  },
+  {
+   "safe_name": "lash_Head_p0_xpos",
+   "category": "睫毛",
+   "group": "brow_lash",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 83,
+   "quads": 60,
+   "components": [
+    {
+     "comp": 10,
+     "route": "quadsimp",
+     "target": 83,
+     "points": 83
+    }
+   ]
+  },
+  {
+   "safe_name": "mouth_inner_Head_p1",
+   "category": "口内-内壁",
+   "group": "mouth",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 110,
+   "control_points": 153,
+   "quads": 141,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 150,
+     "points": 150
+    }
+   ]
+  },
+  {
+   "safe_name": "mouth_teeth_Head_p2",
+   "category": "口内-牙",
+   "group": "mouth",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 92,
+   "control_points": 108,
+   "quads": 75,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 52,
+     "points": 52
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 56,
+     "points": 56
+    }
+   ]
+  },
+  {
+   "safe_name": "mouth_tongue_Head_p3",
+   "category": "口内-舌",
+   "group": "mouth",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 35,
+   "control_points": 44,
+   "quads": 38,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 44,
+     "points": 44
+    }
+   ]
+  },
+  {
+   "safe_name": "mouth_lip_Head_p4",
+   "category": "口内-唇",
+   "group": "mouth",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 44,
+   "control_points": 155,
+   "quads": 126,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 155,
+     "points": 155
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_01_hair_00002_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 890,
+   "quads": 619,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 890,
+     "points": 890
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_02_hair_00003_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 299,
+   "quads": 192,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 7,
+     "points": 7
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 284,
+     "points": 284
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_03_hair_00007_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 212,
+   "quads": 138,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 37,
+     "points": 37
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 171,
+     "points": 171
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_04_hair_00008_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 219,
+   "quads": 142,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 215,
+     "points": 215
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_05_hair_00009_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 64,
+   "quads": 40,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 64,
+     "points": 64
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_06_hair_00010_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 67,
+   "quads": 43,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 67,
+     "points": 67
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_07_hair_00012_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 60,
+   "quads": 44,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 16,
+     "points": 16
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 44,
+     "points": 44
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_08_hair_00017_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 57,
+   "quads": 39,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 49,
+     "points": 49
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_09_hair_00018_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 47,
+   "quads": 31,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 47,
+     "points": 47
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_10_hair_00019_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_11_hair_00020_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 17,
+   "quads": 10,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 17,
+     "points": 17
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_12_hair_00021_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 19,
+   "quads": 10,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 19,
+     "points": 19
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_13_hair_00025_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 22,
+   "quads": 10,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 22,
+     "points": 22
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_14_hair_00026_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 22,
+   "quads": 10,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 22,
+     "points": 22
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_15_hair_00027_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_16_hair_00028_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 20,
+   "quads": 11,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 20,
+     "points": 20
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_17_hair_00029_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_18_hair_00030_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 14,
+   "quads": 6,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 14,
+     "points": 14
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_19_hair_00031_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 32,
+   "quads": 20,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 32,
+     "points": 32
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_20_hair_00034_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 33,
+   "quads": 21,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 33,
+     "points": 33
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_21_hair_00036_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 22,
+   "quads": 12,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 22,
+     "points": 22
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_22_hair_00037_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 23,
+   "quads": 14,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 23,
+     "points": 23
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_23_hair_00038_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 25,
+   "quads": 18,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 25,
+     "points": 25
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_24_hair_00039_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 20,
+   "quads": 14,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 20,
+     "points": 20
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_25_hair_00040_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 15,
+   "quads": 7,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 15,
+     "points": 15
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_26_hair_00041_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_27_hair_00042_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_28_hair_00043_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_29_hair_00044_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_30_hair_00045_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 28,
+   "quads": 17,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 28,
+     "points": 28
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_31_hair_00046_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 296,
+   "quads": 215,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 42,
+     "points": 42
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 207,
+     "points": 207
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 20,
+     "points": 20
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 26,
+     "points": 26
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_32_hair_00047_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 24,
+   "quads": 14,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 24,
+     "points": 24
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_33_hair_00048_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_34_hair_00049_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_35_hair_00050_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 20,
+   "quads": 9,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 20,
+     "points": 20
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_36_hair_00051_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 12,
+   "quads": 5,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 12,
+     "points": 12
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_37_hair_00052_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_38_hair_00053_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_39_hair_00054_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 8,
+   "quads": 3,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 8,
+     "points": 8
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_40_hair_00057_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 412,
+   "quads": 278,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 412,
+     "points": 412
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_41_hair_00058_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_42_hair_00059_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_43_hair_00060_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 14,
+   "quads": 8,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 14,
+     "points": 14
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_44_hair_00061_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_46_hair_00063_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 24,
+   "quads": 9,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_47_hair_00064_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 6,
+   "quads": 2,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_48_hair_00065_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 6,
+   "quads": 2,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_49_hair_00066_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 25,
+   "quads": 15,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 25,
+     "points": 25
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_50_hair_00067_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 24,
+   "quads": 14,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 24,
+     "points": 24
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_51_hair_00068_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 247,
+   "quads": 171,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 184,
+     "points": 184
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 34,
+     "points": 34
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 29,
+     "points": 29
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_52_hair_00069_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 10,
+   "quads": 4,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_53_hair_00070_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 8,
+   "quads": 3,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 8,
+     "points": 8
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_54_hair_00071_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 6,
+   "quads": 2,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_55_hair_00074_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 4,
+   "quads": 1,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_56_hair_00079_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 284,
+   "quads": 188,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 278,
+     "points": 278
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_57_hair_00081_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 4,
+   "quads": 1,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    }
+   ]
+  },
+  {
+   "safe_name": "hair_spring_Spring_58_hair_00083_p0",
+   "category": "头发-摇摆束",
+   "group": "hair",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 393,
+   "quads": 233,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 18,
+     "points": 18
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 27,
+     "points": 27
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 18,
+     "points": 18
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 280,
+     "points": 280
+    }
+   ]
+  },
+  {
+   "safe_name": "skirt_Spring_59_skirt_p0",
+   "category": "衣服-裙摆",
+   "group": "skirt",
+   "source": "base",
+   "method": "faceted+quadsimp+sheet(ruffle)",
+   "budget_target": 312,
+   "control_points": 2302,
+   "quads": 1798,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 525,
+     "points": 525
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 218,
+     "points": 218
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 86,
+     "points": 86
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 456,
+     "points": 456
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "target": 24,
+     "points": 24
+    },
+    {
+     "comp": 4,
+     "route": "quadsimp",
+     "target": 51,
+     "points": 51
+    },
+    {
+     "comp": 5,
+     "route": "quadsimp",
+     "target": 20,
+     "points": 20
+    },
+    {
+     "comp": 5,
+     "route": "quadsimp",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 6,
+     "route": "quadsimp",
+     "target": 8,
+     "points": 8
+    },
+    {
+     "comp": 7,
+     "route": "quadsimp",
+     "target": 14,
+     "points": 14
+    },
+    {
+     "comp": 8,
+     "route": "quadsimp",
+     "target": 14,
+     "points": 14
+    },
+    {
+     "comp": 9,
+     "route": "quadsimp",
+     "target": 6,
+     "points": 6
+    },
+    {
+     "comp": 10,
+     "route": "quadsimp",
+     "target": 10,
+     "points": 10
+    },
+    {
+     "comp": 11,
+     "route": "quadsimp",
+     "target": 11,
+     "points": 11
+    },
+    {
+     "comp": 12,
+     "route": "quadsimp",
+     "target": 13,
+     "points": 13
+    },
+    {
+     "comp": 13,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 14,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 15,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 16,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 17,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 18,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 19,
+     "route": "quadsimp",
+     "target": 4,
+     "points": 4
+    },
+    {
+     "comp": 20,
+     "route": "faceted",
+     "target": 52,
+     "points": 52
+    },
+    {
+     "comp": 21,
+     "route": "faceted",
+     "target": 54,
+     "points": 54
+    },
+    {
+     "comp": 22,
+     "route": "faceted",
+     "target": 54,
+     "points": 54
+    },
+    {
+     "comp": 23,
+     "route": "faceted",
+     "target": 53,
+     "points": 53
+    },
+    {
+     "comp": 3,
+     "route": "sheet(ruffle)",
+     "target": 555,
+     "points": 555
+    }
+   ]
+  },
+  {
+   "safe_name": "tail_Spring_60_whale_tail_p0",
+   "category": "配饰-鲸尾",
+   "group": "tail",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 54,
+   "control_points": 317,
+   "quads": 305,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 196,
+     "points": 196
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 58,
+     "points": 58
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "target": 63,
+     "points": 63
+    }
+   ]
+  },
+  {
+   "safe_name": "ribbon_Spring_61_ribbon_left_loop_p0",
+   "category": "配饰-丝带",
+   "group": "ribbon",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 74,
+   "quads": 71,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 74,
+     "points": 74
+    }
+   ]
+  },
+  {
+   "safe_name": "ribbon_Spring_62_ribbon_right_loop_p0",
+   "category": "配饰-丝带",
+   "group": "ribbon",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 30,
+   "control_points": 97,
+   "quads": 93,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 97,
+     "points": 97
+    }
+   ]
+  },
+  {
+   "safe_name": "ribbon_Spring_63_ribbon_left_tail_p0",
+   "category": "配饰-丝带",
+   "group": "ribbon",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 54,
+   "control_points": 275,
+   "quads": 266,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 95,
+     "points": 95
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 142,
+     "points": 142
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "target": 38,
+     "points": 38
+    }
+   ]
+  },
+  {
+   "safe_name": "ribbon_Spring_64_ribbon_right_tail_p0",
+   "category": "配饰-丝带",
+   "group": "ribbon",
+   "source": "base",
+   "method": "quadsimp",
+   "budget_target": 54,
+   "control_points": 184,
+   "quads": 173,
+   "components": [
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "target": 72,
+     "points": 72
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "target": 88,
+     "points": 88
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "target": 23,
+     "points": 23
+    }
+   ]
+  }
+ ],
+ "replacements": [
+  {
+   "unit": "lower_body_Body_p1",
+   "mode": "components",
+   "order": [
+    5,
+    6,
+    0,
+    2,
+    3,
+    4,
+    1
+   ],
+   "components": [
+    {
+     "comp": 5,
+     "route": "blob",
+     "blob_level": 2,
+     "target": 26,
+     "points": 26,
+     "quads": 24
+    },
+    {
+     "comp": 6,
+     "route": "blob",
+     "blob_level": 2,
+     "target": 26,
+     "points": 26,
+     "quads": 24
+    },
+    {
+     "comp": 0,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 205,
+     "points": 205,
+     "quads": 188
+    },
+    {
+     "comp": 2,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 147,
+     "points": 147,
+     "quads": 138
+    },
+    {
+     "comp": 3,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 8,
+     "points": 8,
+     "quads": 3
+    },
+    {
+     "comp": 4,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 21,
+     "points": 21,
+     "quads": 12
+    },
+    {
+     "comp": 1,
+     "route": "quadsimp",
+     "blob_level": null,
+     "target": 165,
+     "points": 165,
+     "quads": 159
+    }
+   ],
+   "expected": {
+    "control_points": 598,
+    "quads": 548
+   }
+  }
+ ]
+}
