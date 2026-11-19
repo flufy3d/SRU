@@ -312,7 +312,7 @@ def render_clipped(view_ctrl: np.ndarray, cam, trim: np.ndarray,
 
     返回 depth (H,W, inf 未覆盖)、patch (H,W, -1 未覆盖)。不经过 sru.golden。
     """
-    from .. import patch as patch_mod
+    from ..core import patch as patch_mod
 
     h, w = int(cam.height), int(cam.width)
     depth = np.full((h, w), np.inf, dtype=np.float64)

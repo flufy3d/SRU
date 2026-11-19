@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sru.raster import Camera, look_at
-from sru.scenes import teapot, torus
-from sru import quantize
-from sru.reference import render_reference, hole_metrics
-from sru import golden, patch
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot, torus
+from sru.core import quantize
+from sru.scene.reference import render_reference, hole_metrics
+from sru.core import golden, patch
 
 
 def _cam(eye=(0.0, 2.2, 4.0)):

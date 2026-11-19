@@ -3,8 +3,9 @@ from functools import lru_cache
 import numpy as np
 import pytest
 
-from sru import golden, quantize, scenes
-from sru.raster import Camera, look_at
+from sru.core import golden, quantize
+from sru.scene import scenes
+from sru.scene.raster import Camera, look_at
 
 
 def _scene(name):

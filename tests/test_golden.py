@@ -5,23 +5,23 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sru import golden, patch, quantize
-from sru.raster import Camera, look_at
-from sru.scenes import teapot, torus
+from sru.core import golden, patch, quantize
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot, torus
 
-GOLDEN_PATH = Path(__file__).resolve().parents[1] / "sru" / "golden.py"
+GOLDEN_PATH = Path(__file__).resolve().parents[1] / "sru" / "core" / "golden.py"
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKED_FILES = [
-    REPO_ROOT / "sru" / "golden.py",
-    REPO_ROOT / "sru" / "normal.py",
-    REPO_ROOT / "sru" / "zbuffer.py",
+    REPO_ROOT / "sru" / "core" / "golden.py",
+    REPO_ROOT / "sru" / "core" / "normal.py",
+    REPO_ROOT / "sru" / "core" / "zbuffer.py",
     # M1.8 可见性一级：微四边形填充与接缝缝合（与硬件对应，同样不允许浮点）
-    REPO_ROOT / "sru" / "fill.py",
-    REPO_ROOT / "sru" / "stitch.py",
+    REPO_ROOT / "sru" / "core" / "fill.py",
+    REPO_ROOT / "sru" / "core" / "stitch.py",
 ]
-PATCH_PATH = REPO_ROOT / "sru" / "patch.py"
+PATCH_PATH = REPO_ROOT / "sru" / "core" / "patch.py"
 PATCH_FLOAT_WHITELIST = {"eval_float", "max_ctrl_step", "bspline_to_bezier"}
 
 
@@ -225,18 +225,6 @@ def test_reciprocal_error_bound():
     rel_e = _recip_relative_error(ds)
     worst = int(rel_e.argmax())
     assert float(rel_e[worst]) <= bound, (int(ds[worst]), float(rel_e[worst]))
-
-
-def test_golden_perf_smoke():
-    import subprocess, sys
-    repo = str(Path(__file__).resolve().parents[1])
-    proc = subprocess.run(
-        [sys.executable, "scripts/perf_smoke.py", "--width", "400", "--height", "300", "--limit", "5.0"],
-        capture_output=True, text=True, timeout=120, cwd=repo,
-    )
-    print(proc.stdout)
-    print(proc.stderr)
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_render_golden_runs():

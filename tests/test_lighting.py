@@ -17,12 +17,13 @@ import inspect
 import numpy as np
 import pytest
 
-from sru import dsm, lighting, shade, xp
+from sru.core import xp
+from sru.shading import dsm, lighting, shade
 from sru.asset.format import SruAsset
 from sru.asset.stencil import build_stencils
-from sru.raster import Camera, look_at
+from sru.scene.raster import Camera, look_at
 from tests.test_shade import mat
-from tests.test_golden_stencil import grid_case
+from tests.test_stencil_render import grid_case
 
 WHITE565 = (31 << 11) | (63 << 5) | 31
 

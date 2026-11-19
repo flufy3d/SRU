@@ -20,7 +20,7 @@ from typing import Iterable, List, Optional
 
 import numpy as np
 
-# 与 scripts/m4_1_mtoon_params.py 同一套规则（那边是给人看的调查脚本）。
+# 与 M4.1 的调查脚本（已删）同一套规则。
 CATEGORY_RULES = (
     ("eye", ("eye", "iris", "pupil", "sclera", "cornea",
              "眼白", "虹膜", "瞳孔", "眼睛")),
@@ -87,7 +87,7 @@ def _material_row(model, mat_index: int, category: str, shade_class: str,
     scf = [float(x) for x in (list(mat.shade_color_factor or [0.5, 0.5, 0.5])
                               + [0.5, 0.5, 0.5])[:3]]
     # 线性空间的「阴影色 / 底色」。shadeMultiplyTexture 与底色贴图是同一张
-    # （见 scripts/m4_1_mtoon_params.py 的 same_as_base 列）时这是精确的；
+    # （见 M4.1 调查脚本的 same_as_base 列）时这是精确的；
     # 不同时这里退化成系数近似，代价写进结果文档。
     base_tex = (int(mat.base_color_texture)
                 if mat.base_color_texture is not None else None)

@@ -1,10 +1,10 @@
 import numpy as np
 import pytest
 
-from sru import patch, normal, golden, quantize
-from sru.reference import analytic_normal, analytic_tangents
-from sru.raster import Camera, look_at
-from sru.scenes import teapot, torus
+from sru.core import patch, normal, golden, quantize
+from sru.scene.reference import analytic_normal, analytic_tangents
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot, torus
 
 
 def test_normal_from_tangents_unit_length():

@@ -1,6 +1,7 @@
 """M2.5 离线烘焙：从面片表面沿法线对原网格求交，烘焙标量位移、颜色与 alpha。
 
-本模块是离线资产工具（允许浮点与 scipy）。运行时（`sru/fill.py`、`sru/golden.py`）
+本模块是离线资产工具（允许浮点与 scipy）。运行时（`sru/core/fill.py`、
+`sru/core/golden.py`）
 只读量化后的整数贴图。
 
 约定
@@ -32,7 +33,7 @@ import numpy as np
 from PIL import Image
 from scipy.spatial import cKDTree
 
-# 与 scripts/m2_5_eval.py 共用的验收镜头（胸像 = 主验收镜头）
+# 与 tools/evaluate_bake.py 共用的验收镜头（胸像 = 主验收镜头）
 PRESETS = {
     "full": ((0.0, 0.90, 3.40), (0.0, 0.90, 0.0), 30.0),
     "upper": ((0.0, 1.40, 1.75), (0.0, 1.40, 0.0), 30.0),
@@ -42,24 +43,6 @@ PRESETS = {
 N_MAX = 64
 LEVELS = (1, 2, 4, 8, 16, 32, 64)
 COLOR_BY_COMPONENT = True
-# M2.49：取色候选范围。
-#   "nearest"（默认）= 每个纹素在本分量内独立找最近原三角形（逐位不变）；
-#   "region"         = 先给每个面片在**原网格的连通区域**里定一个取色范围（见
-#                      `sru/asset/colorregion.py`），纹素只在区域 + 一圈余量里找最近点。
-COLOR_MODE = "nearest"
-# M2.50：颜色的取色位置。
-#   "base"（默认）= 在**未位移**的面片曲面点 S(u,v) 上取色（逐位不变）；
-#   "displaced"   = 在渲染时该 (u,v) 实际落到的点 P = S + d·n 上取色。d 由定稿后的
-#                   位移贴图 / 边列 / 顶点样本按渲染器的整数公式重建（`sample_disp_code`）。
-# 粗笼时 S 离原网格有 1 mm 甚至几 mm，多层结构（裙摆内外层、蝴蝶结内折、嘴缝折回面、
-# 相邻发束）上最近点会落到错的层；P 在原网格表面 0.1–0.3 mm 以内，也没有歧义。
-COLOR_SAMPLE = "base"
-# 位移后的点离「本分量最近原三角形」超过这个距离（mm）时计数：说明位移没有把它送到
-# 表面上（钉 0 的开放边界附近、射线打空的地方）。只记录，仍取最近点。
-COLOR_SAMPLE_MAX_MM = 0.5
-# 法线同向保护的松弛量（mm）：同向候选只要不比最近点远出这么多就优先用同向的。
-# 硬性只取同向会把单面薄片（丝带/发片整片法线可能与面片相反）的纹素扔到几毫米外。
-COLOR_SAMPLE_FACE_SLACK_MM = 0.2
 COLOR_CONST_RANGE = 3.0  # 片内颜色极差不超过这么多灰度级时存成常数色片
 COLOR_UV_INSET_TEXELS = 1.0  # 取色的 UV 向所在三角形的重心收 1 个纹素（见 closest_uv）
 DISP_CAP_MM = 4.0           # 射线距离上限（每方向）的兜底值：只在没有几何信息时用
@@ -260,7 +243,7 @@ def patch_normal_color_points(C, n):
 def dense_row(grid, stride: int = N_MAX):
     """一张 (L,L) 贴图按金模型的多级取样放大到 (stride,stride)。
 
-    与 `scripts/m2_5_eval.py::dense_maps` / `BakeResult.dense` 同一个下标公式
+    与 `tools/evaluate_bake.py::dense_maps` / `BakeResult.dense` 同一个下标公式
     （`li = j*L//stride`，最近邻），保证烘焙侧看到的贴图与渲染时逐位相同。
     """
     a = np.asarray(grid, dtype=np.int64)
@@ -278,7 +261,7 @@ def _edge_samples_single(a, step, pids, vu, vv, de, disp_zero=128):
     同一个 Q16 有理数（`u_q16 = round(i·65536/L)`），所以取样逐位相同
     （`tests/test_m2_50_displaced_color.py` 用端到端的深度差验证）。
     """
-    from .. import fill as _fill
+    from ..core import fill as _fill
 
     peid = np.asarray(de["patch_edge_id"], dtype=np.int64)
     pflip = np.asarray(de["patch_edge_flip"], dtype=bool)
@@ -340,7 +323,7 @@ def sample_disp_code(dense, step, patch_id, u_q16, v_q16, disp_edge=None,
     内部直接调用 `fill._sample_attr_q16`（片内双线性）与 `_edge_samples_single`
     （边列 / 顶点样本 / 钉 0），与 `fill.prepare` 的取样路径同一套整数运算。
     """
-    from .. import fill as _fill
+    from ..core import fill as _fill
 
     pids = np.zeros(np.shape(u_q16), dtype=np.int64)
     a = np.asarray(_fill._sample_attr_q16(dense[None], pids, u_q16, v_q16),
@@ -699,71 +682,6 @@ def closest_uv(points, tri_pos, tri_uv, tree, k: int = 6, chunk: int = 2048,
             uv = cen + dv * np.clip(1.0 - inset / np.maximum(ln, 1e-12), 0.0, 1.0)
         out[s:e] = uv
     return out
-
-
-def closest_uv_checked(points, tri_pos, tri_uv, tri_n, tree, face_n,
-                       k: int = 8, inset: float = 0.0, max_mm=None,
-                       face_slack_mm: float = 0.2):
-    """带两条几何保护的最近点取色（M2.50 的 `displaced` 取色用）。
-
-    1. **法线同向**：命中的三角形法线应与面片法线同向（`dot > 0`）。最近的那一个
-       不同向、而同向的候选里又有**距离相差不超过 `face_slack_mm`** 的时候，取同向
-       里最近的那个（`n_switched`）；否则保留最近的那个（`n_opposite`）。
-       加这条「松弛」是实测的必要条件：单面薄片（丝带、发片）的整片法线可能整体
-       与面片相反，硬性只取同向会把纹素扔到几毫米外的另一个三角形上（丝带实测
-       最近点距离 p50 从 0.1 mm 涨到 3.1 mm，颜色误差 3.2 → 21）。M2.40 也测过
-       硬性同向过滤变差（褶边 7.28 → 8.32）。
-    2. **距离**：位移后的点到最近点的距离超过 `max_mm` 时计数（`n_far`），仍取最近点。
-
-    返回 `(uv, dist (K,), info)`；`dist` 是被选中的三角形的最近点距离（米）。
-    `inset` 与 `closest_uv` 同一个含义。
-    """
-    n = int(points.shape[0])
-    uv = np.zeros((n, 2), dtype=np.float64)
-    dist = np.zeros(n, dtype=np.float64)
-    info = {"n_opposite": 0, "n_switched": 0, "n_far": 0}
-    if n == 0 or tri_pos.shape[0] == 0:
-        return uv, dist, info
-    k = int(min(max(k, 1), tri_pos.shape[0]))
-    slack = float(face_slack_mm) * 1e-3
-    for s in range(0, n, 2048):
-        e = min(s + 2048, n)
-        p = points[s:e]
-        _d, idx = tree.query(p, k=k)
-        if k == 1:
-            idx = np.asarray(idx)[:, None]
-        idx = np.asarray(idx, dtype=np.int64)
-        tp = tri_pos[idx]
-        a = tp[:, :, 0, :]; b = tp[:, :, 1, :]; c = tp[:, :, 2, :]
-        pb = p[:, None, :]
-        bary = _closest_bary(pb, a, b, c)
-        q = bary[..., 0:1] * a + bary[..., 1:2] * b + bary[..., 2:3] * c
-        d2 = ((q - pb) ** 2).sum(-1)
-        pick0 = d2.argmin(axis=1)
-        same = np.einsum("nkc,nc->nk", tri_n[idx], face_n[s:e]) > 0.0
-        d2s = np.where(same, d2, np.inf)
-        have = same.any(axis=1)
-        rows = np.arange(p.shape[0])
-        d0 = np.sqrt(d2[rows, pick0])
-        d_s = np.sqrt(d2s[rows, np.where(have, d2s.argmin(axis=1), 0)])
-        take_same = have & (d_s <= d0 + slack)
-        pick = np.where(take_same, d2s.argmin(axis=1), pick0)
-        info["n_switched"] += int((take_same & (pick != pick0)).sum())
-        info["n_opposite"] += int((~have).sum())
-        dd = np.sqrt(d2[rows, pick])
-        if max_mm is not None:
-            info["n_far"] += int((dd > float(max_mm) * 1e-3).sum())
-        bb = bary[rows, pick]
-        tt = tri_uv[idx[rows, pick]]
-        u = np.einsum("nc,ncd->nd", bb, tt)
-        if inset > 0.0:
-            cen = tt.mean(axis=1)
-            dv = u - cen
-            ln = np.linalg.norm(dv, axis=1, keepdims=True)
-            u = cen + dv * np.clip(1.0 - inset / np.maximum(ln, 1e-12), 0.0, 1.0)
-        uv[s:e] = u
-        dist[s:e] = dd
-    return uv, dist, info
 
 
 def _fill_invalid(a, valid):
@@ -1446,12 +1364,8 @@ def _build_shared_edge_arrays(edge_tab, levels, edge_lines, corner_val, need_edg
     return cols, lens, estep, vdisp, vstep, stats
 
 
-def _color_candidates(p, ui, u, c, offsets, comp_cache, color_mode, region_index):
-    """该片取色用的原网格三角形（限制在本分量 / 本连通区域）。
-
-    与 M2.49 之前的写法逐字相同，只是抽成函数，供 `base` 与 `displaced` 两条取色
-    路径共用（两条路径的候选集合必须一样，否则对比的就不是「取色位置」）。
-    """
+def _color_candidates(p, ui, u, c, offsets, comp_cache):
+    """该片取色用的原网格三角形（限制在本分量内）。"""
     ct, cu, ctree = c["col_tris"], c["col_uv"], c["col_tree"]
     if COLOR_BY_COMPONENT and c["col_comp"] is not None and u.cage_comp is not None:
         pc = tuple(np.unique(np.asarray(u.cage_comp, dtype=np.int64)[
@@ -1463,23 +1377,7 @@ def _color_candidates(p, ui, u, c, offsets, comp_cache, color_mode, region_index
                                if int(msk.sum()) >= 1 else None)
         if comp_cache[key] is not None:
             ct, cu, ctree = comp_cache[key]
-    if color_mode == "region":
-        regs = region_index.get(ui)
-        reg = regs[p - offsets[ui]] if regs is not None else None
-        if reg is not None and len(reg):
-            ct = c["col_tris"][reg]
-            cu = c["col_uv"][reg]
-            ctree = cKDTree(ct.mean(axis=1))
     return ct, cu, ctree
-
-
-def _tri_normals(tri_pos):
-    """(T,3,3) 三角形 -> (T,3) 单位法线（叉积顺序无关，只用来判同向）。"""
-    t = np.asarray(tri_pos, dtype=np.float64)
-    if t.shape[0] == 0:
-        return np.zeros((0, 3), dtype=np.float64)
-    n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
-    return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-30)
 
 
 def _encode_color_map(rgbf, L):
@@ -1500,28 +1398,8 @@ def _encode_color_map(rgbf, L):
     return out, is_const
 
 
-def displaced_color_points(C, L, disp_map, step, patch_id, disp_edge=None):
-    """一片的颜色格点：未位移曲面点 S、渲染器法线 n、位移后的点 P = S + d·n。
-
-    `disp_map` 是该片的 (L,L) 位移贴图（存储顺序），`step` 是它的 Q16 步长。
-    `S` / `n` / `P` 都是 (L,L,3)，下标顺序与 `patch_grid_color_points` 相同。
-    """
-    L = int(L)
-    S = patch_grid_color_points(C, L)
-    nrm = patch_normal_color_points(C, L)
-    i = np.arange(L, dtype=np.int64)
-    tq = (i * 65536 + (L // 2)) // L          # 第 i 个纹素在参数 i/L 的 Q16 值
-    uq = np.repeat(tq, L)
-    vq = np.tile(tq, L)
-    code, st = sample_disp_code(dense_row(disp_map, N_MAX), int(step), patch_id,
-                                uq, vq, disp_edge)
-    d_m = (code.astype(np.float64) - 128.0) * st.astype(np.float64) / 65536.0
-    P = S.reshape(-1, 3) + d_m[:, None] * nrm.reshape(-1, 3)
-    return S, nrm, P.reshape(L, L, 3)
-
-
-def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
-                      region_index, return_alpha: bool = False):
+def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache,
+                      return_alpha: bool = False):
     """一个面片的颜色格点（**未位移**曲面点上的最近点取色，float RGB）。
 
     与 M2.40 以来的内联代码逐位相同，只是把「取样」与「编码」拆开：
@@ -1529,8 +1407,7 @@ def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
     """
     # 格点按金模型的取样约定取参数 i/L（见 patch_grid_color_points）。
     S = patch_grid_color_points(C_all[p], int(L))
-    ct, cu, ctree = _color_candidates(p, ui, u, c, offsets, comp_cache, color_mode,
-                                      region_index)
+    ct, cu, ctree = _color_candidates(p, ui, u, c, offsets, comp_cache)
     tw = c["tex"][0].shape[1] if c["tex"][0] is not None else 1
     uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8,
                     inset=COLOR_UV_INSET_TEXELS / float(tw))
@@ -1541,111 +1418,21 @@ def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
     return rgb
 
 
-def _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
-                     region_index, return_alpha: bool = False):
+def _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,
+                     return_alpha: bool = False):
     """一个面片的颜色贴图（**未位移**曲面点上的最近点取色，M2.40 以来的做法）。
 
     返回 (RGB565 (L,L), 是否常数色片)；`return_alpha=True` 时再返回 8 位 alpha
     格点 (L,L)（M4.4：MASK / BLEND 材质的贴图 alpha）。OPAQUE 不调用这条。
     """
     out = _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache,
-                            color_mode, region_index, return_alpha=return_alpha)
+                            return_alpha=return_alpha)
     if return_alpha:
         rgbf, alpha = out
         cmap, is_const = _encode_color_map(rgbf, int(L))
         return cmap, is_const, np.clip(np.rint(alpha), 0, 255).astype(np.uint8)
     cmap, is_const = _encode_color_map(out, int(L))
     return cmap, is_const
-
-
-def _bake_displaced_colors(res: BakeResult, units, patch_unit, offsets, ctx, C_all,
-                           pending, only_units, comp_cache, color_mode, region_index,
-                           edge_tab, verbose=False):
-    """M2.50：在**位移后的曲面点** P = S(u,v) + d·n 上取色。
-
-    位移 d 由定稿并量化后的贴图 / 边列 / 顶点样本按渲染器的整数公式重建
-    （`sample_disp_code`，内部调用 `fill` 的取样函数）；方向用解析法线
-    `patch_normal_color_points`（与金模型 `cross(∂/∂u, ∂/∂v)` 同向，即烘焙射线方向）。
-
-    两条只用几何的保护（见 `closest_uv_checked`）：命中三角形必须与面片法线同向；
-    距离超过 `COLOR_SAMPLE_MAX_MM` 的纹素计数。结果写进 `res.color`（存储顺序）。
-    """
-    P = int(res.levels.shape[0])
-    de = disp_edge_payload(res) if edge_tab is not None else None
-    n_tot = 0
-    n_opp = 0
-    n_sw = 0
-    n_far = 0
-    d_s = []          # 位移后点到原网格的距离（1/8 抽样）
-    d_b = []          # 未位移曲面点（S）到原网格的距离（1/8 抽样，同口径对照）
-    by_unit = {}
-    ncache = {}
-    for p in pending:
-        L = int(res.levels[p])
-        ui = int(patch_unit[p]); u = units[ui]; c = ctx[ui]
-        if only_units is not None and u.safe_name not in only_units:
-            color = np.full((L, L), rgb_to_565(np.array([[200, 200, 200]]))[0],
-                            np.uint16)
-            res.color[p] = to_storage_order(color)
-            res.color_const[p] = True
-            continue
-        S, nrm, Pd = displaced_color_points(C_all[p], L, res.disp[p],
-                                            int(res.step_q16[p]), p, de)
-        pts = Pd.reshape(-1, 3)
-        ct, cu, ctree = _color_candidates(p, ui, u, c, offsets, comp_cache,
-                                          color_mode, region_index)
-        key = (ui, id(ct))
-        if color_mode == "region" or key not in ncache:
-            ncache[key] = _tri_normals(ct)
-        tw = c["tex"][0].shape[1] if c["tex"][0] is not None else 1
-        uv, dist, info = closest_uv_checked(pts, ct, cu, ncache[key], ctree,
-                                            nrm.reshape(-1, 3), k=8,
-                                            inset=COLOR_UV_INSET_TEXELS / float(tw),
-                                            max_mm=COLOR_SAMPLE_MAX_MM)
-        n_tot += int(pts.shape[0])
-        n_opp += int(info["n_opposite"])
-        n_sw += int(info["n_switched"])
-        n_far += int(info["n_far"])
-        if (p % 8) == 0:
-            d_s.append(dist[::8])
-            _uvb, distb, _ib = closest_uv_checked(
-                S.reshape(-1, 3)[::8], ct, cu, ncache[key], ctree,
-                nrm.reshape(-1, 3)[::8], k=8,
-                inset=COLOR_UV_INSET_TEXELS / float(tw), max_mm=None)
-            d_b.append(distb)
-        rgb, _a = _sample_tex(c["tex"], uv)
-        cmap, is_const = _encode_color_map(rgb.astype(np.float64), L)
-        res.color[p] = to_storage_order(cmap)
-        res.color_const[p] = is_const
-        st_u = by_unit.setdefault(u.safe_name,
-                                  {"texels": 0, "opposite": 0, "switched": 0, "far": 0})
-        st_u["texels"] += int(pts.shape[0])
-        st_u["opposite"] += int(info["n_opposite"])
-        st_u["switched"] += int(info["n_switched"])
-        st_u["far"] += int(info["n_far"])
-        if verbose and (p + 1) % 1000 == 0:
-            print(f"[bake] color {p + 1}/{len(pending)} level {L}")
-    res.stats["color_sample"] = {
-        "mode": "displaced",
-        "max_mm": float(COLOR_SAMPLE_MAX_MM),
-        "texels": int(n_tot),
-        "opposite_fallback": int(n_opp),
-        "opposite_frac": (float(n_opp) / n_tot) if n_tot else 0.0,
-        "face_switched": int(n_sw),
-        "face_switched_frac": (float(n_sw) / n_tot) if n_tot else 0.0,
-        "face_slack_mm": float(COLOR_SAMPLE_FACE_SLACK_MM),
-        "far": int(n_far),
-        "far_frac": (float(n_far) / n_tot) if n_tot else 0.0,
-        "dist_patch_p50_mm": float(np.percentile(np.concatenate(d_s), 50) * 1000.0)
-        if d_s else 0.0,
-        "dist_patch_p95_mm": float(np.percentile(np.concatenate(d_s), 95) * 1000.0)
-        if d_s else 0.0,
-        "dist_base_p50_mm": float(np.percentile(np.concatenate(d_b), 50) * 1000.0)
-        if d_b else 0.0,
-        "dist_base_p95_mm": float(np.percentile(np.concatenate(d_b), 95) * 1000.0)
-        if d_b else 0.0,
-        "by_unit": by_unit,
-    }
 
 
 def _unit_uv_area_per_mm2(ctx):
@@ -1685,7 +1472,7 @@ def _color_from_ref(ref, L):
 
 
 def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
-                      only_units, comp_cache, color_mode, region_index, opts,
+                      only_units, comp_cache, opts,
                       d16=None, hit16=None, verbose=False, dump_path=None):
     """M2.55/M2.58：每片两个等级——颜色内容自适应、位移内容自适应。
 
@@ -1737,8 +1524,7 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
                                       max_level, opts.get("texel_slack", 4.0)))
         Lr = int(min(max(int(caps[p]), 1), max_level))
         Lref[p] = Lr
-        rgbf = _bake_color_float(p, ui, u, c, C_all, Lr, offsets, comp_cache,
-                                 color_mode, region_index)
+        rgbf = _bake_color_float(p, ui, u, c, C_all, Lr, offsets, comp_cache)
         ref[p] = np.clip(np.rint(rgbf), 0, 255).astype(np.uint8)
         Lc = content_level(rgbf, opts["content_max"], opts["content_rms"])
         # M2.58：非「常数色」的片给一个全局颜色等级下限（见 levels.DEFAULTS 注释）。
@@ -1811,33 +1597,13 @@ def _intrinsic_levels(units, patch_unit, offsets, ctx, C_all, levels,
     return levels, ref, Lref, recolor, stats, np.array(Ldisp, dtype=np.int64)
 
 
-def _clamp_edge_rings(d, tol_mm: float):
-    """M2.62：把一片位移贴图的最外一圈夹到「里面一圈」的 ±tol（逐点）。
-
-    `d` 是内部格点 (v,u)，单位米。边界那一圈是共享边列/角点样本的唯一来源；
-    实测手部边界圈的位移误差是片内的 6 倍（p95 0.90 对 0.13 mm），整片沿轮廓
-    鼓包就来自这里，而边界值与内圈在同一参数上应该连续。
-    """
-    tol = float(tol_mm) * 1e-3
-    d = np.array(d, dtype=np.float64, copy=True)
-    for (oi, ii) in (((slice(None), 0), (slice(None), 1)),
-                     ((slice(None), -1), (slice(None), -2)),
-                     ((0, slice(None)), (1, slice(None))),
-                     ((-1, slice(None)), (-2, slice(None)))):
-        inner = d[ii]
-        d[oi] = np.clip(d[oi], inner - tol, inner + tol)
-    return d
-
-
 def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                levels=None, budget: int = 5000, verbose=True,
                only_units=None, shared_edges: bool = False,
                cap_mode=None, diag_rays: bool = False,
-               color_mode: str = None, color_sample: str = None,
                level_rule: str = "view", level_opts: dict | None = None,
                cap_max_mm: float | None = None,
                same_face_hits: bool | None = None,
-               edge_clamp_mm: float | None = None,
                hit_proj_tol_mm: float | None = None,
                proj_iters: int = 0) -> BakeResult:
     """烘焙整套资产。
@@ -1850,22 +1616,9 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     ``same_face_hits``（M2.58）：`_ray_search` 的「命中面法线必须与射线同向」
     规则（M2.47 第 1 条）。None = 现状（共享边模式 True、其余 False）；False = 关掉
     这条规则（闭合网格 / 控制笼在曲面外侧时需要，M2.57 第 2 节第 9 条）。
-
-    ``edge_clamp_mm``（M2.62）：共享边模式下，把每片最外一圈夹到「里面一圈」的
-    取值范围 ±该容差。None = 不做（默认，输出逐位不变）。边界圈是边列/角点样本的
-    唯一来源，实测它在贴近轮廓处的误差比片内大一个量级（0.90 对 0.13 mm p95），
-    直接落成每个面片沿轮廓的一个小鼓包。
     """
     P = int(C_all.shape[0])
     names = unit_name_table(model)
-    if color_mode is None:
-        color_mode = COLOR_MODE
-    if color_mode not in ("nearest", "region"):
-        raise SystemExit(f"未知取色模式 {color_mode!r}（只能是 nearest 或 region）")
-    if color_sample is None:
-        color_sample = COLOR_SAMPLE
-    if color_sample not in ("base", "displaced"):
-        raise SystemExit(f"未知取色位置 {color_sample!r}（只能是 base 或 displaced）")
     if cap_mode is None:
         cap_mode = DISP_CAP_MODE
     per_patch = (str(cap_mode) == "patch")
@@ -1931,13 +1684,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                        col_comp=col_comp)
 
     comp_cache = {}
-    # M2.49 可选：沿原网格连通区域的取色（先建好每片的候选三角形区域）
-    region_index = {}
-    region_stats = None
-    if color_mode == "region":
-        from .colorregion import build_regions
-        region_index, region_stats = build_regions(units, patch_unit, offsets,
-                                                   C_all, ctx, verbose=verbose)
     # 试点 16x16：位移（后续放大到各等级）、无交点比例
     d16 = np.zeros((P, PILOT_N, PILOT_N))
     hit16 = np.zeros((P, PILOT_N, PILOT_N), dtype=bool)
@@ -2050,7 +1796,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         levels, intrinsic_ref, _lref, intrinsic_recolor, intrinsic_stats, disp_levels = \
             _intrinsic_levels(
                 units, patch_unit, offsets, ctx, C_all, levels, only_units,
-                comp_cache, color_mode, region_index, opts, d16=d16, hit16=hit16,
+                comp_cache, opts, d16=d16, hit16=hit16,
                 verbose=verbose, dump_path=(Path(_dump) if _dump else None))
         ldiff_before = {}
         ldiff_after = {}
@@ -2060,7 +1806,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
 
     disp_l: List[np.ndarray] = []
     color_l: List[np.ndarray] = []
-    color_pending: List[int] = []
     alpha_l: List[np.ndarray] = []
     step_q16 = np.zeros(P, dtype=np.int64)
     max_disp = np.zeros(P, dtype=np.float64)
@@ -2092,14 +1837,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             lim = min(lim, float(np.max(np.abs(d0))))
         if per_patch:
             d = np.clip(d, -lim, lim)
-        if shared_edges and edge_clamp_mm is not None and float(edge_clamp_mm) > 0.0 and Ld > 1:
-            # M2.62：外一圈（边列/角点的来源）夹到「里面一圈」的取值范围。
-            # 空手部实测：片内位移的误差 p95 0.13 mm，而边界 0.90 mm——射线在贴近
-            # 轮廓处擦过曲面打到远处（61% 的试点纹素是 nohit 回退），边界那一圈
-            # 的估计误差比内圈大一个量级。边界值必须与内圈连续，否则每片在轮廓上
-            # 各自鼓起一个包。夹的是「不许比相邻内圈超出 tol」，不是压平。
-            tol = float(edge_clamp_mm)
-            d = _clamp_edge_rings(d, tol)
         coons_amp.append(float(np.max(np.abs(d))) / max(float(np.max(np.abs(d0))), 1e-12)
                          if np.any(d0) else 1.0)
         p2p = float(np.ptp(d)) * 1000.0
@@ -2138,23 +1875,15 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
                                    np.uint16))
             alpha_l.append(np.full((L, L), 255, np.uint8))
             continue
-        if color_sample == "displaced":
-            # M2.50：颜色要等位移贴图 / 边列 / 顶点样本全部定稿并量化之后再烘
-            # （见 `_bake_displaced_colors`），这里先占位。
-            color_l.append(None)
-            color_pending.append(p)
+        if (intrinsic_recolor is not None and bool(intrinsic_recolor[p])):
+            # M2.55：平滑把等级抬到参考等级以上 -> 在最终等级上重烘
+            cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache)
+        elif intrinsic_ref is not None and intrinsic_ref[p] is not None:
+            cmap, cc = _encode_color_map(_color_from_ref(intrinsic_ref[p], L), L)
         else:
-            if (intrinsic_recolor is not None and bool(intrinsic_recolor[p])):
-                # M2.55：平滑把等级抬到参考等级以上 -> 在最终等级上重烘
-                cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,
-                                            color_mode, region_index)
-            elif intrinsic_ref is not None and intrinsic_ref[p] is not None:
-                cmap, cc = _encode_color_map(_color_from_ref(intrinsic_ref[p], L), L)
-            else:
-                cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache,
-                                            color_mode, region_index)
-            color_const[p] = cc
-            color_l.append(cmap)
+            cmap, cc = _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache)
+        color_const[p] = cc
+        color_l.append(cmap)
         if c["opaque"]:
             alpha_l.append(np.full((L, L), 255, np.uint8))
         else:
@@ -2164,8 +1893,7 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
             a16 = np.where(hit16[p], 255, 0).astype(np.float64)
             cov = np.clip(np.rint(_upsample(a16, L)), 0, 255)
             _cm, _cc, am = _bake_base_color(p, ui, u, c, C_all, L, offsets,
-                                            comp_cache, color_mode,
-                                            region_index, return_alpha=True)
+                                            comp_cache, return_alpha=True)
             a = np.clip(np.rint(am * cov / 255.0), 0, 255).astype(np.uint8)
             if bool((a == 255).all()):
                 alpha_const[p] = True
@@ -2187,10 +1915,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         res.ray_cls = ray_cls
         res.ray_d16 = ray_d16
     res.patch_cap_mm = cap_patch.astype(np.float32)
-    if region_stats is not None:
-        # 只有非默认模式才写进 META，保证默认（nearest）输出逐位不变。
-        res.stats["color_mode"] = color_mode
-        res.stats["color_region"] = region_stats
     if shared_edges and edge_tab is not None:
         cols, lens, estep, vdisp, vstep, est = _build_shared_edge_arrays(
             edge_tab, np.asarray(disp_levels), edge_lines, corner_val, need_edge)
@@ -2211,12 +1935,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
     res.disp = [to_storage_order(x) for x in res.disp]
     res.color = [to_storage_order(x) for x in res.color]
     res.alpha = [to_storage_order(x) for x in res.alpha]
-    if color_sample == "displaced":
-        # 位移贴图到这里才是渲染时读到的样子（存储顺序 + 量化 + 边写回），
-        # 颜色因此放到最后烘：每个纹素在它**渲染时会落到的三维点**上取色。
-        _bake_displaced_colors(res, units, patch_unit, offsets, ctx, C_all,
-                               color_pending, only_units, comp_cache, color_mode,
-                               region_index, edge_tab, verbose=verbose)
     by_unit = {}
     for ui, u in enumerate(units):
         sel = np.asarray(patch_unit) == ui
@@ -2281,12 +1999,6 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         # 只在 intrinsic 规则下写，保证默认（view）资产逐位不变。
         res.stats["level_rule"] = "intrinsic"
         res.stats["intrinsic_levels"] = intrinsic_stats
-    if color_sample == "displaced":
-        # 位移贴图到这里才是渲染时读到的样子（存储顺序 + 量化 + 边写回），
-        # 颜色因此放到最后烘：每个纹素在它**渲染时会落到的三维点**上取色。
-        _bake_displaced_colors(res, units, patch_unit, offsets, ctx, C_all,
-                               color_pending, only_units, comp_cache, color_mode,
-                               region_index, edge_tab, verbose=verbose)
     return res
 
 
@@ -2314,7 +2026,7 @@ def to_storage_order(grid):
 
 def screen_area_all(C_all, presets=PRESETS, w=800, h=600):
     """三个镜头下每片控制点包围盒的像素面积，取最大。"""
-    from ..raster import look_at
+    from ..scene.raster import look_at
 
     P = int(C_all.shape[0])
     best = np.zeros(P, dtype=np.float64)

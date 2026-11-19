@@ -1023,7 +1023,7 @@ def read_sru(path) -> SruAsset:
 
 
 def scene_to_asset(scene, name: str = "scene") -> SruAsset:
-    from sru import quantize
+    from sru.core import quantize
 
     ctrl_q, index, basis = quantize.quantize_scene(scene)
     ctrl_q = np.asarray(ctrl_q, dtype=np.int64)
@@ -1046,7 +1046,7 @@ def scene_to_asset(scene, name: str = "scene") -> SruAsset:
 
 
 def asset_to_scene(asset: SruAsset):
-    from sru.scenes import PatchScene
+    from sru.scene.scenes import PatchScene
 
     basis_codes = np.asarray(asset.patch_basis).reshape(-1)
     if basis_codes.size == 0:

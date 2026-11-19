@@ -14,8 +14,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sru import dsm, golden, quantize, shadow, shade, xp
-from sru.raster import Camera, look_at
+from sru.core import golden, quantize, xp
+from sru.shading import dsm, shadow, shade
+from sru.scene.raster import Camera, look_at
 
 UP = np.array([0.0, 1.0, 0.0])
 BOX_LO = np.array([-0.40, 0.30, -0.30])

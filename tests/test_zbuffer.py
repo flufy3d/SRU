@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
 
-from sru import golden, zbuffer, quantize
-from sru.raster import Camera, look_at
-from sru.scenes import teapot, torus
+from sru.core import golden, zbuffer, quantize
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot, torus
 
 
 @pytest.fixture(scope="session")

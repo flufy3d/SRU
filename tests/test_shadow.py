@@ -12,8 +12,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sru import golden, quantize, shade, shadow, xp
-from sru.raster import Camera, look_at
+from sru.core import golden, quantize, xp
+from sru.shading import shade, shadow
+from sru.scene.raster import Camera, look_at
 
 UP = np.array([0.0, 1.0, 0.0])
 GROUND = np.array([0.0, 0.0, 0.0])

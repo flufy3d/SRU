@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from sru import golden
+from sru.core import golden
 
 
 def test_gbuffer_pack_unpack_roundtrip_scalar():
@@ -39,9 +39,9 @@ def test_gbuffer_total_bits():
 
 
 def test_gbuffer_frame_fields():
-    from sru.raster import Camera, look_at
-    from sru.scenes import teapot
-    from sru import quantize
+    from sru.scene.raster import Camera, look_at
+    from sru.scene.scenes import teapot
+    from sru.core import quantize
     cam = Camera(width=64, height=48, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
     frame = quantize.render_scene(teapot(), cam, rate=1.0, k_cap=2)
     assert frame.gbuffer.shape == (48, 64)

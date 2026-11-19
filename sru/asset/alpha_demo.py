@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .. import shade
+from ..shading import shade
 from .format import SruAsset
 from .stencil import build_stencils
 

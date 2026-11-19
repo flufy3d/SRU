@@ -16,9 +16,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sru import lighting, shade, xp
+from sru.core import xp
+from sru.shading import lighting, shade
 from sru.asset.alpha_demo import build_demo_asset
-from sru.raster import Camera, look_at
+from sru.scene.raster import Camera, look_at
 
 W, H = 240, 100
 
@@ -115,7 +116,7 @@ def test_alpha_zero_casts_no_shadow():
 def test_bake_patch_returns_texture_alpha():
     """烘焙低层：`bake_patch` 的 alpha 来自贴图（不是只有命中 mask）。"""
     from sru.asset import bake as bk
-    from tests.test_asset_bake import _flat_patch_ctrl, _height_mesh
+    from tests.test_bake import _flat_patch_ctrl, _height_mesh
     C = _flat_patch_ctrl()
     V, T = _height_mesh()
     tex = (np.full((8, 8, 3), 128, np.uint8), np.full((8, 8), 100, np.uint8))

@@ -12,12 +12,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sru import control_update as C
-from sru import motion as M
+from sru.rig import control_update as C
+from sru.rig import motion as M
 
 REPO = Path(__file__).resolve().parents[1]
 ASSET_PATH = REPO / "tmp" / "m3_1_mingyue.sru"
-CONTROL_UPDATE_PATH = REPO / "sru" / "control_update.py"
+CONTROL_UPDATE_PATH = REPO / "sru" / "rig" / "control_update.py"
 
 
 # --------------------------------------------------------------------------- #

@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sru import motion as M
-from sru import spring as SP
+from sru.rig import motion as M
+from sru.rig import spring as SP
 
 REPO = Path(__file__).resolve().parents[1]
 ASSET_PATH = REPO / "tmp" / "m3_1_mingyue.sru"

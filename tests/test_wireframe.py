@@ -3,16 +3,14 @@
 都用 2×2 / 5×5 的合成编号图，不渲染资产，1 秒内跑完。
 """
 
-import importlib.util
 from pathlib import Path
 
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location(
-    "m2_41_wireframe", REPO / "scripts" / "m2_41_wireframe.py")
-wf = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(wf)
+
+from tools import wireframe as wf
+
 
 
 def test_boundary_masks_2x2():

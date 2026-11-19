@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from sru import quantize
-from sru.raster import Camera, look_at
-from sru.scenes import teapot, torus
+from sru.core import quantize
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot, torus
 
 
 def _cam():

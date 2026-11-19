@@ -6,8 +6,8 @@ import json
 
 import numpy as np
 
-from sru import clips, ipad
-from sru.motion import DIM_INDEX, NUM_DIMS
+from sru.rig import clips, ipad
+from sru.rig.motion import DIM_INDEX, NUM_DIMS
 
 
 def test_parse_livelink_packet():

@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL = REPO.parent / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 
 # 烘焙等级下限（按材质类别）。compile_asset 与离线实验工具共用同一张表，
-# 改这里就是改生产规则；scripts/m2_42_rd.py 只读它，不自带例外表。
+# 改这里就是改生产规则；tools/cage/rd.py 只读它，不自带例外表。
 BAKE_LEVEL_FLOORS = {
     "头发-主发块": 32, "头发-摇摆束": 32, "衣服-上身": 32, "衣服-下身": 32,
     "衣服-裙摆": 32, "配饰": 32, "配饰-丝带": 32, "配饰-鲸尾": 32,
@@ -69,8 +69,8 @@ def visible_levels(asset, margin: int = 2, min_level: int = 1):
     夹在 [1, 64]。完全不可见的片给 1（常数色/零位移）。
     """
     import numpy as np
-    from .. import golden, quantize
-    from ..raster import Camera, look_at
+    from ..core import golden, quantize
+    from ..scene.raster import Camera, look_at
     from .bake import PRESETS
 
     P = int(asset.num_patches)
@@ -149,9 +149,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                   verbose: bool = False, bake: bool = True,
                   bake_units=None, disp_edge: str = "shared",
                   cage_dir: Path | None = None, fit_dir: Path | None = None,
-                  color_mode: str = "nearest", color_sample: str = "base",
                   level_rule: str = "intrinsic", level_opts: dict | None = None,
-                  edge_clamp_mm: float | None = None,
                   shade_mtoon: bool = False) -> SruAsset:
     """编译整套资产。
 
@@ -164,17 +162,12 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
     ``cage_dir`` / ``fit_dir``：读哪个笼目录与拟合目录（M2.48 的逐零件混合档位）。
     默认 `tmp/cage_grid/<budget>` / `tmp/fit/<budget>`。
 
-    ``color_sample``：颜色取在哪个位置上（M2.50）。``"base"``（默认）= 未位移的面片
-    曲面点，输出逐位不变；``"displaced"`` = 位移后该 (u,v) 实际落到的点。
-
     ``level_rule``：每片贴图等级怎么定（M2.53/M2.63）。``"intrinsic"``（**默认**）=
     只由该片自己的几何与贴图/位移内容决定（`sru.asset.levels`），不使用任何零件名；
     ``"view"`` = 三个预设镜头的可见像素包围盒 + 类别下限表（旧规则，要复现旧资产时显式传）。
     """
     if disp_edge not in ("zero", "shared"):
         raise SystemExit(f"未知 --disp-edge {disp_edge!r}（只能是 zero 或 shared）")
-    if color_sample not in ("base", "displaced"):
-        raise SystemExit(f"未知 --color-sample {color_sample!r}（只能是 base 或 displaced）")
     if level_rule not in ("view", "intrinsic"):
         raise SystemExit(f"未知 --level-rule {level_rule!r}（只能是 view 或 intrinsic）")
     shared_edges = (disp_edge == "shared")
@@ -232,7 +225,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                 raise SystemExit(f"找不到模型 {mp}；--shade-mtoon 需要读 MToon 参数")
             model = load_vrm(mp)
         from .shade_table import build_shade_materials
-        from ..shade import runtime_params
+        from ..shading.shade import runtime_params
         materials = build_shade_materials(model, units, cats)
         for row in materials:
             row["runtime"] = runtime_params(row)
@@ -385,9 +378,7 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
                              only_units=(set(bake_units) if bake_units else None),
                              shared_edges=shared_edges,
                              cap_mode=("patch" if shared_edges else None),
-                             color_mode=color_mode, color_sample=color_sample,
-                             level_rule=level_rule, level_opts=in_level_opts,
-                             edge_clamp_mm=edge_clamp_mm)
+                             level_rule=level_rule, level_opts=in_level_opts)
         bake_meta = dict(bake_res.stats)
         asset.metadata["bake"] = bake_meta
         print(f"[compile] bake: {bake_res.total_bytes()} B（全 64×64 为 "
@@ -490,20 +481,12 @@ def main(argv=None):
     ap.add_argument("--bake-units", nargs="*", default=None,
                     help="调试：只烘焙这些单元（其余存常数），用于快速迭代")
     ap.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    ap.add_argument("--color-mode", choices=("nearest", "region"), default="nearest",
-                    help="取色候选范围：nearest（默认，逐位不变）/ region（M2.49 沿原网格连通区域）")
-    ap.add_argument("--color-sample", choices=("base", "displaced"), default="base",
-                    help="取色位置：base（默认，未位移曲面，逐位不变）/ "
-                         "displaced（位移后该 (u,v) 实际落到的点，M2.50）")
     ap.add_argument("--disp-edge", choices=("zero", "shared"), default="shared",
                     help="位移边界模式：shared = 公共边共用位移（默认，M2.63 起的正式资产）；"
                          "zero = 0.4.0 旧规则（面片边界位移恒 0，复现旧资产时显式传）")
     ap.add_argument("--shade-mtoon", action="store_true",
                     help="MATERIAL 写 MToon 派生参数与运行时定点表（格式 0.5.1）；"
                          "默认不写，输出与之前逐字节相同")
-    ap.add_argument("--edge-clamp-mm", type=float, default=None,
-                    help="共享边模式下把每片最外一圈夹到里面一圈 ±该容差（mm）；"
-                         "默认 None = 不做（输出逐位不变），M2.62")
     ap.add_argument("--level-rule", choices=("view", "intrinsic"), default="intrinsic",
                     help="每片贴图等级规则：intrinsic = 只由该片自己的几何与贴图/"
                          "位移内容决定（默认，M2.63 起，不使用零件名）；"
@@ -553,9 +536,8 @@ def main(argv=None):
                           model_path=a.model, verbose=a.verbose,
                           bake=not a.no_bake, bake_units=a.bake_units,
                           disp_edge=a.disp_edge, cage_dir=a.cage_dir,
-                          fit_dir=a.fit_dir, color_mode=a.color_mode,
-                          color_sample=a.color_sample, level_rule=a.level_rule,
-                          level_opts=level_opts, edge_clamp_mm=a.edge_clamp_mm,
+                          fit_dir=a.fit_dir, level_rule=a.level_rule,
+                          level_opts=level_opts,
                           shade_mtoon=a.shade_mtoon)
     checks = verify_roundtrip(out, asset)
     meta = dict(asset.metadata)

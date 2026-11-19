@@ -15,9 +15,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sru import fill, golden, quantize, xp
-from sru.raster import Camera, look_at
-from sru.scenes import teapot
+from sru.core import fill, golden, quantize, xp
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot
 
 if not xp.cp_available():
     pytest.skip("CuPy 或显卡不可用", allow_module_level=True)

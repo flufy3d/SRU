@@ -3,7 +3,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 
-from sru import patch
+from sru.core import patch
 
 
 def _exact(ctrl, u: Fraction, v: Fraction):

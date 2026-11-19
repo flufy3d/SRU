@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from sru.scenes import SCENES
+from sru.scene.scenes import SCENES
 from .format import write_sru, scene_to_asset
 
 

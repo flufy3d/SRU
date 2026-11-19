@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sru import golden, shade, xp
+from sru.core import golden, xp
+from sru.shading import shade
 
 
 # --------------------------------------------------------------------------- #

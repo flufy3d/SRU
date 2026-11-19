@@ -8,7 +8,7 @@
   2. 归一化：包围盒中心移到原点，最长轴缩放到 `target_extent` 米（默认 1.6，
      与溟月身高同量级），比例记在返回值和资产 META 里；
   3. 按连通分量拆开，每个分量用弦收缩建纯四边控制笼（`ribbon.pair_quads` +
-     `quadsimp`，与 `scripts/m2_42_rd.py::build_quadsimp_cage` 同一套机制），
+     `quadsimp`，与 `tools/cage/rd.py::build_quadsimp_cage` 同一套机制），
      目标顶点数按分量表面积分；残留三角形写成退化四边面 `[a,b,c,c]`（规范 13.6）；
   4. 拟合：`sru.asset.fit.fit_unit`（最小二乘只动笼顶点）；
   5. 组装：`build_stencils` -> `SruAsset`（模板面片、单材质）；
@@ -53,7 +53,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 # 归一化目标：最长轴 1.6 m（溟月身高约 1.56–1.6 m，见 parts.PX_PER_M）。
 DEFAULT_EXTENT_M = 1.6
-# 建笼时折痕检测的几何常数（与 scripts/m2_42_rd.py 一致，不是按名字的例外表）
+# 建笼时折痕检测的几何常数（与 tools/cage/rd.py 一致，不是按名字的例外表）
 CREASE_ANGLE = 50.0
 CREASE_MIN_RATIO = 0.30
 CREASE_MAX_VERTS = 150
@@ -471,7 +471,7 @@ def build_cage(positions, triangles, target_points: int, verbose=False):
     """任意三角网格 -> 纯四边控制笼（无零件名/类别名/已有笼）。
 
     返回 (V (n,3), Q (m,4), crease (k,2), comp (n,) 顶点所属连通分量, rows)。
-    与 `scripts/m2_42_rd.py::build_quadsimp_cage` 同一套机制：沿非流形边拆片、
+    与 `tools/cage/rd.py::build_quadsimp_cage` 同一套机制：沿非流形边拆片、
     折痕检测、三角配对、弦收缩、极限位置贴回原曲面、残留三角形写成退化四边面、
     开放边界贴回原边界、逐面朝向对齐。
     """
@@ -755,7 +755,6 @@ def compile_obj(obj_path, texture_path=None, patches: int = 180, out: Path | Non
                              budget=patches, verbose=verbose,
                              shared_edges=shared,
                              cap_mode=("patch" if shared else None),
-                             color_mode="nearest", color_sample="base",
                              level_rule=("view" if level_rule == "uniform"
                                         else level_rule), level_opts=opts,
                              cap_max_mm=cap_max_mm,
@@ -876,7 +875,6 @@ def compile_ideal_cage(obj_path, control_obj, texture_path=None, out=None,
                              levels=np.full(P, int(level), np.int64), budget=P,
                              verbose=verbose, shared_edges=(disp_edge == "shared"),
                              cap_mode=("patch" if disp_edge == "shared" else None),
-                             color_mode="nearest", color_sample="base",
                              cap_max_mm=cap_max_mm,
                              same_face_hits=same_face_hits)
     _lc = np.log2(res.level_color()).astype(np.uint8)

@@ -8,7 +8,7 @@
 import numpy as np
 import pytest
 
-from sru import motion as M
+from sru.rig import motion as M
 
 
 MOUTH_GROUP_EXPECTED = (
