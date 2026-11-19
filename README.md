@@ -23,7 +23,7 @@ SRU 的软件金模型和板卡输出都与它比较。
 
 ## 当前状态
 
-M0–M4 与关卡 G4 已完成。详细结论见 [总览](docs/overview.md) 与各子系统的现状文档；
+M0–M4 与关卡 G3、G4 已完成。详细结论见 [总览](docs/overview.md) 与各子系统的现状文档；
 计划书第四节保留每个里程碑的产出/验收原文。
 
 | 阶段 | 内容 | 状态 |
@@ -33,6 +33,7 @@ M0–M4 与关卡 G4 已完成。详细结论见 [总览](docs/overview.md) 与�
 | M2 | 资产编译器（溟月 VRM → 面片资产） | ✅ 2026-11-18。正式资产 16 128 片 / 19 446 点 / 15.1 MB；三镜头 IoU 0.986 / 1.000 / 0.991，表情转移 40/40（[asset-compiler](docs/asset-compiler.md)） |
 | M3 | 动画与驱动（18 维、iPad、身体动作） | ✅ 2026-11-18。控制点更新 18/18、摇摆骨骼、片段回放、带位移孔洞 0.0345%、Motion State v1.1.0；iPad 真机未测（[animation](docs/animation.md)） |
 | M4 | 材质、光照、阴影 | ✅ 2026-11-19。全整数 MToon 着色、单层阴影、深度阴影 N=8（默认）、贴图 alpha 随机覆盖；统一入口 `sru/shading/lighting.py::render_lit`（[shading-shadow](docs/shading-shadow.md)） |
+| G3 | 运动中有无接缝、孔洞、蒙皮错误 | ✅ 2026-11-19 用户决定直接标记通过（[animation](docs/animation.md)） |
 | G4 | 画质是否值得上硬件 | ✅ 2026-11-19 用户看图通过；七机位 IoU 0.914–0.995、MAE 7.15–10.56（[shading-shadow](docs/shading-shadow.md) 第 6 节） |
 | M5 | RTL 与仿真 | 未开始；在另一台装有 FPGA 工具的机器上做（[rtl-handoff](docs/rtl-handoff.md)） |
 | M6 | 上板 | 未开始 |
