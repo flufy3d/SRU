@@ -42,9 +42,8 @@ uv pip install -r requirements.txt
 uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
 ```
 
-- 仿真器：计划书 M5.0 定的是 MSYS2 装 Verilator 和 Icarus Verilog。本机 2026-11-19 试装过
-  `mingw-w64-ucrt-x86_64-verilator`（5.046）和 `mingw-w64-ucrt-x86_64-iverilog`（13.0），
-  包名可用，随后按用户要求卸掉了。
+- 仿真器：用用户自备的商用仿真器（2026-11-19 用户确定，见计划书已定事项第 33 条），
+  不装 Verilator / Icarus；仿真器的选型与安装由用户负责，M5.0 只做与它对接的脚本。
 - Quartus：由用户负责，目标器件 10AX115（Arria 10 GX 1150，Catapult v3）。
 - Blender 4.5：只在重建控制笼、做建笼研究时需要；没有时相关测试会跳过。
 - 查看器：`vrm-viewer/`（Node + Vite），只在要出参考图时需要。

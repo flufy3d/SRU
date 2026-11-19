@@ -60,5 +60,5 @@
 - Blender 4.5 LTS：`D:/Tools/blender-4.5.16-windows-x64/blender.exe`。
 - 溟月模型：`../deepseek-chan-vrm/DeepSeek-chan.vrm`。
 - 临时输出放 `tmp/`（已忽略）。
-- 目前没有装 RTL 仿真器和 Quartus；M5.0 负责装仿真器，Quartus 由用户负责。
+- RTL 仿真器用用户自备的商用仿真器，Quartus 也由用户负责；本机（建模机）不装仿真器。仿真器的选型与安装不在代理的任务范围内。
 - M5 起在另一台机器上做；溟月的资产和控制笼不在仓库里，要单独拷到 `tmp/`，见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md)。

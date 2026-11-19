@@ -10,7 +10,7 @@ M5 换到有 FPGA 工具的机器后，以 RTL 综合结果为准（[rtl-handoff
 |---|---|---|
 | Microsoft Catapult v3 | Arria 10 GX 1150：约 42.7 万 ALM、1518 个 DSP 块、2713 个 M20K（约 54 Mb）、DDR4、PCIe Gen3 | 到货日期未定；规格来自社区逆向资料，到货后实测 |
 | Quartus Prime（需支持 10AX115） | Lite 版不支持 | 未安装，由用户负责 |
-| RTL 仿真器 | M5.0 用 MSYS2 装 Verilator / Icarus | 未安装 |
+| RTL 仿真器 | 用户自备的商用仿真器（M5 机器上） | 由用户负责 |
 | 目标规格 | 800×600@60，板卡无视频输出，画面经 PCIe 回传 | — |
 
 ## 2. 采样点与周期
