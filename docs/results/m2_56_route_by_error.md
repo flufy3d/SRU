@@ -42,7 +42,7 @@
     --out tmp/m256_equal.sru
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m256_equal.sru \
     --tag m256_equal --baseline tmp/m248_eval/m249_zero.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m256_equal.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m256_equal.json
 
 # 体检（只跑点名的分量，15 个，54 s）
 .venv/Scripts/python.exe -X utf8 scripts/m2_54_audit.py --asset tmp/m256_equal.sru \
@@ -227,7 +227,7 @@ dist95 = p95(max(0, d − cap))，cap = clip(0.25 × 该片控制点包围盒对
   深度 p95 掉到 151 mm（severity 28.39）——鞋头的笼在 131 点这一档折了一下。几何残差
   其实更好了（6.8→2.57 mm），坏的是单个视角的深度。**「鞋保持修好」这一条没达到。**
 
-### 4.3 完整评估（旧模式基线 `m249_zero`，`tmp/m252_judge.py`）
+### 4.3 完整评估（旧模式基线 `m249_zero`，`scripts/tools/m252_judge.py`）
 
 **55 / 77 项通过**（M2.54 是 75/77）。越线 22 项，其中 12 项是实打实的下降：
 

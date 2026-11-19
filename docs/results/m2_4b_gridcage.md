@@ -611,11 +611,11 @@ python -m pytest tests/test_cage_topology.py -q
 # 自检 + 模板一致性（89 个用例，1.0 s）
 python -m pytest tests/test_asset_stencil_roles.py -q
 # 逐单元诊断（上一轮的排查工具）
-python tmp/diag_units.py 5000 face
+python scripts/tools/diag_units.py 5000 face
 # 本轮拓扑诊断
-python tmp/m24d_test_clean.py
-python tmp/m24d_diag_nm.py
-python tmp/m24d_bangs.py
+python scripts/tools/m24d_test_clean.py
+python scripts/tools/m24d_diag_nm.py
+python scripts/tools/m24d_bangs.py
 ```
 
 日志：`tmp/m24d_cage5000.log`、`tmp/m24d_fit5000.log`、`tmp/m24d_compile5000.log`、
@@ -852,7 +852,7 @@ fov 30°，纵向覆盖 y 0.93..1.87（头顶 1.741、腰 1.0 都在画面内）
 - 格式从 `0x00020001` 升到 `0x00020002`，新增 **PATCH mode=2**：每片只存邻域索引
   （规范顺序）+ 16 个行模板号，行局部索引移到 STENCIL 模板表里，不再逐片存；
   mode=1 仍可读（同 major.minor 互读）。规范见 `docs/spec/asset-format-v0.md` 4.2 节。
-- 5000 档实测（本轮从文件头重新测量，`tmp/chunks.py`）：行模板 **2886** 张
+- 5000 档实测（本轮从文件头重新测量，`scripts/tools/chunks.py`）：行模板 **2886** 张
   （`compile` 输出 `row_templates: 2886`）；PATCH 261,963 B + STENCIL 75,020 B =
   **336,983 B**（2.70 Mb）。上一轮文档记的「模板 2949 张 / 337,592 B」与本次运行差
   2,886 张 / 336,983 B，原因是那张表测的是更早一次的笼（拟合前），以本次为准。
@@ -1015,7 +1015,7 @@ M2.4b（上一轮）改了三处，其余工作区改动来自更早的轮次：
 
 ### 1. 可推广性摸底
 
-做法（`tmp/m2_4e_survey.py`）：对每个类别逐分量 `ribbon.pair_quads` → `quadsimp.build_mesh`，
+做法（`scripts/tools/m2_4e_survey.py`）：对每个类别逐分量 `ribbon.pair_quads` → `quadsimp.build_mesh`，
 统计四边形比例、剩余三角形、非流形边、边界捏点；再各自单独收缩到原顶点数的 40% / 25% / 15%
 （`quadsimp.simplify` + `fit_limit_to_surface`），量 `residual_to_original` 的中位与 95 分位（毫米）。
 残差按分量顶点数加权平均。原始数据：`tmp/m2_4e_survey.json`。
@@ -1059,7 +1059,7 @@ M2.4b（上一轮）改了三处，其余工作区改动来自更早的轮次：
   - **口内牙**：15% 时残差 4.7 mm，牙齿要靠边界点数，维持旧分配。
 
 **线框图**（收缩到 25%，线框叠在原网格的浅色面上，正面 + 侧面）：
-`tmp/m2_4e_wire_upper.png` / `m2_4e_wire_skirt.png` / `m2_4e_wire_accessory.png`（`tmp/m2_4e_wire.py` 生成）。
+`tmp/m2_4e_wire_upper.png` / `m2_4e_wire_skirt.png` / `m2_4e_wire_accessory.png`（`scripts/tools/m2_4e_wire.py` 生成）。
 
 **这三张图不可用，如实记下**：我写的临时 z-buffer 光栅器（在 tmp/ 里，不在产品代码里）对
 上衣/裙摆的曲面填充大部分没落进帧内（只有几条被放大的三角形），深度缓冲因此是空的，
@@ -1080,7 +1080,7 @@ M2.4b（上一轮）改了三处，其余工作区改动来自更早的轮次：
 - `--no-split-patches` / `--no-weight`：第 4 节与权重的对照开关。
 
 **权重**：`Mesh.weight` 乘在收缩代价上（越小越先被抽掉）。数值来自原网格在三个验收镜头里的
-可见像素（`tmp/m2_4e_vis.py`，输出 `tmp/m2_4e_visibility.json`）：
+可见像素（`scripts/tools/m2_4e_vis.py`，输出 `tmp/m2_4e_visibility.json`）：
 
 | 类别 | 胸像参考像素 | 占比 | 权重 |
 |---|---:|---:|---:|
@@ -1182,7 +1182,7 @@ bind：分组在 τ=0.0202 时自然停在 4799 点，头发只拿到 2463 点�
 - 拓扑清理拆出的额外顶点 **560 → 174**（`pinch_vertices_split` 127、`verts_added` 174），
   这就是第 19 条里「减少拓扑清理拆出的顶点」要的那部分，省下约 390 点。
 
-同样总点数下的对照（`tmp/m2_4e_split_focus.py`，逐分量单独收缩）：
+同样总点数下的对照（`scripts/tools/m2_4e_split_focus.py`，逐分量单独收缩）：
 
 | 分量 | 目标 | 不拆 实际 / 残差中位/p95 | 拆 实际 / 残差中位/p95 |
 |---|---:|---|---|
@@ -1274,9 +1274,9 @@ python scripts/m2_4b_eval.py                      # 三镜头 + 重出 docs/imag
 1. **`simplify_group` 的 `floors` 不约束「预消三角形」阶段。** 该阶段对所有分量调
    `simplify(m, target=1e9, remove_tris=True)`，一个纯三角形的小片会被削到 3 个顶点，
    低于传进来的下限 4；本轮头发设的下限合计 4188 点也因此没有生效（实际只拿到 2463 点）。
-   最小复现：`tmp/m2_4e_floors.py`（两片：160 点四边条带 floors=140、144 点三角片 floors=4；
+   最小复现：`scripts/tools/m2_4e_floors.py`（两片：160 点四边条带 floors=140、144 点三角片 floors=4；
    实测第二片剩 3 点，断言失败）。建议把 floors 传进这一阶段，或在阶段内按分量保留下限。
-2. **上衣/后脑/眼白/身体皮肤在 15%~40% 处卡死**（`tmp/m2_4e_stuck.py`：上衣 4878 点时还有 533 条
+2. **上衣/后脑/眼白/身体皮肤在 15%~40% 处卡死**（`scripts/tools/m2_4e_stuck.py`：上衣 4878 点时还有 533 条
    可规划的弦，但 `_apply` 全部被不变量拒绝；剩余 232 个三角形也消不掉）。不是崩溃，是「网格本身
    没有可收缩的合法弦」。如果希望这类大片壳也能减，需要允许「四边面塌成三角形」或成片重网格化，
    那是新功能，不是修 bug。
@@ -1479,12 +1479,12 @@ python scripts/m2_6_rig.py --budgets 5000
 没有新缺陷。一处**行为**需要调用方注意：`simplify_group` 在分量卡住时会带着 `total > target`
 返回（本轮「唇 + 眼白」那份 149 点的预算实际给了 286 点：眼白两只各 137 点，唇 12 点）。
 调用方必须自己检查总数；本轮每次建笼都在终端打印总数，最终 8185 在 8200 以内。
-最小复现：`tmp/m2_4f_floors2.py`（两片都卡住时请求 149 点、实得 286 点）。
+最小复现：`scripts/tools/m2_4f_floors2.py`（两片都卡住时请求 149 点、实得 286 点）。
 
 
 ### 嘴：为什么中性表情下露出口内
 
-`tmp/m2_4f_mouth.py` 取 x=0 的竖直剖面，原网格 vs 我们的笼（Catmull–Clark 细分两次），
+`scripts/tools/m2_4f_mouth.py` 取 x=0 的竖直剖面，原网格 vs 我们的笼（Catmull–Clark 细分两次），
 图在 `tmp/m2_4f_mouth.png`。原网格里唇的截面在 z≈0.345 处是一小圈（上下唇合起来 17.9 mm 高），
 口内壁在它后面 3 mm。旧路线（ring 40 点 + 拟合）把唇笼往前拉了 7 mm、上下拉成 12 mm 的环，
 唇和脸之间裂开一条缝，正面就看见口内壁的红色。
@@ -1513,7 +1513,7 @@ python scripts/m2_6_rig.py --budgets 5000
 - 鼻单元 7 点没有动。它不在脸部混淆的前五项里；鼻子的问题是形状（鼓包）不是类别，
   加点只能让鼓包更圆。按任务给的「并进脸皮」也没做：两者在原网格里是分开的 mesh（不同
   primitive），并进同一个 `simplify_group` 只会让它分到 4~10 点，不会更好。
-- 脸皮用弦收缩做了**离线实测**，没有接进默认配置（`tmp/m2_4f_faceskin.py`，结果
+- 脸皮用弦收缩做了**离线实测**，没有接进默认配置（`scripts/tools/m2_4f_faceskin.py`，结果
   `tmp/m2_4f_faceskin.json`）：原网格 3391 顶点、四边形比例 0.957、1 个流形片。
 
 | 目标点数 | 实际 | 残差中位 / p95 mm |
@@ -1528,7 +1528,7 @@ python scripts/m2_6_rig.py --budgets 5000
 
 ### 刘海：15041 px 是什么
 
-`tmp/m2_4f_hairdiff.py` 把脸部镜头的参考类别图与我们的类别图相减，按连通块列出来
+`scripts/tools/m2_4f_hairdiff.py` 把脸部镜头的参考类别图与我们的类别图相减，按连通块列出来
 （`tmp/m2_4f_hairdiff.png` 右栏红色）。参考里主发块 118,950 px，我们画成主发块 101,697 px，
 缺 27,242 px。缺的像素去向：
 

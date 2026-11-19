@@ -20,7 +20,7 @@
 
 ```bash
 # A：脸部近景红点的定向检测与归因
-.venv/Scripts/python.exe -X utf8 tmp/m249_face_red.py \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m249_face_red.py \
     tmp/m248_reduced.sru tmp/m247_zero.sru tmp/m248_d1.sru
 
 # B：孤立色点 + 两个近景（已并入 m2_48_eval，默认镜头就包含近景）
@@ -35,7 +35,7 @@
     --out-root tmp/rd49/region --skip-images
 
 # D：三格图
-.venv/Scripts/python.exe -X utf8 tmp/m249_cmp.py --old tmp/m247_shared.sru \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m249_cmp.py --old tmp/m247_shared.sru \
     --new tmp/m249_region.sru --prefix m249_cmp
 ```
 
@@ -61,7 +61,7 @@
   `烘焙 vs 理想` 只有 13.6（0.7）/ 20.4（0.8）/ 13.9（1.0）；`理想 vs 参考`
   68.0 / 42.7 / 37.0，红偏均值 78 / 62 / 48（参考 3.5 / 6.0 / 6.1）。
   即：**不是烘焙最近点跳了，是这个三维点最近的贴图纹素本身就是深红**。逐点探针
-  （`tmp/m249_redprobe2.py`）里，好几个点的最近三角形是**背面**（三角形法线与视线
+  （`scripts/tools/m249_redprobe2.py`）里，好几个点的最近三角形是**背面**（三角形法线与视线
   夹角 `n·v = −0.45…−0.67`），UV 落在口缝那条画出来的线上；最近的深红例子
   `px(209,270)`：`ours=[189,12,16]`、参考 `[255,212,209]`、面片 7018、最近距离
   0.41 mm、UV `[0.315, 0.688]`、该 UV 的贴图色 `[194,58,68]`。
@@ -90,7 +90,7 @@
 - 判定：验收镜头（含两个近景）`cand ≤ base + 2`；环绕汇总按 `+2%`（写进
   `compare()`，不改原有阈值）。
 - 新增镜头：`face_closeup`（与 `m2_48_cmp.py` 的 face 同一相机，420×420）、
-  `mouth_closeup`（`tmp/exprcmp.py` 的机位：fov 4°、cy 1.45、480×480）。
+  `mouth_closeup`（`scripts/tools/exprcmp.py` 的机位：fov 4°、cy 1.45、480×480）。
 
 三份资产的数（`tmp/m248_eval/m249_{zero,shared,reduced}.json`）：
 
@@ -277,7 +277,7 @@ f1 对（`tmp/m248_reduced.sru` | `tmp/m249_f1_region.sru`）：
   代码与原来相同。META 里的 `color_mode` / `color_region` 也只在区域模式写。
 - 重新编译 `tmp/m249_default.sru`（默认参数，`--disp-edge shared`）与
   `tmp/m247_shared.sru` 比较：**两个文件整份逐字节相同**（15 604 931 B，
-  MD5 都是 `04469f7fe41b53182a8b6d7db8c6bc83`）。`tmp/m249_bitsame.py` 也能逐字段比
+  MD5 都是 `04469f7fe41b53182a8b6d7db8c6bc83`）。`scripts/tools/m249_bitsame.py` 也能逐字段比
   （脚本对列表里嵌套的 dict 会报错，最后用文件比较作为证据）。
 - 新增测试 `tests/test_m2_49_color_region.py`（2 条，合成两层薄片 + UV 接缝）。
 
@@ -291,8 +291,8 @@ f1 对（`tmp/m248_reduced.sru` | `tmp/m249_f1_region.sru`）：
 | `scripts/m2_48_eval.py` | 孤立色点指标（`color_shift_map` / `isolated_color_dots`）、`color_dots` 指标与按类别统计、两个近景镜头、`compare()` 的 `+2` 判定规则 |
 | `scripts/m2_42_rd.py` | `--color-mode` 透传、`color_dots` 指标、缓存键带颜色模式 |
 | `tests/test_m2_49_color_region.py`（新） | 2 条：两层平行薄片（最近点串层、区域不串）、UV 接缝两侧邻接连通 |
-| `tmp/m249_face_dots.py` / `tmp/m249_face_red.py` / `tmp/m249_redprobe2.py` | A 的归因与探针 |
-| `tmp/m249_cmp.py` / `tmp/m249_catcolor.py` / `tmp/m249_bitsame.py` / `tmp/m249_diag_region.py` / `tmp/m249_tune*.py` | D 的图、按类别颜色、逐位比较、区域诊断与调参 |
+| `scripts/tools/m249_face_dots.py` / `scripts/tools/m249_face_red.py` / `scripts/tools/m249_redprobe2.py` | A 的归因与探针 |
+| `scripts/tools/m249_cmp.py` / `scripts/tools/m249_catcolor.py` / `scripts/tools/m249_bitsame.py` / `scripts/tools/m249_diag_region.py` / `tmp/m249_tune*.py` | D 的图、按类别颜色、逐位比较、区域诊断与调参 |
 
 新资产（都在 `tmp/`）：`m249_region.sru`（15 632 298 B）、`m249_f1_region.sru`
 （14 621 208 B）、`m249_f1_skirt08_region.sru`（14 283 232 B）、

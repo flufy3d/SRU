@@ -57,11 +57,11 @@ C（全量测试中位 65.0 s、最好 61.5 s）**没到 60 s 目标**，原因�
     --tag m262cand --shots upper --out tmp/m262_deform_cand.json
 
 # B：手部特写（原模型 | 现正式资产 | 候选）× 双手 × 五个方向，贴图 + 面片线框
-.venv/Scripts/python.exe -X utf8 tmp/m262_hand.py --hand L
-.venv/Scripts/python.exe -X utf8 tmp/m262_hand.py --hand R
+.venv/Scripts/python.exe -X utf8 scripts/tools/m262_hand.py --hand L
+.venv/Scripts/python.exe -X utf8 scripts/tools/m262_hand.py --hand R
 # B：逐纹素/逐片的几何诊断（位移幅度、射线类别、钉 0 边、相邻等级、边界 vs 片内）
-.venv/Scripts/python.exe -X utf8 tmp/m262_hand_texels.py --tag cand --asset tmp/m262_shoe.sru
-.venv/Scripts/python.exe -X utf8 tmp/m262_hand_px.py \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m262_hand_texels.py --tag cand --asset tmp/m262_shoe.sru
+.venv/Scripts/python.exe -X utf8 scripts/tools/m262_hand_px.py \
     --assets tmp/m247_zero.sru tmp/m262_shoe.sru --labels zero cand
 # B：修后（边界圈逐点夹 0.05 mm）重编 + 整套评估 + 判定
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
@@ -70,10 +70,10 @@ C（全量测试中位 65.0 s、最好 61.5 s）**没到 60 s 目标**，原因�
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m262b.sru --tag m262b \
     --baseline tmp/m248_eval/m249_zero.json --rig --deform \
     --rig-cage-dir tmp/cage_mix/m262_shoe --rig-fit-dir tmp/fit_mix/m262_shoe
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m262b.json
-.venv/Scripts/python.exe -X utf8 tmp/m262_hand.py --cand tmp/m262b.sru --tag m262b \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m262b.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m262_hand.py --cand tmp/m262b.sru --tag m262b \
     --hand L --views back
-.venv/Scripts/python.exe -X utf8 tmp/m262_hand_px.py \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m262_hand_px.py \
     --assets tmp/m262_shoe.sru tmp/m262b.sru --labels cand fixed
 # B：默认参数逐字节回归
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
@@ -264,7 +264,7 @@ done
 `tmp/m262b.sru`：15 113 002 B（`m262_shoe` 是 15 113 001 B，多 1 B 是某条边列的
 量化步长进了一档），16128 片 / 19446 点，等级直方图不变（颜色 1:342 / 8:19 /
 16:5626 / 32:10141，位移 1:244 / 2:4 / 4:69 / 8:367 / 16:15444）。
-判定 `tmp/m252_judge.py`：**79/79 项通过**（与 `m262_shoe` 相同）。
+判定 `scripts/tools/m252_judge.py`：**79/79 项通过**（与 `m262_shoe` 相同）。
 
 逐项对比 `tmp/m248_eval/m262_shoe.json`（相对变化；只列 |变化| > 0.5% 与色点）：
 

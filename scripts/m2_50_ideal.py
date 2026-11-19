@@ -55,7 +55,7 @@ def view_camera(view):
 
 
 def world_points(frame, cam):
-    """G-buffer 的深度 -> 每个覆盖像素的三维点（与 tmp/m2_40_probe.py 同一公式）。"""
+    """G-buffer 的深度 -> 每个覆盖像素的三维点（与 scripts/tools/m2_40_probe.py 同一公式）。"""
     h, w = np.asarray(frame.depth).shape
     keep = np.asarray(frame.depth) != -1
     depth = np.asarray(frame.depth, np.float64) / 65536.0
@@ -70,7 +70,7 @@ def world_points(frame, cam):
 
 
 def build_ctx(units, model):
-    """每个类别的原网格三角形 + UV + 贴图（与 tmp/m2_40_probe.py 相同）。"""
+    """每个类别的原网格三角形 + UV + 贴图（与 scripts/tools/m2_40_probe.py 相同）。"""
     uvtex = E._unit_uv_and_tex(units, model)
     ctx = {}
     for ui, u in enumerate(units):

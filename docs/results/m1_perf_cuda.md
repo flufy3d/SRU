@@ -30,21 +30,21 @@ uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
 
 ```bash
 # 逐位一致（3 机位，第 16 / 45 帧）。第 4 个参数 cuda 时脚本会 set_backend('cuda')
-.venv/Scripts/python.exe -u tmp/bitcmp.py   D:/Projects/SRU gpu cuda
-.venv/Scripts/python.exe -u tmp/bitcmp45.py D:/Projects/SRU gpu cuda
+.venv/Scripts/python.exe -u scripts/tools/bitcmp.py   D:/Projects/SRU gpu cuda
+.venv/Scripts/python.exe -u scripts/tools/bitcmp45.py D:/Projects/SRU gpu cuda
 .venv/Scripts/python.exe -c "import numpy as np; a=np.load('tmp/bitcmp_head.npz'); b=np.load('tmp/bitcmp_gpu.npz'); print([k for k in a.files if not np.array_equal(a[k],b[k])])"
 
 # 全字段 + stats（茶壶 / 圆环 / 溟月；第 3 个参数是后端）
-.venv/Scripts/python.exe -u tmp/cudab/cmp_full_be.py D:/Projects/SRU gpucheck_cpu cpu
-.venv/Scripts/python.exe -u tmp/cudab/cmp_full_be.py D:/Projects/SRU gpucheck_gpu cuda
+.venv/Scripts/python.exe -u scripts/tools/cudab/cmp_full_be.py D:/Projects/SRU gpucheck_cpu cpu
+.venv/Scripts/python.exe -u scripts/tools/cudab/cmp_full_be.py D:/Projects/SRU gpucheck_gpu cuda
 
 # 速度：单帧（首帧 + 预热后 3 次）
-.venv/Scripts/python.exe -u tmp/cudab/bench.py cuda 0 3
-.venv/Scripts/python.exe -u tmp/cudab/bench.py cpu  0 3
+.venv/Scripts/python.exe -u scripts/tools/cudab/bench.py cuda 0 3
+.venv/Scripts/python.exe -u scripts/tools/cudab/bench.py cpu  0 3
 
 # 分阶段（每个阶段前后 sync，含传输与启动开销）
-.venv/Scripts/python.exe -u tmp/cudab/prof.py 0 cuda 3
-.venv/Scripts/python.exe -u tmp/cudab/prof.py 0 cpu  3
+.venv/Scripts/python.exe -u scripts/tools/cudab/prof.py 0 cuda 3
+.venv/Scripts/python.exe -u scripts/tools/cudab/prof.py 0 cpu  3
 
 # 30 帧 400×300 带贴图片段
 .venv/Scripts/python.exe -u scripts/m3_3_render_clip.py --textured --frames 30 --workers 4 --no-video
@@ -66,7 +66,7 @@ uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
 | 脸部近景 480×480 | 6.45 | 6.05（6.48/6.29/6.05） | **0.72**（1.12/0.72/0.72） | 1.98 | 8.4× |
 | 全身 300×400 | 1.97 | 1.83（1.93/1.98/1.83） | **0.95**（1.00/0.95/0.95） | 2.51 | 1.9× |
 
-- CPU 改前是本次开工时用同一个 `tmp/bitcmp.py` CPU 后端测的（1.73/6.45/1.97）。
+- CPU 改前是本次开工时用同一个 `scripts/tools/bitcmp.py` CPU 后端测的（1.73/6.45/1.97）。
   CPU 改后略快 2–6%，来自 `normal.py` 把 `_floor_log2` / 块浮点移位量改成整数位长
   （原来 63 次 `np.where` 循环），逐位结论不变。
 - GPU 首帧包含约 0.9 GB 贴图（位移 + 颜色，各 469 MB）上传与内核编译；同进程之后
@@ -149,11 +149,11 @@ uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
 
 ## 逐位一致（实测）
 
-1. **`tmp/bitcmp.py`（第 16 帧）与 `tmp/bitcmp45.py`（第 45 帧）**：三个机位各
+1. **`scripts/tools/bitcmp.py`（第 16 帧）与 `scripts/tools/bitcmp45.py`（第 45 帧）**：三个机位各
    patch_id / depth / u / v / rgb / keep 共 18 个数组，与基准
    `tmp/bitcmp_head.npz`、`tmp/bitcmp45_head.npz` 全部 `np.array_equal`：
    `diff []` / `diff []`。
-2. **全字段对照**（`tmp/cudab/cmp_full_be.py`，茶壶、圆环、溟月胸像）：
+2. **全字段对照**（`scripts/tools/cudab/cmp_full_be.py`，茶壶、圆环、溟月胸像）：
    `depth / patch_id / u / v / normal / gbuffer / color`（23 个数组）CPU 与 GPU
    逐位相同；`stats` 逐键相同（`writes`、`quads`、`subpatches`、`vertices`、
    `covered_pixels`、`seam_*`、`hiz_*`、`hit_rate_*`、`stencil_*` 等）。
@@ -251,7 +251,7 @@ uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
 
 ## 复核与去留（2026-11-16）
 
-独立复核：`tmp/bitcmp.py` / `tmp/bitcmp45.py` 的 CPU 与 CUDA 输出都与改动前基准逐位相同；单帧 GPU 0.66 / 0.65 / 0.89 秒，
+独立复核：`scripts/tools/bitcmp.py` / `scripts/tools/bitcmp45.py` 的 CPU 与 CUDA 输出都与改动前基准逐位相同；单帧 GPU 0.66 / 0.65 / 0.89 秒，
 CPU 1.69 / 6.44 / 1.85 秒；全量测试 365 项通过，52 秒。
 
 整段 90 帧 400×300 带贴图片段（`expression_combo`）实测：CPU 4 进程 **62 秒**，GPU 单进程 **92 秒**（批处理和多进程之前是 875 秒）。

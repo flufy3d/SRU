@@ -23,20 +23,20 @@
 
 ## 1. 口径与命令
 
-机位与 `tmp/exprcmp.py` 相同（中性表情、`deferred_color(ambient=255, diffuse=0)`，无光照）：
+机位与 `scripts/tools/exprcmp.py` 相同（中性表情、`deferred_color(ambient=255, diffuse=0)`，无光照）：
 
 ```bash
 # (a) 三组对照 + 逐单元烘焙参数
-.venv/Scripts/python.exe -X utf8 tmp/m2_40_probe.py <tag> 6 1.63 0 600 450 <asset>
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_40_probe.py <tag> 6 1.63 0 600 450 <asset>
 # (b) 只重烘一个单元、替换进内存资产再量（验参数，不用整轮编译）
-.venv/Scripts/python.exe -X utf8 tmp/m2_40_rebake.py <tag> 6 1.63 --units head_back_Head_p0 [--minlevel 32] [--nobc1]
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_40_rebake.py <tag> 6 1.63 --units head_back_Head_p0 [--minlevel 32] [--nobc1]
 #     环境变量开关：SRU_BAKE_K / SRU_BAKE_INSET / SRU_BAKE_NORM / SRU_BAKE_HIT
-.venv/Scripts/python.exe -X utf8 tmp/m2_40_oracle_map.py <tag> 6 1.63 --units ... [--conv at] [--level 64]
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_40_oracle_map.py <tag> 6 1.63 --units ... [--conv at] [--level 64]
 #     把「精确最近点在每片自己的格点上取到的颜色」编码成贴图再渲染（分离取色与重建/量化）
 # (c) 误差分布
-.venv/Scripts/python.exe -X utf8 tmp/m2_40_err.py headdress 6 1.63 0
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_40_err.py headdress 6 1.63 0
 # 单片的颜色贴图 vs 同格点理想取色（四种方向）
-.venv/Scripts/python.exe -X utf8 tmp/m2_40_patchcolor.py 8849 9243 6490
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_40_patchcolor.py 8849 9243 6490
 ```
 
 口径：参考图 `scripts/m2_5_eval.rasterize_ref`（原三角网格、逐三角形角点 UV、原 baseColor
@@ -44,8 +44,8 @@
 像素集合 = 我们覆盖 & 参考覆盖 & 我们的类别 = 参考类别 = 目标类别。
 
 表里 ① = 位移 + 烘焙颜色；② = 不带位移（`disp_map=None`）+ 烘焙颜色；③ = 带位移、不用烘焙
-贴图，按每个像素的曲面点直接到原网格同类别最近点取原贴图颜色（`tmp/face_orc.py` 的改法，
-`tmp/m2_40_probe.py`）；④ = 同 ③ 但不带位移。
+贴图，按每个像素的曲面点直接到原网格同类别最近点取原贴图颜色（`scripts/tools/face_orc.py` 的改法，
+`scripts/tools/m2_40_probe.py`）；④ = 同 ③ 但不带位移。
 
 ## 2. (a) 几何还是颜色
 

@@ -54,7 +54,7 @@
 
 ### 3.1 aa 近景按材质统计像素
 
-机位与 `tmp/exprcmp.py` 相同（fov 4°、cy 1.45、480×480、含位移），整帧按 `patch_material`
+机位与 `scripts/tools/exprcmp.py` 相同（fov 4°、cy 1.45、480×480、含位移），整帧按 `patch_material`
 统计（左原模型加表情、右我们的；原模型加表情的原网格用参考光栅化）。图
 `tmp/mouthwall_aa.png`。
 
@@ -118,7 +118,7 @@
   只有 6 张 `docs/images/m2_6_expr_*.png` 里的「我们的」一栏仍读 `tmp/mingyue_5000.sru`
   （旧资产），所以那几张图逐字节没变。
 - `tests/` 里名字含 `asset` 的测试：**208 passed**；全量 `python -m pytest`：**367 passed，48.55 s**。
-- 孤立内壁点（`tmp/lip_dot_metric.py --asset tmp/mouthwall.sru`，90 帧，800×600 胸像）：
+- 孤立内壁点（`scripts/tools/lip_dot_metric.py --asset tmp/mouthwall.sru`，90 帧，800×600 胸像）：
   **41 / 90 帧、222 像素**，修改前是 0 / 90。位置都在嘴缝正中一行（例如第 47 帧
   (393,158)–(395,158) 与 (402,158)–(404,158) 两段各 3 像素），是那条新露出来的嘴缝线在这个
   分辨率下被嘴唇边缘切成 2–5 像素的短段，不是 M2.35 那个浮在上唇正中的孤立点。原模型同一机位

@@ -34,18 +34,18 @@
 
 ```bash
 # A：手部诊断（面片表 / 射线类别 / 逐顶点位移与残差 / 覆盖与外扩）
-.venv/Scripts/python.exe -X utf8 tmp/m247_hand.py              # tmp/m247_hand_base.png
-.venv/Scripts/python.exe -X utf8 tmp/m247_hand_detail.py       # tmp/m247_hand_patches.json
-.venv/Scripts/python.exe -X utf8 tmp/m247_hand_resid.py        # tmp/m247_hand_resid.npz
-.venv/Scripts/python.exe -X utf8 tmp/m247_hand_ideal.py        # 射线类别 vs 过量
-.venv/Scripts/python.exe -X utf8 tmp/m247_angles2.py           # 45° 判据的复核
-.venv/Scripts/python.exe -X utf8 tmp/m247_var.py base opp075 opp100   # 变体（只烘 body_skin）
+.venv/Scripts/python.exe -X utf8 scripts/tools/m247_hand.py              # tmp/m247_hand_base.png
+.venv/Scripts/python.exe -X utf8 scripts/tools/m247_hand_detail.py       # tmp/m247_hand_patches.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m247_hand_resid.py        # tmp/m247_hand_resid.npz
+.venv/Scripts/python.exe -X utf8 scripts/tools/m247_hand_ideal.py        # 射线类别 vs 过量
+.venv/Scripts/python.exe -X utf8 scripts/tools/m247_angles2.py           # 45° 判据的复核
+.venv/Scripts/python.exe -X utf8 scripts/tools/m247_var.py base opp075 opp100   # 变体（只烘 body_skin）
 # A：整套资产（两次尝试：0.5 与 1.0，最终用 1.0）
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
     --out tmp/m247_shared.sru
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge zero \
     --out tmp/m247_zero.sru
-.venv/Scripts/python.exe -X utf8 tmp/m246_cmp_asset.py tmp/m246_zero.sru tmp/m247_zero.sru
+.venv/Scripts/python.exe -X utf8 scripts/tools/m246_cmp_asset.py tmp/m246_zero.sru tmp/m247_zero.sru
 .venv/Scripts/python.exe -X utf8 scripts/m2_5_eval.py --asset tmp/m247_shared.sru \
     --out-dir tmp/m247_eval/shared
 .venv/Scripts/python.exe -X utf8 scripts/m2_47_hand_cmp.py \
@@ -112,7 +112,7 @@ nohit 回退 8.5%、被「命中点必须与最近点一致」替换 10.5%。**�
 2. **「钉 0 边与非钉 0 边的过渡处」——不是主因**。外圈 \|d\| 在「钉 0 的边」和「共享的边」
    上几乎一样（0.161 vs 0.159 mm），两者都比内一圈小 2.4 倍；所以台阶来自「边界读的是
    公共边列/顶点样本，内一圈读自己的贴图」这个**取样规则本身**，不是钉 0 与共享的混用。
-3. **「45° 判据把有效公共边误钉 0」——不是**。用一份独立实现（`tmp/m247_normals.py`，
+3. **「45° 判据把有效公共边误钉 0」——不是**。用一份独立实现（`scripts/tools/m247_normals.py`，
    两侧极限法线在边上 1/4、1/2、3/4 处取最大夹角；平面网格自检 4 条边都给出 (0,0,1)）
    复核：手部 385 条边里判据钉 128 条（33%），干净口径钉 305 条（79%）——**判据比正确
    口径更宽松**，不是误钉；薄壳的折边确实应该钉 0。
@@ -464,7 +464,7 @@ IoU 从 0.9866 掉到 0.9860**，于是「相对旧 1.0」的门槛（最差 ≥
 ## 5. 旧模式逐位不变的证据
 
 新代码重编零模式 `tmp/m247_zero.sru`，与 M2.46 的 `tmp/m246_zero.sru` 逐数组比较
-（`tmp/m246_cmp_asset.py`，17 项：控制点、行模板、材质、双面、烘焙等级/步长/标志/位移/
+（`scripts/tools/m246_cmp_asset.py`，17 项：控制点、行模板、材质、双面、烘焙等级/步长/标志/位移/
 颜色/alpha、裁剪场、蒙皮权重、表情增量、邻域、模板权重）：**全部相等**；
 文件字节数也相同（13 250 473 B）。`bake_patch` 的两个新参数默认 `same_face_hits=False`、
 `opp_cap_ratio=0.0`，旧路径不传它们；`_ray_search` 的 `same_face=False` 分支与改动前

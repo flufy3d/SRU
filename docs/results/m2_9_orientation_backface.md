@@ -45,7 +45,7 @@
 ### 单面/双面
 
 **关键事实：这个 VRM 的 10 个材质全部 `doubleSided = true`。** 逐单元核对
-（`tmp/m2_9_mats.py`）：
+（`scripts/tools/m2_9_mats.py`）：
 
 ```
 Material_upper_body / lower_body / accessories / skin_unified / hair /

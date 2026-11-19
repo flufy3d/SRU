@@ -82,7 +82,7 @@ python -m sru.asset.compile --budget 5000 --disp-edge shared \
   --cage-dir tmp/cage_mix/m259_qf --fit-dir tmp/fit_mix/m259_qf --out tmp/m259_mix.sru
 python scripts/m2_48_eval.py --asset tmp/m259_mix.sru --tag m259_mix \
   --baseline tmp/m248_eval/m249_zero.json
-python tmp/m252_judge.py tmp/m248_eval/m259_mix.json
+python scripts/tools/m252_judge.py tmp/m248_eval/m259_mix.json
 
 # 测试
 python -m pytest tests/test_m2_59_quadriflow.py -q
@@ -304,7 +304,7 @@ QuadriFlow → 边界边 0），所以不是我们的导入问题。对多环/�
   （exit 127）；第三次（最终笼）跑了 **55 分钟没有输出**（CPU 时间只有约 10 分钟，
   其余在等），同时机器上还有另一个代理的整套编译（`tmp/m258_g2.sru`）和两组分量度量，
   判断是资源竞争 + 烘焙在 QF 闭合鞋笼上变慢，13:08 中止。**没有生成 `tmp/m259_mix.sru`**，
-  所以 `m2_48_eval`、`tmp/m252_judge.py`、`m2_6_rig.py --cage-dir --fit-dir` 都没跑。
+  所以 `m2_48_eval`、`scripts/tools/m252_judge.py`、`m2_6_rig.py --cage-dir --fit-dir` 都没跑。
 - 下一轮要做的：单独用一份安静的环境重跑编译（先 `--no-bake` 确认模板/绑定能过，
   再开烘焙），然后完整评估 + judge + 蒙皮/表情 40/40。装配与判据都已经就绪。
 

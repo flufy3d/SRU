@@ -61,7 +61,7 @@
 
 ## 2. 试过的路线（同一片、探针口径）
 
-探针 `tmp/m2_39_probe.py cand`（不拆片、不标折痕、与建笼同一条 `ribbon.pair_quads` +
+探针 `scripts/tools/m2_39_probe.py cand`（不拆片、不标折痕、与建笼同一条 `ribbon.pair_quads` +
 `quadsimp.simplify` 路径）：
 
 | 路线 | 点 | 片 | 我们→原 中位 / p95 / 最大 | 原→我们 中位 / p95 / 最大 | 结论 |
@@ -77,7 +77,7 @@
 - 弦收缩在 target 0 就卡住（探针 734 点 / 真实分片路径 737 点，tau 顶到 5e-3），
   不需要「给多少点」的取舍；900 点档多花 114 片换 95 分位 1.63 → 1.28 mm、
   正向最大 8.24 → 3.78 mm，预算允许。
-- **折痕开/关**（`tmp/m2_39_solo.py`，走真实的分片路径）：原模型的顶点法线在这一片上标了
+- **折痕开/关**（`scripts/tools/m2_39_solo.py`，走真实的分片路径）：原模型的顶点法线在这一片上标了
   **18 条硬边**（正好是折峰）。标折痕时 target 0 = 757 点 / 746 片（正向最大 7.46、
   反向最大 6.40 mm），不标 = 737 点 / 719 片（8.24 / 3.48 mm）；900 点档标折痕 885 点 / 862 片
   （6.63 / 3.35）对不标 864 点 / 833 片（**3.78** / 3.35）。折痕把四边配对切得不规整、
@@ -155,7 +155,7 @@ quadsimp solo: head_back_Head_p0 comp 1 -> 864 points (target 900，tau 2.00e-05
   `tmp/expr_headdress_after.png`，修改前同机位 `tmp/expr_headdress_before.png`。
   这一机位下褶边占满画面上缘：修改前（右半）是一条连续鼓包、褶子之间没有凹陷；
   修改后能数出一个个独立的褶子，折峰之间的阴影与原模型一致。
-- 着色近景对照（`tmp/zoomcmp.py`，两个视角 = 正面 + 侧上方 (0.8, 0.2, 0.6)，fov 8°）：
+- 着色近景对照（`scripts/tools/zoomcmp.py`，两个视角 = 正面 + 侧上方 (0.8, 0.2, 0.6)，fov 8°）：
   `tmp/zoom_headdress_after.png`，修改前 `tmp/zoom_headdress_before.png`。
   侧上方那一格里修改前是一圈光滑的波浪带，修改后是分开的手风琴褶。
 - 单元本身的几何（三个正交投影，颜色按 y）：`tmp/m2_39_unit_views.png`。

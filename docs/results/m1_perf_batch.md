@@ -18,17 +18,17 @@ stats 都一致，全量测试 360 项通过（46.2 s）。金模型仍然只有
 
 ```bash
 # 逐位一致（3 个机位：胸像 400x300 / 脸部近景 480x480 / 全身 300x400，第 16 帧）
-.venv/Scripts/python.exe -u tmp/bitcmp.py D:/Projects/SRU/tmp/head_tree head    # 基准（已存在 tmp/bitcmp_head.npz）
-.venv/Scripts/python.exe -u tmp/bitcmp.py D:/Projects/SRU new
+.venv/Scripts/python.exe -u scripts/tools/bitcmp.py D:/Projects/SRU/tmp/head_tree head    # 基准（已存在 tmp/bitcmp_head.npz）
+.venv/Scripts/python.exe -u scripts/tools/bitcmp.py D:/Projects/SRU new
 .venv/Scripts/python.exe -c "import numpy as np; a=np.load('tmp/bitcmp_head.npz'); b=np.load('tmp/bitcmp_new.npz'); print([k for k in a.files if not np.array_equal(a[k],b[k])])"
 
 # 分阶段计时（无剖析器开销）
-.venv/Scripts/python.exe -u tmp/m1perf/prof.py 3
+.venv/Scripts/python.exe -u scripts/tools/m1perf/prof.py 3
 
 # 全字段 / 非模板路径 / 中间结果 / 弦高准则 对照（脚本在 tmp/m1perf/，不入库）
-.venv/Scripts/python.exe -u tmp/m1perf/cmp_full.py <root> <tag>      # 茶壶、圆环、溟月：depth/patch/u/v/normal/gbuffer/color + stats
-.venv/Scripts/python.exe -u tmp/m1perf/cmp_prep.py <root> <tag> <cam> # prepare+stitch 的 q0..q3/qpatch/qsub/qlocal/qseam/qpad、subs、缝合统计、seam_pairs
-.venv/Scripts/python.exe -u tmp/m1perf/cmp_chord.py <root> <tag>     # chord_px 路径
+.venv/Scripts/python.exe -u scripts/tools/m1perf/cmp_full.py <root> <tag>      # 茶壶、圆环、溟月：depth/patch/u/v/normal/gbuffer/color + stats
+.venv/Scripts/python.exe -u scripts/tools/m1perf/cmp_prep.py <root> <tag> <cam> # prepare+stitch 的 q0..q3/qpatch/qsub/qlocal/qseam/qpad、subs、缝合统计、seam_pairs
+.venv/Scripts/python.exe -u scripts/tools/m1perf/cmp_chord.py <root> <tag>     # chord_px 路径
 
 # 全量测试
 .venv/Scripts/python.exe -m pytest -q
@@ -44,7 +44,7 @@ stats 都一致，全量测试 360 项通过（46.2 s）。金模型仍然只有
 | 脸部近景 480×480 | 7.52 / 8.09 / 8.34 | **7.52** | 6.34 / 6.55 / 6.47 | **6.34** |
 | 全身 300×400 | 11.77 / 11.94 / 12.01 | **11.77** | 1.95 / 2.04 / 2.03 | **1.95** |
 
-分阶段（胸像机位，`tmp/m1perf/prof.py` 3 次取小，稳态 = 同进程第二帧起）：
+分阶段（胸像机位，`scripts/tools/m1perf/prof.py` 3 次取小，稳态 = 同进程第二帧起）：
 
 | 阶段 | 改前 | 改后 | 变化 |
 |---|---|---|---|
@@ -120,13 +120,13 @@ stats 都一致，全量测试 360 项通过（46.2 s）。金模型仍然只有
 
 ## 逐位一致（实测）
 
-1. **`tmp/bitcmp.py` 的 18 个数组全部 `np.array_equal`**（胸像 / 脸部近景 / 全身，
+1. **`scripts/tools/bitcmp.py` 的 18 个数组全部 `np.array_equal`**（胸像 / 脸部近景 / 全身，
    patch_id、depth、u、v、rgb、keep）：`mismatch []`。
-2. **补测的字段**（`tmp/m1perf/cmp_full.py`）：`frame.normal`、`frame.gbuffer`、
+2. **补测的字段**（`scripts/tools/m1perf/cmp_full.py`）：`frame.normal`、`frame.gbuffer`、
    `frame.color`，以及 stats 里的 `writes` / `quads` / `subpatches` / `vertices` /
    `discarded` / `bitwidth_splits` / `k_histogram` / `hiz_*` / `hit_rate_*` 等全部一致
    （三个机位 + 茶壶 + 圆环，逐键比较 JSON，`diff {}`）。
-3. **中间结果**（`tmp/m1perf/cmp_prep.py`，三个机位各一份）：`prep.q0/q1/q2/q3`、
+3. **中间结果**（`scripts/tools/m1perf/cmp_prep.py`，三个机位各一份）：`prep.q0/q1/q2/q3`、
    `qpatch`、`qsub`、`qlocal`、`qseam`、`qpad`、`prep.subs`、`prep.seam_pairs`，
    以及 `prep.stitch`（`triangles`、`interfaces`、`degenerate`、`corner_triangles`、
    `common_dev_hist`、`endpoint_*`、`raise_power_*`）与 `prep.stats` 全部逐位相同。

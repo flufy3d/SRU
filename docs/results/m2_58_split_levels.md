@@ -32,14 +32,14 @@ SRU_INTRINSIC_DUMP=tmp/m258_g1.npz .venv/Scripts/python.exe -X utf8 -m sru.asset
     --budget 5000 --disp-edge shared --level-rule intrinsic \
     --disp-max-mm 0.02 --disp-rms-mm 0.006 --out tmp/m258_g1.sru
 # B：三组阈值的等级直方图与位移字节（离线重算，同一份试点场）
-.venv/Scripts/python.exe -X utf8 tmp/m258_disp_scan.py --dump tmp/m258_g1.npz \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m258_disp_scan.py --dump tmp/m258_g1.npz \
     --asset tmp/m258_g1.sru
 # D1：完整评估 + 判定（对旧规则 1.0 基线）
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m258_g1.sru \
     --tag m258_g1 --baseline tmp/m248_eval/m249_shared.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m258_g1.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m258_g1.json
 # D1：字节拆分
-.venv/Scripts/python.exe -X utf8 tmp/m258_bytes.py --asset tmp/m258_g1.sru \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m258_bytes.py --asset tmp/m258_g1.sru \
     --json tmp/m258_g1_bytes.json
 # B：另外两组阈值（只跑三个验收镜头 + 两个近景，不跑环绕）
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
@@ -57,14 +57,14 @@ SRU_INTRINSIC_DUMP=tmp/m258_g1.npz .venv/Scripts/python.exe -X utf8 -m sru.asset
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m258_reduced.sru \
     --tag m258_reduced --baseline tmp/m248_eval/m249_zero.json --rig --deform \
     --rig-cage-dir tmp/cage_mix/m253_final --rig-fit-dir tmp/fit_mix/m253_final
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m258_reduced.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m258_reduced.json
 # D3：鞋修好的配置（M2.54 equal）
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
     --level-rule intrinsic --cage-dir tmp/cage_mix/m254_equal \
     --fit-dir tmp/fit_mix/m254_equal --out tmp/m258_m254.sru
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m258_m254.sru \
     --tag m258_m254 --baseline tmp/m248_eval/m249_zero.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m258_m254.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m258_m254.json
 # D3：脚部特写（M2.54 修好鞋以后看鞋面贴图）
 .venv/Scripts/python.exe -X utf8 scripts/m2_41_wireframe.py \
     --assets tmp/m247_shared.sru tmp/m258_m254.sru --shot custom --fov 14 --cy 0.09 \
@@ -155,7 +155,7 @@ A档（从 16 往低试，降到 L 时把场箱式降采样再双线性放大回
 ### 3.2 三组阈值：等级直方图与位移字节
 
 同一份 1.0 资产（15 903 片、同一套 16×16 试点场，`tmp/m258_g1.npz`），离线用
-`tmp/m258_disp_scan.py` 重算（位移字节按资产里实测的常数片标记）：
+`scripts/tools/m258_disp_scan.py` 重算（位移字节按资产里实测的常数片标记）：
 
 | 组 | max/rms mm | 等级 1/2/4/8/16 | 位移字节 | 文件估算 |
 |---|---|---:|---:|---:|
@@ -221,7 +221,7 @@ M2.55 的纯 max 判据是 `1:242 2:4 4:58 8:292 16:15307`，几乎一样）。�
 `hist_reference` 是 `8:2 / 16:18 / 32:15883`（贴图上限把 20 片压在 16 以下），
 `recolored_patches 0`、平滑抬高 28 片。
 
-字节拆分（`tmp/m258_bytes.py`，和 = 文件字节）：
+字节拆分（`scripts/tools/m258_bytes.py`，和 = 文件字节）：
 
 | 项 | 字节 | 说明 |
 |---|---:|---|
@@ -273,7 +273,7 @@ M2.55 的纯 max 判据是 `1:242 2:4 4:58 8:292 16:15307`，几乎一样）。�
 −7 964 049 B / −35.9%）。等级：颜色 `1:342 / 8:17 / 16:4778 / 32:9731`、
 位移 `1:247 / 2:3 / 4:68 / 8:318 / 16:14232`。
 
-判定（`tmp/m252_judge.py`，基线 `m249_zero`）：**79/79 项通过**。
+判定（`scripts/tools/m252_judge.py`，基线 `m249_zero`）：**79/79 项通过**。
 
 | 判据 | 结果 |
 |---|---|
@@ -292,7 +292,7 @@ M2.55 的纯 max 判据是 `1:242 2:4 4:58 8:292 16:15307`，几乎一样）。�
 `tmp/m254_equal.sru` 是 15 549 787 B，−648 364 B / −4.2%）。等级：颜色
 `1:302 / 8:15 / 16:5569 / 32:10017`、位移 `1:249 / 2:6 / 4:64 / 8:318 / 16:15266`。
 
-判定（`tmp/m252_judge.py`，基线 `m249_zero`）：**75/77**，与 M2.54 的同一套笼
+判定（`scripts/tools/m252_judge.py`，基线 `m249_zero`）：**75/77**，与 M2.54 的同一套笼
 （`m254_equal`）**完全同级**，越线两项都是孤立色点：
 
 | 项 | 本轮 | 旧规则同笼（M2.54） | 基线 / 门槛 |

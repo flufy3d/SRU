@@ -12,7 +12,7 @@ underlap 在凹口底部的控制点上把外扩方向算成了沿边界切向�
 
 ## 1. 基线（修改前）
 
-度量脚本 `tmp/lip_dot_metric.py --asset tmp/mingyue_5000.sru`：800×600 胸像机位，
+度量脚本 `scripts/tools/lip_dot_metric.py --asset tmp/mingyue_5000.sru`：800×600 胸像机位，
 `expression_combo` 前 90 帧，在 x 360–440、y 120–175 的框内统计「材质是口内-内壁且
 8 邻域连通块 < 6 像素」的孤立点。
 
@@ -37,7 +37,7 @@ underlap 在凹口底部的控制点上把外扩方向算成了沿边界切向�
 
 ## 2. 孔是哪一侧缩出来的（中性姿态实测）
 
-`tmp/lip_geom_probe.py` 读 `tmp/cage_grid/5000` 的控制笼（修改前、**已经做过旧 underlap**
+`scripts/tools/lip_geom_probe.py` 读 `tmp/cage_grid/5000` 的控制笼（修改前、**已经做过旧 underlap**
 的那份），在 |x|<4 mm 处测极限边界曲线到原网格公共边界的距离：
 
 | 边界 | 极限控制点离原公共边界的距离（mm） | 极限曲线稠密采样最大距离 |
@@ -92,7 +92,7 @@ M2.32 记录的「外扩 1.0 / 1.5 / 2.0 / 4.0 mm 结果相近」：加大宽度
 .venv/Scripts/python.exe scripts/m2_4b_cage.py --budget 5000
 .venv/Scripts/python.exe scripts/m2_4_fit.py --budget 5000 --quiet
 .venv/Scripts/python.exe -m sru.asset.compile --budget 5000 --out tmp/lipdot.sru
-.venv/Scripts/python.exe tmp/lip_dot_metric.py --asset tmp/lipdot.sru --json tmp/lipdot_new.json
+.venv/Scripts/python.exe scripts/tools/lip_dot_metric.py --asset tmp/lipdot.sru --json tmp/lipdot_new.json
 ```
 
 - 新资产 `tmp/lipdot.sru`：17791 控制点 / 14300 面片 / 12,235,845 字节。
@@ -110,7 +110,7 @@ M2.32 记录的「外扩 1.0 / 1.5 / 2.0 / 4.0 mm 结果相近」：加大宽度
 
 ## 复核与完整验收（2026-11-16）
 
-独立复测：`tmp/lip_dot_metric.py --asset tmp/lipdot.sru` 90 帧孤立内壁点 0 帧。新资产（17791 控制点 / 14300 片）三镜头：
+独立复测：`scripts/tools/lip_dot_metric.py --asset tmp/lipdot.sru` 90 帧孤立内壁点 0 帧。新资产（17791 控制点 / 14300 片）三镜头：
 
 | | 胸像 | 脸部 | 全身 |
 |---|---|---|---|

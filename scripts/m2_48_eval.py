@@ -108,7 +108,7 @@ def view_list(shots=("upper", "face", "full"), orbit=True):
 
 def closeup_camera(name, units, model):
     """近景相机：脸部与 `scripts/m2_48_cmp.py` 的 face 相同；嘴部沿用
-    `tmp/exprcmp.py` 的机位（fov 4°、cy 1.45、480×480）。"""
+    `scripts/tools/exprcmp.py` 的机位（fov 4°、cy 1.45、480×480）。"""
     from sru.raster import Camera, look_at
     if name == "face_closeup":
         import m2_46_cmp as C46

@@ -74,7 +74,7 @@ def main(argv=None):
     maps = {k: E.dense_maps(v) for k, v in assets.items()}
     report = {}
 
-    # 表情版原模型：骨骼 rig 的增量加到原三角形位置上（与 tmp/exprcmp.py 同法）
+    # 表情版原模型：骨骼 rig 的增量加到原三角形位置上（与 scripts/tools/exprcmp.py 同法）
     shim = units
     if a.expr:
         import m2_6_rig as R

@@ -54,3 +54,4 @@
 - 溟月模型：`../deepseek-chan-vrm/DeepSeek-chan.vrm`。
 - 临时输出放 `tmp/`（已忽略）。
 - 目前没有装 RTL 仿真器和 Quartus；M5.0 负责装仿真器，Quartus 由用户负责。
+- M5 起在另一台机器上做；溟月的资产和控制笼不在仓库里，要单独拷到 `tmp/`，见 [`docs/M5-交接.md`](docs/M5-交接.md)。

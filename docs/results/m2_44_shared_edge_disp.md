@@ -163,7 +163,7 @@ M3.4 口径内部/接缝破洞 0–0.02%（与旧模式相同或 ±1 像素）�
 | 改动后 CPU vs CUDA | 14 | **0** |
 
 数组：depth / patch_id / u / v / gbuffer / rgb / keep × 2 镜头。
-（`tmp/cmp44_base.py`，输出 `tmp/cmp44_{base,new}_{cpu,cuda}.npz`。）
+（`scripts/tools/cmp44_base.py`，输出 `tmp/cmp44_{base,new}_{cpu,cuda}.npz`。）
 
 ## 5. (a) 不裂
 

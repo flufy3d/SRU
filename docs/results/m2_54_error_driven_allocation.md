@@ -69,7 +69,7 @@ C3（表情转移 40/40）见下文；**C2（更少面片数的那一档）没�
     --out tmp/m254_audit --top 20 --backend cuda
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m254_equal.sru \
     --tag m254_equal --baseline tmp/m248_eval/m249_zero.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m254_equal.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m254_equal.json
 ```
 
 ## 2. A1：鞋坏在哪里
@@ -318,7 +318,7 @@ C3（表情转移 40/40）见下文；**C2（更少面片数的那一档）没�
 - 编译：`--budget 5000 --disp-edge shared`，**15 903 片 / 18 997 控制点 / 15 549 787 B**
   （与 `m247_shared` 的 15 903 片 / 19 232 点 / 15 604 931 B 基本同尺寸）；
   烘焙等级 `{1:3371, 2:860, 4:1357, 8:1954, 16:2684, 32:5677}`。
-- 完整评估：`tmp/m248_eval/m254_equal.json`，用 `tmp/m252_judge.py` 对
+- 完整评估：`tmp/m248_eval/m254_equal.json`，用 `scripts/tools/m252_judge.py` 对
   `m249_zero` 判：**75/77 项通过**，越线只有两项，都是孤立色点：
 
 | 项 | 值 | 基线 / 门槛 |

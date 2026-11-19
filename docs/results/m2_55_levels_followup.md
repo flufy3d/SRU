@@ -30,7 +30,7 @@
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
     --out tmp/m255_default.sru
 # B：脸部 +4.9% 的逐像素归因（推荐组之前先跑）
-.venv/Scripts/python.exe -X utf8 tmp/m255_attrib.py
+.venv/Scripts/python.exe -X utf8 scripts/tools/m255_attrib.py
 # C：五组阈值 + 一个探索点（每组一条编译；本文件里的数字都是这两条命令跑出来的）
 #   A 8/4  + 0.05/0.02   B 10/5 + 0.08/0.03   C 12/6 + 0.15/0.05
 #   D 16/8 + 0.30/0.10   E 8/4  + 0.02/0.006（推荐）   F 32/4 + 0.02/0.006（只放宽 max）
@@ -40,8 +40,8 @@ SRU_INTRINSIC_DUMP=tmp/m255_e.npz .venv/Scripts/python.exe -X utf8 -m sru.asset.
     --out tmp/m255_e.sru
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m255_e.sru \
     --tag m255_e --baseline tmp/m248_eval/m249_shared.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m255_e.json          # 对 m249_zero
-.venv/Scripts/python.exe -X utf8 tmp/m255_judge_shared.py tmp/m248_eval/m255_e.json   # 对 m249_shared
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m255_e.json          # 对 m249_zero
+.venv/Scripts/python.exe -X utf8 scripts/tools/m255_judge_shared.py tmp/m248_eval/m255_e.json   # 对 m249_shared
 # 贴图字节拆分 + 「各用各的等级」估算
 .venv/Scripts/python.exe -X utf8 scripts/m2_55_bytes.py --asset tmp/m255_e.sru \
     --dump tmp/m255_e.npz --tag m255_e
@@ -58,8 +58,8 @@ SRU_INTRINSIC_DUMP=tmp/m255_e.npz .venv/Scripts/python.exe -X utf8 -m sru.asset.
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m255_reduced.sru \
     --tag m255_reduced --baseline tmp/m248_eval/m249_zero.json --rig --deform \
     --rig-cage-dir tmp/cage_mix/m253_final --rig-fit-dir tmp/fit_mix/m253_final
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m255_reduced.json
-.venv/Scripts/python.exe -X utf8 tmp/m255_judge_shared.py tmp/m248_eval/m255_reduced.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m255_reduced.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m255_judge_shared.py tmp/m248_eval/m255_reduced.json
 # E：可见性降级潜在收益（M2.53 写好的脚本，本轮修了它的一处 stack 维度 bug）
 .venv/Scripts/python.exe -X utf8 scripts/m2_53_vis.py --asset tmp/m255_e.sru --out tmp/m255_vis.json
 # 图
@@ -71,7 +71,7 @@ SRU_INTRINSIC_DUMP=tmp/m255_e.npz .venv/Scripts/python.exe -X utf8 -m sru.asset.
     tmp/m253_int_shared.sru tmp/m255_a.sru tmp/m255_b.sru tmp/m255_c.sru tmp/m255_d.sru \
     tmp/m255_e.sru tmp/m255_reduced.sru
 # 归因（嘴部深度）
-.venv/Scripts/python.exe -X utf8 tmp/m255_depth.py --new tmp/m255_e.sru
+.venv/Scripts/python.exe -X utf8 scripts/tools/m255_depth.py --new tmp/m255_e.sru
 ```
 
 ## 2. A：规则最终定义
@@ -118,7 +118,7 @@ SRU_INTRINSIC_DUMP=tmp/m255_e.npz .venv/Scripts/python.exe -X utf8 -m sru.asset.
 
 ### 2.3 B：脸部验收镜头 +4.9% 的逐像素归因
 
-`tmp/m255_attrib.py`：`tmp/m253_int_shared.sru` 对 `tmp/m247_shared.sru`，同一个脸部
+`scripts/tools/m255_attrib.py`：`tmp/m253_int_shared.sru` 对 `tmp/m247_shared.sru`，同一个脸部
 验收机位，只统计两边都覆盖、类别都与参考一致、且落在**同一片**的 466 171 个像素
 （占两边各自像素的 99.85%）。逐像素颜色误差用 `m2_48_eval.color_shift_map`（1 像素
 错位口径）。
@@ -171,7 +171,7 @@ SRU_INTRINSIC_DUMP=tmp/m255_e.npz .venv/Scripts/python.exe -X utf8 -m sru.asset.
 | **E（推荐）** | **8/4** | **0.02/0.006** | **23 206 939** | 11 635 344 | 5 838 780 | 0 | **2/0/10/150/5682/10059** |
 
 质量（相对旧规则 1.0 `m249_shared.json`；「判定」第一列是 `m252_judge` 对 `m249_zero`，
-第二列是 `tmp/m255_judge_shared.py` 对 `m249_shared`，容差与 M2.52 相同）：
+第二列是 `scripts/tools/m255_judge_shared.py` 对 `m249_shared`，容差与 M2.52 相同）：
 
 | 组 | 脸部颜色 1px | 脸部近景色 | 嘴部近景色 | 嘴部近景深度 95 | 环绕均/最差颜色 | 环绕最差色点 | 判定（zero / shared） |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -227,7 +227,7 @@ F 组是「只放宽 `max`、RMS 仍 4」的探索点：它把 32 级片从 10 0
 
 ### 3.1 嘴部近景深度 +2.80% 的归因
 
-`tmp/m255_depth.py`（同一机位，两边类别一致、**落在同一片**的可比像素 225 471 个）：
+`scripts/tools/m255_depth.py`（同一机位，两边类别一致、**落在同一片**的可比像素 225 471 个）：
 
 - 中位误差：脸皮 0.0693 → 0.0707 mm、口内-唇 0.0517 → 0.0540、口内-内壁 0.1415 → 0.1040（变好）；
 - 95 分位：脸皮 0.236 → 0.234（变好）、口内-唇 0.170 → 0.168（变好）；变差的尾部像素集中在
@@ -305,11 +305,11 @@ F 组是「只放宽 `max`、RMS 仍 4」的探索点：它把 32 级片从 10 0
 
 | 判据 | 结果 |
 |---|---|
-| `tmp/m252_judge.py`（基线 `m249_zero`，含表情/变形两项） | **79/79 项通过**（M2.53 同配置是 77/77；判据项数随评估里的 extra 字段变化） |
+| `scripts/tools/m252_judge.py`（基线 `m249_zero`，含表情/变形两项） | **79/79 项通过**（M2.53 同配置是 77/77；判据项数随评估里的 extra 字段变化） |
 | 表情转移（`--rig`，18 097 点 / 脸 3 069 点） | **40/40** |
 | 变形后内部破洞率（6 帧最大，新口径） | **0.0150%**（25 px / 166 205）≤ 0.05% |
 | 变形后跨面片不一致 | 最多 8 处（pose_f24 4 处、pose_f75 8 处），最大 1 Q4（M2.53 是 0；门槛允许 ≤1 Q4，判定通过） |
-| 对旧规则 1.0 的颜色 2% 线（`tmp/m255_judge_shared.py`） | **不成立**：胸像 +2.14%、脸部 **+3.16%**（M2.53 同配置是脸部 +7%） |
+| 对旧规则 1.0 的颜色 2% 线（`scripts/tools/m255_judge_shared.py`） | **不成立**：胸像 +2.14%、脸部 **+3.16%**（M2.53 同配置是脸部 +7%） |
 | 对旧规则 1.0 的深度 2% 线 | 不成立：胸像中位 +4.99%、脸部中位 +3.97%、嘴部中位 +8.68%（主要是减点改动本身的几何差，与控制笼相关，不是贴图等级） |
 | 环绕颜色 | 均 3.193（≤3.3），最差 3.766，环绕最差色点 413（旧规则 1.0 是 512） |
 | 面片 | 15 903 → **14 868（−1 035）**，比 M2.52 z2 多 157 片（脸皮 0.9 的代价，与 M2.53 相同） |
@@ -410,7 +410,7 @@ F 组（16 129 169 B / 脸部颜色 +3.3% / 对 `m249_shared` 71/77）没有列�
 | `scripts/m2_55_cmp.py`（新） | 三格对照八部位 + 单眼 400×400 机位（虹膜+眼白+高光+睫毛+眉毛包围盒） |
 | `scripts/m2_55_bytes.py`（新） | 共用表 vs 各用各的等级的字节估算 |
 | `scripts/m2_53_vis.py` | 修一处 `np.concatenate` 维度 bug（角点 `(3,)` 与片心 `(1,3)`），否则跑不完 |
-| `tmp/m255_attrib.py`、`tmp/m255_depth.py`、`tmp/m255_judge_shared.py`（新） | B / 嘴部深度归因 / 对 `m249_shared` 的判定 |
+| `scripts/tools/m255_attrib.py`、`scripts/tools/m255_depth.py`、`scripts/tools/m255_judge_shared.py`（新） | B / 嘴部深度归因 / 对 `m249_shared` 的判定 |
 
 新资产与数据（都在 `tmp/`，不入库）：`m255_a/b/c/d/e.sru`、`m255_reduced.sru`、
 `m255_default.sru`、`m255_*.npz`、`m255_attrib.json`、`m255_depth.json`、`m255_levels*.json`、

@@ -8,11 +8,11 @@
 ## 复现与命令
 
 ```sh
-.venv/Scripts/python.exe -X utf8 tmp/chin_probe.py tmp/mingyue_5000.sru 16 3.2 1.44
-.venv/Scripts/python.exe -X utf8 tmp/diag_chin.py tmp/mingyue_5000.sru 16 3.2 1.44
-.venv/Scripts/python.exe -X utf8 tmp/diag_cover.py      # 单像素覆盖判定
-.venv/Scripts/python.exe -X utf8 tmp/diag_cover2.py     # 裂缝像素到公共边折线的距离
-.venv/Scripts/python.exe -X utf8 tmp/diag_rest.py       # 剩余裂缝点的邻域材质
+.venv/Scripts/python.exe -X utf8 scripts/tools/chin_probe.py tmp/mingyue_5000.sru 16 3.2 1.44
+.venv/Scripts/python.exe -X utf8 scripts/tools/diag_chin.py tmp/mingyue_5000.sru 16 3.2 1.44
+.venv/Scripts/python.exe -X utf8 scripts/tools/diag_cover.py      # 单像素覆盖判定
+.venv/Scripts/python.exe -X utf8 scripts/tools/diag_cover2.py     # 裂缝像素到公共边折线的距离
+.venv/Scripts/python.exe -X utf8 scripts/tools/diag_rest.py       # 剩余裂缝点的邻域材质
 ```
 
 裂缝统计口径：非脸皮（材质 12）像素，且 7×7 邻域脸皮占比 > 0.6（`scipy.ndimage.uniform_filter`）。

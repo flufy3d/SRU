@@ -37,14 +37,14 @@ B3（四组减点配置）、B4（对比图）、B1（6 个零件 × 5 档的单
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
     --color-sample displaced --cage-dir tmp/cage_mix/f1 --fit-dir tmp/fit_mix/f1 \
     --out tmp/m250_f1.sru
-.venv/Scripts/python.exe -X utf8 tmp/m250_judge.py tmp/m248_eval/m250_f1.json \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m250_judge.py tmp/m248_eval/m250_f1.json \
     tmp/m248_eval/m249_zero.json                      # 两种孤立色点判法都打
 # B1：单零件（6 个零件 × 5 档 × 两种取色），输出 tmp/rd50/
-.venv/Scripts/python.exe -X utf8 tmp/m250_run_jobs.py 4
-.venv/Scripts/python.exe -X utf8 tmp/m250_table.py     # 并排表 → tmp/m250_parts.json
-.venv/Scripts/python.exe -X utf8 tmp/m250_ideal_jobs.py 3   # 两种理想取色
+.venv/Scripts/python.exe -X utf8 scripts/tools/m250_run_jobs.py 4
+.venv/Scripts/python.exe -X utf8 scripts/tools/m250_table.py     # 并排表 → tmp/m250_parts.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m250_ideal_jobs.py 3   # 两种理想取色
 # M2.40 口径（fov 6°、cy 1.63、600×450）
-.venv/Scripts/python.exe -X utf8 tmp/m2_40_probe.py m250_disp_40 6 1.63 0 600 450 \
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_40_probe.py m250_disp_40 6 1.63 0 600 450 \
     tmp/m250_disp.sru
 # B4：三格图「原模型 | base | displaced」
 .venv/Scripts/python.exe -X utf8 scripts/m2_50_cmp.py --base tmp/m247_shared.sru \

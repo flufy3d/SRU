@@ -222,7 +222,7 @@ g=4 与 g=4+chord 0.25 的数字**逐项相同**）。原因：茶壶的 `H` 最
    只保留四边形级；四边形包围盒外扩 ±2 像素（覆盖 `_expand_pixels` 的 pad 与 `qpad` 的候选像素）；
    深度下界用四角深度的最小值（插值是凸组合，像素深度 ≥ 最小角点深度）。
 
-**证据（`tmp/m1_8c_verify.py`，五个场景 × 当前资产与冻结副本）**：开关 Hi-Z 的 depth / gbuffer /
+**证据（`scripts/tools/m1_8c_verify.py`，五个场景 × 当前资产与冻结副本）**：开关 Hi-Z 的 depth / gbuffer /
 normal / patch_id **全部逐位相同**；子片级关闭后 `hiz_culled_subpatches = 0`，四边形级剔除
 2.4k–23k 个。**Hi-Z 已设为默认开**（`cull_hiz=None` → microquad 下 True、point 下 False，签名保持向后兼容）。
 回归测试：`tests/test_microquad.py::test_hiz_identity_regression_microquad`（平面网格 + 强制不同幂次

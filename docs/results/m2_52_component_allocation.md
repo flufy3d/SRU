@@ -44,7 +44,7 @@
     --units 衣服-上身 衣服-裙摆 身体皮肤 配饰-丝带 头发-摇摆束 \
     --ratios 0.8 0.6 0.5 0.4 0.3 --out tmp/m252_comp/cages.json
 # B：单个（分量, 档位）的画面指标（多进程、断点续跑）
-.venv/Scripts/python.exe -X utf8 tmp/m252_comp_jobs.py --min-saved 40 --jobs 3
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_comp_jobs.py --min-saved 40 --jobs 3
 # B：每个分量在整套 24 个环绕视角里占多少像素（排序的权重）
 .venv/Scripts/python.exe -X utf8 scripts/m2_52_comp.py weights \
     --asset tmp/m247_shared.sru --out tmp/m252_comp/weights.json
@@ -58,7 +58,7 @@
     --out tmp/m252_reduced.sru
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m252_reduced.sru \
     --tag m252_final --baseline tmp/m248_eval/m249_zero.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m252_final.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m252_final.json
 
 # D：图
 .venv/Scripts/python.exe -X utf8 scripts/m2_41_wireframe.py \
@@ -387,7 +387,7 @@ cost   = w × ( max(0,Δ颜色) + 0.1×max(0,Δ深度95mm) + 0.1×max(0,Δ残差
 ## 4. C：整套搜索（分量粒度）
 
 每一步都是**一次完整编译 + 一次完整评估**（27 个视角 + 两个近景；口径见
-`scripts/m2_48_eval.py`）。判定用 `tmp/m252_judge.py`：基线 `m249_zero`
+`scripts/m2_48_eval.py`）。判定用 `scripts/tools/m252_judge.py`：基线 `m249_zero`
 （`tmp/m247_zero.sru` 的评估），孤立色点按 `max(+2 个, +2%)`，嘴部近景的色点基线
 换成新模式 1.0 资产（`m249_shared`，该镜头它自己就是 110 对 87）。
 

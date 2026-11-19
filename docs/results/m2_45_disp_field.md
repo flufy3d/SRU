@@ -47,8 +47,8 @@
 # 并排表 / 对比图 / 不裂复检
 .venv/Scripts/python.exe -X utf8 scripts/m2_45_table.py --parts ...
 .venv/Scripts/python.exe -X utf8 scripts/m2_45_cmp.py --parts 身体皮肤 头发-主发块 脸皮
-.venv/Scripts/python.exe -X utf8 tmp/m2_45_seam.py seam 身体皮肤,头发-主发块 1.0,0.5
-.venv/Scripts/python.exe -X utf8 tmp/m2_45_seam.py holes 身体皮肤,头发-主发块 1.0,0.5
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_45_seam.py seam 身体皮肤,头发-主发块 1.0,0.5
+.venv/Scripts/python.exe -X utf8 scripts/tools/m2_45_seam.py holes 身体皮肤,头发-主发块 1.0,0.5
 # 默认模式逐位不变（CPU / CUDA，与 HEAD 的树对比）
 cd tmp/base45 && python cmp44_base.py base45_cpu cpu   # 再跑 cpu/cuda 两种后端各一次
 ```
@@ -385,7 +385,7 @@ L=32 0.15/1.31；脸皮 0.5：L=1 0.20/0.41 → L=32 0.15/1.22。**没有单调�
 
 用 `git archive HEAD`（= 本轮开始前的树）导出 `tmp/base45`，同一资产
 `tmp/mingyue_5000.sru`、同一静止控制点、两个镜头（胸像 320×240、脸 240×240）、带位移与
-alpha（`tmp/cmp44_base.py`，14 个数组）：
+alpha（`scripts/tools/cmp44_base.py`，14 个数组）：
 
 | 对照 | 数组数 | 不一致 |
 |---|---:|---:|

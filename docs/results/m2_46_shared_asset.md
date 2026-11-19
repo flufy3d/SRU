@@ -31,7 +31,7 @@ D 只重跑了主发块 1.0 / 0.5 两档。
 .venv/Scripts/python.exe -X utf8 -m sru.asset.compile --budget 5000 --disp-edge shared \
     --out tmp/m246_shared.sru
 # A：默认输出逐位不变（数据级对比；文件字节因版本号与元数据不同，不算）
-.venv/Scripts/python.exe -X utf8 tmp/m246_cmp_asset.py tmp/m2_40_base.sru tmp/m246_zero_prefix.sru
+.venv/Scripts/python.exe -X utf8 scripts/tools/m246_cmp_asset.py tmp/m2_40_base.sru tmp/m246_zero_prefix.sru
 # A：边分类 + 跨单元几何重合
 .venv/Scripts/python.exe -X utf8 scripts/m2_46_edges.py --budget 5000 \
     --asset tmp/m246_shared.sru --out tmp/m246_edges.json
@@ -47,12 +47,12 @@ D 只重跑了主发块 1.0 / 0.5 两档。
 .venv/Scripts/python.exe -X utf8 scripts/m2_46_cmp.py \
     --old tmp/m246_zero.sru --new tmp/m246_shared.sru --parts bust face collar headdress hand
 # C：默认方向修正的 A/B（单零件 7 视角，1.0 档）
-.venv/Scripts/python.exe -X utf8 tmp/m246_c_before.py     # 修前
-.venv/Scripts/python.exe -X utf8 tmp/m246_c_after.py      # 修后
+.venv/Scripts/python.exe -X utf8 scripts/tools/m246_c_before.py     # 修前
+.venv/Scripts/python.exe -X utf8 scripts/tools/m246_c_after.py      # 修后
 .venv/Scripts/python.exe -X utf8 scripts/m2_45_probe.py --parts 身体皮肤 --ratios 1.0 \
     --modes zero --out tmp/rd46/probe --tag postfix
 # D：实验台修后重跑
-.venv/Scripts/python.exe -X utf8 tmp/m246_d_rerun.py      # 头发-主发块 1.0 / 0.5
+.venv/Scripts/python.exe -X utf8 scripts/tools/m246_d_rerun.py      # 头发-主发块 1.0 / 0.5
 ```
 
 输出：`tmp/m246_zero.sru`、`tmp/m246_shared.sru`、`tmp/m246_zero_prefix.sru`（修前旧模式）、
@@ -97,7 +97,7 @@ shared 走 `shared_edges=True` + 每片上限规则（`cap_mode="patch"`，M2.43
 | `scripts/m2_6_rig.py` | **不依赖位移**：`render_asset_cp` 只把表情/蒙皮后的控制点交给 `render_stencil`，不传 `disp_map`/`disp_alpha`。所以表情转移 40/40 与位移模式无关，跳过 |
 | `scripts/m3_3_render_clip.py` | `render_textured` 用 `render_kwargs`（子进程里同样生效） |
 | `scripts/m2_41_wireframe.py` | `render_asset` 用 `render_kwargs` |
-| `tmp/exprcmp.py` | 用 `render_kwargs`（第 8 个参数已经是资产路径） |
+| `scripts/tools/exprcmp.py` | 用 `render_kwargs`（第 8 个参数已经是资产路径） |
 
 ### 2.4 跨单元的公共边
 
@@ -349,7 +349,7 @@ p50 略差 0.11 mm、p95 略好 0.11 mm。
 | `scripts/m2_4b_eval.py` | `--asset`（纯几何渲染，不受位移模式影响） |
 | `scripts/m3_3_render_clip.py`、`scripts/m2_41_wireframe.py` | `render_kwargs` |
 | `scripts/m2_42_rd.py` | D：`orig_comp` 取逐顶点分量 |
-| `tmp/exprcmp.py` | `render_kwargs` |
+| `scripts/tools/exprcmp.py` | `render_kwargs` |
 | `scripts/m2_46_*.py`（新） | `edges`（边分类/跨单元）、`holes`（M3.4 口径不裂）、`table`（并排表）、`speed`（存储/耗时）、`cmp`（对照图）、`hair`（D 诊断） |
 | `tests/test_m2_46_shared_asset.py`（新） | 7 条：块往返、`verify_roundtrip` 覆盖、旧资产兼容 + 0.4.0 版本字节、版本号、块存在、`render_kwargs` 两种情形 |
 | `tests/test_m2_45_disp_field.py` | 默认 `dir_sign` 断言 + 倾斜片横向位移的端到端回归测试 |

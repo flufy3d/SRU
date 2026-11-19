@@ -128,7 +128,7 @@
   中性曲面误差中位 0.130 mm（cp = 18 282）。
 - `tests/` 里名字含 `asset` 的测试：**211 passed**（`tests/test_asset_*.py`，含新增 4 项）；
   全量 `python -m pytest`：**371 passed，52.11 s**。
-- 三镜头几何（纯几何，无位移、无色，800×600，`tmp/m2_37_shots.py`）：
+- 三镜头几何（纯几何，无位移、无色，800×600，`scripts/tools/m2_37_shots.py`）：
 
 | | 胸像 | 脸部 | 全身 |
 |---|---|---|---|

@@ -48,7 +48,7 @@ def _cat_camera(units, cats, cat, size, fov=25.0, margin=1.15, azimuth=0.0):
 
 
 def mouth_camera(size):
-    """嘴部近景：`tmp/exprcmp.py` 的机位（fov 4°、cy 1.45）。"""
+    """嘴部近景：`scripts/tools/exprcmp.py` 的机位（fov 4°、cy 1.45）。"""
     return Camera(width=int(size), height=int(size), fov_y_deg=4.0,
                   view=look_at((0.0, 1.45, 1.45), (0.0, 1.45, 0.0)))
 

@@ -50,7 +50,7 @@ B3（新旧规则并排）、C（新规则下重测减点，最终配置 77/77�
     --fit-dir tmp/fit_mix/m253_final --out tmp/m253_reduced.sru
 .venv/Scripts/python.exe -X utf8 scripts/m2_48_eval.py --asset tmp/m253_reduced.sru \
     --tag m253_final --baseline tmp/m248_eval/m249_zero.json
-.venv/Scripts/python.exe -X utf8 tmp/m252_judge.py tmp/m248_eval/m253_final.json
+.venv/Scripts/python.exe -X utf8 scripts/tools/m252_judge.py tmp/m248_eval/m253_final.json
 # D：嘴部暗红短划逐像素归因
 .venv/Scripts/python.exe -X utf8 scripts/m2_53_mouth.py --asset tmp/m252_reduced.sru \
     --baseline tmp/m247_shared.sru --tag z2
@@ -261,7 +261,7 @@ nohit 回退 + 对层上限）。如果等级读试点场，同一份笼在 zero
 
 | 判据 | 结果 |
 |---|---|
-| `tmp/m252_judge.py`（基线 `m249_zero`，嘴部按 `m249_shared`+2，色点 max(+2,+2%)） | **77/77 项通过** |
+| `scripts/tools/m252_judge.py`（基线 `m249_zero`，嘴部按 `m249_shared`+2，色点 max(+2,+2%)） | **77/77 项通过** |
 | 对旧模式基线 `m249_zero` 的颜色 2% 线 | 全部通过（脸部 3.15 vs 3.44、全身 3.81 vs 3.90、胸像 2.98 vs 3.04 都更好） |
 | 对旧规则新模式 1.0 的脸部颜色 2% 线 | 脸部 3.15 vs 2.94（**+7%**，越线） |
 | 孤立色点（按旧模式基线） | 环绕最差 417（基线 527，余量 110）；嘴部近景 82（基线 87，判据基线 `m249_shared` 110+2） |
