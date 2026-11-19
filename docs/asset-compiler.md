@@ -172,8 +172,8 @@ MD5 就对不上。资产与控制笼不进仓库，见 [rtl-handoff.md](rtl-han
 
 ```bash
 .venv/Scripts/python.exe -X utf8 tools/compile_obj.py \
-    --obj D:/Projects/models-public/spot/spot/spot_triangulated.obj \
-    --texture D:/Projects/models-public/spot/spot/spot_texture.png \
+    --obj ../models-public/spot/spot/spot_triangulated.obj \
+    --texture ../models-public/spot/spot/spot_texture.png \
     --patches 600 --out tmp/spot_600.sru
 .venv/Scripts/python.exe -X utf8 tools/evaluate_obj.py --assets tmp/spot_600.sru --images
 ```

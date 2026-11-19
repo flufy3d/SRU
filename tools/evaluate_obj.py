@@ -46,7 +46,7 @@ from tools import wireframe as W  # noqa: E402
 from tools.cage import rd as RD  # noqa: E402
 from tools import evaluate_asset as E48  # noqa: E402
 
-SPOT_ROOT = Path("D:/Projects/models-public/spot/spot")
+SPOT_ROOT = REPO.parent / "models-public" / "spot" / "spot"
 DEFAULT_OBJ = SPOT_ROOT / "spot_triangulated.obj"
 DEFAULT_TEX = SPOT_ROOT / "spot_texture.png"
 VIEW_SIZE = 512

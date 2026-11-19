@@ -9,7 +9,7 @@ import pytest
 from sru.asset.vrm import load_glb, decode_accessor, load_vrm
 
 
-MODEL = Path("D:/Projects/deepseek-chan-vrm/DeepSeek-chan.vrm")
+MODEL = Path(__file__).resolve().parents[2] / "deepseek-chan-vrm" / "DeepSeek-chan.vrm"
 
 
 @pytest.fixture(scope="module")

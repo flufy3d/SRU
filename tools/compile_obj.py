@@ -3,8 +3,8 @@
 
     # 自动建笼（弦收缩）
     python -m tools.compile_obj \
-        --obj D:/Projects/models-public/spot/spot/spot_triangulated.obj \
-        --texture D:/Projects/models-public/spot/spot/spot_texture.png \
+        --obj ../models-public/spot/spot/spot_triangulated.obj \
+        --texture ../models-public/spot/spot/spot_texture.png \
         --patches 180 --out tmp/spot/spot_180.sru
 
     # 理想笼对照（控制笼 OBJ 直接当四边形笼）
