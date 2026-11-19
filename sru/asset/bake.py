@@ -373,7 +373,7 @@ BAYER4 = np.array([[0, 8, 2, 10],
 
 
 def _rgb565_levels(bits):
-    """码值 -> 解码后的 8 位值（与 `sru.golden.unpack_rgb565` 的位复制一致）。
+    """码值 -> 解码后的 8 位值（与 `sru.core.golden.unpack_rgb565` 的位复制一致）。
 
     5 位：(c << 3) | (c >> 2)；6 位：(c << 2) | (c >> 4)。
     """

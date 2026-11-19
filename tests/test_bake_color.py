@@ -1,7 +1,7 @@
 """M2.5 颜色量化：RGB565 按解码值最近取整 + 4x4 Bayer 有序抖动。
 
 只测离线工具 `sru/asset/bake.py` 的量化函数，不跑完整资产编译。
-解码端用 `sru.golden.unpack_rgb565`（位复制，不改）。
+解码端用 `sru.core.golden.unpack_rgb565`（位复制，不改）。
 """
 
 import numpy as np

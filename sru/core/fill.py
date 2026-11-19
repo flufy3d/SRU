@@ -2,7 +2,7 @@
 
 可见性一级的正式实现：切分间距按目标 g 像素选择，相邻 2x2 采样点构成微四边形，
 按「像素中心在四边形内」精确覆盖（左上规则），深度、u、v 在四边形内插值，
-法线插值后归一化；相邻子片的公共边由 `sru.stitch` 补扇形。默认不外扩。
+法线插值后归一化；相邻子片的公共边由 `sru.core.stitch` 补扇形。默认不外扩。
 
 与 golden 的关系：复用 `golden.view_transform` / `golden._estimate_k_batch` /
 `golden.project`、`patch.split_bezier_ctrl` / `patch.required_bits` /

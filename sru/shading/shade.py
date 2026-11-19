@@ -328,7 +328,7 @@ def key_direction(yaw_deg: float = 0.0, pitch_deg: float = 0.0) -> np.ndarray:
 
     `yaw_deg` 绕世界 Y 轴、`pitch_deg` 再绕世界 X 轴转 key 光位置，与查看器
     `?lightyaw=` / `?lightpitch=` 和 M4.2/M4.3 的扫描同一套公式（先 Y 后 X）。
-    `viewer_lights` 的光向、`sru.shadow.fit_light_camera` 的光源相机都用它。
+    `viewer_lights` 的光向、`sru.shading.shadow.fit_light_camera` 的光源相机都用它。
     """
     p = np.asarray(VIEWER_LIGHT_POS[0], dtype=np.float64)
     p = p / np.linalg.norm(p)
@@ -589,7 +589,7 @@ def shade(frame, color_map, table: Optional[ShadeTable], patch_material,
           shadow=None, shadow_light: int = 0, return_stroke: bool = False):
     """G-buffer -> 8 位 RGB。没有材质表时走旧的平光路径（逐位相同）。
 
-    `shadow` 是 M4.2 的可见性，Q8（0..256，`sru.shadow.query` 的输出），形状
+    `shadow` 是 M4.2 的可见性，Q8（0..256，`sru.shading.shadow.query` 的输出），形状
     (H, W)；`shadow=None`（默认）时与 M4.1 逐位相同。只有 `shadow_light` 那一盏
     方向光（默认 0 = key）受它影响，乘在 toon 阶跃上（见 `_shade_core`）。
     返回 (rgb, stroke)；`return_stroke=False` 时只返回 rgb。

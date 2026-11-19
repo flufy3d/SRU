@@ -155,7 +155,7 @@ def _material_row(model, mat_index: int, category: str, shade_class: str,
                 "rotation": float(mt.get("uvAnimationRotationSpeedFactor", 0.0) or 0.0),
             },
         },
-        # 运行时定点参数（由 sru.shade.runtime_params 填充，资产里也存一份，
+        # 运行时定点参数（由 sru.shading.shade.runtime_params 填充，资产里也存一份，
         # M5 的 RTL 表直接吃这些整数，不再做浮点转换）。
         "runtime": {},
         "model_index": int(mat_index),

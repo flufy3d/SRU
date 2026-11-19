@@ -636,7 +636,7 @@ def float_control_points(data, weights: Sequence[float],
 
     data 需要提供 control_points_q12 / cp_bone_indices / cp_bone_weights /
     expr_cps / expr_dx / expr_dy / expr_dz / expr_frac_bits（见
-    `sru.control_update.ControlUpdateData`）。
+    `sru.rig.control_update.ControlUpdateData`）。
     """
     ctrl = np.asarray(data.control_points_q12, dtype=np.float64) / float(1 << CTRL_FRAC_BITS)
     ctrl = ctrl.copy()

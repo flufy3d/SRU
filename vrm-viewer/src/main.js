@@ -416,7 +416,7 @@ function updateCamera(motion = state.motion) {
     let e = new THREE.Vector3(...eye);
     let t = new THREE.Vector3(...target);
     if (cameraDebug.useMotion) {
-      // Same semantics as sru.motion.camera_from_motion (M3.3 camera baseline).
+      // Same semantics as sru.rig.motion.camera_from_motion (M3.3 camera baseline).
       const az = -motion[15] * 20 * DEG;
       const el = motion[16] * 15 * DEG;
       const radius = e.distanceTo(t);
@@ -985,7 +985,7 @@ window.addEventListener('drop', (event) => {
   } else if (/\.json$/i.test(file.name)) {
     loadClipFile(file);
   } else if (/\.npz$/i.test(file.name)) {
-    showToast('npz 请先转换成 JSON：python scripts/export_motion_clip.py <clip> --out clip.json');
+    showToast('npz 请先转换成 JSON：python tools/export_motion_clip.py <clip> --out clip.json');
   } else {
     showToast('请拖入 .vrm 或 .json');
   }

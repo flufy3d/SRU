@@ -1,7 +1,7 @@
 """M4.4 的合成测试资产：带 MASK / BLEND 材质的小平面（不读外部模型）。
 
 溟月（CC BY-NC-SA 4.0）的 8 张贴图 alpha 全是 255、10 个材质全是 OPAQUE，
-所以 M4.4 在她身上没有验收对象（见 `docs/results/m4_4_alpha.md` 第 1 节）。
+所以 M4.4 在她身上没有验收对象（见 `docs/shading-shadow.md`）。
 这里用一个程序生成的 6×2 面片平面做数值验证与图：
 
 - 左三列是 MASK（`alpha_cutoff=0.5`）：圆孔、4 纹素的镂空格、全不透明各一片；

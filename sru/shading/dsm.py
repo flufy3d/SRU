@@ -36,7 +36,7 @@ M4.2 的 `shadow.py` 一行不改，仍是 `shadow="single"` 时的路径；默�
   `0xFFFF` = 空。
 - 透光率：8 位，`255 = 1.0`（全亮），`0 = 全挡`；`T8 = round(T·255)`。
 - 材质阴影不透明度：`shadow_alpha_q8`（0..255，255 = 不透明），按材质归类
-  给默认值（`sru.shade.runtime_params`），不是按零件名。
+  给默认值（`sru.shading.shade.runtime_params`），不是按零件名。
 - 节点间插值用 4096 项 Q24 倒数表（8 位尾数 + 4 位指数，覆盖 1..65535），
   **没有除法**。随机 20 万组实测最大分数误差 0.8%，对 τ 的影响 ≤2/255。
 - 查询的深度偏移与 M4.2 等价：M4.2 判 `zq > zmap + bias`，这里在
@@ -243,7 +243,7 @@ def crop_frustum(fr: _shadow.ShadowFrustum, tx0: int, ty0: int,
 def patch_shadow_alpha(asset, table=None) -> np.ndarray:
     """每片的阴影不透明度（0..255）：按材质行的 `shadow_alpha_q8`，缺省按类回退。
 
-    不按零件名写死；`sru.shade.runtime_params` 会把归类结果写进材质行。
+    不按零件名写死；`sru.shading.shade.runtime_params` 会把归类结果写进材质行。
     """
     mats = list(getattr(asset, "materials", []) or [])
     out = np.full(len(mats), DEFAULT_OPAQUE_ALPHA_Q8, dtype=np.int64)

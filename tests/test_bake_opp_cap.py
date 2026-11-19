@@ -2,9 +2,9 @@
 
 两条都只在共享边模式里打开（`shared_edges=True`），旧模式（disp_edge 为空）的烘焙
 调用不传这两个参数，输出与之前逐位相同（见 tests/test_format_shared_disp.py 的
-往返检查与 docs/results/m2_47_shared_followup.md 的数组对比）。
+往返检查与 docs/asset-compiler.md 的数组对比）。
 
-背景与实测见 docs/results/m2_47_shared_followup.md 第 1 节：手是薄壳，掌心/指缝处
+背景与实测见 docs/asset-compiler.md：手是薄壳，掌心/指缝处
 沿法线的射线会打到折回去的另一层；位移幅度一旦超过层间距离，粗笼的片内位移就会把
 表面推到原曲面外侧，在轮廓上形成 2–3 像素的包。
 """

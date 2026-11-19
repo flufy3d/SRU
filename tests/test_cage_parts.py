@@ -449,12 +449,5 @@ def test_cage_outputs_manifold_and_topology_list():
     assert face["actual_points"] > 800
     assert face["quad_faces"] > 600
     assert face["orig_to_cage_p95_pct"] < 3.0
-    # 不通过名单必须与结果文档一致（文档由同一脚本生成）
-    failed = {r["safe_name"] for r in summary["units"] if not r["passed"]}
-    doc = Path("docs/results/m2_3_quadrangulation.md")
-    if doc.exists():
-        text = doc.read_text(encoding="utf-8")
-        for name in failed:
-            assert name in text, f"失败单元 {name} 未写进文档"
     assert summary["actual_points_total"] > 5000
     assert summary["target_points_total"] == 5000

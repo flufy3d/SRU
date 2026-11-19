@@ -5,7 +5,7 @@
 
   viewer   : vrm-viewer 的 capture 模式落盘（`?capture=1&pose=tpose&spring=0
              &shadow=1`），文件名 `<tag>_0000.png` / `_mask.png`
-  SRU      : `sru.lighting.render_lit` 的默认参数（DSM N=8、1024²、2×2 双线性、
+  SRU      : `sru.shading.lighting.render_lit` 的默认参数（DSM N=8、1024²、2×2 双线性、
              偏移 4 LSB），资产 `tmp/m41_shade.sru`（正式资产 + 材质表）
   wireframe: 同一帧的 `patch_id` 边界，叠在 SRU 画面上
 

@@ -18,9 +18,9 @@ alpha），每个脚本抄一遍必然会漏参数。本模块把它们收成一
   另写一份。
 - `shadow="single"` 是 M4.2 单层深度图，`shadow=None` 是不投影，两条都保留。
 
-光源方向默认取查看器的 key 光（`sru.shade.VIEWER_LIGHT_POS[0]`），可用
+光源方向默认取查看器的 key 光（`sru.shading.shade.VIEWER_LIGHT_POS[0]`），可用
 `light_yaw` / `light_pitch` 绕世界 Y / X 旋转，与查看器 `?lightyaw=` /
-`?lightpitch=` 和 M4.2/M4.3 的扫描同一套公式（`sru.shade.key_direction`）。
+`?lightpitch=` 和 M4.2/M4.3 的扫描同一套公式（`sru.shading.shade.key_direction`）。
 
 ## 时间拆分
 

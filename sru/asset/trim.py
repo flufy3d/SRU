@@ -310,7 +310,7 @@ def render_clipped(view_ctrl: np.ndarray, cam, trim: np.ndarray,
                    steps: int = 40) -> dict:
     """离线参考：把带裁剪的面片曲面点采样进 z-buffer。
 
-    返回 depth (H,W, inf 未覆盖)、patch (H,W, -1 未覆盖)。不经过 sru.golden。
+    返回 depth (H,W, inf 未覆盖)、patch (H,W, -1 未覆盖)。不经过 sru.core.golden。
     """
     from ..core import patch as patch_mod
 

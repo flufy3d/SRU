@@ -1,6 +1,6 @@
 """M1.4 法线与 G-buffer 辅助（整数，可综合形式）。
 
-后端：大数组走 `sru.xp.pick_arrs` 选的数组库（默认 numpy；`SRU_BACKEND=cuda`
+后端：大数组走 `sru.core.xp.pick_arrs` 选的数组库（默认 numpy；`SRU_BACKEND=cuda`
 时 cupy）。所有运算仍是 int64 的加减乘、比较、移位，两个后端逐位相同。
 `_floor_log2` / `_block_float` 的移位量用整数位长直接算（6 次条件右移），
 与原来 63 次循环的结论逐位相同，同时避免在显卡上提交 63 个内核。

@@ -163,7 +163,7 @@ def render_frame_image(asset, ctrl, cam, maps, *, lit=False, table=None,
                        alpha_map=None) -> np.ndarray:
     """一帧：有贴图就用烘焙位移+颜色，否则按类别着色。串行与子进程共用。
 
-    `lit=True` 时改走 `sru.lighting.render_lit`（MToon 着色 + 默认深度阴影，
+    `lit=True` 时改走 `sru.shading.lighting.render_lit`（MToon 着色 + 默认深度阴影，
     N=8、1024²、偏移 4 LSB、2×2 双线性）；`maps` 是 (disp, color)。
     不带 `lit` 时仍走原来的纯底色路径，输出与之前逐位相同。
     """
@@ -427,7 +427,7 @@ def main(argv=None) -> int:
     ap.add_argument("--textured", action="store_true",
                     help="用烘焙的位移和颜色贴图出图（默认按类别着色）")
     ap.add_argument("--lit", action="store_true",
-                    help="MToon 着色 + 默认深度阴影（sru.lighting.render_lit，"
+                    help="MToon 着色 + 默认深度阴影（sru.shading.lighting.render_lit，"
                          "DSM N=8、1024²）；隐含需要烘焙贴图")
     ap.add_argument("--sheet", type=Path, default=None,
                     help="联系表输出路径（默认 tmp/render_clip/images/m3_3_clip_sheet[_lit].png）")

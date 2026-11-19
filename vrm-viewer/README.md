@@ -59,7 +59,7 @@ npm run preview
 现有 `params.npz` 先用 Python 转成浏览器可读的 JSON：
 
 ```bash
-python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
+python tools/export_motion_clip.py data/pool512/combo_test/combo_000037 \
   --out vrm-viewer/public/samples/combo_000037.motion.json
 ```
 
@@ -68,7 +68,7 @@ python scripts/export_motion_clip.py data/pool512/combo_test/combo_000037 \
 
 片段里如果带 Motion State v1 的可选 `body`（逐帧 6×6，度），回放会走与 WebSocket 通道相同的
 `VrmMotionBridge.apply(motion, body)` 路径逐帧驱动 spine / neck / 双臂；没有 `body` 的 v0 片段
-行为与之前完全相同。一致性检查：`node scripts/m3_5_clip_body.mjs`（片段帧与同帧 WebSocket 消息的
+行为与之前完全相同。一致性检查：`（历史脚本 scripts/m3_5_clip_body.mjs，已删，见标签 pre-refactor-2026-11-19）`（片段帧与同帧 WebSocket 消息的
 骨骼四元数逐位相等）。
 
 仓库里带了两个示例（来自 A 阶段组合测试集）：

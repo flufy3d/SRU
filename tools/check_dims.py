@@ -172,7 +172,7 @@ class ReferenceMesh:
 def _tri_hits_indexed(tris_xyz, width: int, height: int):
     """像素中心在三角形内的命中；返回输入数组里的三角形号与重心权重。
 
-    与 sru.reference.tri_center_hits 的判定相同，但那一个返回的是内部过滤后的
+    与 sru.scene.reference.tri_center_hits 的判定相同，但那一个返回的是内部过滤后的
     局部三角形号，不能用于逐三角形取深度/颜色。
     """
     tris = np.asarray(tris_xyz, dtype=np.float64)

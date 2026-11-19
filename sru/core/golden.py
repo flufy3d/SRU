@@ -3,8 +3,8 @@
 本模块是之后 RTL 对照的唯一入口。内部全部使用整数运算：视图变换、
 面片设置（含 Bézier 转换、密度估计、拆分）、切分、倒数、像素坐标、
 深度与 z-buffer 均为整数。
-浮点只允许出现在 sru.quantize 与参考实现 sru.raster 中；
-本模块不 import sru.quantize。
+浮点只允许出现在 sru.core.quantize 与参考实现 sru.scene.raster 中；
+本模块不 import sru.core.quantize。
 
 约定（位宽与舍入见 docs/spec/fixed-point-v0.md）：
 - 控制点与视图坐标：Q12（12 位小数），B 样条转换后带 36 的公共放大因子。
@@ -1603,7 +1603,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
     `< 0` 的像素不写入（裁剪距离的接口）。
 
     返回的 GoldenFrame 与点采样方式同构：depth/patch_id/u/v/normal/gbuffer/color
-    来自 `sru.fill`；u_true/v_true 取插值后的 u/v（像素中心处的参数）；
+    来自 `sru.core.fill`；u_true/v_true 取插值后的 u/v（像素中心处的参数）；
     sample_pixel 是发射顺序的写入像素流（M1.5 的命中率统计用）。
     """
     from . import fill as _fill
