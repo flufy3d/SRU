@@ -56,9 +56,20 @@
 
 ## 环境
 
-- Windows 11，Python 在 `.venv/`（`.venv/Scripts/python.exe`）。
-- Blender 4.5 LTS：`D:/Tools/blender-4.5.16-windows-x64/blender.exe`。
-- 溟月模型：`../deepseek-chan-vrm/DeepSeek-chan.vrm`。
+- 仓库在两台 PC 上开发（建模机；M5 起的 FPGA 机）。文档和代码里的路径一律写成相对仓库根目录
+  （`tmp/...`、`../deepseek-chan-vrm/...`），不写盘符；只存在于某一台机器上的外部工具除外，并注明是哪台。
+- Windows（建模机 Windows 11，FPGA 机 Windows 10），Python 在 `.venv/`（`.venv/Scripts/python.exe`）。
+- Blender 4.5 LTS：建模机上在 `D:/Tools/blender-4.5.16-windows-x64/blender.exe`；只在重建控制笼时需要，
+  FPGA 机上没有，相关测试跳过。
+- 溟月模型：`../deepseek-chan-vrm/DeepSeek-chan.vrm`（与本仓库同级）。没有时
+  `git clone https://github.com/flufy3d/deepseek-chan-vrm ../deepseek-chan-vrm`。
 - 临时输出放 `tmp/`（已忽略）。
-- RTL 仿真器用用户自备的商用仿真器，Quartus 也由用户负责；本机（建模机）不装仿真器。仿真器的选型与安装不在代理的任务范围内。
-- M5 起在另一台机器上做；溟月的资产和控制笼不在仓库里，要单独拷到 `tmp/`，见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md)。
+- FPGA 工具在 FPGA 机上，由用户安装维护，代理不安装、不升级：
+  仿真器 Questa 2024.1（`D:\questasim64_2024.1`，或环境变量 `QUESTA_ROOTDIR`），
+  Quartus Prime Pro 25.1（带 Arria 10 器件包）。器件字符串写 `10AXF40AA`（10AX115 级；
+  Quartus 不认时退回 `10AX115N4F40E3SG`，引脚相同）。
+- 板卡的实测资料（引脚、时钟、PCIe、DDR4、局部重配置外壳）以硬件实验室仓库为准：
+  `../MS-FPGA1768-Hardware-Lab`（<https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab>）。
+  SRU 的板级工程建在本仓库里，可以参考、复制那里的工程文件（在文件头注明来源），不跨仓库引用文件。
+  上板只用 `.sof` 易失加载；写配置 flash 必须先问用户。板卡通电超过几分钟要有风扇。
+- 溟月的资产和控制笼不在仓库里，换机器时单独拷到 `tmp/`，见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md)。

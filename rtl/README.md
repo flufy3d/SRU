@@ -15,11 +15,20 @@ M5 开始之前这里是空的。先有位精确的金模型（`sru/`），再�
 | `tex_burst` | 与切分器同步的 DDR 突发调度 | M2.5 | M5.4 |
 | `shadow` | 阴影深度与 Deep Shadow Maps | M4.2、M4.3 | M5 之后 |
 
+> 2026-11-19：上表写于 M1.8 之前，缺选切分幂次、自适应拆分、深度分桶排序、四边形级 Hi-Z、
+> 微四边形填充（`sru.core.fill`）、缝合（`sru.core.stitch`）这几个单元。按计划书已定事项第 35 条，
+> 它们都放在 FPGA 上，M5.0 时补进本表。归属：选幂次与拆分归 M5.1，填充与缝合归 M5.2，
+> 排序与 Hi-Z 单列为 M5.2b（计划书 M5 节）。
+
 目录约定（M5.0 建立）：
 
 ```text
 rtl/src/    可综合源码（SystemVerilog）
 rtl/tb/     测试平台
 rtl/vec/    从金模型导出的测试向量（不提交，已忽略）
-rtl/syn/    Quartus 工程（目标器件 10AX115）
+rtl/syn/    Quartus 工程：只综合 SRU 核心（M5.5），器件字符串 10AXF40AA（10AX115 级）
 ```
+
+工具：Questa 2024.1 仿真、Quartus Prime Pro 25.1 综合，都在 FPGA 机上（见 `docs/rtl-handoff.md` 第 3 节）。
+M6 的板级工程（外壳、DDR4、PCIe）也建在本仓库，参考硬件实验室仓库 `../MS-FPGA1768-Hardware-Lab`
+的 `projects/05_ddr4` 等工程，复制过来的文件在文件头注明来源（计划书已定事项第 36 条）；目录到 M6 再定。

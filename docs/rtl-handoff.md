@@ -4,6 +4,9 @@
 这份说明写给在那台机器上接手的人或代理：要带什么过去、怎么装环境、怎么确认环境没问题、
 M5 各项从哪里取金模型。原文件名 `M5-交接.md`，重构后改为本名。
 
+2026-11-19 补：FPGA 机就是做板卡点亮的那台，板卡已在手。板卡的实测事实见第 6 节「板卡」，
+来源是硬件实验室仓库 `../MS-FPGA1768-Hardware-Lab`。仓库在两台 PC 上开发，本文的路径都相对仓库根目录。
+
 ## 1. 现状一句话
 
 软件金模型（`sru/`）全整数、CPU 与 CUDA 逐位一致，覆盖切分、投影、微四边形填充与缝合、法线、
@@ -15,9 +18,9 @@ G-buffer、MToon 着色、单层阴影与深度阴影、贴图 alpha 随机覆�
 
 | 东西 | 在哪 | 怎么带 | 备注 |
 |---|---|---|---|
-| 仓库 | 本机 `D:/Projects/SRU` | 推到远端后在新机器拉取，或用 `git bundle` 拷过去 | 重构分支 `refactor/final-structure`（2026-11-19）与回退标签 `pre-refactor-2026-11-19`；提交状态以 `git log` 为准 |
-| 资产与控制笼 | `tmp/sru_handoff_assets.zip`（本机生成，31.8 MB，1371 个文件，MD5 `ea61286f2d9db3d930e5d67e82d5027b`，不进仓库） | 自己拷，解压到仓库根目录（得到 `tmp/...`） | 溟月 CC BY-NC-SA 4.0，资产和由模型得来的笼都不进仓库、不上传 |
-| 溟月模型 | `../deepseek-chan-vrm/DeepSeek-chan.vrm` | 自己拷到新机器同样的相对位置 | 重编资产、查看器参考图要用；只做 RTL 对拍可以不带 |
+| 仓库 | 远端 `flufy3d/SRU` | 两台 PC 都从远端拉取，放在哪个盘都可以 | 重构已合入 `main`；回退标签 `pre-refactor-2026-11-19`；提交状态以 `git log` 为准 |
+| 资产与控制笼 | `tmp/sru_handoff_assets.zip`（建模机生成，31.8 MB，1371 个文件，MD5 `ea61286f2d9db3d930e5d67e82d5027b`，不进仓库） | 自己拷，解压到仓库根目录（得到 `tmp/...`） | 溟月 CC BY-NC-SA 4.0，资产和由模型得来的笼都不进仓库、不上传 |
+| 溟月模型 | `../deepseek-chan-vrm/DeepSeek-chan.vrm`（与仓库同级） | `git clone https://github.com/flufy3d/deepseek-chan-vrm ../deepseek-chan-vrm` | 重编资产、核对资产 MD5、查看器参考图要用；只做 RTL 对拍可以不带 |
 
 压缩包内容（解压后的路径）：
 
@@ -42,10 +45,14 @@ uv pip install -r requirements.txt
 uv pip install --python .venv/Scripts/python.exe "cupy-cuda13x[ctk]"
 ```
 
-- 仿真器：用用户自备的商用仿真器（2026-11-19 用户确定，见计划书已定事项第 33 条），
-  不装 Verilator / Icarus；仿真器的选型与安装由用户负责，M5.0 只做与它对接的脚本。
-- Quartus：由用户负责，目标器件 10AX115（Arria 10 GX 1150，Catapult v3）。
-- Blender 4.5：只在重建控制笼、做建笼研究时需要；没有时相关测试会跳过。
+- 仿真器：用户自备的商用仿真器（计划书已定事项第 33 条），即 FPGA 机上的 **Questa 2024.1**，
+  装在 `D:\questasim64_2024.1`（或由环境变量 `QUESTA_ROOTDIR` 指定）；硬件实验室的 05、06 工程
+  用它跑过批处理仿真（`vlib` / `vlog` / `vsim -c`）。不装 Verilator / Icarus；安装和许可证由用户负责，
+  M5.0 只做与它对接的脚本。
+- Quartus：**Quartus Prime Pro 25.1**（带 Arria 10 器件包），由用户负责。器件字符串 **`10AXF40AA`**
+  （板上芯片印 `10AXF40GAA`，微软专用料号，10AX115 级；JTAG IDCODE `0x02E060DD`）；
+  Quartus 不认这个名字时退回 `10AX115N4F40E3SG`，引脚相同。
+- Blender 4.5：只在重建控制笼、做建笼研究时需要；FPGA 机上没有，相关测试会跳过。
 - 查看器：`vrm-viewer/`（Node + Vite），只在要出参考图时需要。
 
 ## 4. 确认环境没问题
@@ -75,12 +82,32 @@ md5sum tmp/check.sru        # 应为 f399d243c28851d43e8111feb4805bf7
 | M5 之后：阴影 | `sru/shading/shadow.py`、`sru/shading/dsm.py`、`sru/shading/lighting.py` | 同上 | 要 |
 | M5 之后：控制点更新 | `sru/rig/control_update.py`、`sru/rig/motion.py` | `tmp/m3_1_mingyue.sru`、正式资产 | 要 |
 
-规范依据：`docs/spec/primitive-fd-bicubic-v0.md`（0.6.0；位宽、舍入、公共边位移第 14 节）、
+规范依据：`docs/spec/primitive-fd-bicubic-v0.md`（0.6.1；位宽、舍入、公共边位移第 14 节）、
 `docs/spec/asset-format-v0.md`（0.5.2）、`docs/spec/motion-state-v1.md`（1.1.0）、
 `docs/spec/fixed-point-v0.md`、`docs/spec/gbuffer-v0.md`。
 金模型与规范不一致时以金模型为准，并在对应子系统的现状文档里单独提出。
 
 ## 6. 硬件侧已知要面对的数字
+
+### 板卡（硬件实验室实测，2026-11-17 至 11-19）
+
+来源：`../MS-FPGA1768-Hardware-Lab`（README 状态表、`docs/hardware/fpga.md`、`docs/hardware/ddr4.md`、
+`projects/05_ddr4/README.md`）。有冲突时以那边为准，这里只摘 SRU 要用的。
+
+| 项 | 实测 | 对 SRU 的含义 |
+|---|---|---|
+| 器件 | `10AXF40AA`（10AX115 级）：427 200 ALM、1518 DSP、2713 M20K | M5.5 用这个器件字符串综合 |
+| 速度等级 | Quartus 按 2 级建模；社区认为等同 `10AX115N4F40E3SG`（3 级）；**未定** | M5.5 的最高主频按 Quartus 的模型报，并注明这一不确定 |
+| 时钟 | 板载 100 MHz（`AP20`）；两路 DDR4 参考时钟 266.667 MHz | SRU 核心时钟（150 MHz 假设）由 PLL 从 100 MHz 生成 |
+| PCIe | Gen3 x8 端点、64 位 BAR0、BAR0 寄存器读写已验证；Gen3 DMA 未验证 | 帧回传要的 DMA 还没有现成的，M6 要做 |
+| DDR4 | 两路独立，DDR4-2133，每路 72 位（64 数据 + 8 ECC），共 4 GB 数据；两路都校准通过、满容量测试通过（每路 18.2 GB/s，72 位口径） | 理论带宽每路 17.1 GB/s，两路 34.1 GB/s（64 位口径） |
+| 外壳的 DDR 用户接口 | 每路 Avalon-MM，266.667 MHz，576 位字宽（8 拍 × 72 位），**目前只支持突发长度 1**，读数据不能反压 | M5.4 的 DDR 仿真模型照这个接口建 |
+| 局部重配置 | 05_ddr4 外壳 + PR 区，经 PCIe 换 persona 约 30 s，不丢 DDR 校准 | PR 区只有 X96–X127 × Y72–Y151 一块，装不下 30.7 Mb 的 G-buffer；SRU 要重新划外壳布局或整体平铺编译 |
+| 外壳占用 | 19 375 ALM（5%）、49 M20K、0 DSP | 估算 SRU 余量时先扣掉 |
+| 散热 | 没有风扇时芯片 130 °C 后掉电；有小风扇 48 °C | 上板必须有风道 |
+| 配置 flash | 现在装的是 05_ddr4 外壳；微软原厂镜像已不在 | 上板只用 `.sof` 易失加载，写 flash 先问用户 |
+
+### 预算
 
 摘自 [hardware-budget.md](hardware-budget.md) 与计划书已定事项，进 M5 前心里要有数：
 
@@ -88,7 +115,7 @@ md5sum tmp/check.sru        # 应为 f399d243c28851d43e8111feb4805bf7
 - 每帧周期：单条流水线预算 250 万（已定事项第 21 条放宽为设计假设）；旧资产上胸像 / 脸部机位已经超出，
   16 128 片的正式资产没有重算。深度阴影的光源通道约等于再跑一遍相机通道。
 - 片上存储 36.2 Mb：G-buffer 占 30.7 Mb；深度阴影（N=8，201.3 Mb）走 DDR（已定事项第 24、25 条）。
-- DDR：预算表的 360 MB/s 是用量估计不是容量；深度阴影每帧读约 1.5 GB/s。
+- DDR：预算表的 360 MB/s 是用量估计不是容量；深度阴影每帧读约 1.5 GB/s，占两路理论带宽 34.1 GB/s 的约 4.4%。
 - 光源通道的省法（多片共用采样要改填充、隔帧更新、tile 索引等）留到 M5 做硬件预算时定
   （已定事项第 24、26 条）。
 

@@ -17,7 +17,7 @@ P(u,v) = X(u,v) + d(u,v) · n(u,v)            （正式资产：d 来自位移�
 线性组合（Loop–Schaefer 几何面片模板，见 [asset-compiler](asset-compiler.md)）。
 这是「控制点少」这条优势的来源：运行时每帧更新的只有笼顶点。
 
-规范基线是 [`spec/primitive-fd-bicubic-v0.md`](spec/primitive-fd-bicubic-v0.md) 0.6.0；
+规范基线是 [`spec/primitive-fd-bicubic-v0.md`](spec/primitive-fd-bicubic-v0.md) 0.6.1；
 G-buffer 布局见 [`spec/gbuffer-v0.md`](spec/gbuffer-v0.md)。
 
 ![茶壶：第一个全定点渲染](images/teapot.png)
