@@ -241,7 +241,8 @@ G3 用户评审材料（2026-11-18）：
 **关卡 G4（M4 后）**：画质是否值得上硬件。全计划最重要的决策点，由用户看图决定。
 同时决定毛发是否还需要引入候选方案 07。
 
-G4 用户评审材料（2026-11-19，M4.1–M4.4）：
+G4 用户评审材料（2026-11-19，M4.1–M4.4）：最终默认画面的整体对比与一页总结见
+[`docs/results/g4_review.md`](results/g4_review.md)，七机位三联图 `docs/images/g4_full.png` … `g4_hand.png`（含背面/侧面/头发/手部），动态 `g4_motion.png`，放大细节 `g4_details.png`。
 
 - M4.1 着色：`docs/images/m4_1_face.png`、`m4_1_upper.png`、`m4_1_full.png`、
   `m4_1_hair.png`、`m4_1_eye.png`、`m4_1_hand.png`、`m4_1_skirt.png`、
