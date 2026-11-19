@@ -102,6 +102,13 @@ FLAG_UV_ANIM = 1 << 4
 CLASS_SKIN, CLASS_HAIR, CLASS_EYE, CLASS_CLOTH, CLASS_OTHER = range(5)
 CLASS_NAMES = ("skin", "hair", "eye", "cloth", "other")
 
+# M4.3：每类材质的「阴影不透明度」默认值（0..255，255 = 不透明）。
+# 头发/睫毛/眉毛是实心发片，真实发束内部有纤维间隙；0.85 让一层完全覆盖的
+# 发片透 0.15，十层叠起来接近全挡，影子才有层次。皮肤、眼睛、布料是不透明
+# 大面，保持 255。这是按**归类**给的默认值，不按零件名；换模型同样适用。
+SHADOW_ALPHA_HAIR_Q8 = 217          # 0.85
+SHADOW_ALPHA_BY_CLASS = (255, SHADOW_ALPHA_HAIR_Q8, 255, 255, 255)
+
 
 def _to_linear(x: np.ndarray) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
@@ -173,6 +180,7 @@ def runtime_params(row: dict) -> dict:
     return {
         "class_id": int(cls),
         "flags": int(flags),
+        "shadow_alpha_q8": int(SHADOW_ALPHA_BY_CLASS[cls]),
         "shade_mul_q8": shade_mul,
         "shading_a_q16": a_q16,
         "shading_inv": inv,
@@ -234,6 +242,11 @@ class ShadeTable:
 
         return {
             "class_id": xp.asarray([r["class_id"] for r in rt], dtype=xp.int64),
+            "shadow_alpha": xp.asarray(
+                [(r.get("shadow_alpha_q8")
+                  if r.get("shadow_alpha_q8") is not None
+                  else SHADOW_ALPHA_BY_CLASS[int(r["class_id"])]) for r in rt],
+                dtype=xp.int64),
             "flags": xp.asarray([r["flags"] for r in rt], dtype=xp.int64),
             "shade_mul": xp.asarray([r["shade_mul_q8"] for r in rt], dtype=xp.int64),
             "a_q16": xp.asarray([r["shading_a_q16"] for r in rt], dtype=xp.int64),
