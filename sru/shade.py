@@ -98,9 +98,14 @@ FLAG_RIM = 1 << 1
 FLAG_OUTLINE = 1 << 2
 FLAG_SHADE_MAP_APPROX = 1 << 3
 FLAG_UV_ANIM = 1 << 4
+FLAG_ALPHA_BLEND = 1 << 5     # M4.4：BLEND 用随机覆盖近似（MASK 不用这个位）
 
 CLASS_SKIN, CLASS_HAIR, CLASS_EYE, CLASS_CLOTH, CLASS_OTHER = range(5)
 CLASS_NAMES = ("skin", "hair", "eye", "cloth", "other")
+
+# M4.4：glTF / VRM 的 alphaMode -> 运行时整数。
+ALPHA_OPAQUE, ALPHA_MASK, ALPHA_BLEND = 0, 1, 2
+ALPHA_MODE_NAMES = ("OPAQUE", "MASK", "BLEND")
 
 # M4.3：每类材质的「阴影不透明度」默认值（0..255，255 = 不透明）。
 # 头发/睫毛/眉毛是实心发片，真实发束内部有纤维间隙；0.85 让一层完全覆盖的
@@ -167,6 +172,14 @@ def runtime_params(row: dict) -> dict:
             for x in (list(mt.get("emissive_factor") or [0, 0, 0]) + [0, 0, 0])[:3]]
     cls_name = str(row.get("shade_class") or "other")
     cls = CLASS_NAMES.index(cls_name) if cls_name in CLASS_NAMES else CLASS_OTHER
+    # M4.4：alphaMode / alphaCutoff。OPAQUE 的资产默认忽略贴图 alpha（与 M4.1 相同）；
+    # MASK 用固定阈值；BLEND 在渲染侧用随机覆盖近似。
+    am = str(mt.get("alpha_mode") or "OPAQUE").upper()
+    alpha_mode = {"OPAQUE": ALPHA_OPAQUE, "MASK": ALPHA_MASK,
+                  "BLEND": ALPHA_BLEND}.get(am, ALPHA_OPAQUE)
+    cutoff = mt.get("alpha_cutoff", 0.5)
+    cutoff = 0.5 if cutoff is None else float(cutoff)
+    alpha_cutoff_q8 = int(np.clip(np.rint(cutoff * 256.0), 0, 256))
     # 眼睛不受光照（M4.1 任务要求）；自发光很强也按不受光照处理。
     unlit = (cls == CLASS_EYE) or (max(emis) * 2 >= COL_ONE)
     rim_on = max(rim) > 0
@@ -176,10 +189,13 @@ def runtime_params(row: dict) -> dict:
     flags = ((FLAG_UNLIT if unlit else 0) | (FLAG_RIM if rim_on else 0)
              | (FLAG_OUTLINE if ol_on else 0)
              | (FLAG_SHADE_MAP_APPROX if shade_approx else 0)
-             | (FLAG_UV_ANIM if uv_on else 0))
+             | (FLAG_UV_ANIM if uv_on else 0)
+             | (FLAG_ALPHA_BLEND if alpha_mode == ALPHA_BLEND else 0))
     return {
         "class_id": int(cls),
         "flags": int(flags),
+        "alpha_mode": int(alpha_mode),
+        "alpha_cutoff_q8": int(alpha_cutoff_q8),
         "shadow_alpha_q8": int(SHADOW_ALPHA_BY_CLASS[cls]),
         "shade_mul_q8": shade_mul,
         "shading_a_q16": a_q16,
@@ -242,6 +258,10 @@ class ShadeTable:
 
         return {
             "class_id": xp.asarray([r["class_id"] for r in rt], dtype=xp.int64),
+            "alpha_mode": xp.asarray(
+                [int(r.get("alpha_mode", ALPHA_OPAQUE)) for r in rt], dtype=xp.int64),
+            "alpha_cutoff": xp.asarray(
+                [int(r.get("alpha_cutoff_q8", 128)) for r in rt], dtype=xp.int64),
             "shadow_alpha": xp.asarray(
                 [(r.get("shadow_alpha_q8")
                   if r.get("shadow_alpha_q8") is not None
@@ -303,6 +323,22 @@ def _normalize_q14(v: np.ndarray) -> np.ndarray:
     return np.rint(v / (n if n > 0 else 1.0) * NORM_ONE).astype(np.int64)
 
 
+def key_direction(yaw_deg: float = 0.0, pitch_deg: float = 0.0) -> np.ndarray:
+    """世界空间的 key 光方向（表面 -> 光源），单位向量（浮点，主机端）。
+
+    `yaw_deg` 绕世界 Y 轴、`pitch_deg` 再绕世界 X 轴转 key 光位置，与查看器
+    `?lightyaw=` / `?lightpitch=` 和 M4.2/M4.3 的扫描同一套公式（先 Y 后 X）。
+    `viewer_lights` 的光向、`sru.shadow.fit_light_camera` 的光源相机都用它。
+    """
+    p = np.asarray(VIEWER_LIGHT_POS[0], dtype=np.float64)
+    p = p / np.linalg.norm(p)
+    c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
+    rot = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+    cp, sp = np.cos(np.radians(pitch_deg)), np.sin(np.radians(pitch_deg))
+    rot_p = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]])
+    return rot_p @ (rot @ p)
+
+
 def viewer_lights(view_q12: np.ndarray, yaw_deg: float = 0.0,
                   pitch_deg: float = 0.0) -> Lights:
     """查看器灯光 -> 视图空间整数灯光。
@@ -314,17 +350,14 @@ def viewer_lights(view_q12: np.ndarray, yaw_deg: float = 0.0,
     `?lightpitch=`）；默认 0 时与之前逐位相同。
     """
     view = np.asarray(view_q12, dtype=np.float64)[:3, :3] / float(1 << 12)
-    c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
-    rot = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
-    cp, sp = np.cos(np.radians(pitch_deg)), np.sin(np.radians(pitch_deg))
-    rot_p = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]])
     dirs, weights = [], []
     for li, (pos, col, inten) in enumerate(zip(VIEWER_LIGHT_POS, VIEWER_LIGHT_COLOR,
                                                VIEWER_LIGHT_INTENSITY)):
-        p = np.asarray(pos, dtype=np.float64)
-        p = p / np.linalg.norm(p)
         if li == 0:
-            p = rot_p @ (rot @ p)
+            p = key_direction(yaw_deg, pitch_deg)
+        else:
+            p = np.asarray(pos, dtype=np.float64)
+            p = p / np.linalg.norm(p)
         dirs.append(_normalize_q14(view @ p))
         weights.append(np.clip(np.rint(_viewer_color(col) * float(inten) / np.pi
                                        * COL_ONE), 0, 1 << 20).astype(np.int64))

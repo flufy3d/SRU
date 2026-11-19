@@ -1521,7 +1521,7 @@ def displaced_color_points(C, L, disp_map, step, patch_id, disp_edge=None):
 
 
 def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
-                      region_index):
+                      region_index, return_alpha: bool = False):
     """一个面片的颜色格点（**未位移**曲面点上的最近点取色，float RGB）。
 
     与 M2.40 以来的内联代码逐位相同，只是把「取样」与「编码」拆开：
@@ -1534,19 +1534,28 @@ def _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
     tw = c["tex"][0].shape[1] if c["tex"][0] is not None else 1
     uv = closest_uv(S.reshape(-1, 3), ct, cu, ctree, k=8,
                     inset=COLOR_UV_INSET_TEXELS / float(tw))
-    rgb, _a = _sample_tex(c["tex"], uv)
-    return rgb.reshape(int(L), int(L), 3).astype(np.float64)
+    rgb, a = _sample_tex(c["tex"], uv)
+    rgb = rgb.reshape(int(L), int(L), 3).astype(np.float64)
+    if return_alpha:
+        return rgb, np.asarray(a, dtype=np.float64).reshape(int(L), int(L))
+    return rgb
 
 
 def _bake_base_color(p, ui, u, c, C_all, L, offsets, comp_cache, color_mode,
-                     region_index):
+                     region_index, return_alpha: bool = False):
     """一个面片的颜色贴图（**未位移**曲面点上的最近点取色，M2.40 以来的做法）。
 
-    返回 (RGB565 (L,L), 是否常数色片)。与原来的内联代码逐位相同。
+    返回 (RGB565 (L,L), 是否常数色片)；`return_alpha=True` 时再返回 8 位 alpha
+    格点 (L,L)（M4.4：MASK / BLEND 材质的贴图 alpha）。OPAQUE 不调用这条。
     """
-    rgbf = _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache,
-                             color_mode, region_index)
-    return _encode_color_map(rgbf, int(L))
+    out = _bake_color_float(p, ui, u, c, C_all, L, offsets, comp_cache,
+                            color_mode, region_index, return_alpha=return_alpha)
+    if return_alpha:
+        rgbf, alpha = out
+        cmap, is_const = _encode_color_map(rgbf, int(L))
+        return cmap, is_const, np.clip(np.rint(alpha), 0, 255).astype(np.uint8)
+    cmap, is_const = _encode_color_map(out, int(L))
+    return cmap, is_const
 
 
 def _bake_displaced_colors(res: BakeResult, units, patch_unit, offsets, ctx, C_all,
@@ -2149,10 +2158,20 @@ def bake_asset(units, C_all, patch_unit, model, cap_mm=DISP_CAP_MM,
         if c["opaque"]:
             alpha_l.append(np.full((L, L), 255, np.uint8))
         else:
+            # M4.4：非 OPAQUE 的 alpha 来自贴图（此前只存了几何覆盖 mask，
+            # 会把 MASK/BLEND 的镂空和透明度全丢掉）。片外的纹素仍按覆盖归零，
+            # 保住面片边界。
             a16 = np.where(hit16[p], 255, 0).astype(np.float64)
-            aL = _upsample(a16, L)
-            alpha_l.append(np.clip(np.rint(aL), 0, 255).astype(np.uint8))
-            alpha_const[p] = False
+            cov = np.clip(np.rint(_upsample(a16, L)), 0, 255)
+            _cm, _cc, am = _bake_base_color(p, ui, u, c, C_all, L, offsets,
+                                            comp_cache, color_mode,
+                                            region_index, return_alpha=True)
+            a = np.clip(np.rint(am * cov / 255.0), 0, 255).astype(np.uint8)
+            if bool((a == 255).all()):
+                alpha_const[p] = True
+            else:
+                alpha_const[p] = False
+            alpha_l.append(a)
         if verbose and (p + 1) % 1000 == 0:
             print(f"[bake] {p + 1}/{P} level {L}")
     res = BakeResult(levels=levels, disp=disp_l, color=color_l, alpha=alpha_l,

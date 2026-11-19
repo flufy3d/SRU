@@ -154,8 +154,19 @@ def render_textured(asset, ctrl, cam, maps) -> np.ndarray:
     return img
 
 
-def render_frame_image(asset, ctrl, cam, maps) -> np.ndarray:
-    """一帧：有贴图就用烘焙位移+颜色，否则按类别着色。串行与子进程共用。"""
+def render_frame_image(asset, ctrl, cam, maps, *, lit=False, table=None,
+                       alpha_map=None) -> np.ndarray:
+    """一帧：有贴图就用烘焙位移+颜色，否则按类别着色。串行与子进程共用。
+
+    `lit=True` 时改走 `sru.lighting.render_lit`（MToon 着色 + 默认深度阴影，
+    N=8、1024²、偏移 4 LSB、2×2 双线性）；`maps` 是 (disp, color)。
+    不带 `lit` 时仍走原来的纯底色路径，输出与之前逐位相同。
+    """
+    if lit:
+        from sru import lighting
+        dm, cm = maps
+        return lighting.render_lit(asset, ctrl, cam, disp_map=dm, color_map=cm,
+                                   alpha_map=alpha_map, table=table).rgb
     return (render_textured(asset, ctrl, cam, maps) if maps is not None
             else S.render_gold(asset, ctrl, cam))
 
@@ -212,7 +223,8 @@ def control_frames(asset, data, pose, rig, motion, fps, limit=None, meta=None,
 def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
                     limit=None, maps=None, meta=None, base_cam=None,
                     use_motion_camera=False, picks=None,
-                    save_masks=False, use_spring=True) -> tuple[list[dict], float]:
+                    save_masks=False, use_spring=True, lit=False, table=None,
+                    alpha_map=None) -> tuple[list[dict], float]:
     """串行渲染（--workers 1 走这里，输出与并行化之前逐像素一致）。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     t_wall = time.perf_counter()
@@ -223,18 +235,30 @@ def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
             base_cam=base_cam, use_motion_camera=use_motion_camera, picks=picks,
             use_spring=use_spring):
         t_render = time.perf_counter()
-        image = render_frame_image(asset, ctrl, cam, maps)
+        if lit:
+            from sru import lighting
+            dm, cm = maps
+            res = lighting.render_lit(asset, ctrl, cam, disp_map=dm, color_map=cm,
+                                      alpha_map=alpha_map, table=table)
+            image = res.rgb
+            timings = res.timings
+        else:
+            image = render_frame_image(asset, ctrl, cam, maps)
+            timings = None
         render_s = time.perf_counter() - t_render
         path = out_dir / f"frame_{frame:04d}.png"
         Image.fromarray(image).save(path)
         if save_masks:
             mask = (np.any(image != 235, axis=2).astype(np.uint8) * 255)
             Image.fromarray(mask).save(out_dir / f"frame_{frame:04d}_mask.png")
-        rows.append({"frame": frame, "image": str(path),
-                     "spring_s": round(spring_s, 5),
-                     "control_update_s": round(control_s, 5),
-                     "render_s": round(render_s, 5),
-                     "total_s": round(spring_s + control_s + render_s, 5)})
+        row = {"frame": frame, "image": str(path),
+               "spring_s": round(spring_s, 5),
+               "control_update_s": round(control_s, 5),
+               "render_s": round(render_s, 5),
+               "total_s": round(spring_s + control_s + render_s, 5)}
+        if timings is not None:
+            row["timings"] = {k: round(float(v), 5) for k, v in timings.items()}
+        rows.append(row)
         if frame % 10 == 0 or frame >= total - 1:
             print(f"  frame {frame + 1}/{total} "
                   f"update {control_s * 1000:.2f} ms render {render_s:.2f} s", flush=True)
@@ -252,7 +276,7 @@ def _camera_eye_target(cam: Camera):
             float(target[0]), float(target[1]), float(target[2]))
 
 
-def _worker_init(asset_path: str, size, textured: bool) -> None:
+def _worker_init(asset_path: str, size, textured: bool, lit: bool = False) -> None:
     """子进程启动时跑一次：读资产、算 dense_maps、造相机。
 
     贴图（每片 64×64，约 0.9 GB）留在子进程里，不逐帧过 pickle。线程数已经由父进程
@@ -260,12 +284,20 @@ def _worker_init(asset_path: str, size, textured: bool) -> None:
     """
     asset = read_sru(Path(asset_path))
     maps = None
-    if textured:
+    table = None
+    alpha_map = None
+    if textured or lit:
         import m2_5_eval as E
-        dm, cm, _am = E.dense_maps(asset)
+        dm, cm, am = E.dense_maps(asset)
         maps = (dm, cm)
+        alpha_map = am
+    if lit:
+        from sru import shade
+        table = shade.table_from_asset(asset)
     _WORKER.clear()
-    _WORKER.update(asset=asset, maps=maps, cam=make_camera(size), size=tuple(int(x) for x in size))
+    _WORKER.update(asset=asset, maps=maps, cam=make_camera(size),
+                   size=tuple(int(x) for x in size), lit=bool(lit), table=table,
+                   alpha_map=alpha_map)
 
 
 def _render_frame_task(job):
@@ -273,7 +305,10 @@ def _render_frame_task(job):
     frame, ctrl, path, cam_spec = job
     t0 = time.perf_counter()
     cam = _WORKER["cam"] if cam_spec is None else make_camera(_WORKER["size"], cam_spec)
-    image = render_frame_image(_WORKER["asset"], ctrl, cam, _WORKER["maps"])
+    image = render_frame_image(_WORKER["asset"], ctrl, cam, _WORKER["maps"],
+                               lit=_WORKER.get("lit", False),
+                               table=_WORKER.get("table"),
+                               alpha_map=_WORKER.get("alpha_map"))
     render_s = time.perf_counter() - t0
     Image.fromarray(image).save(path)
     return frame, render_s
@@ -282,7 +317,7 @@ def _render_frame_task(job):
 def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, size,
                              out_dir, limit=None, textured=False, workers=1,
                              meta=None, base_cam=None, use_motion_camera=False,
-                             picks=None, use_spring=True) -> tuple[list[dict], float]:
+                             picks=None, use_spring=True, lit=False) -> tuple[list[dict], float]:
     """父进程串行模拟，子进程池出图。返回 (rows, wall_seconds)。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     total = total_frames(motion, limit)
@@ -304,7 +339,8 @@ def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, si
     ctx = mp.get_context("spawn")
     t_wall = time.perf_counter()
     pool = ctx.Pool(processes=int(workers), initializer=_worker_init,
-                    initargs=(str(asset_path), tuple(int(x) for x in size), bool(textured)))
+                    initargs=(str(asset_path), tuple(int(x) for x in size),
+                              bool(textured), bool(lit)))
     rows = []
     try:
         for frame, render_s in pool.imap(_render_frame_task, jobs(), chunksize=1):
@@ -385,6 +421,15 @@ def main(argv=None) -> int:
     ap.add_argument("--gif-width", type=int, default=200)
     ap.add_argument("--textured", action="store_true",
                     help="用烘焙的位移和颜色贴图出图（默认按类别着色）")
+    ap.add_argument("--lit", action="store_true",
+                    help="MToon 着色 + 默认深度阴影（sru.lighting.render_lit，"
+                         "DSM N=8、1024²）；隐含需要烘焙贴图")
+    ap.add_argument("--sheet", type=Path, default=None,
+                    help="联系表输出路径（默认 docs/images/m3_3_clip_sheet[_lit].png）")
+    ap.add_argument("--sheet-columns", type=int, default=4,
+                    help="联系表列数（800 宽时 3 列正好 2400）")
+    ap.add_argument("--gif", type=Path, default=None,
+                    help="GIF 输出路径（默认 tmp/m3_3_clip[_lit].gif）")
     ap.add_argument("--out-dir", type=Path, default=REPO / "tmp")
     ap.add_argument("--image-dir", type=Path, default=REPO / "docs" / "images")
     ap.add_argument("--workers", type=int, default=default_workers(),
@@ -431,35 +476,45 @@ def main(argv=None) -> int:
               f"子进程各读一次资产出图", flush=True)
         rows, wall = render_sequence_parallel(
             args.asset, asset, data, pose, rig, motion, fps, tuple(args.size),
-            frame_dir, limit=args.frames, textured=args.textured, workers=args.workers,
+            frame_dir, limit=args.frames,
+            textured=(args.textured or args.lit), workers=args.workers,
             meta=meta, base_cam=base_cam, use_motion_camera=args.motion_camera, picks=picks,
-            use_spring=not args.no_spring)
+            use_spring=not args.no_spring, lit=args.lit)
     else:
         maps = None
-        if args.textured:
+        alpha_map = None
+        table = None
+        if args.textured or args.lit:
             import m2_5_eval as E
-            dm, cm, _am = E.dense_maps(asset)
+            dm, cm, alpha_map = E.dense_maps(asset)
             maps = (dm, cm)
+        if args.lit:
+            from sru import shade
+            table = shade.table_from_asset(asset)
         rows, wall = render_sequence(asset, data, pose, rig, motion, fps, tuple(args.size),
                                      frame_dir, limit=args.frames, maps=maps, meta=meta,
                                      base_cam=base_cam,
                                      use_motion_camera=args.motion_camera, picks=picks,
                                      save_masks=args.save_masks,
-                                     use_spring=not args.no_spring)
+                                     use_spring=not args.no_spring, lit=args.lit,
+                                     table=table, alpha_map=alpha_map)
     total = time.perf_counter() - t0
 
+    default_stem = "m3_3_clip_lit" if args.lit else "m3_3_clip"
     gif = None
     if not args.no_video:
-        gif = make_gif(rows, fps, args.out_dir / "m3_3_clip.gif", scale_w=args.gif_width)
+        gif_path = args.gif or (args.out_dir / f"{default_stem}.gif")
+        gif = make_gif(rows, fps, gif_path, scale_w=args.gif_width)
         print("wrote", gif, flush=True)
-    sheet, picks = make_sheet(rows, fps, args.image_dir / "m3_3_clip_sheet.png")
+    sheet_path = args.sheet or (args.image_dir / f"{default_stem}_sheet.png")
+    sheet, picks = make_sheet(rows, fps, sheet_path, columns=int(args.sheet_columns))
     print("wrote", sheet, flush=True)
 
     # 若系统里有 ffmpeg，再出一份 mp4；没有就只用 GIF/PNG 序列。
     ffmpeg = shutil.which("ffmpeg")
     mp4 = None
     if ffmpeg and not args.no_video:
-        mp4 = args.out_dir / "m3_3_clip.mp4"
+        mp4 = args.out_dir / f"{default_stem}.mp4"
         subprocess.run([ffmpeg, "-y", "-framerate", str(fps), "-i",
                         str(frame_dir / "frame_%04d.png"), "-pix_fmt", "yuv420p",
                         str(mp4)], check=False, capture_output=True)
@@ -488,7 +543,11 @@ def main(argv=None) -> int:
         "sheet_frames": picks,
         "per_frame": rows,
     }
-    out = args.out_dir / "m3_3_clip.json"
+    tk = [r["timings"] for r in rows if r.get("timings")]
+    if tk:
+        stats["mean_timings"] = {k: float(np.mean([t[k] for t in tk]))
+                                 for k in tk[0]}
+    out = args.out_dir / f"{default_stem}.json"
     out.write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {out} ({total:.1f} s total, {wall:.1f} s sequence, "
           f"{stats['mean_render_s']:.2f} s/frame, workers {args.workers})", flush=True)

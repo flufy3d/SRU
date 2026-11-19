@@ -288,6 +288,37 @@ v0.2.1：
   `scripts/m4_1_make_asset.py` 直接改文件头和 MATERIAL chunk，其余 chunk
   原样复制，便于逐字节对账。
 
+### 8.3 0.5.2（M4.4）：alphaMode / alphaCutoff 与贴图 alpha
+
+M4.4 给 `runtime` 增加两个整数键（`mtoon` 本来就有 `alpha_mode` / `alpha_cutoff`）：
+
+```json
+"runtime": {
+  "class_id": 0, "flags": 32,
+  "alpha_mode": 2, "alpha_cutoff_q8": 128,
+  "shadow_alpha_q8": 217, "..."
+}
+```
+
+- `alpha_mode`：0 = OPAQUE，1 = MASK，2 = BLEND。旧资产没有这个键时按 0；
+  这时贴图 alpha 完全忽略，M4.1/M4.2/M4.3 的输出逐位不变。
+- `alpha_cutoff_q8 = round(alphaCutoff × 256)`（默认 128 = 0.5），只在 MASK 用。
+  运行时比较 `alpha8 >= cutoff_q8`（8 位 alpha 与 8 位阈值，无除法）。
+- BAKE 的 alpha 语义（`alpha_bits=8`，旧字段）在 0.5.2 明确：
+  - OPAQUE：alpha 常数 255（`flags` bit2 置 1，不存字节），与 0.5.1 相同；
+  - MASK / BLEND：每纹素存**贴图 alpha × 片内覆盖**（片外仍为 0），1 B/纹素；
+    整片都是 255 时仍按常数片省略。
+  - 旧资产（0.5.1 及以前）的 alpha 只有几何覆盖 mask；读取端没法区分，按
+    材质 `alpha_mode` 决定用不用：OPAQUE 不用，MASK/BLEND 会用错（因此要在
+    0.5.2 以后重编这类资产）。
+- 版本：`0.5.2 = 0x00050002`。读取端接受 0.5.0–0.5.2；写出端在不带
+  `--shade-mtoon` 时仍是 0.5.0（默认编译逐字节不变），带 `--shade-mtoon`
+  时写 0.5.2。旧读取器不认识的 JSON 键会被忽略，块布局没有变。
+- 存储：8 位比 4 位多 1 B/纹素，但 BLEND 的渐变需要 ≥6 位才不出现台阶；
+  1 位只够 MASK 的镂空。选择 8 位（与 0.3.0 以来 BAKE 的 `alpha_bits` 一致），
+  常数片省略。示例资产 36 片 / 64²：alpha 40 960 B（全部存是 147 456 B，
+  省 72%）；溟月的 16 128 片全是常数，alpha 0 B。
+
 ## 9. 摇摆骨骼与碰撞体（SPRING chunk, type=7，JSON）
 
 主机端数据：springs（每条链的 joints、stiffness、gravity、drag、hitRadius、center、colliderGroups）、colliders（球/胶囊：所属节点、偏移、半径/尾点）、colliderGroups。与 VRMC_springBone 一致。

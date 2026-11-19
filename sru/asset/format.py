@@ -59,6 +59,10 @@ FORMAT_VERSION_LEGACY = 0x00040001
 # 0.5.1（M4.1）：MATERIAL 块带 MToon 参数与运行时定点参数，PATCH 的 material
 # 号仍指材质表。块的布局没有变，旧读取器照常读；版本号只用来标记语义。
 FORMAT_VERSION_MATERIAL = 0x00050001
+# 0.5.2（M4.4）：runtime 里多 `alpha_mode` / `alpha_cutoff_q8`，BAKE 的 alpha
+# 对 MASK/BLEND 存贴图 alpha（OPAQUE 仍是常数 255）。旧读取器忽略新键；
+# 0.5.1 及以前的资产缺这两个键时按 OPAQUE 处理，画面逐位不变。
+FORMAT_VERSION_ALPHA = 0x00050002
 # 读取端接受的 major 版本：0.2 / 0.3 / 0.4 / 0.5
 READABLE_VERSIONS = (0x200, 0x300, 0x400, 0x500)
 
@@ -310,7 +314,7 @@ def write_sru(path, asset: SruAsset, version: int | None = None) -> None:
     if version is None:
         version = FORMAT_VERSION if split_levels else FORMAT_VERSION_LEGACY
     elif version not in (FORMAT_VERSION, FORMAT_VERSION_MATERIAL,
-                         FORMAT_VERSION_LEGACY):
+                         FORMAT_VERSION_ALPHA, FORMAT_VERSION_LEGACY):
         raise SruFormatError(f"未知写出格式版本 {version:#x}")
     with open(path, "wb") as f:
         f.write(MAGIC)

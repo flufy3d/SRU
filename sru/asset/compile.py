@@ -236,10 +236,10 @@ def compile_asset(budget: int, fit: bool = True, out: Path | None = None,
         materials = build_shade_materials(model, units, cats)
         for row in materials:
             row["runtime"] = runtime_params(row)
-        from .format import FORMAT_VERSION_MATERIAL
-        write_version = FORMAT_VERSION_MATERIAL
+        from .format import FORMAT_VERSION_ALPHA
+        write_version = FORMAT_VERSION_ALPHA
         print(f"[compile] shade-mtoon: {len(materials)} 个材质行，"
-              f"PATCH material 号不变，文件版本 0.5.1")
+              f"PATCH material 号不变，文件版本 0.5.2")
     else:
         for c in cats:
             r, g, b = CATEGORY_COLOR.get(c, (128, 128, 128))

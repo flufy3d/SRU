@@ -145,6 +145,9 @@ def _material_row(model, mat_index: int, category: str, shade_class: str,
             "emissive_factor": emis,
             "emissive_strength": emis_strength,
             "alpha_mode": str(getattr(mat, "alpha_mode", "OPAQUE")),
+            "alpha_cutoff": (float(mat.alpha_cutoff)
+                             if getattr(mat, "alpha_cutoff", None) is not None
+                             else 0.5),
             "double_sided": bool(getattr(mat, "double_sided", False)),
             "uv_animation": {
                 "scroll_x": float(mt.get("uvAnimationScrollXSpeedFactor", 0.0) or 0.0),

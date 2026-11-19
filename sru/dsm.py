@@ -16,7 +16,8 @@ SIGGRAPH 2000, pp. 385-392, DOI 10.1145/344779.344958。查阅日期 2026-11-19�
 
 ## 和 M4.2 的关系
 
-M4.2 的 `shadow.py` 一行不改，仍是默认路径。这里复用它的光源相机
+M4.2 的 `shadow.py` 一行不改，仍是 `shadow="single"` 时的路径；默认阴影在
+2026-11-19 由用户定为深度阴影（`sru/lighting.py::render_lit`，N=8）。这里复用它的光源相机
 （`ShadowFrustum`）、反投影（`shadow.world_position`）、偏移表和 2×2 双线性
 足迹的写法；只把「一张 16 位深度图」换成「每纹素 N 个 (z16, T8) 节点」。
 
@@ -61,7 +62,7 @@ from .shade import SHADOW_ALPHA_BY_CLASS
 
 DSM_DEPTH_EMPTY = 0xFFFF
 DSM_TAU_ONE = 255
-DEFAULT_NODES = 4
+DEFAULT_NODES = 8               # 2026-11-19 用户定：默认每纹素 8 个节点
 DEFAULT_SUBSAMPLE = 4          # 4×4 子样本 / 1024² 纹素
 DEFAULT_HAIR_ALPHA_Q8 = SHADOW_ALPHA_BY_CLASS[1]   # 0.85
 DEFAULT_OPAQUE_ALPHA_Q8 = 255
@@ -276,7 +277,8 @@ def _stencil_controls(asset, ctrl_q12):
 
 
 def _layers_per_cell(writes, res: int, sub: int, layers: int,
-                     patch_alpha: np.ndarray, depth_base_q12: int):
+                     patch_alpha: np.ndarray, depth_base_q12: int,
+                     alpha_map=None):
     """写入流 -> (res,res,sub²,K) 的逐子样本分层。
 
     每个细像素（子样本）按深度保留最近 K 层；更深的层把不透明度乘成一层，
@@ -285,18 +287,28 @@ def _layers_per_cell(writes, res: int, sub: int, layers: int,
     """
     R = res * sub
     K = int(layers)
-    pix = np.concatenate([np.asarray(a, dtype=np.int64) for a in writes["pixel"]])
-    dep = np.concatenate([np.asarray(a, dtype=np.int64) for a in writes["depth"]])
-    pat = np.concatenate([np.asarray(a, dtype=np.int64) for a in writes["patch"]])
+    pix = np.concatenate([np.asarray(_xp.asnumpy(a), dtype=np.int64)
+                          for a in writes["pixel"]])
+    dep = np.concatenate([np.asarray(_xp.asnumpy(a), dtype=np.int64)
+                          for a in writes["depth"]])
+    pat = np.concatenate([np.asarray(_xp.asnumpy(a), dtype=np.int64)
+                          for a in writes["patch"]])
+    uu = np.concatenate([np.asarray(_xp.asnumpy(a), dtype=np.int64)
+                         for a in writes["u"]])
+    vv = np.concatenate([np.asarray(_xp.asnumpy(a), dtype=np.int64)
+                         for a in writes["v"]])
     pat = np.clip(pat, 0, max(int(patch_alpha.size) - 1, 0))
     # 同一 (pixel, patch) 只留最近的一次
     order = np.lexsort((dep, pat, pix))
-    pix, dep, pat = pix[order], dep[order], pat[order]
+    pix, dep, pat, uu, vv = (pix[order], dep[order], pat[order],
+                             uu[order], vv[order])
     first = np.r_[True, (pix[1:] != pix[:-1]) | (pat[1:] != pat[:-1])]
-    pix, dep, pat = pix[first], dep[first], pat[first]
+    pix, dep, pat, uu, vv = (pix[first], dep[first], pat[first],
+                             uu[first], vv[first])
     # 每个细像素内按深度排序
     order = np.lexsort((dep, pix))
-    pix, dep, pat = pix[order], dep[order], pat[order]
+    pix, dep, pat, uu, vv = (pix[order], dep[order], pat[order],
+                             uu[order], vv[order])
     n_write = int(pix.size)
     npix = R * R
     z16 = np.clip(np.right_shift(dep, 4) - int(depth_base_q12), 0,
@@ -307,6 +319,11 @@ def _layers_per_cell(writes, res: int, sub: int, layers: int,
     z_l = np.full((npix, K), DSM_DEPTH_EMPTY, dtype=np.uint16)
     a_l = np.zeros((npix, K), dtype=np.uint8)
     alpha_w = patch_alpha[pat].astype(np.int64)
+    if alpha_map is not None:
+        # M4.4：贴图 alpha × 材质阴影不透明度（Q8×Q8 -> Q8，乘 257>>16 代替 /255）
+        a_tex = np.asarray(golden.sample_patch_map_q8(
+            alpha_map, pat, uu >> 8, vv >> 8), dtype=np.int64)
+        alpha_w = np.right_shift(alpha_w * a_tex * 257 + 32768, 16)
     # 更深层的不透明度乘积（255 = 1.0）
     tail = np.full(npix, 255, dtype=np.int64)
     max_rank = int(rank.max()) if n_write else 0
@@ -354,7 +371,7 @@ def build_light_samples(asset, ctrl_q12, frustum: _shadow.ShadowFrustum, *,
     K = int(layers)
     res = int(frustum.res)
     fine = fine_frustum(frustum, s)
-    kw = render_kwargs(asset, disp_map=disp_map, alpha_map=alpha_map)
+    kw = render_kwargs(asset, disp_map=disp_map)
     C, index = _stencil_controls(asset, np.asarray(ctrl_q12, dtype=np.int64))
     P = int(index.shape[0])
     g_fine = int(g_px) * s
@@ -372,7 +389,8 @@ def build_light_samples(asset, ctrl_q12, frustum: _shadow.ShadowFrustum, *,
         n_writes = 0
     else:
         z, alpha, n_writes = _layers_per_cell(
-            writes, res, s, K, patch_alpha, int(frustum.depth_base_q12))
+            writes, res, s, K, patch_alpha, int(frustum.depth_base_q12),
+            alpha_map=alpha_map)
     stats = dict(getattr(prep, "stats", {}))
     stats.update({
         "samples": int(prep.n_vertices),

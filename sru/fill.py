@@ -200,7 +200,73 @@ class Prepared:
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
                  "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
                  "qcull", "qbucket", "_dev_cache",
-                 "cull_backface_count", "cull_backface_samples")
+                 "cull_backface_count", "cull_backface_samples", "alpha_test")
+
+
+# M4.4：8×8 有序抖动（Bayer）阈值，Q8（2..254）。屏幕空间固定图案，不随帧变化。
+BAYER8 = np.array([
+    [0, 32, 8, 40, 2, 34, 10, 42],
+    [48, 16, 56, 24, 50, 18, 58, 26],
+    [12, 44, 4, 36, 14, 46, 6, 38],
+    [60, 28, 52, 20, 62, 30, 54, 22],
+    [3, 35, 11, 43, 1, 33, 9, 41],
+    [51, 19, 59, 27, 49, 17, 57, 25],
+    [15, 47, 7, 39, 13, 45, 5, 37],
+    [63, 31, 55, 23, 61, 29, 53, 21],
+], dtype=np.int64)
+BAYER8_Q8 = BAYER8 * 4 + 2
+
+
+def _sample_alpha_frag(alpha_map, patch, uu, vv, xp):
+    """(P,S,S) 的 alpha 场在**片段** (patch,u,v) 处双线性采样（0..255）。
+
+    与 `golden.sample_patch_map_q8` 同一个取样约定（u8 = u_q16 >> 8、双线性、
+    边界钳制），只是不把贴图强制转成 numpy，GPU 后端可以直接读显存里的表。
+    这是 M4.4 的可选标量通道：只在填充阶段用，不写进 G-buffer。
+    """
+    if xp is np:
+        amap = np.asarray(alpha_map, dtype=np.int64)
+    else:
+        amap = _xp.device_const(alpha_map, "alpha_map", np.asarray(alpha_map, dtype=np.int64))
+    S = int(amap.shape[1])
+    pu = (xp.clip(xp.asarray(uu, dtype=xp.int64), 0, 65535) >> 8) * S
+    pv = (xp.clip(xp.asarray(vv, dtype=xp.int64), 0, 65535) >> 8) * S
+    iu0 = xp.clip(pu >> 8, 0, S - 1)
+    iv0 = xp.clip(pv >> 8, 0, S - 1)
+    fu = pu & 255
+    fv = pv & 255
+    iu1 = xp.clip(iu0 + 1, 0, S - 1)
+    iv1 = xp.clip(iv0 + 1, 0, S - 1)
+    pp = xp.clip(xp.asarray(patch, dtype=xp.int64), 0, amap.shape[0] - 1)
+    a00 = amap[pp, iv0, iu0]
+    a10 = amap[pp, iv0, iu1]
+    a01 = amap[pp, iv1, iu0]
+    a11 = amap[pp, iv1, iu1]
+    top = a00 * (256 - fu) + a10 * fu
+    bot = a01 * (256 - fu) + a11 * fu
+    return (top * (256 - fv) + bot * fv) >> 16
+
+
+def _alpha_keep(prep, patch, uu, vv, px, py, xp):
+    """M4.4 的逐片段 alpha 判定：OPAQUE 全留，MASK 比 cutoff，BLEND 比 8×8 抖动阈值。
+
+    抖动阈值默认在**屏幕空间**（`alpha_test["space"]="screen"`）：静态画面图案固定、
+    不随帧变化；物体运动时图案留在屏幕上。`"uv"` 是参数域图案（跟着表面走），
+    只用于对照。
+    """
+    at = prep.alpha_test
+    mode = xp.asarray(at["mode"], dtype=xp.int64)[patch]
+    cutoff = xp.asarray(at["cutoff"], dtype=xp.int64)[patch]
+    alpha = _sample_alpha_frag(at["map"], patch, uu, vv, xp)
+    table = xp.asarray(BAYER8_Q8, dtype=xp.int64)
+    if str(at.get("space", "screen")) == "uv":
+        tx = xp.clip(xp.asarray(uu, dtype=xp.int64), 0, 65535) >> 13
+        ty = xp.clip(xp.asarray(vv, dtype=xp.int64), 0, 65535) >> 13
+        bayer = table[ty, tx]
+    else:
+        bayer = table[py & 7, px & 7]
+    keep = xp.where(mode == 2, alpha > bayer, alpha >= cutoff)
+    return keep | (mode == 0)
 
 
 def _sample_attr_q16(attr_map, vpatch, vu, vv):
@@ -541,6 +607,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             max_k: int = None, order=None, force_ks=None,
             attr_map=None, disp_map=None, disp_step_q16=None, disp_zero: int = 128,
             alpha_map=None, alpha_threshold: int = 128,
+            alpha_test=None,
             normal_after_disp: str = "keep",
             disp_edge=None,
             cull_backface: bool = False, double_sided=None, flip=None,
@@ -1010,6 +1077,11 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 可选：逐顶点有符号标量（裁剪距离）。attr_map 是每个原始面片在参数域上的
     # (S,S) 整数场，顶点处按双线性取值；M1.8 只提供接口与合成测试，不接资产。
     prep.va = _sample_attr_q16(attr_map, prep.vpatch, prep.vu, prep.vv)
+    prep.alpha_test = alpha_test
+    if alpha_test is not None:
+        # M4.4 的随机覆盖在**片段**上采样 alpha；与上面的顶点裁剪路径互斥。
+        if attr_map is not None or alpha_map is not None:
+            raise ValueError("alpha_test 不能与 attr_map/alpha_map 同时使用")
     if alpha_map is not None:
         av = _sample_attr_q16(alpha_map, prep.vpatch, prep.vu, prep.vv) - int(alpha_threshold)
         if prep.va is None:
@@ -1532,8 +1604,13 @@ def _fill_quads(prep, rule, dilate_q4, normal_mode, grazing_q4=0,
 
         vals = [pyc * W + pxc, depth, g("qpatch"), uu, vv, nx, ny, nz,
                 g("qsub"), g("qlocal"), pyc, pxc, g("qseam")]
+        keepc = None
         if clipv is not None:
             keepc = clipv >= 0
+        if getattr(prep, "alpha_test", None) is not None:
+            ak = _alpha_keep(prep, g("qpatch"), uu, vv, pxc, pyc, xp)
+            keepc = ak if keepc is None else (keepc & ak)
+        if keepc is not None:
             if not bool(keepc.any()):
                 continue
             if not bool(keepc.all()):
