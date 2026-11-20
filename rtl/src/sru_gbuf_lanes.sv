@@ -1,0 +1,930 @@
+`default_nettype none
+// 多路填充顶层：一个前端、一个四边形级 Hi-Z、LANES 路填充。
+// 端口与 `sru_gbuf_pipe` 相同（另加 LANES / TLOG / FIFO 深度参数与每路的统计输出），
+// 整帧结果与 `sru_gbuf_pipe` 逐位一致；多路只改变「哪个四边形送给哪几路」与拍数。
+//
+// 结构：
+//   sru_quad_front   根面片 → 微四边形（切分、分叉 / 汇合 FIFO、顶点法线、组装）
+//   sru_hiz          四边形级 Hi-Z 查询（7 拍），cfg_hiz_en = 1 且 m_cull = 1 的丢掉
+//   ── 分发（本文件）──
+//   每一路前面一个同步 FIFO（深 QDEPTH 条四边形）；一个四边形的掩码里所有路的 FIFO
+//   都有空位时，才把它同时压进这些 FIFO。空位按「当前占用 < QDEPTH」判，压缩与弹出
+//   同拍时指针各自前进，占用不变。
+//   sru_fill_lane x LANES  每一路只光栅化 / 只写分给它的 16x16 块
+//   ── Hi-Z 更新合并（本文件）──
+//   每一路一个「写入被接受」事件 FIFO（深 UDEPTH），轮询送进 sru_hiz；FIFO 满时丢掉
+//   这条事件并计入 stat_upd_dropped。为什么丢事件是安全的见下面的「Hi-Z 更新合并」。
+//   ── 清空 / 读出（本文件）──
+//   start_clear 转给所有路与 Hi-Z；start_dump 由本文件的读出状态机按行扫描顺序走每个
+//   像素，用 sru_lane_map 算 (lane, addr)，从那一流的随机读口读，经一个小 FIFO 以
+//   valid/ready 送出。m_addr = py * W + px，与 `sru_gbuf_pipe` 的读出流格式相同。
+//
+// 为什么掩码外的路不可能有这个四边形的片段（与广播接法结果相同的理由）：
+//   1. 一个片段属于哪一路只由它的像素决定（sru_lane_map：(tx, ty) 决定 lane），与
+//      四边形、路无关。所以「把四边形只送给掩码里的路」不会改变任何一路收到的
+//      片段，只会少做无用的光栅化。
+//   2. sru_quad_raster 只输出中心落在四边形包围盒内的像素：覆盖像素的中心
+//      (px*16+8, py*16+8) 在四个角点的 Q4 坐标的 min / max 之间，所以
+//      floor(minx/16) - 1 <= px <= floor(maxx/16)（y 同理）。本文件取
+//      xmin = min(Q4) >> 4（算术右移 = 向下取整）、xmax = max(Q4) >> 4，再四边各
+//      外扩 2 像素、夹到画面内，得到的像素范围一定包含光栅化真正输出的范围。
+//   3. 掩码 = 这个像素范围覆盖到的每个块的 lane 的并集（块范围超过 4x4 时取全部路，
+//      只会更大）。所以每个片段的像素所在的块在范围内，它的 lane 在掩码里。
+//   4. 于是各路过滤后留下的片段并集 = 广播时所有路留下的片段并集；每一路自己的
+//      z-buffer 只存自己的块，整帧读出与单路逐位相同。Hi-Z 在分发之前、按四边形
+//      剔除，与单路时完全相同（开关 Hi-Z 输出不变）。
+//
+// keep = 0 的四边形：sru_quad_raster 对 !keep 直接丢整个四边形（不产生片段），
+//   sru_quad_assemble 已经把它的坐标 / 属性写成 0。所以分发时直接吃掉，不占任何路的
+//   FIFO；`slast` 在填充路里没有消费者（sru_fill_lane 的 s_slast 端口注明「本单元
+//   不用」），不会丢下游要用的标记。keep = 0 仍计入 stat_quads（与 sru_gbuf_pipe 同）。
+//
+// Hi-Z 更新合并（为什么 FIFO 满时丢掉事件不会让剔除变得不保守）：
+//   块表的项是 (cnt, mx)：cnt 是记录到的 `first = 1` 事件数，mx 是记录到的写入深度
+//   的最大值；块「有效」当且仅当 cnt == 块内像素数，有效块才参与剔除。
+//   a. 一个像素在整个帧里恰好产生一条 first = 1 的事件（z-buffer 的 acc_first 是
+//      「写之前像素是空的」，含前递）。如果某条 first = 1 被丢掉，cnt 就永远比块内
+//      像素数少，这个块一直无效 —— 只会少剔。
+//   b. 如果所有 first = 1 都记下了，mx >= 每个像素「第一次被接受」的深度。z-buffer
+//      只接受让像素变近（或深度相等、载荷更小）的写入，所以之后任何一次被接受的
+//      写入深度都 <= 该像素当时的深度 <= 它第一次被接受的深度 <= mx。也就是说
+//      丢掉任何 first = 0 的事件都不会让 mx 小于块内某个像素的真实深度。
+//   c. 结论：丢掉的事件只会让表更保守（块更少有效 / mx 更大），查询仍然只会「少剔」；
+//      画面与不丢时逐位相同，只有拍数会差。stat_upd_dropped 报告丢了多少条。
+//   d. 为什么不用反压：sru_zbuf 的 acc_* 是跟写口同拍的单拍事件，没有 ready（线上
+//      不能反压）；反压片段的入口也不能收回已经在 3 级流水线里、已经决定要产生事件的
+//      片段。所以在事件 FIFO 满时丢掉并计数是唯一自洽的办法。
+//
+// 读出：start_dump 之后状态机从 (0, 0) 走到 (W-1, H-1)，每拍发一个随机读请求
+//   （sru_zbuf 的 rd_* 支持 II = 1，固定 3 拍后 rd_ack），把 (全局地址, filled,
+//   depth, word) 压进一个深 OUTDEPTH 的 FIFO，按 valid/ready 送出；下游反压时
+//   FIFO 快满就暂停发请求。LANES > 1 时读出地址就是 sru_lane_map 算出的那一路的
+//   路内地址（块优先排法）；LANES = 1 时 sru_fill_lane 的 z-buffer 用的是行扫描地址
+//   py * cam_width + px，所以这一路直接用这个地址（读出路径与多路时相同）。
+//   调用方保证 start_dump 之前通路已经 idle（随机读口只在一路 zbuf 空闲时有效）。
+//
+// idle：前端 busy、每一路的 busy、每路四边形 FIFO 非空、每路更新 FIFO 非空、
+//   Hi-Z 的在途输出 / 清空 / 更新落盘、读出状态机一起取反，再用 6 位计数器确认连续
+//   64 拍都为真。zbuf_busy：所有路的 z-buffer、Hi-Z、读出状态机（语义同
+//   `sru_gbuf_pipe`：清空 / 读出 / 流水线未空）。
+//
+// 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；不用除法器。
+// QDEPTH / UDEPTH / OUTDEPTH 必须是 2 的幂（环形指针用低位截断回绕）。
+
+module sru_gbuf_lanes
+    import sru_pkg::*;
+#(
+    parameter int NPIX     = 480000,
+    parameter int AW       = 19,
+    parameter int W        = 800,       // 画面宽
+    parameter int H        = 600,       // 画面高
+    parameter int LANES    = 4,         // 1、2、4
+    parameter int TLOG     = 4,         // 块边长 = 2^TLOG 像素（与 sru_lane_map 一致）
+    parameter int QDEPTH   = 8,         // 每一路的四边形 FIFO 深度（条）
+    parameter int UDEPTH   = 16,        // 每一路的 Hi-Z 更新事件 FIFO 深度（条）
+    parameter int OUTDEPTH = 16         // 读出 FIFO 深度（条）
+) (
+    input  wire logic               clk,
+    input  wire logic               rst,
+    input  wire logic               lut_we,          // 倒数查找表写口：sru_dice_front、顶点投影、sru_gbuf_pack
+    input  wire logic [7:0]         lut_addr,
+    input  wire logic [9:0]         lut_wdata,
+    input  wire logic               rlut_we,         // rsqrt 查找表写口：sru_normal_tan、sru_normalize_q14
+    input  wire logic [7:0]         rlut_addr,
+    input  wire logic [19:0]        rlut_wdata,
+    input  wire logic [15:0]        cam_focal,
+    input  wire logic [31:0]        cam_near16_ctrl, // near * scale * 16：选幂次时投影控制点用
+    input  wire logic [31:0]        cam_near16,      // near * 16：投影采样点、判深度有效用
+    input  wire logic [11:0]        cam_width,
+    input  wire logic [11:0]        cam_height,
+    input  wire logic [7:0]         cfg_g_q4,
+    input  wire logic               cfg_bspline,
+    input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效
+    // 帧控制（单拍脉冲）
+    input  wire logic               start_clear,     // 清空所有路的 z-buffer、Hi-Z 块表与 FIFO
+    input  wire logic               start_dump,      // 读出整帧（调用方先等 idle）
+    output logic                    zbuf_busy,       // 某一路 z-buffer / Hi-Z / 读出在忙
+    output logic                    idle,            // 整条通路里没有数据，且已连续保持 64 拍
+    output logic [31:0]             stat_quads,      // 进到 Hi-Z 这一级的四边形数（keep = 1）
+    output logic [31:0]             stat_hiz_culled, // 被 Hi-Z 剔掉的四边形数（cfg_hiz_en = 1 时）
+    output logic [31:0]             stat_lane_quads [LANES],   // 每一路收到的四边形数
+    output logic [31:0]             stat_lane_frags [LANES],   // 每一路送进 z-buffer 的片段数
+    output logic [31:0]             stat_upd_dropped,          // 更新 FIFO 满时丢掉的事件数
+    // 上游：每个根面片一条
+    input  wire logic               s_valid,
+    output logic                    s_ready,
+    input  wire logic [13:0]        s_pid,
+    input  wire logic [48*32-1:0]   s_p,
+    // 读出流：每个像素一条（m_addr = py * W + px）
+    output logic                    m_valid,
+    input  wire logic               m_ready,
+    output logic [AW-1:0]           m_addr,
+    output logic                    m_filled,
+    output logic [27:0]             m_depth,
+    output logic [63:0]             m_word,
+    output logic                    m_last,
+    // 错误标志（粘滞）
+    output logic                    err_overflow,    // sru_patch_split 的栈溢出
+    output logic                    err_range        // sru_quad_assemble 的坐标越界
+);
+
+    localparam int DW    = 28;                       // z-buffer 深度位宽
+    localparam int S     = (LANES == 1) ? 0 : (LANES / 2);   // sru_lane_map 的 S
+    localparam int LAW   = sru_pkg::lane_law(W, H, TLOG, LANES);
+    localparam int QCW   = $clog2(QDEPTH + 1);
+    localparam int QAW   = (QDEPTH <= 1) ? 1 : $clog2(QDEPTH);
+    localparam int UCW   = $clog2(UDEPTH + 1);
+    localparam int UW    = 10 + 10 + DW + 1;         // {first, depth, y, x}
+    localparam int OCW   = $clog2(OUTDEPTH + 1);
+    localparam int OAW   = (OUTDEPTH <= 1) ? 1 : $clog2(OUTDEPTH);
+
+    // 四边形 tag 的字段排法（与 sru_gbuf_pipe 逐位相同）：
+    //   x / y（四个角点各 20 位）、d / u / v（各 4x32）、ext（4x48，法线）、
+    //   pid(14)、local(8)、keep(1)、slast(1)。
+    localparam int HZ_X_LSB     = 0;
+    localparam int HZ_Y_LSB     = HZ_X_LSB + 4*20;      // 80
+    localparam int HZ_D_LSB     = HZ_Y_LSB + 4*20;      // 160
+    localparam int HZ_U_LSB     = HZ_D_LSB + 4*32;      // 288
+    localparam int HZ_V_LSB     = HZ_U_LSB + 4*32;      // 416
+    localparam int HZ_EXT_LSB   = HZ_V_LSB + 4*32;      // 544
+    localparam int HZ_PID_LSB   = HZ_EXT_LSB + 4*48;    // 736
+    localparam int HZ_LOCAL_LSB = HZ_PID_LSB + 14;      // 750
+    localparam int HZ_KEEP_LSB  = HZ_LOCAL_LSB + 8;     // 758
+    localparam int HZ_SLAST_LSB = HZ_KEEP_LSB + 1;      // 759
+    localparam int HZ_TAG_W     = HZ_SLAST_LSB + 1;     // 760
+
+    // ---------------------------------------------------------------- 跨段信号
+    // 这些信号被后面两段以上使用，先声明，避免依赖工具对「先用后声明」的宽容。
+
+    logic                    q_valid, q_ready;
+    logic                    q_keep;
+    logic [4*20-1:0]         q_x, q_y;
+    logic [4*32-1:0]         q_d, q_u, q_v;
+    logic [4*48-1:0]         q_ext;
+    logic [13:0]             q_pid;
+    logic [7:0]              q_local;
+    logic                    q_slast;
+    logic                    front_busy;
+
+    logic                    hz_s_ready;
+    logic                    hz_m_valid;
+    logic                    hz_m_ready;
+    logic                    hz_m_cull;
+    logic [HZ_TAG_W-1:0]     hz_m_tag;
+    logic                    hz_busy;
+    logic                    hz_upd_idle;
+
+    wire logic [LANES-1:0]   disp_mask;
+    logic                    disp_fire;
+    logic                    disp_consume;
+    logic [LANES-1:0]        lq_push;
+    logic [LANES-1:0]        lq_valid;
+    logic [LANES-1:0]        lq_pop;
+    logic [LANES-1:0]        lq_full;
+    logic [HZ_TAG_W-1:0]     lq_dout [LANES];
+
+    logic [LANES-1:0]        lane_s_ready;
+    logic [LANES-1:0]        lane_busy;
+    logic [LANES-1:0]        lane_zbuf_busy;
+    logic [31:0]             lane_frags [LANES];
+    logic [LANES-1:0]        lane_acc_valid;
+    logic [LANES-1:0]        lane_acc_first;
+    logic [DW-1:0]           lane_acc_depth [LANES];
+    logic [9:0]              lane_acc_x     [LANES];
+    logic [9:0]              lane_acc_y     [LANES];
+
+    logic [LANES-1:0]        lane_rd_valid;
+    logic [LAW-1:0]          lane_rd_addr  [LANES];
+    logic [LANES-1:0]        lane_rd_ack;
+    logic [LANES-1:0]        lane_rd_filled;
+    logic [DW-1:0]           lane_rd_depth [LANES];
+    logic [63:0]             lane_rd_word  [LANES];
+
+    logic [UW-1:0]           uf_ent [LANES][UDEPTH];
+    logic [UCW-1:0]          uf_cnt [LANES];
+    logic [LANES-1:0]        uf_pop;
+    logic                    upd_valid;
+    logic [1:0]              upd_sel;
+    logic [1:0]              rr;
+
+    wire logic [UW-1:0]      upd_word;
+    wire logic               upd_first;
+    wire logic [DW-1:0]      upd_depth;
+    wire logic [9:0]         upd_y;
+    wire logic [9:0]         upd_x;
+
+    // ---------------------------------------------------------------- 前端：根面片 → 微四边形
+
+    sru_quad_front u_front (
+        .clk             (clk),
+        .rst             (rst),
+        .lut_we          (lut_we),
+        .lut_addr        (lut_addr),
+        .lut_wdata       (lut_wdata),
+        .rlut_we         (rlut_we),
+        .rlut_addr       (rlut_addr),
+        .rlut_wdata      (rlut_wdata),
+        .cam_focal       (cam_focal),
+        .cam_near16_ctrl (cam_near16_ctrl),
+        .cam_near16      (cam_near16),
+        .cam_width       (cam_width),
+        .cam_height      (cam_height),
+        .cfg_g_q4        (cfg_g_q4),
+        .cfg_bspline     (cfg_bspline),
+        .s_valid         (s_valid),
+        .s_ready         (s_ready),
+        .s_pid           (s_pid),
+        .s_p             (s_p),
+        .m_valid         (q_valid),
+        .m_ready         (q_ready),
+        .m_keep          (q_keep),
+        .m_x             (q_x),
+        .m_y             (q_y),
+        .m_d             (q_d),
+        .m_u             (q_u),
+        .m_v             (q_v),
+        .m_ext           (q_ext),
+        .m_pid           (q_pid),
+        .m_local         (q_local),
+        .m_slast         (q_slast),
+        .busy            (front_busy),
+        .err_overflow    (err_overflow),
+        .err_range       (err_range)
+    );
+
+    // ---------------------------------------------------------------- 四边形级 Hi-Z
+    // 四边形全部字段压进 sru_hiz 的 tag（TW = 760），随查询流水线一起走 7 拍。
+
+    wire logic [HZ_TAG_W-1:0] hz_s_tag;
+    assign hz_s_tag[HZ_X_LSB     +: 4*20] = q_x;
+    assign hz_s_tag[HZ_Y_LSB     +: 4*20] = q_y;
+    assign hz_s_tag[HZ_D_LSB     +: 4*32] = q_d;
+    assign hz_s_tag[HZ_U_LSB     +: 4*32] = q_u;
+    assign hz_s_tag[HZ_V_LSB     +: 4*32] = q_v;
+    assign hz_s_tag[HZ_EXT_LSB   +: 4*48] = q_ext;
+    assign hz_s_tag[HZ_PID_LSB   +: 14]   = q_pid;
+    assign hz_s_tag[HZ_LOCAL_LSB +: 8]    = q_local;
+    assign hz_s_tag[HZ_KEEP_LSB]          = q_keep;
+    assign hz_s_tag[HZ_SLAST_LSB]         = q_slast;
+
+    function automatic logic signed [19:0] min4_20(input logic signed [19:0] a,
+                                                     input logic signed [19:0] b,
+                                                     input logic signed [19:0] c,
+                                                     input logic signed [19:0] d);
+        logic signed [19:0] m;
+        m = a;
+        if (b < m) m = b;
+        if (c < m) m = c;
+        if (d < m) m = d;
+        return m;
+    endfunction
+
+    function automatic logic signed [19:0] max4_20(input logic signed [19:0] a,
+                                                     input logic signed [19:0] b,
+                                                     input logic signed [19:0] c,
+                                                     input logic signed [19:0] d);
+        logic signed [19:0] m;
+        m = a;
+        if (b > m) m = b;
+        if (c > m) m = c;
+        if (d > m) m = d;
+        return m;
+    endfunction
+
+    function automatic logic signed [31:0] min4_32(input logic signed [31:0] a,
+                                                     input logic signed [31:0] b,
+                                                     input logic signed [31:0] c,
+                                                     input logic signed [31:0] d);
+        logic signed [31:0] m;
+        m = a;
+        if (b < m) m = b;
+        if (c < m) m = c;
+        if (d < m) m = d;
+        return m;
+    endfunction
+
+    wire logic signed [19:0] hz_x0 = $signed(q_x[0*20 +: 20]);
+    wire logic signed [19:0] hz_x1 = $signed(q_x[1*20 +: 20]);
+    wire logic signed [19:0] hz_x2 = $signed(q_x[2*20 +: 20]);
+    wire logic signed [19:0] hz_x3 = $signed(q_x[3*20 +: 20]);
+    wire logic signed [19:0] hz_y0 = $signed(q_y[0*20 +: 20]);
+    wire logic signed [19:0] hz_y1 = $signed(q_y[1*20 +: 20]);
+    wire logic signed [19:0] hz_y2 = $signed(q_y[2*20 +: 20]);
+    wire logic signed [19:0] hz_y3 = $signed(q_y[3*20 +: 20]);
+
+    // 算术右移 4 位 = 金模型的 `// 16`（Q4 → 像素，负数向下取整）
+    wire logic signed [19:0] hz_xmin = min4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
+    wire logic signed [19:0] hz_xmax = max4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
+    wire logic signed [19:0] hz_ymin = min4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
+    wire logic signed [19:0] hz_ymax = max4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
+
+    wire logic signed [31:0] hz_d0 = $signed(q_d[0*32 +: 32]);
+    wire logic signed [31:0] hz_d1 = $signed(q_d[1*32 +: 32]);
+    wire logic signed [31:0] hz_d2 = $signed(q_d[2*32 +: 32]);
+    wire logic signed [31:0] hz_d3 = $signed(q_d[3*32 +: 32]);
+    wire logic [DW-1:0]      hz_dmin = DW'(min4_32(hz_d0, hz_d1, hz_d2, hz_d3));
+
+    sru_hiz #(.W(W), .H(H), .DW(DW), .TW(HZ_TAG_W)) u_hiz (
+        .clk         (clk),
+        .rst         (rst),
+        .start_clear (start_clear),
+        .busy        (hz_busy),
+        .upd_idle    (hz_upd_idle),
+        .upd_valid   (upd_valid),
+        .upd_x       (upd_x),
+        .upd_y       (upd_y),
+        .upd_depth   (upd_depth),
+        .upd_first   (upd_first),
+        .s_valid     (q_valid),
+        .s_ready     (hz_s_ready),
+        .s_tag       (hz_s_tag),
+        .s_xmin      (hz_xmin),
+        .s_xmax      (hz_xmax),
+        .s_ymin      (hz_ymin),
+        .s_ymax      (hz_ymax),
+        .s_dmin      (hz_dmin),
+        .m_valid     (hz_m_valid),
+        .m_ready     (hz_m_ready),
+        .m_tag       (hz_m_tag),
+        .m_cull      (hz_m_cull)
+    );
+
+    assign q_ready = hz_s_ready;
+
+    wire logic hz_keep = hz_m_tag[HZ_KEEP_LSB];
+    // 被剔掉：只看 keep = 1 的四边形（keep = 0 的本来就不进光栅化）。
+    wire logic hz_drop = hz_m_valid && hz_m_cull && cfg_hiz_en && hz_keep;
+
+    // ---------------------------------------------------------------- 分发掩码
+    // 像素包围盒：四角 Q4 坐标的最小 / 最大 >> 4，四边外扩 2 像素（盖住光栅化的
+    // ceil((minx-8)/16) / floor((maxx-8)/16)，宁大勿小），夹到画面内，再换成块坐标。
+    // 块范围不超过 4x4 时掩码 = 范围内每个块的 lane 的并集；超过时取全部路。
+
+    function automatic logic [9:0] clip_pix(input logic signed [21:0] v, input int hi);
+        if (v < 22'sd0) begin
+            return 10'd0;
+        end else if (int'(v) > hi) begin
+            return 10'(hi);
+        end else begin
+            return 10'(v);
+        end
+    endfunction
+
+    // 注意：掩码必须用 Hi-Z 输出那一拍的四边形坐标（hz_m_tag），不能用前端的 q_x / q_y——
+    // 两者差 7 拍（查询延迟），拿错会按另一个四边形算掩码。
+    wire logic signed [19:0] dm_x0 = $signed(hz_m_tag[HZ_X_LSB + 0*20 +: 20]);
+    wire logic signed [19:0] dm_x1 = $signed(hz_m_tag[HZ_X_LSB + 1*20 +: 20]);
+    wire logic signed [19:0] dm_x2 = $signed(hz_m_tag[HZ_X_LSB + 2*20 +: 20]);
+    wire logic signed [19:0] dm_x3 = $signed(hz_m_tag[HZ_X_LSB + 3*20 +: 20]);
+    wire logic signed [19:0] dm_y0 = $signed(hz_m_tag[HZ_Y_LSB + 0*20 +: 20]);
+    wire logic signed [19:0] dm_y1 = $signed(hz_m_tag[HZ_Y_LSB + 1*20 +: 20]);
+    wire logic signed [19:0] dm_y2 = $signed(hz_m_tag[HZ_Y_LSB + 2*20 +: 20]);
+    wire logic signed [19:0] dm_y3 = $signed(hz_m_tag[HZ_Y_LSB + 3*20 +: 20]);
+
+    wire logic signed [19:0] dm_xmin = min4_20(dm_x0, dm_x1, dm_x2, dm_x3) >>> 4;
+    wire logic signed [19:0] dm_xmax = max4_20(dm_x0, dm_x1, dm_x2, dm_x3) >>> 4;
+    wire logic signed [19:0] dm_ymin = min4_20(dm_y0, dm_y1, dm_y2, dm_y3) >>> 4;
+    wire logic signed [19:0] dm_ymax = max4_20(dm_y0, dm_y1, dm_y2, dm_y3) >>> 4;
+
+    wire logic signed [21:0] dm_ex0 = {{2{dm_xmin[19]}}, dm_xmin} - 22'sd2;
+    wire logic signed [21:0] dm_ex1 = {{2{dm_xmax[19]}}, dm_xmax} + 22'sd2;
+    wire logic signed [21:0] dm_ey0 = {{2{dm_ymin[19]}}, dm_ymin} - 22'sd2;
+    wire logic signed [21:0] dm_ey1 = {{2{dm_ymax[19]}}, dm_ymax} + 22'sd2;
+
+    wire logic [9:0] dm_px0 = clip_pix(dm_ex0, W - 1);
+    wire logic [9:0] dm_px1 = clip_pix(dm_ex1, W - 1);
+    wire logic [9:0] dm_py0 = clip_pix(dm_ey0, H - 1);
+    wire logic [9:0] dm_py1 = clip_pix(dm_ey1, H - 1);
+
+    wire logic [9:0] dm_tx0 = dm_px0 >> TLOG;
+    wire logic [9:0] dm_tx1 = dm_px1 >> TLOG;
+    wire logic [9:0] dm_ty0 = dm_py0 >> TLOG;
+    wire logic [9:0] dm_ty1 = dm_py1 >> TLOG;
+
+    wire logic [9:0] dm_nx = dm_tx1 - dm_tx0 + 10'd1;
+    wire logic [9:0] dm_ny = dm_ty1 - dm_ty0 + 10'd1;
+    wire logic       dm_wide = (dm_nx > 10'd4) || (dm_ny > 10'd4);
+
+    // lane = (tx + S * ty) mod LANES；LANES 是 2 的幂，用低位掩码代替取模。
+    function automatic logic [LANES-1:0] lane_mask(input logic [9:0] tx0,
+                                                     input logic [9:0] tx1,
+                                                     input logic [9:0] ty0,
+                                                     input logic [9:0] ty1,
+                                                     input logic       wide);
+        logic [LANES-1:0] m;
+        int bx, by, idx;
+        m = '0;
+        if (wide) begin
+            m = '1;
+        end else begin
+            for (by = 0; by < 4; by++) begin
+                for (bx = 0; bx < 4; bx++) begin
+                    if (((int'(ty0) + by) <= int'(ty1)) &&
+                        ((int'(tx0) + bx) <= int'(tx1))) begin
+                        idx = (int'(tx0) + bx + S * (int'(ty0) + by)) & (LANES - 1);
+                        m[idx] = 1'b1;
+                    end
+                end
+            end
+        end
+        return m;
+    endfunction
+
+    assign disp_mask = lane_mask(dm_tx0, dm_tx1, dm_ty0, dm_ty1, dm_wide);
+
+    // ---------------------------------------------------------------- 每路四边形 FIFO
+    // 环形缓冲 + 一个输出寄存器（first word fall through）：输出数据是寄存器，
+    // valid 来自占用计数（也是寄存器），不组合读存储器。QDEPTH 是 2 的幂，指针用
+    // 低位截断回绕。
+
+    logic [HZ_TAG_W-1:0]     lq_mem  [LANES][QDEPTH];
+    logic [QAW-1:0]          lq_wr   [LANES];
+    logic [QAW-1:0]          lq_rd   [LANES];
+    logic [QCW-1:0]          lq_cnt  [LANES];
+
+    assign disp_consume = hz_m_valid && (!hz_keep || hz_drop);
+    // 一个四边形的掩码里所有路的 FIFO 都有空位时才压；否则压住 Hi-Z 的输出。
+    assign disp_fire    = hz_m_valid && hz_keep && !hz_drop &&
+                          ((disp_mask & lq_full) == {LANES{1'b0}});
+    // hz_m_ready 只依赖下游的满标志，不依赖 hz_m_valid。
+    assign hz_m_ready   = disp_consume || ((disp_mask & lq_full) == {LANES{1'b0}});
+    assign lq_push      = disp_fire ? disp_mask : {LANES{1'b0}};
+
+    always_comb begin
+        for (int i = 0; i < LANES; i++) begin
+            lq_valid[i] = (lq_cnt[i] != 0);
+            lq_full[i]  = (lq_cnt[i] == QCW'(QDEPTH));
+            // 本路的填充单元能收一条时才弹一条。
+            lq_pop[i]   = lq_valid[i] && lane_s_ready[i];
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            for (int i = 0; i < LANES; i++) begin
+                lq_wr[i]  <= '0;
+                lq_rd[i]  <= '0;
+                lq_cnt[i] <= '0;
+            end
+        end else begin
+            for (int i = 0; i < LANES; i++) begin
+                if (lq_push[i]) begin
+                    lq_mem[i][lq_wr[i]] <= hz_m_tag;
+                    lq_wr[i]            <= lq_wr[i] + 1'b1;
+                end
+                if (lq_pop[i]) begin
+                    lq_rd[i] <= lq_rd[i] + 1'b1;
+                end
+                case ({lq_push[i], lq_pop[i]})
+                    2'b10: begin
+                        lq_cnt[i] <= lq_cnt[i] + 1'b1;
+                        if (lq_cnt[i] == 0) lq_dout[i] <= hz_m_tag;
+                    end
+                    2'b01: begin
+                        lq_cnt[i] <= lq_cnt[i] - 1'b1;
+                        if (lq_cnt[i] > 1) lq_dout[i] <= lq_mem[i][lq_rd[i] + 1'b1];
+                    end
+                    2'b11: begin
+                        // 占用不变：弹掉老头，新的一条接在队尾。
+                        if (lq_cnt[i] == 1) begin
+                            lq_dout[i] <= hz_m_tag;
+                        end else if (lq_cnt[i] > 1) begin
+                            lq_dout[i] <= lq_mem[i][lq_rd[i] + 1'b1];
+                        end
+                    end
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- 每一路填充
+
+    genvar gi;
+    generate
+        for (gi = 0; gi < LANES; gi++) begin : g_lane
+            sru_fill_lane #(.W(W), .H(H), .LANES(LANES), .LANE(gi), .TLOG(TLOG)) u_lane (
+                .clk         (clk),
+                .rst         (rst),
+                .lut_we      (lut_we),
+                .lut_addr    (lut_addr),
+                .lut_wdata   (lut_wdata),
+                .rlut_we     (rlut_we),
+                .rlut_addr   (rlut_addr),
+                .rlut_wdata  (rlut_wdata),
+                .cam_width   (cam_width),
+                .cam_height  (cam_height),
+                .s_valid     (lq_valid[gi]),
+                .s_ready     (lane_s_ready[gi]),
+                .s_keep      (lq_dout[gi][HZ_KEEP_LSB]),
+                .s_x         (lq_dout[gi][HZ_X_LSB   +: 4*20]),
+                .s_y         (lq_dout[gi][HZ_Y_LSB   +: 4*20]),
+                .s_d         (lq_dout[gi][HZ_D_LSB   +: 4*32]),
+                .s_u         (lq_dout[gi][HZ_U_LSB   +: 4*32]),
+                .s_v         (lq_dout[gi][HZ_V_LSB   +: 4*32]),
+                .s_ext       (lq_dout[gi][HZ_EXT_LSB +: 4*48]),
+                .s_pid       (lq_dout[gi][HZ_PID_LSB +: 14]),
+                .s_local     (lq_dout[gi][HZ_LOCAL_LSB +: 8]),
+                .s_slast     (lq_dout[gi][HZ_SLAST_LSB]),
+                .start_clear (start_clear),
+                .start_dump  (1'b0),          // 多路读出用随机读口
+                .busy        (lane_busy[gi]),
+                .zbuf_busy   (lane_zbuf_busy[gi]),
+                .stat_frags  (lane_frags[gi]),
+                .acc_valid   (lane_acc_valid[gi]),
+                .acc_first   (lane_acc_first[gi]),
+                .acc_depth   (lane_acc_depth[gi]),
+                .acc_x       (lane_acc_x[gi]),
+                .acc_y       (lane_acc_y[gi]),
+                .m_valid     (),
+                .m_ready     (1'b1),
+                .m_addr      (),
+                .m_filled    (),
+                .m_depth     (),
+                .m_word      (),
+                .m_last      (),
+                .rd_valid    (lane_rd_valid[gi]),
+                .rd_addr     (lane_rd_addr[gi]),
+                .rd_ack      (lane_rd_ack[gi]),
+                .rd_filled   (lane_rd_filled[gi]),
+                .rd_depth    (lane_rd_depth[gi]),
+                .rd_payload  (lane_rd_word[gi])
+            );
+        end
+    endgenerate
+
+    // ---------------------------------------------------------------- Hi-Z 更新合并
+    // 每一路一个事件 FIFO（移位寄存器，头部就是输出）。轮询指针 rr 从上一轮选中的
+    // 下一路开始找非空的 FIFO；sru_hiz 每拍收一条。满时丢掉（安全性见文件头）。
+
+    assign upd_word  = uf_ent[upd_sel][0];
+    assign upd_first = upd_word[UW-1];
+    assign upd_depth = upd_word[10 + 10 +: DW];
+    assign upd_y     = upd_word[10 +: 10];
+    assign upd_x     = upd_word[0 +: 10];
+
+    always_comb begin
+        upd_valid = 1'b0;
+        upd_sel   = rr;
+        for (int k = 0; k < LANES; k++) begin
+            int idx;
+            idx = (int'(rr) + k) & (LANES - 1);
+            if (!upd_valid && (uf_cnt[idx] != 0)) begin
+                upd_valid = 1'b1;
+                upd_sel   = 2'(idx);
+            end
+        end
+    end
+
+    always_comb begin
+        for (int i = 0; i < LANES; i++) begin
+            // Hi-Z 清空期间不送；start_clear 会把 FIFO 一起清掉。
+            uf_pop[i] = upd_valid && (upd_sel == 2'(i)) && !hz_busy;
+        end
+    end
+
+    logic [LANES-1:0]      uf_push_ok;
+    logic [31:0]           upd_drop_cnt;
+
+    always_comb begin
+        for (int i = 0; i < LANES; i++) begin
+            // 满但本拍在弹时可以收：移位后队尾空出一格。
+            uf_push_ok[i] = (uf_cnt[i] != UCW'(UDEPTH)) || uf_pop[i];
+        end
+        upd_drop_cnt = 32'd0;
+        for (int i = 0; i < LANES; i++) begin
+            if (lane_acc_valid[i] && !uf_push_ok[i]) upd_drop_cnt = upd_drop_cnt + 32'd1;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            for (int i = 0; i < LANES; i++) uf_cnt[i] <= '0;
+        end else begin
+            for (int i = 0; i < LANES; i++) begin
+                if (uf_pop[i]) begin
+                    for (int k = 0; k < UDEPTH - 1; k++) uf_ent[i][k] <= uf_ent[i][k+1];
+                end
+                if (lane_acc_valid[i] && uf_push_ok[i]) begin
+                    // 同拍弹出时新的一条接在移位后的队尾（占用不变）；否则接在队尾。
+                    uf_ent[i][uf_pop[i] ? (uf_cnt[i] - 1'b1) : uf_cnt[i]] <=
+                        {lane_acc_first[i], lane_acc_depth[i], lane_acc_y[i], lane_acc_x[i]};
+                end
+                case ({lane_acc_valid[i] && uf_push_ok[i], uf_pop[i]})
+                    2'b10:   uf_cnt[i] <= uf_cnt[i] + 1'b1;
+                    2'b01:   uf_cnt[i] <= uf_cnt[i] - 1'b1;
+                    default: ;
+                endcase
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            rr <= 2'd0;
+        end else if (upd_valid && !hz_busy) begin
+            rr <= (upd_sel + 1'b1) & 2'(LANES - 1);
+        end
+    end
+
+    // ---------------------------------------------------------------- 整帧读出
+    // 按行扫描顺序逐像素：sru_lane_map 给出 (lane, 路内地址)，向那一路发一个随机读
+    // 请求（II = 1）；固定 3 拍后 rd_ack 回来，把 (全局地址, filled, depth, word) 压进
+    // 输出 FIFO。全局地址 = py * W + px = 已发出的像素数，按顺序递增。
+
+    localparam logic [1:0] DS_IDLE = 2'd0;
+    localparam logic [1:0] DS_RUN  = 2'd1;
+    localparam logic [1:0] DS_TAIL = 2'd2;
+
+    // 输出记录格式（LSB 起）：word(64) depth(28) filled(1) addr(AW)
+    localparam int OUT_ADDR_LSB   = 64 + DW + 1;
+    localparam int OUT_FILLED_LSB = 64 + DW;
+    localparam int OUT_DEPTH_LSB  = 64;
+
+    logic [1:0]              dstate;
+    logic [11:0]             dump_px, dump_py;
+    logic [AW-1:0]           dump_gaddr;
+    logic [1:0]              map_lane;
+    logic [LAW-1:0]          map_addr;
+    logic                    dump_issue;
+    logic                    out_push;
+    logic [2:0]              out_inflight;
+    logic [2:0]              rdv;                    // 3 级：请求 → 数据 → ack
+    logic [1:0]              rdl [3];
+    logic [AW-1:0]           rda [3];
+
+    // 读出地址：LANES > 1 时用 sru_lane_map 的路内地址（块内连续，块按 (ty, k) 排）；
+    // LANES = 1 时 sru_fill_lane 的 z-buffer 用的是行扫描地址 py * cam_width + px，
+    // 与 sru_lane_map 的地址（块优先排法）不同，所以这里直接算行扫描地址，读出路径
+    // （随机读口 → 输出 FIFO → m_*）与多路时完全一样。
+    generate
+        if (LANES == 1) begin : g_dump_addr_single
+            assign map_lane = 2'd0;
+            assign map_addr = LAW'(24'(dump_py) * 24'(cam_width) + 24'(dump_px));
+        end else begin : g_dump_addr_multi
+            sru_lane_map #(.W(W), .H(H), .TLOG(TLOG), .LANES(LANES)) u_dump_map (
+                .x    (dump_px[9:0]),
+                .y    (dump_py[9:0]),
+                .lane (map_lane),
+                .addr (map_addr)
+            );
+        end
+    endgenerate
+
+    for (gi = 0; gi < LANES; gi++) begin : g_rd_sel
+        assign lane_rd_valid[gi] = dump_issue && (map_lane == 2'(gi));
+        assign lane_rd_addr[gi]  = map_addr;
+    end
+
+    localparam int OUTW_REC = OUT_ADDR_LSB + AW;     // 112（AW = 19）
+
+    logic [OCW-1:0]          out_cnt;
+    logic [OUTW_REC-1:0]     out_dout;
+    logic                    out_valid;
+    logic                    out_pop;
+
+    assign out_valid = (out_cnt != 0);
+    assign out_pop   = out_valid && m_ready;
+
+    assign m_valid  = out_valid;
+    assign m_addr   = out_dout[OUT_ADDR_LSB +: AW];
+    assign m_filled = out_dout[OUT_FILLED_LSB];
+    assign m_depth  = out_dout[OUT_DEPTH_LSB +: DW];
+    assign m_word   = out_dout[0 +: 64];
+    assign m_last   = (out_dout[OUT_ADDR_LSB +: AW] == AW'(NPIX - 1));
+
+    // 3 拍读延迟的对齐流水线：第 3 级与那一路的 rd_ack 同拍。
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            rdv <= 3'd0;
+        end else begin
+            rdv[0] <= dump_issue;
+            rdv[1] <= rdv[0];
+            rdv[2] <= rdv[1];
+            rdl[0] <= map_lane;
+            rdl[1] <= rdl[0];
+            rdl[2] <= rdl[1];
+            rda[0] <= dump_gaddr;
+            rda[1] <= rda[0];
+            rda[2] <= rda[1];
+        end
+    end
+
+    // 数据按延迟线里的 lane 选（同一拍只有那一路的 rd_ack 为 1）。
+    logic                    rd_filled_sel;
+    logic [DW-1:0]           rd_depth_sel;
+    logic [63:0]             rd_word_sel;
+
+    always_comb begin
+        rd_filled_sel = 1'b0;
+        rd_depth_sel  = '0;
+        rd_word_sel   = '0;
+        for (int i = 0; i < LANES; i++) begin
+            if (rdl[2] == 2'(i)) begin
+                rd_filled_sel = lane_rd_filled[i];
+                rd_depth_sel  = lane_rd_depth[i];
+                rd_word_sel   = lane_rd_word[i];
+            end
+        end
+    end
+
+    assign out_push = rdv[2] && lane_rd_ack[rdl[2]];
+
+    // 发请求：只在 DS_RUN，且输出 FIFO 与在途记录加起来还有空位。
+    assign dump_issue = (dstate == DS_RUN) &&
+                        ((int'(out_cnt) + int'(out_inflight)) < OUTDEPTH);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            dstate       <= DS_IDLE;
+            dump_px      <= 12'd0;
+            dump_py      <= 12'd0;
+            dump_gaddr   <= '0;
+            out_inflight <= 3'd0;
+        end else begin
+            case ({dump_issue, out_push})
+                2'b10:   out_inflight <= out_inflight + 1'b1;
+                2'b01:   out_inflight <= out_inflight - 1'b1;
+                default: ;
+            endcase
+            case (dstate)
+                DS_IDLE: begin
+                    if (start_dump) begin
+                        dstate     <= DS_RUN;
+                        dump_px    <= 12'd0;
+                        dump_py    <= 12'd0;
+                        dump_gaddr <= '0;
+                    end
+                end
+                DS_RUN: begin
+                    if (dump_issue) begin
+                        dump_gaddr <= dump_gaddr + 1'b1;
+                        if (dump_px == 12'(W - 1)) begin
+                            dump_px <= 12'd0;
+                            if (dump_py == 12'(H - 1)) begin
+                                dstate <= DS_TAIL;
+                            end else begin
+                                dump_py <= dump_py + 1'b1;
+                            end
+                        end else begin
+                            dump_px <= dump_px + 1'b1;
+                        end
+                    end
+                end
+                DS_TAIL: begin
+                    if ((out_inflight == 0) && (out_cnt == 0)) dstate <= DS_IDLE;
+                end
+                default: dstate <= DS_IDLE;
+            endcase
+        end
+    end
+
+    // 输出 FIFO：与每路四边形 FIFO 同一种环形缓冲 + 输出寄存器。
+    logic [OUTW_REC-1:0]     out_mem  [OUTDEPTH];
+    logic [OAW-1:0]          out_wr;
+    logic [OAW-1:0]          out_rd;
+    logic [OCW-1:0]          out_cnt_r;
+    logic [OUTW_REC-1:0]     out_dout_r;
+
+    assign out_cnt  = out_cnt_r;
+    assign out_dout = out_dout_r;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            out_wr    <= '0;
+            out_rd    <= '0;
+            out_cnt_r <= '0;
+        end else begin
+            if (out_push) begin
+                out_mem[out_wr] <= {rda[2], rd_filled_sel, rd_depth_sel, rd_word_sel};
+                out_wr          <= out_wr + 1'b1;
+            end
+            if (out_pop) begin
+                out_rd <= out_rd + 1'b1;
+            end
+            case ({out_push, out_pop})
+                2'b10: begin
+                    out_cnt_r <= out_cnt_r + 1'b1;
+                    if (out_cnt_r == 0) out_dout_r <= {rda[2], rd_filled_sel,
+                                                       rd_depth_sel, rd_word_sel};
+                end
+                2'b01: begin
+                    out_cnt_r <= out_cnt_r - 1'b1;
+                    if (out_cnt_r > 1) out_dout_r <= out_mem[out_rd + 1'b1];
+                end
+                2'b11: begin
+                    if (out_cnt_r == 1) begin
+                        out_dout_r <= {rda[2], rd_filled_sel, rd_depth_sel, rd_word_sel};
+                    end else if (out_cnt_r > 1) begin
+                        out_dout_r <= out_mem[out_rd + 1'b1];
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // ---------------------------------------------------------------- 统计
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            stat_quads       <= 32'd0;
+            stat_hiz_culled  <= 32'd0;
+            stat_upd_dropped <= 32'd0;
+            for (int i = 0; i < LANES; i++) begin
+                stat_lane_quads[i] <= 32'd0;
+                stat_lane_frags[i] <= 32'd0;
+            end
+        end else begin
+            if (q_valid && hz_s_ready && q_keep) begin
+                stat_quads <= stat_quads + 32'd1;
+            end
+            if (hz_drop) begin
+                stat_hiz_culled <= stat_hiz_culled + 32'd1;
+            end
+            if (upd_drop_cnt != 0) begin
+                stat_upd_dropped <= stat_upd_dropped + upd_drop_cnt;
+            end
+            for (int i = 0; i < LANES; i++) begin
+                if (lq_push[i]) stat_lane_quads[i] <= stat_lane_quads[i] + 32'd1;
+                stat_lane_frags[i] <= lane_frags[i];
+            end
+        end
+    end
+
+    // synthesis translate_off
+    // 与 sru_gbuf_pipe 相同的两条检查：块表尺寸是编译期常数；keep = 1 的四边形的
+    // 角点深度必须能装进 28 位，否则 Hi-Z 的 dmin 截短后比较不再保守。
+    // 另外检查 LANES = 1 时读出地址与 sru_fill_lane 用的 py * cam_width + px 一致。
+    always_ff @(posedge clk) begin
+        if (!rst && q_valid && hz_s_ready) begin
+            if ((int'(cam_width) != W) || (int'(cam_height) != H)) begin
+                $display("GBUF_LANES_HIZ_SIZE cam=%0dx%0d table=%0dx%0d",
+                         cam_width, cam_height, W, H);
+                $fatal(1);
+            end
+            if (q_keep && ((hz_d0 < 0) || (hz_d0 >= (1 << 28)) ||
+                           (hz_d1 < 0) || (hz_d1 >= (1 << 28)) ||
+                           (hz_d2 < 0) || (hz_d2 >= (1 << 28)) ||
+                           (hz_d3 < 0) || (hz_d3 >= (1 << 28)))) begin
+                $display("GBUF_LANES_HIZ_DEPTH d=%0d,%0d,%0d,%0d",
+                         hz_d0, hz_d1, hz_d2, hz_d3);
+                $fatal(1);
+            end
+        end
+        if (!rst && dump_issue && (int'(map_addr) >= NPIX)) begin
+            $display("GBUF_LANES_DUMP_ADDR map=%0d npix=%0d", map_addr, NPIX);
+            $fatal(1);
+        end
+    end
+    // synthesis translate_on
+
+    // ---------------------------------------------------------------- busy / idle
+
+    logic lane_busy_any;
+    logic q_pending;
+    logic u_pending;
+
+    always_comb begin
+        lane_busy_any = 1'b0;
+        q_pending     = 1'b0;
+        u_pending     = 1'b0;
+        for (int i = 0; i < LANES; i++) begin
+            lane_busy_any = lane_busy_any || lane_busy[i];
+            q_pending     = q_pending || (lq_cnt[i] != 0);
+            u_pending     = u_pending || (uf_cnt[i] != 0);
+        end
+    end
+
+    logic zbuf_busy_any;
+
+    always_comb begin
+        zbuf_busy_any = 1'b0;
+        for (int i = 0; i < LANES; i++) zbuf_busy_any = zbuf_busy_any || lane_zbuf_busy[i];
+    end
+
+    assign zbuf_busy = zbuf_busy_any || hz_busy || (dstate != DS_IDLE);
+
+    wire logic pipe_busy = front_busy | lane_busy_any
+                         | q_pending | u_pending
+                         | hz_m_valid | !hz_s_ready
+                         | hz_busy | !hz_upd_idle
+                         | (dstate != DS_IDLE);
+
+    logic [5:0] idle_cnt;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            idle_cnt <= 6'd0;
+            idle     <= 1'b0;
+        end else if (pipe_busy) begin
+            idle_cnt <= 6'd0;
+            idle     <= 1'b0;
+        end else begin
+            if (idle_cnt != 6'd63) idle_cnt <= idle_cnt + 6'd1;
+            idle <= (idle_cnt == 6'd63);
+        end
+    end
+
+endmodule
+`default_nettype wire
