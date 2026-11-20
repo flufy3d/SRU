@@ -478,7 +478,9 @@ module sru_depth_pipe
         .m_filled    (m_filled),
         .m_depth     (m_depth),
         .m_payload   (),
-        .m_last      (m_last)
+        .m_last      (m_last),
+        .rd_valid    (1'b0),
+        .rd_addr     ('0)
     );
 
     // ---------------------------------------------------------------- idle

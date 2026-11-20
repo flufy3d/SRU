@@ -13,5 +13,28 @@ package sru_pkg;
     // 和的绝对值 < 11*2^47 < 2^51，加符号位 52 位。
     localparam int DICER_TAN_BITS = 52;
 
+    // ---- 多路填充：屏幕分块到「路」的地址映射（sru_lane_map）----
+    // 块边长 = 2^TLOG 像素；TXN = ceil(W / 2^TLOG)、TYN = ceil(H / 2^TLOG)、
+    // KW = ceil(TXN / LANES)。每一路存储器的项数 LANE_NPIX = TYN * KW * 2^(2*TLOG)，
+    // 地址位宽 LAW = 能放下 LANE_NPIX - 1 的最小位宽（至少 1 位）。
+    // 与 rtl/src/sru_lane_map.sv 的 localparam、tools/rtl/cases_lane.py 的
+    // lane_geometry / lane_npix / lane_law 逐式相同。
+    function automatic int lane_npix(input int W, input int H,
+                                     input int TLOG, input int LANES);
+        int t, txn, tyn, kw;
+        t   = 1 << TLOG;
+        txn = (W + t - 1) / t;
+        tyn = (H + t - 1) / t;
+        kw  = (txn + LANES - 1) / LANES;
+        return tyn * kw * t * t;
+    endfunction
+
+    function automatic int lane_law(input int W, input int H,
+                                    input int TLOG, input int LANES);
+        int n;
+        n = lane_npix(W, H, TLOG, LANES);
+        return (n <= 1) ? 1 : $clog2(n);
+    endfunction
+
 endpackage
 `default_nettype wire

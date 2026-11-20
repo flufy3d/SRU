@@ -204,7 +204,9 @@ module tb_zbuf_core #(
         .m_filled    (m_filled),
         .m_depth     (m_depth),
         .m_payload   (m_payload),
-        .m_last      (m_last)
+        .m_last      (m_last),
+        .rd_valid    (1'b0),
+        .rd_addr     ('0)
     );
 
     // 断言 1：上一次清空以来 acc_first 的事件数 = 最终非空像素数。
