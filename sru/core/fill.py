@@ -200,7 +200,7 @@ class Prepared:
                  "vpatch", "vsub", "vulocal", "vvlocal", "vvalid",
                  "q0", "q1", "q2", "q3", "qpatch", "qsub", "qlocal",
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
-                 "patch_index", "subs", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
+                 "patch_index", "subs", "sub_pc", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
                  "qcull", "qbucket", "_dev_cache",
                  "cull_backface_count", "cull_backface_samples", "alpha_test")
 
@@ -1121,6 +1121,9 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         "vbase": int(vbase_arr[k]),
         "nu1": int(nu1_arr[k]), "nv1": int(nv1_arr[k]),
     } for k in range(n_ready)]
+    # 只读输出：与 prep.subs 同序，第 k 个被接受子片的 Bézier 控制点（未减局部原点）。
+    # RTL 的 patch_split 对拍用它，切分器后面本来只用减过原点的 rel。
+    prep.sub_pc = np.asarray(_xp.asnumpy(r_pc), dtype=np.int64)
     prep.qseam = np.zeros(prep.n_quads, dtype=bool)
     prep.qpad = np.zeros(prep.n_quads, dtype=np.int64)
     prep.stitch = {}
