@@ -1,19 +1,23 @@
 #!/usr/bin/env python
-"""微四边形覆盖单元 `sru_quad_raster` 的仿真用例。
+"""微四边形填充的仿真用例：覆盖单元 `sru_quad_raster`，以及覆盖 + 属性插值串联
+（`sru_quad_raster` → `sru_quad_interp`）。
 
-输入：`sru.core.fill.prepare` + `fill.stitch_prepared` 之后的每个微四边形一条（四个
-角点屏幕坐标 Q4、深度有效标志、Q4 外扩量、缝合标记、子片号与子片内局部序号）。
+`quad_raster_*` 输入：`sru.core.fill.prepare` + `fill.stitch_prepared` 之后的每个微四边形
+一条（四个角点屏幕坐标 Q4、深度有效标志、Q4 外扩量、缝合标记、子片号与子片内局部序号）。
 期望输出：金模型 `fill._fill_quads` 默认路径（rule="exact_interp"、dilate_q4=0、
 grazing_q4=0、silhouette_q4=0、clip=False）的覆盖结果，按金模型的发射顺序
 （四边形顺序 -> 像素先 py 后 px）。
+
+`quad_fill_*` 在同样的四边形流上再加四个角点的深度、u、v（Q16，32 位有符号），期望输出
+再加每个被覆盖像素的深度 / u / v（同一函数、同一 rule 的 exact_interp 属性段）。
 
 跑法：
 
     python -m tools.rtl_sim quad_raster_teapot
     python -m tools.rtl_sim quad_raster_torus --bp 0
-    python -m tools.rtl_sim quad_raster_teapot --n 1500 --bp 80 --seed 3
+    python -m tools.rtl_sim quad_fill_teapot --n 1500 --bp 80 --seed 3
 
-`n` 是四边形条数上限（<= 0 为全部）。
+`n` 是四边形条数上限（`quad_raster_*` 里 0 为全部、不能为负；`quad_fill_*` 里 <= 0 为全部）。
 """
 
 from __future__ import annotations
@@ -228,6 +232,194 @@ _SOURCES = [
     "rtl/src/sru_quad_raster.sv",
     "rtl/tb/tb_quad_raster.sv",
 ]
+
+
+# --------------------------------------------------------------------------- quad_fill_*
+# 覆盖 + 属性插值串联：同一个四边形流，输入在覆盖用例的字段之外再加四个角点的深度、
+# u、v（Q16，32 位有符号），期望输出是金模型覆盖 + 插值的逐条结果。
+
+FILL_IN_FIELDS = IN_FIELDS + \
+    [Field(f"d{i}", 32, True) for i in range(4)] + \
+    [Field(f"u{i}", 32, True) for i in range(4)] + \
+    [Field(f"v{i}", 32, True) for i in range(4)]
+
+FILL_OUT_FIELDS = [
+    Field("seam", 1, False),
+    Field("sub", 20, False),
+    Field("local", 12, False),
+    Field("py", 12, False),
+    Field("px", 12, False),
+    Field("depth", 32, True),
+    Field("u", 32, True),
+    Field("v", 32, True),
+]
+
+_SOURCE_OUT_FILL = "sru.core.fill._fill_quads（覆盖 + 深度 / u / v 插值）"
+
+
+def _cat(w: dict, key: str, dtype=np.int64) -> np.ndarray:
+    """把金模型按块返回的一列拼起来。"""
+    parts = w[key]
+    if isinstance(parts, list):
+        if not parts:
+            return np.zeros(0, dtype=dtype)
+        return np.concatenate(parts).astype(dtype, copy=False)
+    return np.asarray(parts).astype(dtype, copy=False)
+
+
+def _quad_fill_export(params: dict, scene_name: str, eye, target):
+    """一个机位的向量：in = 微四边形（含四角点属性），out = 覆盖像素 + 插值结果。"""
+    from sru.core import fill, golden
+
+    n = int(params["n"])
+
+    cam_q, prep = _prep_for(scene_name, eye, target)
+    total = int(prep.n_quads)
+    count = total if n <= 0 else min(n, total)
+    if count <= 0:
+        raise ValueError(f"{scene_name} 没有微四边形，用例无法对拍")
+    if count < total:
+        # 只取前 count 个四边形：切 q* 与 qpad/qseam，再改 n_quads（顶点数组不动）。
+        for name in ("q0", "q1", "q2", "q3", "qsub", "qlocal", "qpatch",
+                     "qseam", "qpad"):
+            setattr(prep, name, np.asarray(getattr(prep, name))[:count])
+        prep.n_quads = count
+
+    qv = [np.asarray(prep.q0), np.asarray(prep.q1),
+          np.asarray(prep.q2), np.asarray(prep.q3)]
+    xs = [np.asarray(prep.vx[q], dtype=np.int64) for q in qv]
+    ys = [np.asarray(prep.vy[q], dtype=np.int64) for q in qv]
+    ds = [np.asarray(prep.vd[q], dtype=np.int64) for q in qv]
+
+    # 与覆盖用例同一套 depth_ok（照抄 `sru/core/fill.py::_fill_quads` 的那几行）。
+    dnear = int(prep.cam.near) << 4
+    dmax = 1 << golden.RECIP_INPUT_MAX_BITS
+    keep = np.ones(count, dtype=bool)
+    for d in ds:
+        keep &= (d > dnear) & (d < dmax)
+
+    xs = [np.where(keep, v, 0) for v in xs]
+    ys = [np.where(keep, v, 0) for v in ys]
+
+    lo, hi = -(1 << 19), (1 << 19) - 1
+    for name, v in [("x", xs), ("y", ys)]:
+        for i, col in enumerate(v):
+            sel = col[keep]
+            if sel.size and (int(sel.min()) < lo or int(sel.max()) > hi):
+                raise ValueError(
+                    f"{scene_name}：keep==1 的 {name}{i} 超出 20 位有符号 "
+                    f"[{lo}, {hi}]：最小 {int(sel.min())}，最大 {int(sel.max())}")
+
+    # 三个通道的属性：0 = 深度、1 = u、2 = v；每个角点一列。keep==0 的四边形写 0。
+    attr_cols = []
+    for arr in (prep.vd, prep.vu, prep.vv):
+        cols = [np.asarray(arr[q], dtype=np.int64) for q in qv]
+        attr_cols.append([np.where(keep, c, 0) for c in cols])
+
+    lo32, hi32 = -(1 << 31), (1 << 31) - 1
+    for ch, ch_name in enumerate(("d", "u", "v")):
+        for i, col in enumerate(attr_cols[ch]):
+            sel = col[keep]
+            if sel.size and (int(sel.min()) < lo32 or int(sel.max()) > hi32):
+                raise ValueError(
+                    f"{scene_name}：keep==1 的 {ch_name}{i} 超出 32 位有符号 "
+                    f"[{lo32}, {hi32}]：最小 {int(sel.min())}，最大 {int(sel.max())}")
+
+    pad = np.asarray(prep.qpad, dtype=np.int64)
+    seam = np.asarray(prep.qseam, dtype=bool)
+    sub = np.asarray(prep.qsub, dtype=np.int64)
+    local = np.asarray(prep.qlocal, dtype=np.int64)
+
+    # 期望：整批走金模型的覆盖 + 插值（默认路径）。
+    w = fill._fill_quads(prep, "exact_interp", 0, "interp")
+    out = {
+        "seam": _cat(w, "seam", bool),
+        "sub": _cat(w, "sub"),
+        "local": _cat(w, "local"),
+        "py": _cat(w, "py"),
+        "px": _cat(w, "px"),
+        "depth": _cat(w, "depth"),
+        "u": _cat(w, "u"),
+        "v": _cat(w, "v"),
+    }
+    sizes = {k: v.size for k, v in out.items()}
+    if len(set(sizes.values())) != 1:
+        raise ValueError(f"金模型输出的各列长度不一致：{sizes}")
+
+    n_write = int(out["px"].size)
+    n_seam = int(np.count_nonzero(seam))
+    n_keep0 = int(np.count_nonzero(~keep))
+    print(f"quad_fill_{scene_name} 向量：四边形 {count}（缝合扇形 {n_seam}，"
+          f"keep=0 {n_keep0}）", flush=True)
+    print(f"  写入 {n_write}", flush=True)
+
+    cam_stream = Stream(
+        arg="cam",
+        fields=list(CAM_FIELDS),
+        columns={"width": np.array([WIDTH], dtype=np.int64),
+                 "height": np.array([HEIGHT], dtype=np.int64)},
+        source=_SOURCE_CAM,
+    )
+
+    in_cols = {
+        "seam": seam.astype(np.int64),
+        "sub": sub,
+        "local": local,
+        "keep": keep.astype(np.int64),
+        "pad": pad,
+    }
+    for i in range(4):
+        in_cols[f"x{i}"] = xs[i]
+        in_cols[f"y{i}"] = ys[i]
+    for ch, ch_name in enumerate(("d", "u", "v")):
+        for i in range(4):
+            in_cols[f"{ch_name}{i}"] = attr_cols[ch][i]
+    in_stream = Stream(arg="in", fields=list(FILL_IN_FIELDS),
+                       columns=in_cols, source=_SOURCE_IN)
+
+    out_stream = Stream(
+        arg="out",
+        fields=list(FILL_OUT_FIELDS),
+        columns={"seam": out["seam"].astype(np.int64), "sub": out["sub"],
+                 "local": out["local"], "py": out["py"], "px": out["px"],
+                 "depth": out["depth"], "u": out["u"], "v": out["v"]},
+        source=_SOURCE_OUT_FILL,
+        mode="ordered",
+    )
+    return [cam_stream, in_stream], [out_stream]
+
+
+_FILL_SOURCES = [
+    "rtl/tb/vec_source.sv",
+    "rtl/tb/vec_sink.sv",
+    "rtl/src/sru_div_floor.sv",
+    "rtl/src/sru_quad_raster.sv",
+    "rtl/src/sru_quad_interp.sv",
+    "rtl/tb/tb_quad_fill.sv",
+]
+
+# (用例名, 场景, 相机眼点)：与对应的 quad_raster_* 完全相同。
+_FILL_CAMERAS = [
+    ("quad_fill_teapot", "teapot", (0.0, 2.2, 4.0)),
+    ("quad_fill_torus", "torus", (0.0, 2.2, 4.0)),
+    ("quad_fill_teapot_close", "teapot", (0.0, 1.2, 2.0)),
+]
+
+
+def _fill_export_for(scene_name: str, eye):
+    def _run(params: dict):
+        return _quad_fill_export(params, scene_name, eye, (0.0, 0.0, 0.0))
+    return _run
+
+
+for _name, _scene_name, _eye in _FILL_CAMERAS:
+    CASES[_name] = Case(
+        name=_name,
+        top="tb_quad_fill",
+        sources=list(_FILL_SOURCES),
+        export=_fill_export_for(_scene_name, _eye),
+        default_n=0,
+    )
 
 # (用例名, 场景, 相机眼点)，看向原点，800x600，g_q4 = 64。
 _CAMERAS = [
