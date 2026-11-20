@@ -376,7 +376,7 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
         end else if (state == ST_SPL_BW && spl_m_valid) begin
             // 都拆：L 沿 v 拆完，压 L1，L0 留在手上
             push_en   = 1'b1;
-            push_word = {cur_su, sv_p1, cur_iu, iv_p2 + 8'd1, spl_m_right};
+            push_word = {cur_su, sv_p1, cur_iu, cur_iv + 8'd1, spl_m_right};
         end else if (state == ST_SPL_CW && spl_m_valid) begin
             // 都拆：R 沿 v 拆完，压 R0（iu = 2*iu + 1）
             push_en   = 1'b1;
@@ -528,7 +528,7 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
                     if (spl_m_valid) begin
                         // L 沿 v 拆成 L0、L1：L0 继续，L1 压栈
                         cur_ctrl <= spl_m_left;
-                        cur_meta <= {cur_su, sv_p1, cur_iu, iv_p2};
+                        cur_meta <= {cur_su, sv_p1, cur_iu, cur_iv};
                         state    <= ST_SPL_C;
                     end
                 end

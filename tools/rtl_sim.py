@@ -208,12 +208,26 @@ def main(argv=None) -> int:
                         help="跳过编译和仿真，直接比较工作目录里已有的输出")
     parser.add_argument("--list", action="store_true", dest="list_cases",
                         help="列出用例名")
+    parser.add_argument("--all", action="store_true", dest="run_all",
+                        help="跑 CASES 里的全部用例（各用默认参数），最后打印 RTL_SIM ALL 汇总")
     args = parser.parse_args(argv)
 
     if args.list_cases:
         for case in CASES.values():
             print(f"{case.name}\ttop={case.top}\tdefault_n={case.default_n}")
         return 0
+    if args.run_all:
+        results = []
+        for name in CASES:
+            code = run_case(name, n=None, seed=args.seed, bp=args.bp,
+                            wait_s=args.wait_s, corrupt=False, sim=True)
+            results.append((name, code))
+        passed = sum(1 for _, c in results if c == 0)
+        total = len(results)
+        worst = max((c for _, c in results), default=0)
+        print(f"RTL_SIM ALL {'PASS' if passed == total else 'FAIL'} "
+              f"passed={passed}/{total}", flush=True)
+        return worst
     if not args.case:
         print("缺少用例名（--list 列出）。")
         return 2

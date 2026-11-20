@@ -107,7 +107,9 @@ def test_k_select_full_coverage():
 # --------------------------------------------------------------------------- 需要 Questa
 
 @pytest.fixture(scope="module")
-def k_select_run():
+def k_select_run(rtl_sim_level):
+    if rtl_sim_level != "all":
+        pytest.skip("RTL 全量仿真：设置 SRU_RTL_SIM=all")
     if QUESTA is None:
         pytest.skip("没有 Questa")
     try:

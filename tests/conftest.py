@@ -1,6 +1,8 @@
-"""共享的会话级夹具：800×600 点采样整帧（M1.3/M1.4 验收测试共用，省一次渲染）。"""
+"""SRU 测试的公共夹具。"""
 
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -11,6 +13,19 @@ from sru.scene.scenes import teapot, torus
 
 def _cam():
     return Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+
+
+@pytest.fixture(scope="session")
+def rtl_sim_level() -> str:
+    """RTL 仿真级别：环境变量 `SRU_RTL_SIM` 取 `smoke`（默认）或 `all`。
+
+    smoke：只跑 `tests/test_rtl_sim.py` 与 `tests/test_rtl_dice_front.py` 的仿真；
+    all：跑全部 RTL 测试文件的仿真（`SRU_RTL_SIM=all`）。
+    """
+    level = os.environ.get("SRU_RTL_SIM", "smoke").strip().lower()
+    if level not in ("smoke", "all"):
+        level = "smoke"
+    return level
 
 
 @pytest.fixture(scope="session")

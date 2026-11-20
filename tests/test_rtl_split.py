@@ -302,7 +302,9 @@ def test_dfs_matches_prepare(teapot_prep):
 # --------------------------------------------------------------------------- 需要 Questa
 
 @pytest.fixture(scope="module")
-def bezier_split_run():
+def bezier_split_run(rtl_sim_level):
+    if rtl_sim_level != "all":
+        pytest.skip("RTL 全量仿真：设置 SRU_RTL_SIM=all")
     if QUESTA is None:
         pytest.skip("没有 Questa")
     try:
@@ -320,7 +322,9 @@ def test_bezier_split_sim(bezier_split_run):
 
 
 @pytest.fixture(scope="module")
-def patch_split_run():
+def patch_split_run(rtl_sim_level):
+    if rtl_sim_level != "all":
+        pytest.skip("RTL 全量仿真：设置 SRU_RTL_SIM=all")
     if QUESTA is None:
         pytest.skip("没有 Questa")
     try:

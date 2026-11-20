@@ -46,17 +46,25 @@ def _scene(scene_name: str):
     return _SCENE_FN[scene_name]()
 
 
-def _patch_split_export(params: dict, scene_name: str):
+def _patch_split_export(params: dict, scene_name: str, eye=(0.0, 2.2, 4.0),
+                        target=(0.0, 0.0, 0.0)):
     """一个场景的向量：in = 根面片，out = 金模型接受的子片。
 
     相机、量化与 `fd_dicer` 用例相同（`tools.rtl.cases._project_scene_pc`）；根面片的控制点
     就是 `prepare` 开头算的 `pc_all[pid]`（Bézier，已按 basis 带 scale）。
     """
-    from sru.core import fill, golden, quantize
+    from sru.core import fill, golden, patch, quantize
+    from sru.scene.raster import Camera, look_at
 
-    cam_q, scenes = _project_scene_pc()
-    pc_all, scale = scenes[scene_name]
+    cam = Camera(width=800, height=600, view=look_at(eye, target))
     ctrl_q, index, basis = quantize.quantize_scene(_scene(scene_name))
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    ctrl_view = golden.view_transform(ctrl_q, np.asarray(cam_q.view))
+    if basis == "bspline":
+        pc_all = patch.bspline_to_bezier_int(ctrl_view[index] * golden.BSPLINE_SCALE)
+    else:
+        pc_all = np.ascontiguousarray(ctrl_view[index], dtype=np.int64)
+    scale = golden.BSPLINE_SCALE if basis == "bspline" else 1
     if len(index) != pc_all.shape[0]:
         raise ValueError(f"{scene_name}：根面片数 {pc_all.shape[0]} 与索引 {len(index)} 不符")
 
@@ -177,17 +185,19 @@ _PATCH_SPLIT_SOURCES = [
 ]
 
 
-def _export_for(scene_name: str):
+def _export_for(scene_name: str, eye=(0.0, 2.2, 4.0), target=(0.0, 0.0, 0.0)):
     def _run(params: dict):
-        return _patch_split_export(params, scene_name)
+        return _patch_split_export(params, scene_name, eye, target)
     return _run
 
 
-for _name in ("teapot", "torus"):
+for _name, _scn, _eye in (("teapot", "teapot", (0.0, 2.2, 4.0)),
+                            ("torus", "torus", (0.0, 2.2, 4.0)),
+                            ("teapot_close", "teapot", (0.0, 1.2, 2.0))):
     CASES[f"patch_split_{_name}"] = Case(
         name=f"patch_split_{_name}",
         top="tb_patch_split",
         sources=list(_PATCH_SPLIT_SOURCES),
-        export=_export_for(_name),
+        export=_export_for(_scn, _eye),
         default_n=0,
     )
