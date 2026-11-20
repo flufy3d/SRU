@@ -25,6 +25,9 @@ rtl/vec/
 rtl/syn/output_files/
 rtl/syn/db/
 rtl/syn/incremental_db/
+rtl/syn/qdb/
+rtl/syn/tmp-clearbox/
+rtl/syn/dni/
 
 # Editor / OS
 .vscode/

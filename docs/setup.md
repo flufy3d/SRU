@@ -65,7 +65,8 @@ md5sum tmp/check.sru        # 应为 f399d243c28851d43e8111feb4805bf7
 | 日期 | 机器 | pytest | 资产 MD5 |
 |---|---|---|---|
 | 2026-11-19 | 建模机（重构后） | 502 passed，约 64 s | 见 [asset-compiler.md](asset-compiler.md) 第 9 节 |
-| 2026-11-20 | FPGA 机（无 CuPy、有溟月模型） | 497 passed、6 skipped（都是 CUDA），71 s | 未核对 |
+| 2026-11-20 | FPGA 机（无 CuPy、有溟月模型） | 497 passed、6 skipped（都是 CUDA），71 s | `f399d243c28851d43e8111feb4805bf7`，与正式资产一致（15 113 001 B，编译约 15 分钟，同时有别的编译在占 CPU） |
+| 2026-11-20 | FPGA 机（加入 RTL 仿真环境后） | 519 passed、6 skipped（都是 CUDA），62 s；其中调用 Questa 的测试 1 次仿真 | 同上 |
 
 全量 pytest 预算 100 秒（`AGENTS.md`）。
 

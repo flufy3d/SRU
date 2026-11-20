@@ -1,6 +1,6 @@
 # RTL 与仿真
 
-一句话：M5（RTL 与仿真）还没开始写代码；本文记录 RTL 子系统的现状、每个子项从哪里取金模型、
+一句话：M5.0 仿真环境已完成（2026-11-20），M5.1 起还没开始；本文记录 RTL 子系统的现状、每个子项从哪里取金模型、
 以及写 RTL 要遵守的设计原则。RTL 的验收只有一条：仿真输出与金模型逐位一致（`AGENTS.md`）。
 （2026-11-20 由原 `rtl-handoff.md` 第 5、8 节改写；该文件已删除，原文见 git 历史。）
 
@@ -71,11 +71,49 @@
 
 | 子项 | 状态 |
 |---|---|
-| M5.0 仿真环境 | 未开始 |
+| M5.0 仿真环境 | ✅ 2026-11-20 |
+| 外壳 ↔ 核心接口规范 | 草案 0.1.0，待用户确认（[`spec/shell-core-interface-v0.md`](spec/shell-core-interface-v0.md)） |
 | M5.1 – M5.5 | 未开始 |
+
+### 4.1 仿真环境（M5.0，2026-11-20 实测）
+
+一条命令完成「导出向量 → `vlog` → `vsim -c` → 逐位比较」，退出码 0 一致 / 1 不一致 / 2 工具问题：
+
+```bash
+python -m tools.rtl_sim stream_reg                    # 直通模块，随机反压 50%
+python -m tools.rtl_sim stream_reg --bp 0 --seed 9 --n 5000
+python -m tools.rtl_sim stream_reg --corrupt --no-sim # 比较器自检，应得退出码 1
+python -m pytest tests/test_rtl_vec.py tests/test_rtl_sim.py -q
+```
+
+- 组成：向量文件库 `tools/rtl/vec.py`（格式 `sru-vec-1`：二进制记录 + JSON 头，字段可宽于 64 位、可有符号；
+  按顺序比较和按键排序后比较两种方式）；`tools/rtl/questa.py`（按 `QUESTA_ROOTDIR`、`D:/questasim64_2024.1/win64` 找 Questa）；
+  用例表 `tools/rtl/cases.py`；入口 `tools/rtl_sim.py`；测试平台 `rtl/tb/`（`vec_source`、`vec_sink`、`tb_clkrst`）；
+  直通模块 `rtl/src/sru_stream_reg.sv`。目录、模块表、编码约定见 `rtl/README.md`。不用 DPI。
+- 仿真串行：入口先拿 `tmp/questa.lock`，再等机器上别的 `vsim / vlog / vopt` 进程结束（默认最多等 30 分钟，`--wait` 可改）。
+  许可证能否同时跑多个仿真没有确认过。
+- 实测（Questa 2024.1）：
+
+| 运行 | 结果 | 仿真拍数 | 墙钟 |
+|---|---|---:|---:|
+| 默认（2000 条，seed 1，反压 50%） | 逐位一致，退出码 0 | 5034 | 约 4.5 s |
+| `--bp 0`（2000 条） | 一致 | 2202（约 1 条 / 拍） | 约 5 s |
+| `--bp 90`（2000 条） | 一致 | 25 214 | 约 4 s |
+| `--seed 5 --n 20000` | 一致 | 48 376 | 约 4 s |
+| `--corrupt --no-sim`（翻转期望值 1 位） | 报第 1000 条字段 `a` 不一致，退出码 1 | — | 0.6 s |
+| 改坏 RTL（`m_data` 第 40 位取反，300 条） | 报字段 `c` 不一致，退出码 1；改回后 0 | — | — |
+
+- pytest：`tests/test_rtl_vec.py` 15 条（纯 Python）、`tests/test_rtl_sim.py` 7 条（其中调用 Questa 的只启动一次仿真、300 条记录；
+  没有 Questa 或 Questa 正忙时跳过），两个文件合计约 6 s。全量 pytest 见 [setup.md](setup.md) 第 3 节。
+- 实测到的工具行为：`$fwrite("%u")` 按小端写 4 个字节，`vec_sink` 先倒字节再写；`$fatal` 之后 Questa 的退出码仍是 0，
+  所以仿真成败靠日志里的 `TB_DONE` / `TB_TIMEOUT` / `Error` / `Fatal` 判定。
+- 注意：记录末尾补到 4 字节倍数的那几位是填充位，不参与比较（直通用例里是最低 16 位）；测试平台顶层连线时只接字段位。
 
 ## 5. 没做到 / 待定
 
-- 外壳 ↔ 核心接口规范（第 3 节第 1 条）尚未写。
+- 外壳 ↔ 核心接口规范（第 3 节第 1 条）已写成草案，等用户确认；确认前不做 M5.4。
+- 局部重配置下 M20K 能否用 `.mif` 初始化还没查 Intel 文档；接口规范按「不能」设计（查找表由主机写入）。
+- z-buffer 比较用完整的 Q16 深度（倒数单元输入上限 28 位），而 [hardware-budget.md](hardware-budget.md) 第 3 节的 G-buffer 30.7 Mb 只含 16 位截短深度：
+  每像素实际要存约 76 位（28 位深度 + 48 位其余字段），约 36.5 Mb。列入 G5 材料。
 - 05_ddr4 外壳的 PR 区装不下 G-buffer，SRU 的外壳布局（重新划 PR 区或整体平铺）待定，见 hardware-budget 第 1 节。
 - 器件速度等级未定（2 级或 3 级），影响 M5.5 主频结论。

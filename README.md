@@ -35,7 +35,7 @@ M0–M4 与关卡 G3、G4 已完成。详细结论见 [总览](docs/overview.md)
 | M4 | 材质、光照、阴影 | ✅ 2026-11-19。全整数 MToon 着色、单层阴影、深度阴影 N=8（默认；2026-11-20 起光源通道按接收面分块，每帧写入 1469 万 → 约 88 万）、贴图 alpha 随机覆盖；统一入口 `sru/shading/lighting.py::render_lit`（[shading-shadow](docs/shading-shadow.md)） |
 | G3 | 运动中有无接缝、孔洞、蒙皮错误 | ✅ 2026-11-19 用户决定直接标记通过（[animation](docs/animation.md)） |
 | G4 | 画质是否值得上硬件 | ✅ 2026-11-19 用户看图通过；七机位 IoU 0.914–0.995、MAE 7.15–10.56（[shading-shadow](docs/shading-shadow.md) 第 6 节） |
-| M5 | RTL 与仿真 | 未开始；在 FPGA 机上做，Questa 2024.1 + Quartus Prime Pro 25.1，器件 `10AXF40AA`（[rtl](docs/rtl.md)） |
+| M5 | RTL 与仿真 | 进行中：M5.0 仿真环境完成（2026-11-20），M5.1 起未开始；在 FPGA 机上做，Questa 2024.1 + Quartus Prime Pro 25.1，器件 `10AXF40AA`（[rtl](docs/rtl.md)） |
 | M6 | 上板 | M6.0 板卡点亮 ✅ 2026-11-19 由[硬件实验室](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab)完成（PCIe Gen3 x8、两路 DDR4、局部重配置；帧回传 DMA 未做）；其余未开始 |
 
 ## 快速开始
