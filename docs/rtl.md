@@ -33,6 +33,8 @@
 
 - 已定事项第 34 条：z-buffer 深度相等时的裁决与顺序无关。M5.0 之后、M5.2 之前（已完成，2026-11-20，见 golden-model.md）。
 - 已定事项第 40 条：颜色贴图在填充阶段采样，G-buffer 的 u8、v8 换成 RGB565。M5.3 之前（见第 3 节第 9 条）。
+  金模型已实现（2026-11-20），但**默认未启用**：脸部机位有 1 个深度并列像素因裁决键低 16 位变化换了赢家，
+  不满足「逐位相同」；`render_lit(bind_color=True)` 可开，见 [golden-model.md](golden-model.md) 第 12 节。
 
 规范依据：`docs/spec/primitive-fd-bicubic-v0.md`（0.7.0；位宽、舍入、公共边位移第 14 节）、
 `docs/spec/asset-format-v0.md`（0.5.2）、`docs/spec/motion-state-v1.md`（1.1.0）、
@@ -75,6 +77,7 @@
 | 外壳 ↔ 核心接口规范 | 草案 0.1.0，待用户确认（[`spec/shell-core-interface-v0.md`](spec/shell-core-interface-v0.md)） |
 | M5.1 切分器 | ✅ 2026-11-20（没覆盖到的分支见 4.2） |
 | 金模型：深度相等的裁决与顺序无关（已定事项第 34 条） | ✅ 2026-11-20，见 [golden-model.md](golden-model.md) 第 10 节 |
+| 金模型：颜色贴图在填充阶段采样（已定事项第 40 条） | 实现完成但**默认未启用**（2026-11-20，脸部机位 1 个像素不逐位相同），见 [golden-model.md](golden-model.md) 第 12 节 |
 | M5.2 透视、填充与 z-buffer | 进行中：倒数、投影、采样点截短三个单元已对拍；填充、缝合、z-buffer 未开始 |
 | M5.2b – M5.5 | 未开始 |
 

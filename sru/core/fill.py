@@ -202,7 +202,8 @@ class Prepared:
                  "subpatches", "stats", "n_vertices", "n_quads", "accepted",
                  "patch_index", "subs", "sub_pc", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
                  "qcull", "qbucket", "_dev_cache",
-                 "cull_backface_count", "cull_backface_samples", "alpha_test")
+                 "cull_backface_count", "cull_backface_samples", "alpha_test",
+                 "color_map")
 
 
 # M4.4：8×8 有序抖动（Bayer）阈值，Q8（2..254）。屏幕空间固定图案，不随帧变化。
@@ -613,11 +614,13 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             normal_after_disp: str = "keep",
             disp_edge=None,
             cull_backface: bool = False, double_sided=None, flip=None,
-            cull_margin_px: int = 2, disp_px: int = 0) -> Prepared:
+            cull_margin_px: int = 2, disp_px: int = 0, color_map=None) -> Prepared:
     """面片设置 + 自适应拆分 + 切分 + 投影 + 法线，返回全部顶点与四边形。
 
     force_ks: 仅实验/测试用，{原始面片号: (ku,kv)} 强制该片的目标幂次（子片继承
     `ku - su`）。用来构造幂次不同、拆分层级不同的接缝；正常运行传 None。
+    color_map: 给了就进入**颜色模式**（G-buffer 低 16 位存 RGB565，填充阶段按
+    片段 (patch_id, u8, v8) 采样）。只存引用，不参与切分。
     """
     ctrl_np = np.asarray(_xp.asnumpy(ctrl_table))
     if ctrl_np.dtype != np.int64:
@@ -1094,6 +1097,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             prep.va = np.minimum(np.sign(prep.va).astype(np.int64), av)
     prep.qcull = None
     prep.qbucket = None
+    prep.color_map = color_map
     prep.vulocal = np.concatenate(vulocal_l) if vulocal_l else np.zeros(0, dtype=np.int64)
     prep.vvlocal = np.concatenate(vvlocal_l) if vvlocal_l else np.zeros(0, dtype=np.int64)
     prep.q0 = np.concatenate(q0_l) if q0_l else np.zeros(0, dtype=np.int64)
@@ -1175,6 +1179,9 @@ class MicroQuadFrame:
         self.gbuffer = gbuffer
         self.color = color
         self.seam_mask = seam_mask
+        # 颜色模式（G-buffer 低 16 位是 RGB565）。`_pack_frame` 按 prep.color_map 设置。
+        self.color_bound = False
+
 
     @property
     def covered(self):
@@ -1662,7 +1669,32 @@ def _fill_points(prep, clip=False):
     return out
 
 
-def _resolve(writes, W, H, rule):
+def _tie_mask_cpu(pixel, depth):
+    """哪些写入和别的写入落在同一（像素，深度）上（只有这些要算 G-buffer 字）。
+
+    用 `(pixel, depth)` 打包成一个 uint64 键后做一次 argsort，比较相邻键：
+    比「最小深度散射 + 每像素计数」快，且对 Python/NumPy 都是整批运算。
+    这里的并列不限于每像素最小深度——多出的只是多算几条字，不影响裁决。
+    """
+    n = int(pixel.shape[0])
+    tie = np.zeros(n, dtype=bool)
+    if n < 2:
+        return tie
+    d = np.asarray(depth, dtype=np.int64)
+    if int(d.min()) < 0 or int(d.max()) >= (1 << 31):
+        return None   # 极端深度：交给调用方的通用后备
+    key = (np.asarray(pixel, dtype=np.int64).astype(np.uint64) << np.uint64(31)) \
+        | d.astype(np.uint64)
+    o = np.argsort(key, kind="stable")
+    ks = key[o]
+    eq = np.nonzero(ks[1:] == ks[:-1])[0]
+    if eq.size:
+        tie[o[eq]] = True
+        tie[o[eq + 1]] = True
+    return tie
+
+
+def _resolve(writes, W, H, rule, color_map=None):
     """z-buffer 裁决：深度小者胜；深度相等时 64 位 G-buffer 字（无符号）小者胜。
 
     「硬件键」= (Q16 深度, 64 位 G-buffer 字)，与处理顺序无关（计划书已定事项
@@ -1671,6 +1703,9 @@ def _resolve(writes, W, H, rule):
     再按原来的（子片号 sub、局部序号 loc、数组顺序）取最小，这一步不是硬件
     契约。`rule == "point"` 是历史对照路径（逐位对齐 `golden._render_integer`），
     仍是旧规则「深度严格更小者胜，相等时先发射者胜」。
+
+    `color_map` 给定时裁决用的字是**颜色模式**的字（低 16 位 RGB565）：只给并列的
+    写入采样，没有并列的像素不采样。
 
     GPU 后端时输入是显卡上的写入流，裁决也在卡上做（结果逐位相同）：
     每个像素先散射取最小深度，再在候选里散射取最小 G-buffer 字，最后在该
@@ -1728,8 +1763,36 @@ def _resolve(writes, W, H, rule):
     if use_word:
         u8 = xp.clip((u_a * 256 + (1 << 15)) >> 16, 0, 255)
         v8 = xp.clip((v_a * 256 + (1 << 15)) >> 16, 0, 255)
-        word = golden._pack_gbuffer(depth, xp.stack([nx_a, ny_a, nz_a], axis=1),
-                                    patch_a, u8, v8, H, W)
+        word = None
+        if color_map is None:
+            word = golden._pack_gbuffer(depth, xp.stack([nx_a, ny_a, nz_a], axis=1),
+                                        patch_a, u8, v8, H, W)
+        elif xp is np:
+            # 颜色模式（CPU）：只给并列写入采样 RGB565；其余写入的字填 0，
+            # 排序里深度优先，字只在同像素同深度时参与比较。
+            tie = _tie_mask_cpu(pixel, depth)
+            if tie is not None:
+                word = xp.zeros(n, dtype=xp.uint64)
+                idx = np.nonzero(tie)[0]
+                if idx.size:
+                    # 面片号按 G-buffer 的 14 位截断，与着色时读到的片号一致
+                    pat = xp.clip(patch_a[idx], 0, (1 << 14) - 1)
+                    r5, g6, b5 = golden.sample_patch_map_565(
+                        color_map, pat, u8[idx], v8[idx])
+                    rgb = (r5 << 11) | (g6 << 5) | b5
+                    word[idx] = golden._pack_gbuffer(
+                        depth[idx],
+                        xp.stack([nx_a[idx], ny_a[idx], nz_a[idx]], axis=1),
+                        patch_a[idx], u8[idx], v8[idx], H, W, rgb565=rgb)
+            else:
+                # 极端深度（几乎不会发生）：退回给全部写入采样，裁决语义与上面一致。
+                pat = xp.clip(patch_a, 0, (1 << 14) - 1)
+                r5, g6, b5 = golden.sample_patch_map_565(color_map, pat, u8, v8)
+                rgb = (r5 << 11) | (g6 << 5) | b5
+                word = golden._pack_gbuffer(
+                    depth, xp.stack([nx_a, ny_a, nz_a], axis=1), patch_a, u8, v8,
+                    H, W, rgb565=rgb)
+        # 颜色模式的 GPU 路径要等每像素最小深度出来后再采样（见下）。
     else:
         word = None
 
@@ -1793,6 +1856,19 @@ def _resolve(writes, W, H, rule):
     cand = depth == dmin[pixel]
     # 深度相等者里取最小 G-buffer 字（uint64，无符号比较）——硬件裁决键的第二半。
     if use_word:
+        if word is None:
+            # 颜色模式（GPU）：给「本像素最小深度」的候选采样 RGB565。
+            # CPU 只给并列的采样，采样集合更小一些，但裁决结果逐位相同。
+            word = xp.zeros(n, dtype=xp.uint64)
+            idx = xp.nonzero(cand)[0]
+            if int(idx.size):
+                pat = xp.clip(patch_a[idx], 0, (1 << 14) - 1)
+                r5, g6, b5 = golden.sample_patch_map_565(
+                    color_map, pat, u8[idx], v8[idx])
+                rgb = (r5 << 11) | (g6 << 5) | b5
+                word[idx] = golden._pack_gbuffer(
+                    depth[idx], xp.stack([nx_a[idx], ny_a[idx], nz_a[idx]], axis=1),
+                    patch_a[idx], u8[idx], v8[idx], H, W, rgb565=rgb)
         wbig = xp.full(npix, xp.uint64(2 ** 64 - 1), dtype=xp.uint64)
         xp.minimum.at(wbig, pixel[cand], word[cand])
         cand = cand & (word == wbig[pixel])
@@ -2067,7 +2143,7 @@ def hiz_cull(prep, depth, block: int = 8, two_level: bool = False,
 
 
 def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
-                seam_mask, rule, normal_mode, dilate_q4):
+                seam_mask, rule, normal_mode, dilate_q4, color_map=None):
     """把解析后的缓冲打包成 MicroQuadFrame（G-buffer + 着色 + 统计）。
 
     render_prepared 与单遍增量模式共用这一段，保证两种模式的 G-buffer 逐位相同。
@@ -2095,8 +2171,21 @@ def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
     nflat = xp.asarray(nrm, dtype=xp.int64).reshape(-1, 3)
     u8 = xp.clip((u16 * 256 + (1 << 15)) >> 16, 0, 255)
     v8 = xp.clip((v16 * 256 + (1 << 15)) >> 16, 0, 255)
-    gbuf = golden._pack_gbuffer(depth_flat, nflat, xp.asarray(patch_id).reshape(-1),
-                                u8, v8, H, W)
+    patch_flat = xp.asarray(patch_id).reshape(-1)
+    cmap = color_map
+    if cmap is None:
+        gbuf = golden._pack_gbuffer(depth_flat, nflat, patch_flat, u8, v8, H, W)
+    else:
+        # 颜色模式：每个被覆盖像素的赢家采样一次 RGB565（与延迟着色时的采样次数相同）。
+        # 面片号按 G-buffer 的 14 位截断，与参数模式下着色时读到的面片号一致。
+        ci = xp.nonzero(covered.reshape(-1))[0]
+        rgb = None
+        if int(ci.size):
+            pat = xp.clip(patch_flat[ci].astype(xp.int64), 0, (1 << 14) - 1)
+            r5, g6, b5 = golden.sample_patch_map_565(cmap, pat, u8[ci], v8[ci])
+            rgb = (r5 << 11) | (g6 << 5) | b5
+        gbuf = golden._pack_gbuffer(depth_flat, nflat, patch_flat, u8, v8, H, W,
+                                    rgb565=rgb)
     color = golden._shade_flat(nflat, H, W, covered.reshape(-1))
     frame = MicroQuadFrame(_xp.asnumpy(depth), _xp.asnumpy(patch_id),
                            _xp.asnumpy(u_q16).reshape(H, W),
@@ -2106,6 +2195,7 @@ def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
                            _xp.asnumpy(color).reshape(H, W, 3).astype(np.uint8),
                            _xp.asnumpy(seam_mask))
     frame.emit_pixels = _xp.asnumpy(emit)
+    frame.color_bound = cmap is not None
     return frame
 
 
@@ -2199,7 +2289,7 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
             continue
         if w is None or not w["pixel"]:
             continue
-        d, p_, u_, v_, nrm, sub, emit, nw, seam = _resolve(w, W, H, rule)
+        d, p_, u_, v_, nrm, sub, emit, nw, seam = _resolve(w, W, H, rule, prep.color_map)
         n_writes += int(nw)
         n_quads += int(sum(a.size for a in w["pixel"]))
         flat = d.reshape(-1)
@@ -2210,9 +2300,15 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
             idx = np.nonzero(need)[0]
             u8c = np.clip((u_.reshape(-1)[idx] * 256 + (1 << 15)) >> 16, 0, 255)
             v8c = np.clip((v_.reshape(-1)[idx] * 256 + (1 << 15)) >> 16, 0, 255)
+            cmap = getattr(prep, "color_map", None)
+            rgb = None
+            if cmap is not None:
+                pat = np.clip(p_.reshape(-1)[idx].astype(np.int64), 0, (1 << 14) - 1)
+                r5, g6, b5 = golden.sample_patch_map_565(cmap, pat, u8c, v8c)
+                rgb = (r5 << 11) | (g6 << 5) | b5
             wc = golden._pack_gbuffer(
                 flat[idx], nrm.reshape(-1, 3)[idx], p_.reshape(-1)[idx],
-                u8c, v8c, W, H)
+                u8c, v8c, W, H, rgb565=rgb)
             word_new[idx] = wc
         sub_new = sub.reshape(-1)
         # 硬件键 = (深度, G-buffer 字)：深度小者胜；深度相等时字小者胜；两者都相等时
@@ -2239,7 +2335,7 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
     frame = _pack_frame(prep, depth_buf.reshape(H, W), patch_buf.reshape(H, W),
                         u_buf, v_buf, nrm_buf.reshape(H, W, 3), sub_buf.reshape(H, W),
                         emit_all, n_writes, seam_mask.reshape(H, W), rule,
-                        normal_mode, dilate_q4)
+                        normal_mode, dilate_q4, getattr(prep, "color_map", None))
     frame.stats.update({
         "hiz_mode": "incremental", "hiz_level": str(level),
         "hiz_block": int(block), "hiz_buckets": int(buckets),
@@ -2269,6 +2365,8 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
     if rule not in RULES:
         raise ValueError("未知填充规则 %r" % (rule,))
     W, H = prep.width, prep.height
+    # 点采样路径不支持颜色绑定：传了也忽略（帧的 color_bound=False）。
+    cmap = None if rule == "point" else getattr(prep, "color_map", None)
 
     hiz_stats = {}
     if rule != "point" and hiz_mode == "incremental" and hiz_block:
@@ -2289,7 +2387,7 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
         writes = _fill()
         if hiz_block and writes is not None:
             # 两遍：第一遍解析出本帧最终深度，据此建块最大深度表做保守剔除。
-            d1 = _xp.asnumpy(_resolve(writes, W, H, rule)[0])
+            d1 = _xp.asnumpy(_resolve(writes, W, H, rule, cmap)[0])
             cull, hiz_stats = hiz_cull(prep, d1, int(hiz_block))
             if bool(cull.any()):
                 prep.qcull = cull
@@ -2311,12 +2409,13 @@ def render_prepared(prep: Prepared, rule: str = "exact_interp",
                               empty.reshape(H, W), W, H, {}, None, None,
                               np.zeros((H, W), dtype=bool))
         frame.emit_pixels = np.zeros(0, dtype=np.int64)
+        frame.color_bound = cmap is not None
     else:
         depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites, seam_mask = _resolve(
-            writes, W, H, rule)
+            writes, W, H, rule, cmap)
         frame = _pack_frame(prep, depth, patch_id, u_q16.reshape(-1),
                             v_q16.reshape(-1), nrm, sub_id, emit, nwrites,
-                            seam_mask, rule, normal_mode, int(dilate_q4))
+                            seam_mask, rule, normal_mode, int(dilate_q4), cmap)
         frame.stats.update(writes.get("others", {}))
         if hiz_stats:
             frame.stats.update(hiz_stats)

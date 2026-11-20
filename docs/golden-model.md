@@ -255,3 +255,111 @@ G-buffer 改前是 0 / 4 个像素，改后都是 0。新增测试锁定的就�
 - `sru/core/golden.py::_estimate_lengths_batch`：用 `np.inf` 作可见包围盒最小 / 最大值的哨兵。
 
 两处都没有改，等用户决定要不要改成纯整数（改了要重新核对基线）。
+
+## 12. 颜色贴图在填充阶段采样（2026-11-20，已定事项第 40 条）
+
+**结论。** 颜色贴图改到**填充阶段**按片段采样（RGB565 写进 G-buffer 原来 u8/v8 的低 16 位），
+延迟着色不再逐像素随机读 DDR。实现完整、速度更快，但**没有满足「改前改后整帧颜色逐位相同」**：
+溟月脸部机位 800×600 有 1 个像素因为深度并列的裁决键低 16 位从 u8v8 变成 RGB565 而换了赢家。
+按用户给的判定规则，`render_lit` 的默认值保持 `bind_color=False`——**实现了但没有启用**，
+默认行为与改动前逐位相同。规范升到 [gbuffer-v0 0.2.0](spec/gbuffer-v0.md)。
+
+**两种模式。** 只差低 16 位，高 48 位（Q12 深度、八面体法线、片号）相同：
+
+- 参数模式（默认，`bind_color=False`）：`(u8 << 8) | v8`，着色时按 (patch_id, u8, v8) 采样。
+- 颜色模式（`bind_color=True`）：`(r5 << 11) | (g6 << 5) | b5`，填充阶段用参数模式下会写进去的
+  同一组 (`patch_id`, `u8`, `v8`) 调 `sample_patch_map_565` 采样，着色时直接拆。
+
+**改了哪些函数。**
+
+- `sru/core/golden.py`：`_pack_gbuffer` 加 `rgb565`（低 16 位用它）；`unpack_gbuffer` 多返回
+  `"rgb565"`（`"u"`、`"v"` 照旧按参数模式拆）；`deferred_color` 与 `_deferred_color_gpu` 在
+  `frame.color_bound` 时从 G-buffer 低 16 位取色、`alpha_map` 分支的 u8/v8 改从 `frame.u/frame.v`
+  （Q16）按同一公式算；`_render_microquad` / `render` / `render_stencil` / `_render_integer` 加
+  `color_map` 一路传到 `fill.prepare`（点采样路径传了也忽略）；`GoldenFrame` 加 `color_bound`。
+- `sru/core/fill.py`：`Prepared` 加 `color_map` 槽；`prepare(..., color_map=None)` 只存引用；
+  `_resolve(..., color_map=None)` 在颜色模式下只给**并列**写入采样 RGB565 再算字（CPU 用
+  `(pixel, depth)` 打包键的一次 argsort 找并列；GPU 给每像素最小深度的候选采样，结果相同）；
+  `_pack_frame` 对每个被覆盖像素的赢家采样一次（采样次数与原来延迟着色时相同），帧的
+  `color_bound` 由此决定；`_render_incremental` 的 `word_new` 同模式。
+- `sru/shading/shade.py::_shade_core`：`color_bound` 时从低 16 位拆 r5/g6/b5，不再调
+  `sample_patch_map_565`；否则原路径。
+- `sru/shading/lighting.py::render_lit`：加 `bind_color: bool = False`；只有**相机通道**绑颜色，
+  光源通道（单层 / DSM）始终是参数模式。`stats["color_bound"]` 记录这一帧用的模式。
+
+**运行命令。**
+
+```bash
+.venv/Scripts/python.exe tmp/color_at_fill/baseline.py   # 改动前（1f98644），基线数据存 tmp/
+.venv/Scripts/python.exe tmp/color_at_fill/after.py      # 改动后：逐位比较 + 测速
+.venv/Scripts/python.exe -m pytest tests/test_gbuffer.py tests/test_shade.py \
+    tests/test_lighting.py -q
+```
+
+**实测（2026-11-20，本机 CPU 后端，资产 `tmp/m41_shade.sru`，`shadow=None`，800×600）。**
+「与改动前」的基线来自提交 `1f98644` 的代码（仓库的 `tmp/` 是指向主工作区的链接，
+基线脚本按那边的同一个提交跑出来的）。
+
+| 机位 | 颜色图 False vs True 不同像素 | 深度图 | G-buffer 高 48 位 | 与改动前：False | 与改动前：True |
+|---|---|---|---|---|---|
+| upper | 0 / 480 000 | 0 | 0 | 0 | 0 |
+| face | **1** / 480 000 | 0 | 0 | 0 | **1** |
+| full | 0 / 480 000 | 0 | 0 | 0 | 0 |
+
+「渲染 + 着色」耗时（预热一次，两种模式交替跑 3 次取最小）：
+
+| 机位 | 改动前 | `bind_color=False` | `bind_color=True` | True 比 False |
+|---|---|---|---|---|
+| upper | 5.48 s | 5.35 s | 4.86 s | −9.1% |
+| face | 15.87 s | 15.23 s | 13.73 s | −9.9% |
+| full | 4.84 s | 4.77 s | 4.43 s | −7.0% |
+
+颜色模式更快：采样只做被覆盖像素（约 3 万～30 万个），而且省掉了着色阶段对整幅
+H×W（48 万）的 pid/u8/v8 取数与 12 次纹素 gather（3 通道 × 4 角）。`False` 与改动前
+的差别是测量噪声（两轮互有快慢，机器上还有别的负载）。
+
+带默认深度阴影（`render_lit` 默认参数，DSM N=8、1024²、`refine_q4=80`）时的脸部机位：
+颜色图 False vs True 不同 **1** 个像素（同一个像素），单次 `total_s` 23.59 s vs 21.46 s
+（`camera_s` 14.57 → 13.02，`shade_s` 0.71 → 0.57）。
+
+**那 1 个像素的原因（已核对，不是公式差异）。** 脸部机位 (676, 194)：两条写入的 Q16 深度都是
+13972，片号都是 10083、子片号都是 1768，局部序号 53 与 54：
+
+| 赢家 | u8 | v8 | 参数模式低 16 位 | 颜色模式低 16 位 |
+|---|---|---|---|---|
+| loc 53 | 88 | 59 | 22587 = 0x583B | 10506 = 0x290A |
+| loc 54 | 106 | 53 | 27189 = 0x6A35 | 10505 = 0x2909 |
+
+两条写入的高 48 位相同（`0x369D586E763`）。参数模式取低 16 位小的 loc 53（22587 < 27189），
+颜色模式取低 16 位小的 loc 54（10505 < 10506）——RGB565 恰好小 1 个 5/6 位级，
+赢家翻转，最终颜色 (45, 36, 96) vs (45, 36, 87)。深度并列时裁决键低 16 位的语义变了，
+这是两种模式的固有差别；按用户规则**没有**为了凑 0 去改裁决规则或采样公式。
+200×150 的脸部机位同样有 1 个这样的像素（(107, 30)，绿通道差 4）。
+
+**新增测试**（都在已有文件里）：
+
+- `tests/test_gbuffer.py::test_gbuffer_rgb565_roundtrip`：`_pack_gbuffer(..., rgb565=...)` 的低 16 位
+  等于给的值，高 48 位与参数模式相同；`unpack_gbuffer` 给出 `"rgb565"`。
+- `tests/test_gbuffer.py::test_color_mode_gbuffer_low16_is_sampled_rgb565`：茶壶 200×150 +
+  随机 `(P,64,64)` RGB565 贴图，颜色模式的低 16 位等于对参数模式帧重算的 RGB565，
+  深度图逐位相同（被覆盖且两种模式 patch_id/u/v 相同的像素 7635 个，排除 0 个）。
+- `tests/test_gbuffer.py::test_color_mode_shade_matches_parameter_mode`：同一张贴图下
+  `shade.shade` 对两种帧在这些像素上逐位相同。
+- `tests/test_lighting.py::test_render_lit_defaults`：`bind_color` 默认 `False`。
+- `tests/test_lighting.py::test_render_lit_bind_color_vs_parameter_mode`：`tmp/m41_shade.sru`
+  脸部机位 200×150、`shadow=None`，颜色图不同像素 ≤ 1（实测 1，原因同上），深度图与
+  G-buffer 高 48 位逐位相同。
+
+验收：`tests/test_gbuffer.py tests/test_shade.py tests/test_lighting.py tests/test_fill_microquad.py
+tests/test_zbuffer.py tests/test_golden.py` 62 passed / 2 skipped / 19.0 s；全量 `pytest` 583 passed /
+23 skipped / 83.9 s；`tools.rtl_sim zbuf_small` 一致（参数模式的字没变）。
+
+**没做到的部分。**
+
+- 默认**没有启用**（判定规则要求三个机位都 0 个像素不同）。要用就显式
+  `render_lit(..., bind_color=True)`；颜色模式的 RTL 也还没有（M5.3 之前再定）。
+- GPU 路径（CuPy）没有实测：这台机器没有 CuPy。`deferred_color` 的 GPU 分支、
+  `_shade_core` 的模式切换、`fill._resolve` 的 GPU 颜色模式都按 CPU 语义写，未逐位对照。
+- `visibility="point"` 不接受绑定（传了忽略，`color_bound=False`），仍是历史对照路径。
+- `_resolve` 找并列的一次 argsort 在颜色模式下多了一遍 O(n log n)；实测总时间仍是变快，
+  但没有针对它做进一步优化。

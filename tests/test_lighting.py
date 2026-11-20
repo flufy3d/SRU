@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,6 +27,9 @@ from tests.test_shade import mat
 from tests.test_stencil_render import grid_case
 
 WHITE565 = (31 << 11) | (63 << 5) | 31
+
+REPO = Path(__file__).resolve().parents[1]
+ASSET_M41 = REPO / "tmp" / "m41_shade.sru"
 
 
 def tiny_asset(materials=None):
@@ -71,6 +75,40 @@ def test_render_lit_defaults():
     assert sig.parameters["res"].default == 1024
     assert sig.parameters["bias_lsb"].default == 4
     assert sig.parameters["bilinear"].default is True
+    # 颜色贴图在填充阶段采样（已定事项第 40 条）：实现了，但默认不启用——
+    # 深度并列的裁决键低 16 位从 u8v8 变成 RGB565，实测脸部机位有 1 个像素翻转。
+    assert sig.parameters["bind_color"].default is False
+
+
+def test_render_lit_bind_color_vs_parameter_mode():
+    """颜色模式 vs 参数模式：脸部机位、200×150、关闭阴影（已定事项第 40 条）。
+
+    实测 2026-11-20：800×600 三个机位里只有脸部机位 1 个像素不同（upper / full 是 0）。
+    那个像素有两个深度相同的写入（同片同子片、相邻局部序号），参数模式的裁决键低 16 位
+    是 u8v8、颜色模式是 RGB565，RGB565 恰好小 1 LSB，赢家翻转——不是着色公式的差别。
+    所以这里允许 ≤ 1，实测值写在注释里；深度图与 G-buffer 高 48 位必须逐位相同。
+    """
+    from tools.evaluate_bake import make_camera
+
+    from sru.asset.format import read_sru
+    from sru.asset.textures import dense_maps
+
+    if not ASSET_M41.exists():
+        pytest.skip(f"缺少 {ASSET_M41}")
+    asset = read_sru(ASSET_M41)
+    table = shade.table_from_asset(asset)
+    dm, cm, am = dense_maps(asset)
+    cam = make_camera("face", 200, 150)
+    kw = dict(disp_map=dm, color_map=cm, alpha_map=am, table=table, shadow=None)
+    a = lighting.render_lit(asset, asset.control_points, cam, bind_color=False, **kw)
+    b = lighting.render_lit(asset, asset.control_points, cam, bind_color=True, **kw)
+    assert a.frame.color_bound is False
+    assert b.frame.color_bound is True
+    assert np.array_equal(a.frame.depth, b.frame.depth)
+    assert np.array_equal(a.frame.gbuffer >> np.uint64(16),
+                          b.frame.gbuffer >> np.uint64(16))
+    # 200×150 实测 1 个像素（107,30）不同
+    assert np.count_nonzero(np.any(a.rgb != b.rgb, axis=-1)) <= 1
 
 
 def test_no_shadow_matches_direct_shade():
