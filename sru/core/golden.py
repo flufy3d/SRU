@@ -77,13 +77,15 @@ class GoldenFrame:
                  ku=None, kv=None, visible=None,
                  sample_px=None, sample_pixel=None, sample_depth=None,
                  sample_patch=None, sample_u=None, sample_v=None,
-                 sample_seq=None, u_true=None, v_true=None):
+                 sample_seq=None, u_true=None, v_true=None, color_bound=False):
         self.color = color
         self.depth = depth
         self.patch_id = patch_id
         self.u = u
         self.v = v
         self.stats = stats
+        # 颜色模式（G-buffer 低 16 位是 RGB565）时为 True；参数模式为 False。
+        self.color_bound = bool(color_bound)
         if normal is None:
             normal = np.zeros((0, 0, 3), dtype=np.int64)
         if gbuffer is None:
@@ -673,7 +675,7 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
                     disp_step_q16=None, disp_zero=128, alpha_map=None,
                     alpha_threshold=128, alpha_test=None,
                     normal_after_disp="keep",
-                    disp_edge=None, **kwargs):
+                    disp_edge=None, color_map=None, **kwargs):
     # 别名与 cull 选项解析
     if "cull" in kwargs and kwargs["cull"] is not None:
         c = kwargs["cull"]
@@ -719,9 +721,13 @@ def _render_integer(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=N
             alpha_map=alpha_map, alpha_threshold=alpha_threshold,
             alpha_test=alpha_test,
             normal_after_disp=normal_after_disp, disp_edge=disp_edge,
+            color_map=color_map,
             cull_backface=cull_backface, cull_hiz=cull_hiz,
             hiz_block=hiz_block, hiz_batch=hiz_batch,
             hiz_mode=hiz_mode, hiz_level=hiz_level, hiz_buckets=hiz_buckets)
+
+    # 点采样路径不支持颜色绑定：传了也忽略（参数模式的字不变）。
+    color_map = None
 
     import gc as _gc
     _gc.collect()
@@ -1593,7 +1599,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                       disp_step_q16=None, disp_zero=128, alpha_map=None,
                       alpha_threshold=128, alpha_test=None,
                       normal_after_disp="keep",
-                      disp_edge=None,
+                      disp_edge=None, color_map=None,
                       hiz_mode="oracle", hiz_level="quad", hiz_buckets=64):
     """可见性一级 = 微四边形填充 + 缝合（M1.8）。
 
@@ -1601,6 +1607,8 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
     graze_q4 / graze_ratio_q8 只对细窄四边形外扩（默认关）；fill_stitch 是否缝合
     （默认开）；attr_map 可选的逐面片参数域标量场 (P,S,S)，在四边形内插值后
     `< 0` 的像素不写入（裁剪距离的接口）。
+    color_map 给定时走**颜色模式**：填充阶段按片段 (patch_id, u8, v8) 采样 RGB565
+    写进 G-buffer 低 16 位（`fill.prepare(color_map=...)`），帧的 `color_bound=True`。
 
     返回的 GoldenFrame 与点采样方式同构：depth/patch_id/u/v/normal/gbuffer/color
     来自 `sru.core.fill`；u_true/v_true 取插值后的 u/v（像素中心处的参数）；
@@ -1630,7 +1638,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
                          alpha_threshold=int(alpha_threshold),
                          alpha_test=alpha_test,
                          normal_after_disp=normal_after_disp,
-                         disp_edge=disp_edge)
+                         disp_edge=disp_edge, color_map=color_map)
     stitch_info = {}
     if fill_stitch:
         stitch_info = _fill.stitch_prepared(prep)
@@ -1697,6 +1705,7 @@ def _render_microquad(ctrl_table, patch_index, basis, camera, g_px=None,
         u_true=np.asarray(u_true, dtype=np.int64),
         v_true=np.asarray(v_true, dtype=np.int64),
         sample_pixel=emit,
+        color_bound=bool(getattr(frame, "color_bound", False)),
     )
 
 
@@ -1706,7 +1715,7 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
           dilate_q4=None, graze_q4=None, graze_ratio_q8=None, fill_stitch=True,
           attr_map=None, chord_px=None, disp_map=None, disp_step_q16=None,
           disp_zero=128, alpha_map=None, alpha_threshold=128, alpha_test=None,
-          normal_after_disp="keep", disp_edge=None, **kwargs):
+          normal_after_disp="keep", disp_edge=None, color_map=None, **kwargs):
     return _render_integer(ctrl_table, patch_index, basis, camera, max_k=max_k, order=order, k_cap=k_cap, split_max_depth=split_max_depth,
                            density_mode=density_mode, density_safety=density_safety,
                            cull_backface=cull_backface, cull_hiz=cull_hiz, hiz_block=hiz_block, hiz_batch=hiz_batch,
@@ -1719,6 +1728,7 @@ def render(ctrl_table, patch_index, basis, camera, max_k=MAX_K, order=None, k_ca
                            alpha_map=alpha_map, alpha_threshold=alpha_threshold,
                            alpha_test=alpha_test,
                            normal_after_disp=normal_after_disp, disp_edge=disp_edge,
+                           color_map=color_map,
                            **kwargs)
 # ---- M2.4 模板设置（控制笼 -> 每片 16 个 Bézier 控制点） ----
 
@@ -1801,7 +1811,8 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                    fill_stitch=True, attr_map=None, chord_px=None,
                    disp_map=None, disp_step_q16=None, disp_zero=128,
                    alpha_map=None, alpha_threshold=128, alpha_test=None,
-                   normal_after_disp="keep", disp_edge=None, **kwargs):
+                   normal_after_disp="keep", disp_edge=None, color_map=None,
+                   **kwargs):
     """M2.4：模板设置 -> 现有的拆分/切分/投影/z-buffer/法线/G-buffer。"""
     term_idx, term_w, Kmax = build_stencil_terms(
         patch_neighbors, patch_row_template, patch_row_local, stencil_weights)
@@ -1822,6 +1833,7 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
                            alpha_map=alpha_map, alpha_threshold=alpha_threshold,
                            alpha_test=alpha_test,
                            normal_after_disp=normal_after_disp, disp_edge=disp_edge,
+                           color_map=color_map,
                            **kwargs)
     macs = int(np.count_nonzero(term_w)) * 3  # 每个 Bézier 控制点 3 个坐标
     frame.stats["stencil_macs"] = int(np.count_nonzero(term_w)) * 3
@@ -1834,7 +1846,14 @@ def render_stencil(ctrl_q, patch_neighbors, patch_row_template, patch_row_local,
 
 # ---- M1.4 G-buffer 打包与着色 ----
 
-def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w):
+def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w,
+                  rgb565=None):
+    """G-buffer 打包（64 位，规范 0.2.0）。
+
+    低 16 位有两种模式：`rgb565=None` 时是参数模式 `(u8 << 8) | v8`；
+    给定时是颜色模式 `(r5 << 11) | (g6 << 5) | b5`（`rgb565` 与 `depth_flat`
+    同形，或只覆盖已覆盖像素）。其余 48 位两种模式相同。
+    """
     xp = _xp.module_of(depth_flat)
     depth_flat = xp.asarray(depth_flat)
     normal_flat = xp.asarray(normal_flat)
@@ -1853,20 +1872,31 @@ def _pack_gbuffer(depth_flat, normal_flat, patch_flat, u_flat, v_flat, h, w):
     ty = (ty.astype(xp.int64) & 0x1FF).astype(xp.uint64)
     normal_field = tx | (ty << 9)   # 18 位
     patches = xp.clip(patch_flat[cov].astype(xp.int64), 0, (1 << 14) - 1).astype(xp.uint64)
-    us = xp.clip(u_flat[cov].astype(xp.int64), 0, (1 << 8) - 1).astype(xp.uint64)
-    vs = xp.clip(v_flat[cov].astype(xp.int64), 0, (1 << 8) - 1).astype(xp.uint64)
+    if rgb565 is None:
+        us = xp.clip(u_flat[cov].astype(xp.int64), 0, (1 << 8) - 1).astype(xp.uint64)
+        vs = xp.clip(v_flat[cov].astype(xp.int64), 0, (1 << 8) - 1).astype(xp.uint64)
+        low = (us << 8) | vs
+    else:
+        rgb = xp.asarray(rgb565).reshape(-1)
+        if int(rgb.shape[0]) == N:
+            rgb = rgb[cov]
+        low = (rgb.astype(xp.int64) & 0xFFFF).astype(xp.uint64)
     vals = (
         (gdepth << 48)
         | (normal_field << 30)
         | (patches << 16)
-        | (us << 8)
-        | vs
+        | low
     )
     out[cov] = vals
     return out
 
 
 def unpack_gbuffer(word):
+    """64 位 G-buffer 字 -> 字段。
+
+    低 16 位同时给出两种模式：`"rgb565"` 是低 16 位原样（颜色模式才有意义），
+    `"u"`、`"v"` 仍是按参数模式拆出来的两个 8 位（颜色模式下没有意义）。
+    """
     xp = _xp.module_of(word)
     word = xp.asarray(word, dtype=xp.uint64)
     scalar = (word.ndim == 0)
@@ -1881,6 +1911,7 @@ def unpack_gbuffer(word):
     patch_id = ((w >> 16) & 0x3FFF).astype(xp.int64)
     u = ((w >> 8) & 0xFF).astype(xp.int64)
     v = (w & 0xFF).astype(xp.int64)
+    rgb565 = (w & 0xFFFF).astype(xp.int64)
     dec = _normal.oct_decode(tx.reshape(-1), ty.reshape(-1))
     dec = dec.reshape(-1, 3)
     if scalar:
@@ -1893,6 +1924,7 @@ def unpack_gbuffer(word):
             "patch_id": int(np.asarray(_xp.asnumpy(patch_id)).reshape(-1)[0]),
             "u": int(np.asarray(_xp.asnumpy(u)).reshape(-1)[0]),
             "v": int(np.asarray(_xp.asnumpy(v)).reshape(-1)[0]),
+            "rgb565": int(np.asarray(_xp.asnumpy(rgb565)).reshape(-1)[0]),
         }
     return {
         "depth": depth.reshape(word.shape),
@@ -1903,6 +1935,7 @@ def unpack_gbuffer(word):
         "patch_id": patch_id.reshape(word.shape),
         "u": u.reshape(word.shape),
         "v": v.reshape(word.shape),
+        "rgb565": rgb565.reshape(word.shape),
     }
 
 
@@ -2047,8 +2080,21 @@ def deferred_color(frame, color_map=None, alpha_map=None, alpha_threshold=128,
     cov = (depth != -1) & (pid >= 0)
     gb = np.asarray(frame.gbuffer, dtype=np.uint64)
     d = unpack_gbuffer(gb)
-    u8 = np.asarray(d["u"], dtype=np.int64)
-    v8 = np.asarray(d["v"], dtype=np.int64)
+    color_bound = bool(getattr(frame, "color_bound", False))
+    if color_bound:
+        # 颜色模式：低 16 位就是 RGB565（填充阶段采样好的）；u8/v8 从帧的 Q16
+        # 参数按参数模式的同一公式重算，只给 alpha 贴图用。
+        rgb565 = np.asarray(d["rgb565"], dtype=np.int64)
+        r5 = (rgb565 >> 11) & 31
+        g6 = (rgb565 >> 5) & 63
+        b5 = rgb565 & 31
+        u8 = np.clip((np.asarray(frame.u, dtype=np.int64) * 256 + (1 << 15)) >> 16,
+                     0, 255)
+        v8 = np.clip((np.asarray(frame.v, dtype=np.int64) * 256 + (1 << 15)) >> 16,
+                     0, 255)
+    else:
+        u8 = np.asarray(d["u"], dtype=np.int64)
+        v8 = np.asarray(d["v"], dtype=np.int64)
     # 法线 Lambert 项（与 shade() 同一公式）
     normals = np.asarray(frame.normal, dtype=np.int64)
     flat = normals.reshape(-1, 3).copy()
@@ -2063,7 +2109,8 @@ def deferred_color(frame, color_map=None, alpha_map=None, alpha_threshold=128,
     lam = ambient + (diffuse * dot) // (1 << 28)
     lam = np.clip(lam, 0, 255).astype(np.int64).reshape(h, w)
     if color_map is not None:
-        r5, g6, b5 = sample_patch_map_565(color_map, pid, u8, v8)
+        if not color_bound:
+            r5, g6, b5 = sample_patch_map_565(color_map, pid, u8, v8)
         r8 = (r5 << 3) | (r5 >> 2)
         g8 = (g6 << 2) | (g6 >> 4)
         b8 = (b5 << 3) | (b5 >> 2)
@@ -2089,8 +2136,19 @@ def _deferred_color_gpu(frame, color_map, alpha_map, alpha_threshold,
     cov = (depth != -1) & (pid >= 0)
     gb = cp.asarray(np.asarray(frame.gbuffer, dtype=np.uint64))
     d = unpack_gbuffer(gb)
-    u8 = d["u"]
-    v8 = d["v"]
+    color_bound = bool(getattr(frame, "color_bound", False))
+    if color_bound:
+        rgb565 = d["rgb565"]
+        r5 = (rgb565 >> 11) & 31
+        g6 = (rgb565 >> 5) & 63
+        b5 = rgb565 & 31
+        u8 = cp.clip((cp.asarray(np.asarray(frame.u, dtype=np.int64)) * 256
+                      + (1 << 15)) >> 16, 0, 255)
+        v8 = cp.clip((cp.asarray(np.asarray(frame.v, dtype=np.int64)) * 256
+                      + (1 << 15)) >> 16, 0, 255)
+    else:
+        u8 = d["u"]
+        v8 = d["v"]
     normals = cp.asarray(np.asarray(frame.normal, dtype=np.int64))
     flat = normals.reshape(-1, 3).copy()
     if two_sided:
@@ -2104,7 +2162,8 @@ def _deferred_color_gpu(frame, color_map, alpha_map, alpha_threshold,
     lam = ambient + (diffuse * dot) // (1 << 28)
     lam = cp.clip(lam, 0, 255).astype(cp.int64).reshape(h, w)
     if color_map is not None:
-        r5, g6, b5 = sample_patch_map_565(color_map, pid, u8, v8)
+        if not color_bound:
+            r5, g6, b5 = sample_patch_map_565(color_map, pid, u8, v8)
         r8 = (r5 << 3) | (r5 >> 2)
         g8 = (g6 << 2) | (g6 >> 4)
         b8 = (b5 << 3) | (b5 >> 2)

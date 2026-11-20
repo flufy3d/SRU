@@ -463,17 +463,26 @@ def _shade_core(frame, color_map, table: ShadeTable, patch_material,
     depth_q12 = depth16 << 4
     covered = xp.asarray(frame.depth != -1)
     pid = xp.asarray(d["patch_id"], dtype=xp.int64)
-    u8 = xp.asarray(d["u"], dtype=xp.int64)
-    v8 = xp.asarray(d["v"], dtype=xp.int64)
     n9 = xp.asarray(d["normal"], dtype=xp.int64)
+    # 颜色模式（填充阶段已把 RGB565 写进 G-buffer 低 16 位）：直接拆，不再读贴图；
+    # 参数模式仍按 (patch_id, u8, v8) 采样。
+    color_bound = bool(getattr(frame, "color_bound", False))
 
     h, w = depth16.shape
     pmat = xp.asarray(patch_material, dtype=xp.int64).reshape(-1)
     mat = pmat[xp.clip(pid, 0, max(int(pmat.shape[0]) - 1, 0))]
     mat = xp.where(covered, mat, xp.int64(0))
 
-    # 底色：RGB565 双线性（与现有平光路径同一个取样函数）
-    r5, g6, b5 = golden.sample_patch_map_565(color_map, pid, u8, v8)
+    # 底色：RGB565（颜色模式直接取 G-buffer 的低 16 位；参数模式双线性采样）
+    if color_bound:
+        rgb565 = xp.asarray(d["rgb565"], dtype=xp.int64)
+        r5 = (rgb565 >> 11) & 31
+        g6 = (rgb565 >> 5) & 63
+        b5 = rgb565 & 31
+    else:
+        u8 = xp.asarray(d["u"], dtype=xp.int64)
+        v8 = xp.asarray(d["v"], dtype=xp.int64)
+        r5, g6, b5 = golden.sample_patch_map_565(color_map, pid, u8, v8)
     r8 = (r5 << 3) | (r5 >> 2)
     g8 = (g6 << 2) | (g6 >> 4)
     b8 = (b5 << 3) | (b5 >> 2)

@@ -158,10 +158,17 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
                unlit_eyes: bool = False,
                outline: bool = False,
                background: int = 235,
+               bind_color: bool = False,
                light_cache: Optional[dict] = None) -> LitFrame:
     """渲一帧：相机通道 -> 光源通道 -> 查询 -> MToon 着色。
 
     `shadow`：`"dsm"`（默认，M4.3）、`"single"`（M4.2 单层）或 `None`（不投影）。
+    `bind_color`：True 时相机通道以**颜色模式**渲染——填充阶段就把颜色贴图采样成
+    RGB565 写进 G-buffer 的低 16 位，着色时直接用；False（默认）是原来的参数模式
+    （G-buffer 存 u8/v8，着色时再采样）。两种模式只差深度并列时的裁决键低 16 位；
+    实测脸部机位有 1 个并列像素因此换了赢家（颜色差 1 个 5/6 位级），不满足
+    「改前改后整帧颜色逐位相同」，所以默认不启用（见 docs/golden-model.md）。
+    光源通道从不绑颜色。
 
     光源通道降成本开关（2026-11-20，实测见 docs/shading-shadow.md 第 9 节；
     默认只开 `refine_q4=80`，`refine_q4=None` 是 M4.3 的整图 4×4）：
@@ -212,6 +219,9 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
         kw = render_kwargs(asset, disp_map=disp_map)
     if alpha_test is not None:
         kw["alpha_test"] = alpha_test
+    if bind_color and color_map is not None:
+        # 只有相机通道绑颜色；光源通道（单层 / DSM）不绑，G-buffer 仍是参数模式。
+        kw["color_map"] = color_map
     frame = golden.render_stencil(
         ctrl, asset.patch_neighbors, asset.patch_row_template, asset.patch_row_local,
         asset.stencil_weights, camq, stencil_frac_bits=int(asset.stencil_frac_bits),
@@ -331,6 +341,7 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
     timings["total_s"] = time.perf_counter() - t_all
     stats["camera_samples"] = int(frame.stats.get("samples", 0))
     stats["shadow_mode"] = str(shadow)
+    stats["color_bound"] = bool(getattr(frame, "color_bound", False))
     stats["light_yaw"] = float(light_yaw)
     stats["light_pitch"] = float(light_pitch)
     if alpha_modes.size:
