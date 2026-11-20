@@ -160,20 +160,22 @@ def _fd_dicer_pieces():
     return rel, ks
 
 
-def _fd_dicer_export(params: dict) -> tuple[list[Stream], list[Stream]]:
-    """切分器向量：每片一条输入（差分初值），每个采样点一条期望输出（位置 + 两个切向量）。
+def _fd_dicer_plan(n_max: int, label: str) -> dict:
+    """选出要跑的子片，用金模型算出每片的控制点、差分初值和切分结果。
 
-    输入输出都必须走金模型函数，期望值不在导出脚本里重算。
+    返回 dict，所有数组都按片号（tag）顺序排好：
+      tags/ku/kv (count,)、ctrl (count,4,4,3) 相对控制点、d (count,4,4,3) 差分初值、
+      tag_out/iu/iv/last、pos/du/dv (total,3) 逐点位置与两个切向量。
+    输出顺序按片、再按 (iv, iu) 展开，与 sru_fd_dicer 的输出顺序一致。
     """
     from sru.core import patch
 
-    n_max = int(params["n"])
     rel, ks = _fd_dicer_pieces()
     total = rel.shape[0]
     sel = list(range(total)) if n_max <= 0 else list(range(min(n_max, total)))
     pieces = [(pos, ks[pos]) for pos in sel if ks[pos] is not None]
     skipped = len(sel) - len(pieces)
-    print(f"fd_dicer 向量：片数 {len(pieces)}，跳过（位宽 > {_FD_DICER_REG_BITS}）{skipped}"
+    print(f"{label} 向量：片数 {len(pieces)}，跳过（位宽 > {_FD_DICER_REG_BITS}）{skipped}"
           f"（候选 {len(sel)}，场景共 {total} 片）", flush=True)
     if not pieces:
         raise ValueError(
@@ -185,6 +187,11 @@ def _fd_dicer_export(params: dict) -> tuple[list[Stream], list[Stream]]:
         groups.setdefault(ks_pos, []).append(slot)
 
     count = len(pieces)
+    tags = np.array([pieces[slot][0] for slot in range(count)], dtype=np.int64)
+    ku_col = np.array([pieces[slot][1][0] for slot in range(count)], dtype=np.int64)
+    kv_col = np.array([pieces[slot][1][1] for slot in range(count)], dtype=np.int64)
+    ctrl_all = rel[tags]
+
     d_all = np.zeros((count, 4, 4, 3), dtype=np.int64)
     pos_parts: list = [None] * count
     du_parts: list = [None] * count
@@ -203,34 +210,53 @@ def _fd_dicer_export(params: dict) -> tuple[list[Stream], list[Stream]]:
     du_all = np.concatenate(du_parts, axis=0)
     dv_all = np.concatenate(dv_parts, axis=0)
 
-    tag_col = np.concatenate([np.full(len(pos_parts[slot]), pieces[slot][0], dtype=np.int64)
-                              for slot in range(count)])
     iu_parts, iv_parts, last_parts = [], [], []
+    spp = []
     for slot in range(count):
         ku, kv = pieces[slot][1]
         nu, nv = 1 << ku, 1 << kv
+        spp.append((nv + 1) * (nu + 1))
         iu_parts.append(np.tile(np.arange(nu + 1, dtype=np.int64), nv + 1))
         iv_parts.append(np.repeat(np.arange(nv + 1, dtype=np.int64), nu + 1))
         last = np.zeros((nv + 1) * (nu + 1), dtype=np.int64)
         last[-1] = 1
         last_parts.append(last)
-    iu_col = np.concatenate(iu_parts)
-    iv_col = np.concatenate(iv_parts)
-    last_col = np.concatenate(last_parts)
 
-    in_cols = {"tag": np.array([pieces[slot][0] for slot in range(count)], dtype=np.int64),
-               "ku": np.array([pieces[slot][1][0] for slot in range(count)], dtype=np.int64),
-               "kv": np.array([pieces[slot][1][1] for slot in range(count)], dtype=np.int64)}
+    return {
+        "tags": tags,
+        "ku": ku_col,
+        "kv": kv_col,
+        "ctrl": ctrl_all,
+        "d": d_all,
+        "tag_out": np.repeat(tags, np.array(spp, dtype=np.int64)),
+        "iu": np.concatenate(iu_parts),
+        "iv": np.concatenate(iv_parts),
+        "last": np.concatenate(last_parts),
+        "pos": pos_all,
+        "du": du_all,
+        "dv": dv_all,
+    }
+
+
+def _fd_dicer_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """切分器向量：每片一条输入（差分初值），每个采样点一条期望输出（位置 + 两个切向量）。
+
+    输入输出都必须走金模型函数，期望值不在导出脚本里重算。
+    """
+    plan = _fd_dicer_plan(int(params["n"]), "fd_dicer")
+
+    in_cols = {"tag": plan["tags"], "ku": plan["ku"], "kv": plan["kv"]}
     for i in range(4):
         for j in range(4):
             for c in range(3):
-                in_cols[f"d_{i}_{j}_{c}"] = d_all[:, i, j, c]
+                in_cols[f"d_{i}_{j}_{c}"] = plan["d"][:, i, j, c]
 
+    pos_all, du_all, dv_all = plan["pos"], plan["du"], plan["dv"]
     out_cols = {
-        "tag": tag_col,
-        "iu": iu_col,
-        "iv": iv_col,
-        "last": last_col,
+        "tag": plan["tag_out"],
+        "iu": plan["iu"],
+        "iv": plan["iv"],
+        "last": plan["last"],
         "px": pos_all[:, 0], "py": pos_all[:, 1], "pz": pos_all[:, 2],
         "dux": du_all[:, 0], "duy": du_all[:, 1], "duz": du_all[:, 2],
         "dvx": dv_all[:, 0], "dvy": dv_all[:, 1], "dvz": dv_all[:, 2],
@@ -238,6 +264,74 @@ def _fd_dicer_export(params: dict) -> tuple[list[Stream], list[Stream]]:
 
     stream_in = Stream(arg="in", fields=list(FD_DICER_IN_FIELDS),
                        columns=in_cols, source=FD_DICER_SOURCE_IN)
+    stream_out = Stream(arg="out", fields=list(FD_DICER_OUT_FIELDS),
+                        columns=out_cols, source=FD_DICER_SOURCE_OUT, mode="ordered")
+    return [stream_in], [stream_out]
+
+
+# --------------------------------------------------------------------------- patch_setup / dicer_chain
+
+PATCH_SETUP_IN_FIELDS = [
+    Field("tag", 32, False),
+    Field("ku", 3, False),
+    Field("kv", 3, False),
+] + [Field(f"p_{a}_{b}_{c}", _FD_DICER_REG_BITS, True)
+     for a in range(4) for b in range(4) for c in range(3)]
+
+PATCH_SETUP_SOURCE_IN = "sru.core.fill.prepare（局部原点）"
+PATCH_SETUP_SOURCE_OUT = FD_DICER_SOURCE_IN
+
+
+def _patch_setup_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """面片设置向量：每片一条（控制点 + ku/kv）输入，每片一条差分初值期望输出。
+
+    期望输出就是 `fd_dicer` 用例的输入流（同字段、同内容），由金模型
+    `patch.fd_init_state(..., basis="bezier")` 给出。
+    """
+    plan = _fd_dicer_plan(int(params["n"]), "patch_setup")
+
+    in_cols = {"tag": plan["tags"], "ku": plan["ku"], "kv": plan["kv"]}
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                in_cols[f"p_{a}_{b}_{c}"] = plan["ctrl"][:, a, b, c]
+
+    out_cols = {"tag": plan["tags"], "ku": plan["ku"], "kv": plan["kv"]}
+    for i in range(4):
+        for j in range(4):
+            for c in range(3):
+                out_cols[f"d_{i}_{j}_{c}"] = plan["d"][:, i, j, c]
+
+    stream_in = Stream(arg="in", fields=list(PATCH_SETUP_IN_FIELDS),
+                       columns=in_cols, source=PATCH_SETUP_SOURCE_IN)
+    stream_out = Stream(arg="out", fields=list(FD_DICER_IN_FIELDS),
+                        columns=out_cols, source=PATCH_SETUP_SOURCE_OUT, mode="ordered")
+    return [stream_in], [stream_out]
+
+
+def _dicer_chain_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """面片设置 + 切分器串联向量：输入同 `patch_setup`，期望输出同 `fd_dicer`。"""
+    plan = _fd_dicer_plan(int(params["n"]), "dicer_chain")
+
+    in_cols = {"tag": plan["tags"], "ku": plan["ku"], "kv": plan["kv"]}
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                in_cols[f"p_{a}_{b}_{c}"] = plan["ctrl"][:, a, b, c]
+
+    pos_all, du_all, dv_all = plan["pos"], plan["du"], plan["dv"]
+    out_cols = {
+        "tag": plan["tag_out"],
+        "iu": plan["iu"],
+        "iv": plan["iv"],
+        "last": plan["last"],
+        "px": pos_all[:, 0], "py": pos_all[:, 1], "pz": pos_all[:, 2],
+        "dux": du_all[:, 0], "duy": du_all[:, 1], "duz": du_all[:, 2],
+        "dvx": dv_all[:, 0], "dvy": dv_all[:, 1], "dvz": dv_all[:, 2],
+    }
+
+    stream_in = Stream(arg="in", fields=list(PATCH_SETUP_IN_FIELDS),
+                       columns=in_cols, source=PATCH_SETUP_SOURCE_IN)
     stream_out = Stream(arg="out", fields=list(FD_DICER_OUT_FIELDS),
                         columns=out_cols, source=FD_DICER_SOURCE_OUT, mode="ordered")
     return [stream_in], [stream_out]
@@ -269,6 +363,35 @@ CASES: dict[str, Case] = {
             "rtl/tb/tb_fd_dicer.sv",
         ],
         export=_fd_dicer_export,
+        default_n=0,
+    ),
+    "patch_setup": Case(
+        name="patch_setup",
+        top="tb_patch_setup",
+        sources=[
+            "rtl/src/sru_pkg.sv",
+            "rtl/tb/tb_clkrst.sv",
+            "rtl/tb/vec_source.sv",
+            "rtl/tb/vec_sink.sv",
+            "rtl/src/sru_patch_setup.sv",
+            "rtl/tb/tb_patch_setup.sv",
+        ],
+        export=_patch_setup_export,
+        default_n=0,
+    ),
+    "dicer_chain": Case(
+        name="dicer_chain",
+        top="tb_dicer_chain",
+        sources=[
+            "rtl/src/sru_pkg.sv",
+            "rtl/tb/tb_clkrst.sv",
+            "rtl/tb/vec_source.sv",
+            "rtl/tb/vec_sink.sv",
+            "rtl/src/sru_patch_setup.sv",
+            "rtl/src/sru_fd_dicer.sv",
+            "rtl/tb/tb_dicer_chain.sv",
+        ],
+        export=_dicer_chain_export,
         default_n=0,
     ),
 }
