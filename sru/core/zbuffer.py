@@ -1,8 +1,22 @@
-"""M1.5 z-buffer 读-改-写行为模型（带同像素前递）。"""
+"""M1.5 z-buffer 读-改-写行为模型（带同像素前递）。
+
+裁决规则（0.7.0，计划书已定事项第 34 条）：深度小者胜；深度相等时比较载荷。
+载荷是整数（`int` 或 numpy 整数）时它就是 64 位 G-buffer 字，按整数比较，小者胜
+（字非负，所以等价于无符号比较）；载荷不是整数时保持原来的「相等时保留当前值」。
+深度与字都相等的写入在硬件可见的输出上不可区分，保留哪一个都一样。因此裁决与
+写入顺序无关。
+"""
 
 from __future__ import annotations
 
 import numpy as np
+
+
+def _key_less(a, b) -> bool:
+    """载荷的裁决：两者都是整数时返回 a < b，否则返回 False。"""
+    if isinstance(a, (int, np.integer)) and isinstance(b, (int, np.integer)):
+        return int(a) < int(b)
+    return False
 
 
 def _normalize_samples(samples):
@@ -64,11 +78,11 @@ class ZBufferModel:
                 cur_payload = mem_payload[addr]
 
             empty = (cur_depth == self.empty_depth)
-            if empty or depth < cur_depth:
+            if empty or depth < cur_depth or (depth == cur_depth and _key_less(payload, cur_payload)):
                 res_depth = depth
                 res_payload = payload
             else:
-                # 相等或更大：保持先到者（当前值）
+                # 深度更大、或深度相等且当前载荷的键更小：保持当前值
                 res_depth = cur_depth
                 res_payload = cur_payload
 

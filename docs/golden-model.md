@@ -17,7 +17,7 @@ P(u,v) = X(u,v) + d(u,v) · n(u,v)            （正式资产：d 来自位移�
 线性组合（Loop–Schaefer 几何面片模板，见 [asset-compiler](asset-compiler.md)）。
 这是「控制点少」这条优势的来源：运行时每帧更新的只有笼顶点。
 
-规范基线是 [`spec/primitive-fd-bicubic-v0.md`](spec/primitive-fd-bicubic-v0.md) 0.6.1；
+规范基线是 [`spec/primitive-fd-bicubic-v0.md`](spec/primitive-fd-bicubic-v0.md) 0.7.0；
 G-buffer 布局见 [`spec/gbuffer-v0.md`](spec/gbuffer-v0.md)。
 
 ![茶壶：第一个全定点渲染](images/teapot.png)
@@ -70,8 +70,8 @@ G-buffer 布局见 [`spec/gbuffer-v0.md`](spec/gbuffer-v0.md)。
   0.0030°；G-buffer 解码后最大 0.466°（八面体 9 位往返最大 0.703°）。
 - **剔除**：背面剔除在溟月上不可用（10 个材质全双面），默认关。四边形级 Hi-Z 默认开
   （`cull_hiz=None` 时微四边形即打开），茶壶/圆环/上半身逐位相同，写入省 24–41%。
-  单遍增量模型（硬件可实现）已实现但默认关：深度图逐位一致，G-buffer 在「深度严格相等的两层」
-  上有 10–114 个像素不同（≤0.02%，原因未定位）。两遍预言式模型的周期数字偏乐观。
+  单遍增量模型（硬件可实现）已实现但默认关：2026-11-20 裁决改为与顺序无关后，200×150 茶壶与
+  800×600 茶壶/圆环的深度图与 G-buffer 都与不剔除逐位相同（第 10 节）。两遍预言式模型的周期数字偏乐观。
 
 ![茶壶法线可视化](images/teapot_normal.png)
 
@@ -148,9 +148,8 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
 
 - 茶壶与全身远景的孔洞率仍高于 0.1%（0.168% / 0.575%）；弦高准则未解决它，
   实际靠减小 g 或细窄外扩。脸部仍要两条填充单元（除非接受平直法线）。
-- 单遍增量 Hi-Z 因 G-buffer 在重合表面上的 10–114 像素差异未定位，不能当默认；
-  现有周期数字里的 Hi-Z 节省是两遍预言式，硬件拿不到。
-- `golden.render` 的 `order` 排序在微四边形下不保证 G-buffer 逐位相同（同深度并列会翻）。
+- 单遍增量 Hi-Z 的 G-buffer 差异已由 0.7.0 的裁决规则消除（第 10 节）；默认仍关，
+  因为周期数字里的 Hi-Z 节省是两遍预言式，硬件拿不到。
 - G-buffer 只有 16 位深度，阴影查询需要反投影；没有世界坐标缓冲。
 
 ## 9. 试过但没采用的路线
@@ -163,3 +162,83 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
 
 历史细节（切分实验、密度扫描、Hi-Z 三轮修正、性能改造）见标签
 `pre-refactor-2026-11-19` 里的 `m1_*.md`。
+
+## 10. z-buffer 裁决与顺序无关（2026-11-20，已定事项第 34 条）
+
+**结论。** 深度相等时的裁决从「先发射者胜」改为比较 64 位 G-buffer 字。处理顺序（面片提交顺序、
+深度分桶的桶边界、单遍/两遍 Hi-Z、多条填充单元的并行写入）不再影响深度图与 G-buffer。
+
+**规则。** 同一像素的两个片段 A、B：
+
+1. Q16 深度小者胜。
+2. 深度相等时，比较 64 位 G-buffer 字（`golden._pack_gbuffer` 打包的值，按无符号整数比较），小者胜。
+3. 深度和字都相等时，两个片段在硬件可见的输出（深度图、G-buffer）上不可区分，谁胜都一样。
+   金模型为了让调试字段（`sub_id`、Q16 的 u/v、Q1.14 法线、接缝标记）也是确定的，再按原来的
+   （子片号 `sub`、局部序号 `loc`、数组顺序）取最小。这一步不是硬件契约。
+
+「硬件键」= （Q16 深度，64 位字），所以每像素要存完整的 Q16 深度和 64 位字两项。
+
+**改了哪些函数。**
+
+- `sru/core/fill.py::_resolve`：整批向量化地给每条写入算 G-buffer 字。CPU 路径的排序键从
+  `(pixel, depth, seq)` 改为 `(pixel, depth, word, seq)`；键全部统一成 `uint64`——int64 与
+  uint64 混用会被 numpy 提升为 float64（53 位尾数），字只差几十也会被当成相等。
+  GPU 路径在「每像素最小深度」之后、「最小子片号」之前插入「候选里取最小字」。
+- `sru/core/fill.py::_render_incremental`：按桶合并时维护运行中的 `word_buf`（uint64），
+  深度相等时按字比较；掩码在更新 `depth_buf` / `word_buf` 之前算好。
+- `sru/core/fill.py::_merge_into`：无调用方，删除。
+- `sru/core/zbuffer.py::ZBufferModel`：载荷是整数时按键 `(depth, payload)` 裁决（载荷就是
+  G-buffer 字）；载荷不是整数时保持原来的「相等保留当前值」。
+- 点采样路径（`sru/core/golden.py::_render_integer` 与 `fill._resolve` 的 `rule="point"`）
+  **仍是旧规则**「深度严格更小者胜、相等时先发射者胜」，只作历史对照，不做 RTL。
+
+**运行命令。**
+
+```bash
+.venv/Scripts/python.exe -m pytest tests/test_zbuffer.py tests/test_fill_microquad.py tests/test_golden.py tests/test_cull.py -q
+.venv/Scripts/python.exe -m pytest -q
+```
+
+**实测（2026-11-20，建模机 Windows 11；改前改后在同一轮里连续跑）。**
+
+| 项 | 改前 | 改后 |
+|---|---|---|
+| 全量 pytest | 497 passed, 6 skipped, 61.19 s | 501 passed, 6 skipped, 61.42 s |
+| 茶壶 800×600，`depth` 不同的像素 | — | 0 / 480 000 |
+| 茶壶 800×600，`gbuffer` 不同的像素 | — | 1 / 480 000 |
+| 圆环 800×600，`depth` 不同的像素 | — | 0 / 480 000 |
+| 圆环 800×600，`gbuffer` 不同的像素 | — | 2 / 480 000 |
+| 茶壶 800×600 每帧渲染（3 次取最小，两轮） | 1.10 / 1.12 s | 1.33 / 1.34 s |
+| 圆环 800×600 每帧渲染（3 次取最小，两轮） | 2.18 / 2.19 s | 2.61 / 2.67 s |
+| `_resolve`（茶壶 262 652 条写入） | 0.091 s | 0.191 s |
+| `_resolve`（圆环 497 354 条写入） | 0.184 s | 0.369 s |
+
+3 个变化的像素逐个核对过：深度完全相同，新的字恰为该像素全部候选写入里的最小字（茶壶 1 个、
+圆环 2 个，都是重合表面/缝合边上的并列写入）。其余 479 997 个像素逐位不变。
+
+单遍增量 Hi-Z 与不剔除的差（800×600，`hiz_level="patch"`，茶壶/圆环）：深度图都是 0 个像素；
+G-buffer 改前是 0 / 4 个像素，改后都是 0。新增测试锁定的就是这一点。
+
+整帧慢约 20%，全部来自新建的「逐写算字」：茶壶 262 652 条写入的 `_pack_gbuffer` 约 0.10 s，
+圆环约 0.19 s；排序键多一列没有可测开销（uint64 四键与 int64 三键同量级）。全量测试总时间不变。
+
+**新增测试**（都在已有文件里）：
+
+- `tests/test_zbuffer.py::test_zbuffer_model_tie_is_order_independent`：2000 条随机写入、16 个地址、
+  4 个深度值、互不相同的随机整数载荷，5 种随机顺序跑 `read_latency=2, pipeline_stages=2,
+  forward_depth=4`，结果全部相同且等于「每地址取 `(depth, payload)` 字典序最小」。
+- `tests/test_fill_microquad.py::test_incremental_hiz_bitwise_matches_no_hiz`：茶壶 200×150，
+  `hiz_mode="incremental", hiz_block=8` 与 `hiz_block=0` 的深度图、G-buffer 逐位相同。
+- `tests/test_fill_microquad.py::test_microquad_patch_order_permutation_bitwise`：同一场景面片提交
+  顺序随机置换，深度图、G-buffer 逐位相同。
+- `tests/test_fill_microquad.py::test_resolve_tie_picks_smallest_gbuffer_word`：4 条写入落在同一像素、
+  同深度、字只差 1–4（只差 v8），4 种排列各调一次 `_resolve`，赢家都是最小字。这条同时锁住
+  「键必须是全 uint64」：改回混合 dtype 时 float64 提升会把它变成按 `seq` 裁决，测试会失败。
+
+**没做到的部分。**
+
+- GPU 路径（`xp.minimum.at` 取最小 uint64 字）没有实测：这台机器没有 CuPy。CPU 与 GPU 的语义
+  按同一套「深度 → 字 → (sub, loc)」写，但没有逐位对照数据。
+- 点采样路径仍是旧规则，与 0.7.0 的硬件契约不一致，只作历史对照（`visibility="point"`）。
+- 逐写算字让整帧慢约 20%；没有做「只给最小深度候选算字」之类的优化。
+

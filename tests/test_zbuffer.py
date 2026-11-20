@@ -54,3 +54,34 @@ def test_zbuffer_model_class():
     d, p = m.run(samples)
     assert d[0] == 3
     assert p[0] == 'b'
+
+
+def test_zbuffer_model_tie_is_order_independent():
+    """深度相等时按载荷（G-buffer 字）裁决：5 种提交顺序结果相同且等于字典序最小。"""
+    rng = np.random.default_rng(20261120)
+    n = 2000
+    n_addr = 16
+    addr = rng.integers(0, n_addr, size=n)
+    depth = rng.integers(0, 4, size=n)          # 只取 4 个深度，制造大量平局
+    payload = rng.permutation(np.arange(1, n + 1, dtype=np.int64))  # 互不相同
+
+    best = {}
+    for a, d, p in zip(addr.tolist(), depth.tolist(), payload.tolist()):
+        key = (d, p)
+        if a not in best or key < best[a]:
+            best[a] = key
+    ref_depth = [best[a][0] if a in best else -1 for a in range(n_addr)]
+    ref_payload = [best[a][1] if a in best else None for a in range(n_addr)]
+
+    outs = []
+    for _ in range(5):
+        perm = rng.permutation(n)
+        samples = [(int(addr[i]), int(depth[i]), int(payload[i])) for i in perm]
+        d, p = zbuffer.run_zbuffer(samples, n_addr, read_latency=2,
+                                   pipeline_stages=2, forward_depth=4)
+        outs.append((list(d), [None if v is None else int(v) for v in p]))
+
+    for d, p in outs:
+        assert d == ref_depth
+        assert p == ref_payload
+
