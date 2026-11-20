@@ -304,6 +304,7 @@ module sru_depth_pipe
         .s_py_sub  (as_py),
         .s_d_q     ($signed(as_tag3[DQW-1:0])),
         .s_dvalid  (as_dval),
+        .s_ext     ('0),
         .m_valid   (as_valid),
         .m_ready   (as_m_ready),
         .m_tag     (as_pid),
@@ -314,6 +315,7 @@ module sru_depth_pipe
         .m_d       (as_d),
         .m_u       (as_u),
         .m_v       (as_v),
+        .m_ext     (),
         .m_slast   (as_slast),
         .err_range (err_range)
     );
