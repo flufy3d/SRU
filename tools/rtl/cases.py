@@ -505,3 +505,217 @@ CASES["recip"] = Case(
     export=_recip_export,
     default_n=200000,
 )
+
+
+# --------------------------------------------------------------------------- project
+
+PROJECT_CAM_FIELDS = [
+    Field("focal", 16, False),
+    Field("near16", 32, False),
+    Field("width", 12, False),
+    Field("height", 12, False),
+]
+
+PROJECT_IN_FIELDS = [
+    Field("tag", 32, False),
+    Field("x", 64, True),
+    Field("y", 64, True),
+    Field("d", 64, True),
+]
+
+PROJECT_OUT_FIELDS = [
+    Field("tag", 32, False),
+    Field("px_sub", 64, True),
+    Field("py_sub", 64, True),
+    Field("valid", 1, False),
+    Field("dvalid", 1, False),
+]
+
+PROJECT_CAM_SOURCE = "tools.rtl.cases.project（fd_dicer 用例的相机，rate = 1.0）"
+PROJECT_IN_SOURCE = ("tools.rtl.cases.project（圆环 + 茶壶控制点、边界值、随机 x/y/d）")
+PROJECT_OUT_SOURCE = "sru.core.golden.project"
+
+
+def _project_scene_pc() -> tuple:
+    """圆环与茶壶的绝对 Bézier 控制点（Q12）与各自的 scale。
+
+    场景、相机、`ctrl_view`、`pc` 的取法与 `_fd_dicer_pieces` 相同；那个函数只返回
+    相对局部原点的坐标，这里要绝对控制点，所以照同样步骤重算一遍。
+    圆环是 B 样条，pc 已按 36 倍放大再除回来（scale = BSPLINE_SCALE）；茶壶是 Bézier（scale = 1）。
+    """
+    from sru.core import golden, patch, quantize
+    from sru.scene.raster import Camera, look_at
+    from sru.scene.scenes import teapot, torus
+
+    cam = Camera(width=800, height=600,
+                 view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    out = {}
+    for name, scene in (("torus", torus()), ("teapot", teapot())):
+        ctrl_q, index, basis = quantize.quantize_scene(scene)
+        ctrl_view = golden.view_transform(ctrl_q, np.asarray(cam_q.view))
+        if basis == "bspline":
+            pc = patch.bspline_to_bezier_int(ctrl_view[index] * golden.BSPLINE_SCALE)
+            scale = golden.BSPLINE_SCALE
+        else:
+            pc = np.ascontiguousarray(ctrl_view[index], dtype=np.int64)
+            scale = 1
+        out[name] = (pc, scale)
+    return cam_q, out
+
+
+def _project_xyzd(pc: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """控制点 → (x, y, d)：与 `golden._project_ctrl_points` 的取法一致，展平成一条流。"""
+    xs = (pc[..., 0].reshape(-1) << 4).astype(np.int64)
+    ys = (pc[..., 1].reshape(-1) << 4).astype(np.int64)
+    ds = ((-pc[..., 2]).reshape(-1) << 4).astype(np.int64)
+    return xs, ys, ds
+
+
+def _project_boundary(near16: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """边界值：11 个 d × 9 个 x × 9 个 y 的全组合（d、x、y 依次展开）。"""
+    from sru.core import golden
+
+    dmax = 1 << golden.RECIP_INPUT_MAX_BITS
+    ds = np.array([0, -1, 1, dmax - 1, dmax, dmax + 1,
+                   near16 - 1, near16, near16 + 1,
+                   -(1 << 40), 1 << 40], dtype=np.int64)
+    mags = np.array([0, 1, -1, 1 << 20, -(1 << 20), 1 << 40, -(1 << 40),
+                     1 << 62, -(1 << 62)], dtype=np.int64)
+    d_b = np.repeat(ds, mags.size * mags.size)
+    x_b = np.tile(np.repeat(mags, mags.size), ds.size)
+    y_b = np.tile(mags, ds.size * mags.size)
+    return x_b, y_b, d_b
+
+
+def _project_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """投影单元向量：三路输入（lut / cam / in），期望输出整批走金模型 `golden.project`。
+
+    in 流 = 圆环控制点（全部）+ 茶壶控制点（全部）+ 边界值全组合 + 随机。
+    圆环与茶壶的 scale 不同，一次仿真只有一组相机参数，所以相机用圆环的 near（B 样条，36 倍）；
+    茶壶的控制点按同一组 near 跑，数值上只是另一组输入。
+    """
+    from sru.core import golden
+
+    n = int(params["n"])
+    seed = int(params["seed"])
+    if n < 0:
+        raise ValueError(f"n 不能为负：{n}")
+    rng = np.random.default_rng(seed)
+
+    cam_q, scenes = _project_scene_pc()
+    torus_pc, torus_scale = scenes["torus"]
+    teapot_pc, _ = scenes["teapot"]
+
+    width, height = int(cam_q.width), int(cam_q.height)
+    focal = int(cam_q.focal)
+    rate = int(cam_q.rate)
+    near = int(cam_q.near) * int(torus_scale)      # 圆环的 scale 是 BSPLINE_SCALE
+    near16 = near << 4
+    if focal >= (1 << 16):
+        raise ValueError(f"focal = {focal} 超出 16 位")
+    if near16 >= (1 << 32):
+        raise ValueError(f"near16 = {near16} 超出 32 位")
+
+    # 1) 圆环控制点（全部）
+    tx, ty, td = _project_xyzd(torus_pc)
+    # 2) 茶壶控制点（全部），同一组 near
+    ex, ey, ed = _project_xyzd(teapot_pc)
+    # 3) 边界值全组合
+    bx, by, bd = _project_boundary(near16)
+
+    # 4) 随机：d 一半在 [near16 - 1000, 2^28 + 1000] 上按位长均匀，一半在 [1, 2^24] 均匀；
+    #    x、y 一半取 d * U(-1, 1) 量级（U 用 Q16 整数表示），一半在 ±2^40 上均匀。
+    dmax = 1 << golden.RECIP_INPUT_MAX_BITS
+    half = n // 2
+    lo_bl = max(1, near16 - 1000)
+    hi_bl = dmax + 1000
+    bl = rng.integers(int(lo_bl).bit_length(), int(hi_bl).bit_length() + 1, half,
+                      dtype=np.int64)
+    base = np.left_shift(np.int64(1), bl - 1)
+    vlo = np.maximum(base, np.int64(lo_bl))
+    vhi = np.minimum((base << 1) - 1, np.int64(hi_bl))
+    d_bl = rng.integers(0, vhi - vlo + 1, half, dtype=np.int64) + vlo
+    d_flat = rng.integers(1, (1 << 24) + 1, n - half, dtype=np.int64)
+    rd = np.concatenate([d_bl, d_flat])
+
+    ux = rng.integers(-(1 << 16), 1 << 16, half, dtype=np.int64)
+    uy = rng.integers(-(1 << 16), 1 << 16, half, dtype=np.int64)
+    rx = np.concatenate([(d_bl * ux) >> 16,
+                         rng.integers(-(1 << 40), 1 << 40, n - half, dtype=np.int64)])
+    ry = np.concatenate([(d_bl * uy) >> 16,
+                         rng.integers(-(1 << 40), 1 << 40, n - half, dtype=np.int64)])
+
+    x = np.concatenate([tx, ex, bx, rx]).astype(np.int64)
+    y = np.concatenate([ty, ey, by, ry]).astype(np.int64)
+    d = np.concatenate([td, ed, bd, rd]).astype(np.int64)
+    if not (x.size == y.size == d.size):
+        raise ValueError(f"x/y/d 条数不等：{x.size}/{y.size}/{d.size}")
+    tag = np.arange(x.size, dtype=np.int64)
+
+    # 期望：整批调用金模型。int64 溢出按 2^64 回绕，numpy 的溢出警告在这里屏蔽
+    # （金模型不改）。
+    cam = golden.CameraI(width=width, height=height, view=np.asarray(cam_q.view),
+                         focal=focal, near=near, rate=rate)
+    with np.errstate(over="ignore"):
+        px_sub, py_sub, valid = golden.project(x, y, d, cam)
+        # dvalid 照抄 golden._project_ctrl_points 里 depth_valid 那一行。
+        dvalid = ((d > 0) & (d < (1 << golden.RECIP_INPUT_MAX_BITS))
+                  & (d > (near << 4)))
+
+    print(f"project 向量：{x.size} 条（圆环 {tx.size}、茶壶 {ex.size}、边界 {bx.size}、"
+          f"随机 {n}，seed={seed}，focal={focal} near={near} near16={near16}）", flush=True)
+
+    lut_stream = Stream(
+        arg="lut",
+        fields=list(RECIP_LUT_FIELDS),
+        columns={
+            "addr": np.arange(1 << golden.RECIP_LUT_INDEX_BITS, dtype=np.int64),
+            "data": np.asarray(golden.RECIP_LUT, dtype=np.int64),
+        },
+        source=RECIP_LUT_SOURCE,
+    )
+    cam_stream = Stream(
+        arg="cam",
+        fields=list(PROJECT_CAM_FIELDS),
+        columns={
+            "focal": np.array([focal], dtype=np.int64),
+            "near16": np.array([near16], dtype=np.int64),
+            "width": np.array([width], dtype=np.int64),
+            "height": np.array([height], dtype=np.int64),
+        },
+        source=PROJECT_CAM_SOURCE,
+    )
+    in_stream = Stream(
+        arg="in",
+        fields=list(PROJECT_IN_FIELDS),
+        columns={"tag": tag, "x": x, "y": y, "d": d},
+        source=PROJECT_IN_SOURCE,
+    )
+    out_stream = Stream(
+        arg="out",
+        fields=list(PROJECT_OUT_FIELDS),
+        columns={"tag": tag.copy(), "px_sub": np.asarray(px_sub, dtype=np.int64),
+                 "py_sub": np.asarray(py_sub, dtype=np.int64),
+                 "valid": np.asarray(valid, dtype=np.int64),
+                 "dvalid": np.asarray(dvalid, dtype=np.int64)},
+        source=PROJECT_OUT_SOURCE,
+        mode="ordered",
+    )
+    return [lut_stream, cam_stream, in_stream], [out_stream]
+
+
+CASES["project"] = Case(
+    name="project",
+    top="tb_project",
+    sources=[
+        "rtl/tb/tb_clkrst.sv",
+        "rtl/tb/vec_source.sv",
+        "rtl/tb/vec_sink.sv",
+        "rtl/src/sru_recip.sv",
+        "rtl/src/sru_project.sv",
+        "rtl/tb/tb_project.sv",
+    ],
+    export=_project_export,
+    default_n=100000,
+)
