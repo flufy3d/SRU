@@ -55,7 +55,8 @@ module sru_dice_front
     output logic [3*DICER_REG_BITS-1:0] m_pos,     // 相对局部原点的位置（未加回原点），放大 fd_scale(ku, kv)
     output logic [3*DICER_TAN_BITS-1:0] m_du,
     output logic [3*DICER_TAN_BITS-1:0] m_dv,
-    output logic                    err_overflow   // 来自 sru_patch_split
+    output logic                    err_overflow,  // 来自 sru_patch_split
+    output logic                    busy           // sru_patch_split 的 busy（有根面片正在处理）
 );
 
     localparam int CW     = DICER_REG_BITS;         // 48：控制点 / 差分初值 / 位置
@@ -189,7 +190,7 @@ module sru_dice_front
         .m_kv         (sp_kv),
         .m_origin     (sp_origin),
         .m_rel        (sp_rel),
-        .busy         (),
+        .busy         (busy),
         .err_overflow (err_overflow)
     );
 
