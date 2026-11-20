@@ -216,6 +216,9 @@ _SOURCES = [
     "rtl/src/sru_quad_interp.sv",
     "rtl/src/sru_zbuf.sv",
     "rtl/src/sru_hiz.sv",
+    "rtl/src/sru_lane_map.sv",
+    "rtl/src/sru_quad_front.sv",
+    "rtl/src/sru_fill_lane.sv",
     "rtl/src/sru_gbuf_pipe.sv",
     "rtl/tb/tb_gbuf_pipe.sv",
 ]

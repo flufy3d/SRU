@@ -1,0 +1,499 @@
+`default_nettype none
+// 微四边形前端：根面片 → 切分 → 位置一路 / 法线一路 → 微四边形。
+// 从 `sru_gbuf_pipe` 原样搬出，运算、位宽、流水级数与搬出前相同。
+//
+// 数据流：
+//   sru_dice_front   每个根面片 16 个视图空间控制点 → 每个采样点（标识 + 局部原点 + 位置 + 两个切向量）
+//   ── 分叉（采样点在这里一分为二，两路都 ready 时才握手）──
+//   位置一路  sru_vertex_q16 → sru_project → 亚像素坐标 px_sub / py_sub + dvalid
+//   法线一路  sru_normal_tan  两个切向量 → 顶点法线 Q1.14（3 x 16 位）
+//   ── 汇合（两个同步 FIFO，各深 64，都非空时同时弹出一条）──
+//   sru_quad_assemble  EXTW = 48（附加数据 = 顶点法线）→ 微四边形
+//
+// 输出是送给「一路填充」的微四边形流，字段分开列出（与原来打进 Hi-Z 的 tag 一一对应）：
+//   m_keep、四个角点的 m_x / m_y（20 位有符号 Q4）、m_d（32 位有符号）、m_u / m_v（32 位有符号）、
+//   m_ext（四个角点各 48 位，法线 {nz, ny, nx}，每个 16 位有符号 Q1.14）、m_pid、
+//   m_local、m_slast。
+//
+// 分叉 / 汇合的握手（原样）：
+//   分叉：`f_ready = r1p_ready && r1t_ready`；每一路的输入 valid 再与另一路的 ready 相与
+//   （`r1p_s_valid = f_valid && r1t_ready`、`r1t_s_valid = f_valid && r1p_ready`），
+//   所以只有两路同时 ready 时采样点才离开 sru_dice_front，不会出现一路收下、另一路丢掉的
+//   情况。valid 只依赖另一路的 ready，不依赖自己这一路的 ready。
+//   汇合：两个 FIFO 的读出都非空才 `as_s_valid`；`sru_quad_assemble` 的 s_ready 同时是
+//   两个 FIFO 的读使能，所以弹出的永远是两路上序号相同的那一条。仿真里用断言查两路的
+//   采样点标签（TAG2，含 pid / 子片号 / 行列号）逐条相同。
+//
+// 位置一路比法线一路长（11 + 14 级对 19 级，另有两级寄存器片），所以汇合 FIFO 深度 64
+//   足够吸收差值；反压时两路一起停（两个 FIFO 都不弹），不会丢数据。
+//
+// busy：本级所有 valid、sru_dice_front 的 busy（内部拆分控制器）、两个 FIFO 的非空
+//   全部或起来。上层用它和填充通路的 busy 一起判 idle。
+//
+// 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；不用除法器。
+
+module sru_quad_front (
+    input  wire logic               clk,
+    input  wire logic               rst,
+    input  wire logic               lut_we,          // 倒数查找表写口：sru_dice_front、顶点投影
+    input  wire logic [7:0]         lut_addr,
+    input  wire logic [9:0]         lut_wdata,
+    input  wire logic               rlut_we,         // rsqrt 查找表写口：sru_normal_tan
+    input  wire logic [7:0]         rlut_addr,
+    input  wire logic [19:0]        rlut_wdata,
+    input  wire logic [15:0]        cam_focal,
+    input  wire logic [31:0]        cam_near16_ctrl, // near * scale * 16：选幂次时投影控制点用
+    input  wire logic [31:0]        cam_near16,      // near * 16：投影采样点、判深度有效用
+    input  wire logic [11:0]        cam_width,
+    input  wire logic [11:0]        cam_height,
+    input  wire logic [7:0]         cfg_g_q4,
+    input  wire logic               cfg_bspline,
+    // 上游：每个根面片一条
+    input  wire logic               s_valid,
+    output logic                    s_ready,
+    input  wire logic [13:0]        s_pid,
+    input  wire logic [48*32-1:0]   s_p,
+    // 下游：每个微四边形一条
+    output logic                    m_valid,
+    input  wire logic               m_ready,
+    output logic                    m_keep,
+    output logic [4*20-1:0]         m_x,
+    output logic [4*20-1:0]         m_y,
+    output logic [4*32-1:0]         m_d,
+    output logic [4*32-1:0]         m_u,
+    output logic [4*32-1:0]         m_v,
+    output logic [4*48-1:0]         m_ext,
+    output logic [13:0]             m_pid,
+    output logic [7:0]              m_local,
+    output logic                    m_slast,
+    // 状态与错误（粘滞）
+    output logic                    busy,            // 这一段里还有数据
+    output logic                    err_overflow,    // sru_patch_split 的栈溢出
+    output logic                    err_range        // sru_quad_assemble 的坐标越界
+);
+
+    // ---------------------------------------------------------------- 位宽与字段排法
+
+    // 采样点标签（第 2 级起带在流上）：54 位，LSB 起
+    //   ju(5) jv(5) kv(3) ku(3) iv(8) iu(8) sv(4) su(4) pid(14)
+    localparam int T2_JU_LSB  = 0;
+    localparam int T2_JV_LSB  = 5;
+    localparam int T2_KV_LSB  = 10;
+    localparam int T2_KU_LSB  = 13;
+    localparam int T2_IV_LSB  = 16;
+    localparam int T2_IU_LSB  = 24;
+    localparam int T2_SV_LSB  = 32;
+    localparam int T2_SU_LSB  = 36;
+    localparam int T2_PID_LSB = 40;
+    localparam int TAG2_W     = 54;
+
+    // 第 3 级（sru_project）的标签：{tag2, d_q(40)}，深度随采样点一起走，组装时要用。
+    localparam int DQW      = 40;
+    localparam int TAG3_W   = TAG2_W + DQW;         // 94
+
+    // ---------------------------------------------------------------- 第 1 级：切分前端
+
+    logic                    f_valid, f_ready;
+    logic [13:0]             f_pid;
+    logic [3:0]              f_su, f_sv;
+    logic [7:0]              f_iu, f_iv;
+    logic [2:0]              f_ku, f_kv;
+    logic [4:0]              f_ju, f_jv;
+    logic                    f_last;
+    logic [3*48-1:0]         f_origin;              // 48 位有符号，{z, y, x}
+    logic [3*48-1:0]         f_pos;                 // 48 位有符号，相对局部原点
+    logic [3*52-1:0]         f_du, f_dv;            // 52 位有符号，{z, y, x}
+    logic                    f_busy;
+
+    sru_dice_front u_front (
+        .clk          (clk),
+        .rst          (rst),
+        .lut_we       (lut_we),
+        .lut_addr     (lut_addr),
+        .lut_wdata    (lut_wdata),
+        .cam_focal    (cam_focal),
+        .cam_near16   (cam_near16_ctrl),
+        .cam_width    (cam_width),
+        .cam_height   (cam_height),
+        .cfg_g_q4     (cfg_g_q4),
+        .cfg_bspline  (cfg_bspline),
+        .s_valid      (s_valid),
+        .s_ready      (s_ready),
+        .s_pid        (s_pid),
+        .s_p         (s_p),
+        .m_valid      (f_valid),
+        .m_ready      (f_ready),
+        .m_pid        (f_pid),
+        .m_su         (f_su),
+        .m_sv         (f_sv),
+        .m_iu         (f_iu),
+        .m_iv         (f_iv),
+        .m_ku         (f_ku),
+        .m_kv         (f_kv),
+        .m_ju         (f_ju),
+        .m_jv         (f_jv),
+        .m_last       (f_last),
+        .m_origin     (f_origin),
+        .m_pos        (f_pos),
+        .m_du         (f_du),
+        .m_dv         (f_dv),
+        .err_overflow (err_overflow),
+        .busy         (f_busy)
+    );
+
+    wire logic [TAG2_W-1:0]  f_tag;
+    assign f_tag[T2_JU_LSB  +: 5]  = f_ju;
+    assign f_tag[T2_JV_LSB  +: 5]  = f_jv;
+    assign f_tag[T2_KV_LSB  +: 3]  = f_kv;
+    assign f_tag[T2_KU_LSB  +: 3]  = f_ku;
+    assign f_tag[T2_IV_LSB  +: 8]  = f_iv;
+    assign f_tag[T2_IU_LSB  +: 8]  = f_iu;
+    assign f_tag[T2_SV_LSB  +: 4]  = f_sv;
+    assign f_tag[T2_SU_LSB  +: 4]  = f_su;
+    assign f_tag[T2_PID_LSB +: 14] = f_pid;
+
+    // ---------------------------------------------------------------- 分叉：位置一路 / 法线一路
+    // 两路都 ready 时才从 sru_dice_front 取一条；每一路的 valid 再与另一路的 ready 相与。
+
+    localparam int R1P_W = TAG2_W + 2 * 3 * 48;     // 342：{tag, origin, pos}
+    localparam int R1T_W = TAG2_W + 2 * 3 * 52;     // 366：{tag, du, dv}
+
+    logic               r1p_valid, r1p_s_ready, r1p_m_ready;
+    logic [R1P_W-1:0]   r1p_data;
+    logic               r1t_valid, r1t_s_ready, r1t_m_ready;
+    logic [R1T_W-1:0]   r1t_data;
+
+    assign f_ready = r1p_s_ready && r1t_s_ready;
+
+    sru_stream_reg #(.W(R1P_W)) u_reg1p (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (f_valid && r1t_s_ready),
+        .s_ready (r1p_s_ready),
+        .s_data  ({f_tag, f_origin, f_pos}),
+        .m_valid (r1p_valid),
+        .m_ready (r1p_m_ready),
+        .m_data  (r1p_data)
+    );
+
+    sru_stream_reg #(.W(R1T_W)) u_reg1t (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (f_valid && r1p_s_ready),
+        .s_ready (r1t_s_ready),
+        .s_data  ({f_tag, f_du, f_dv}),
+        .m_valid (r1t_valid),
+        .m_ready (r1t_m_ready),
+        .m_data  (r1t_data)
+    );
+
+    // ---------------------------------------------------------------- 位置一路：采样点截短
+
+    wire logic [TAG2_W-1:0]  vx_tag    = r1p_data[R1P_W-1 -: TAG2_W];
+    wire logic [3*48-1:0]    vx_origin = r1p_data[2*3*48-1 -: 3*48];
+    wire logic [3*48-1:0]    vx_pos    = r1p_data[3*48-1:0];
+
+    logic                    vx_valid, vx_ready;
+    logic [TAG2_W-1:0]       vx_m_tag;
+    logic signed [39:0]      vx_x_q, vx_y_q, vx_d_q;
+
+    sru_vertex_q16 #(.TW(TAG2_W)) u_vertex (
+        .clk         (clk),
+        .rst         (rst),
+        .cfg_bspline (cfg_bspline),
+        .s_valid     (r1p_valid),
+        .s_ready     (r1p_m_ready),
+        .s_tag       (vx_tag),
+        .s_ku        (vx_tag[T2_KU_LSB +: 3]),
+        .s_kv        (vx_tag[T2_KV_LSB +: 3]),
+        .s_origin    (vx_origin),
+        .s_pos       (vx_pos),
+        .m_valid     (vx_valid),
+        .m_ready     (vx_ready),
+        .m_tag       (vx_m_tag),
+        .m_x_q       (vx_x_q),
+        .m_y_q       (vx_y_q),
+        .m_d_q       (vx_d_q)
+    );
+
+    // ---------------------------------------------------------------- 位置一路：寄存器片 → 投影
+
+    localparam int R2_W = TAG2_W + 3 * DQW;         // 174
+    logic               r2_valid, r2_ready;
+    logic [R2_W-1:0]    r2_data;
+
+    sru_stream_reg #(.W(R2_W)) u_reg2 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (vx_valid),
+        .s_ready (vx_ready),
+        .s_data  ({vx_m_tag, vx_x_q, vx_y_q, vx_d_q}),
+        .m_valid (r2_valid),
+        .m_ready (r2_ready),
+        .m_data  (r2_data)
+    );
+
+    wire logic [TAG2_W-1:0]  pj_s_tag2 = r2_data[R2_W-1 -: TAG2_W];
+    wire logic signed [39:0] pj_s_x    = r2_data[2*DQW +: DQW];
+    wire logic signed [39:0] pj_s_y    = r2_data[DQW +: DQW];
+    wire logic signed [39:0] pj_s_d    = r2_data[DQW-1:0];
+
+    logic                    pj_valid;
+    logic                    pj_m_ready_w;
+    logic [TAG3_W-1:0]       pj_tag;
+    logic signed [63:0]      pj_px_sub, pj_py_sub;
+    logic                    pj_dvalid;
+
+    sru_project #(.TW(TAG3_W)) u_project (
+        .clk        (clk),
+        .rst        (rst),
+        .lut_we     (lut_we),
+        .lut_addr   (lut_addr),
+        .lut_wdata  (lut_wdata),
+        .cam_focal  (cam_focal),
+        .cam_near16 (cam_near16),
+        .cam_width  (cam_width),
+        .cam_height (cam_height),
+        .s_valid    (r2_valid),
+        .s_ready    (r2_ready),
+        .s_tag      ({pj_s_tag2, pj_s_d}),
+        .s_x        ({{24{pj_s_x[39]}}, pj_s_x}),   // 符号扩展到 64 位
+        .s_y        ({{24{pj_s_y[39]}}, pj_s_y}),
+        .s_d        ({{24{pj_s_d[39]}}, pj_s_d}),
+        .m_valid    (pj_valid),
+        .m_ready    (pj_m_ready_w),
+        .m_tag      (pj_tag),
+        .m_px_sub   (pj_px_sub),
+        .m_py_sub   (pj_py_sub),
+        .m_valid_px (),
+        .m_dvalid   (pj_dvalid)
+    );
+
+    localparam int R3_W = TAG3_W + 2 * 64 + 1;      // 223
+    logic               r3_valid, r3_ready;
+    logic [R3_W-1:0]    r3_data;
+
+    sru_stream_reg #(.W(R3_W)) u_reg3 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (pj_valid),
+        .s_ready (pj_m_ready_w),
+        .s_data  ({pj_tag, pj_px_sub, pj_py_sub, pj_dvalid}),
+        .m_valid (r3_valid),
+        .m_ready (r3_ready),
+        .m_data  (r3_data)
+    );
+
+    // ---------------------------------------------------------------- 位置一路：汇合 FIFO
+    // 同步 FIFO，深度 64（寄存器组，组合读）。写口在 push 时写、读口只在 pop 时前进。
+
+    localparam int FAW    = R3_W;                   // 223
+    localparam int FDEPTH = 64;                     // 2 的幂
+    localparam int FPW    = 6;                      // 指针位宽（log2(FDEPTH)）
+
+    logic [FAW-1:0]    fa_mem [0:FDEPTH-1];
+    logic [FPW-1:0]    fa_wp, fa_rp;
+    logic [FPW:0]      fa_cnt;
+    logic              fa_s_valid;
+    logic [FAW-1:0]    fa_s_data;
+    logic              fa_s_ready;
+    logic              fa_m_valid;
+    logic              fa_m_ready;
+    logic [FAW-1:0]    fa_m_data;
+
+    assign fa_s_ready = (fa_cnt != (FPW+1)'(FDEPTH));
+    assign fa_m_valid = (fa_cnt != '0);
+    assign fa_m_data  = fa_mem[fa_rp];
+
+    wire logic fa_push = fa_s_valid && fa_s_ready;
+    wire logic fa_pop  = fa_m_valid && fa_m_ready;
+
+    assign fa_s_valid = r3_valid;
+    assign fa_s_data  = r3_data;
+    assign r3_ready   = fa_s_ready;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            fa_wp  <= '0;
+            fa_rp  <= '0;
+            fa_cnt <= '0;
+        end else begin
+            if (fa_push) begin
+                fa_mem[fa_wp] <= fa_s_data;
+                fa_wp <= fa_wp + FPW'(1);
+            end
+            if (fa_pop) begin
+                fa_rp <= fa_rp + FPW'(1);
+            end
+            fa_cnt <= fa_cnt + (fa_push ? (FPW+1)'(1) : '0)
+                             - (fa_pop  ? (FPW+1)'(1) : '0);
+        end
+    end
+
+    // ---------------------------------------------------------------- 法线一路：顶点法线
+
+    wire logic [TAG2_W-1:0]  nt_tag_in = r1t_data[R1T_W-1 -: TAG2_W];
+    wire logic [3*52-1:0]    nt_du     = r1t_data[2*3*52-1 -: 3*52];
+    wire logic [3*52-1:0]    nt_dv     = r1t_data[3*52-1:0];
+
+    logic                    nt_valid, nt_ready;
+    logic [TAG2_W-1:0]       nt_tag;
+    logic [3*16-1:0]         nt_n;
+
+    sru_normal_tan #(.TW(TAG2_W), .W(52)) u_normal (
+        .clk       (clk),
+        .rst       (rst),
+        .lut_we    (rlut_we),
+        .lut_addr  (rlut_addr),
+        .lut_wdata (rlut_wdata),
+        .s_valid   (r1t_valid),
+        .s_ready   (r1t_m_ready),
+        .s_tag     (nt_tag_in),
+        .s_du      (nt_du),
+        .s_dv      (nt_dv),
+        .m_valid   (nt_valid),
+        .m_ready   (nt_ready),
+        .m_tag     (nt_tag),
+        .m_n       (nt_n)
+    );
+
+    // ---------------------------------------------------------------- 法线一路：汇合 FIFO
+
+    localparam int FBW = TAG2_W + 3*16;             // 102
+
+    logic [FBW-1:0]    fb_mem [0:FDEPTH-1];
+    logic [FPW-1:0]    fb_wp, fb_rp;
+    logic [FPW:0]      fb_cnt;
+    logic              fb_s_valid;
+    logic [FBW-1:0]    fb_s_data;
+    logic              fb_s_ready;
+    logic              fb_m_valid;
+    logic              fb_m_ready;
+    logic [FBW-1:0]    fb_m_data;
+
+    assign fb_s_ready = (fb_cnt != (FPW+1)'(FDEPTH));
+    assign fb_m_valid = (fb_cnt != '0);
+    assign fb_m_data  = fb_mem[fb_rp];
+
+    wire logic fb_push = fb_s_valid && fb_s_ready;
+    wire logic fb_pop  = fb_m_valid && fb_m_ready;
+
+    assign fb_s_valid = nt_valid;
+    assign fb_s_data  = {nt_tag, nt_n};
+    assign nt_ready   = fb_s_ready;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            fb_wp  <= '0;
+            fb_rp  <= '0;
+            fb_cnt <= '0;
+        end else begin
+            if (fb_push) begin
+                fb_mem[fb_wp] <= fb_s_data;
+                fb_wp <= fb_wp + FPW'(1);
+            end
+            if (fb_pop) begin
+                fb_rp <= fb_rp + FPW'(1);
+            end
+            fb_cnt <= fb_cnt + (fb_push ? (FPW+1)'(1) : '0)
+                             - (fb_pop  ? (FPW+1)'(1) : '0);
+        end
+    end
+
+    // ---------------------------------------------------------------- 汇合：微四边形组装
+
+    wire logic [TAG3_W-1:0]  ja_r3 = fa_m_data[R3_W-1 -: TAG3_W];
+    wire logic [TAG2_W-1:0]  ja_t2 = ja_r3[DQW +: TAG2_W];
+    wire logic signed [63:0] ja_py = fa_m_data[1 +: 64];        // 记录排法 {tag3, px, py, dvalid}
+    wire logic signed [63:0] ja_px = fa_m_data[1 + 64 +: 64];
+    wire logic              ja_dv = fa_m_data[0];
+
+    wire logic [TAG2_W-1:0]  jb_t2 = fb_m_data[FBW-1 -: TAG2_W];
+    wire logic [3*16-1:0]    jb_n  = fb_m_data[3*16-1:0];
+
+    // 两个 FIFO 都非空才交给组装单元；它的 s_ready 同时是两个 FIFO 的读使能。
+    logic                    as_s_ready;
+    logic                    as_valid;
+    logic                    as_m_ready;
+    logic [13:0]             as_pid;
+    logic [7:0]              as_local;
+    logic                    as_keep;
+    logic [4*20-1:0]         as_x, as_y;
+    logic [4*32-1:0]         as_d, as_u, as_v;
+    logic [4*48-1:0]         as_ext;
+    logic                    as_slast;
+
+    wire logic join_valid = fa_m_valid && fb_m_valid;
+    wire logic join_ready = as_s_ready;
+
+    assign fa_m_ready = join_valid && join_ready;
+    assign fb_m_ready = fa_m_ready;
+
+    sru_quad_assemble #(.TW(14), .XW(20), .EXTW(48)) u_assemble (
+        .clk       (clk),
+        .rst       (rst),
+        .s_valid   (join_valid),
+        .s_ready   (as_s_ready),
+        .s_tag     (ja_t2[T2_PID_LSB +: 14]),
+        .s_ku      (ja_t2[T2_KU_LSB +: 3]),
+        .s_kv      (ja_t2[T2_KV_LSB +: 3]),
+        .s_su      (ja_t2[T2_SU_LSB +: 4]),
+        .s_sv      (ja_t2[T2_SV_LSB +: 4]),
+        .s_iu      (ja_t2[T2_IU_LSB +: 8]),
+        .s_iv      (ja_t2[T2_IV_LSB +: 8]),
+        .s_ju      (ja_t2[T2_JU_LSB +: 5]),
+        .s_jv      (ja_t2[T2_JV_LSB +: 5]),
+        .s_px_sub  (ja_px),
+        .s_py_sub  (ja_py),
+        .s_d_q     ($signed(ja_r3[DQW-1:0])),
+        .s_dvalid  (ja_dv),
+        .s_ext     (jb_n),
+        .m_valid   (as_valid),
+        .m_ready   (as_m_ready),
+        .m_tag     (as_pid),
+        .m_local   (as_local),
+        .m_keep    (as_keep),
+        .m_x       (as_x),
+        .m_y       (as_y),
+        .m_d       (as_d),
+        .m_u       (as_u),
+        .m_v       (as_v),
+        .m_ext     (as_ext),
+        .m_slast   (as_slast),
+        .err_range (err_range)
+    );
+
+    assign as_m_ready = m_ready;
+
+    assign m_valid = as_valid;
+    assign m_keep  = as_keep;
+    assign m_x     = as_x;
+    assign m_y     = as_y;
+    assign m_d     = as_d;
+    assign m_u     = as_u;
+    assign m_v     = as_v;
+    assign m_ext   = as_ext;
+    assign m_pid   = as_pid;
+    assign m_local = as_local;
+    assign m_slast = as_slast;
+
+    // ---------------------------------------------------------------- busy
+
+    assign busy = f_valid | f_busy
+                | r1p_valid | r1t_valid | vx_valid | nt_valid
+                | r2_valid | pj_valid | r3_valid
+                | (fa_cnt != '0) | (fb_cnt != '0)
+                | as_valid;
+
+    // synthesis translate_off
+    // 汇合时两路的采样点标签必须逐条相同（ju / jv / ku / kv / iu / iv / su / sv / pid）。
+    always_ff @(posedge clk) begin
+        if (!rst && join_valid && as_s_ready && (ja_t2 !== jb_t2)) begin
+            $display("QUAD_FRONT_JOIN tag a=%h b=%h", ja_t2, jb_t2);
+            $fatal(1);
+        end
+    end
+    // synthesis translate_on
+
+endmodule
+`default_nettype wire
