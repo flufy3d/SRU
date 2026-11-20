@@ -1,0 +1,347 @@
+`default_nettype none
+// 深度通路顶层 `sru_depth_pipe` 的测试平台：根面片 → 800x600 深度图（不缝合）。
+//
+// 三路输入流：
+//   lut：256 项倒数查找表（写进 DUT 的查找表写口，两处投影单元共用）；
+//   cam：1 条相机参数（focal 16、near16_ctrl 32、near16 32、width 12、height 12、
+//        g_q4 8、bspline 1），收到就锁存；
+//   in ：每个根面片一条：pid 14 无符号 + 48 个 32 位有符号视图空间控制点 p_{a}_{b}_{c}。
+// 一路输出流 out：每个像素一条，addr 32 无符号、filled 1、depth 28，共 NPIX 条。
+//
+// 流程：复位 → 装表、锁存相机 → start_clear → 等 zbuf_busy 落下 → 放行 in →
+// in 送完 → 等 idle（连续 64 拍没有数据）→ start_dump → 收完 NPIX 条 → 检查两个
+// 错误标志 → TB_DONE。打印 TB_STAT render_cycles=<放行输入到 idle 的拍数>。
+//
+// 时钟 / 复位 / 看门狗写在文件里（不用 tb_clkrst）：清空 480000 个像素加读出
+// 480000 个像素就要约 100 万拍，默认 2,000,000 拍装不下，这里放宽到 20,000,000 拍
+// （与 tb_zbuf 相同）。记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。
+
+`include "lut_vec.svh"
+`include "cam_vec.svh"
+`include "in_vec.svh"
+`include "out_vec.svh"
+
+// 控制点按 DUT 的排法拼进 s_p：p[a][b][c] 在 [((a*4+b)*3+c)*32 +: 32]。
+`define DP_CTRL(a, b, c) \
+    assign s_p[(((a)*4 + (b))*3 + (c))*32 +: 32] = \
+        src_data[IN_P_``a``_``b``_``c``_LSB +: 32];
+
+module tb_depth_pipe;
+
+    localparam int AW         = 19;
+    localparam int DW         = 28;
+    localparam int HALF_NS    = 5;             // 时钟周期 10 ns
+    localparam int RST_CYCLES = 8;
+    localparam longint unsigned TIMEOUT = 64'd20_000_000;
+
+    logic              clk;
+    logic              rst;
+    longint unsigned   cycle;
+
+    // lut 流
+    logic              lut_valid;
+    logic              lut_ready;
+    logic [LUT_RW-1:0] lut_data;
+    logic              lut_done;
+
+    // cam 流
+    logic              cam_valid;
+    logic              cam_ready;
+    logic [CAM_RW-1:0] cam_data;
+    logic              cam_done;
+
+    // in 流
+    logic              src_valid;
+    logic              src_ready;
+    logic [IN_RW-1:0]  src_data;
+    logic              src_done;
+
+    // out 流
+    logic              snk_valid;
+    logic              snk_ready;
+    logic [OUT_RW-1:0] snk_data;
+    logic              snk_done;
+    longint unsigned   sink_count;
+
+    // DUT 端口
+    logic              lut_we;
+    logic [7:0]        lut_addr;
+    logic [9:0]        lut_wdata;
+
+    logic [15:0]       cam_focal;
+    logic [31:0]       cam_near16_ctrl;
+    logic [31:0]       cam_near16;
+    logic [11:0]       cam_width;
+    logic [11:0]       cam_height;
+    logic [7:0]        cfg_g_q4;
+    logic              cfg_bspline;
+
+    logic              start_clear;
+    logic              start_dump;
+    logic              zbuf_busy;
+    logic              idle;
+
+    logic              s_valid;
+    logic              s_ready;
+    logic [13:0]       s_pid;
+    logic [48*32-1:0]  s_p;
+
+    logic              m_valid;
+    logic              m_ready;
+    logic [AW-1:0]     m_addr;
+    logic              m_filled;
+    logic [DW-1:0]     m_depth;
+    logic              m_last;
+
+    logic              err_overflow;
+    logic              err_range;
+
+    logic              run;           // 查找表、相机参数与清空都就绪后才放行 in 流
+    longint unsigned   render_start;
+    longint unsigned   render_cycles;
+
+    // ---- 时钟 / 复位 / 周期 / 看门狗 ----
+    initial begin
+        clk = 1'b0;
+        forever #(HALF_NS) clk = ~clk;
+    end
+
+    initial begin
+        rst = 1'b1;
+        repeat (RST_CYCLES) @(negedge clk);
+        rst = 1'b0;
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cycle <= 64'd0;
+        end else begin
+            cycle <= cycle + 64'd1;
+            if (cycle >= TIMEOUT) begin
+                $display("TB_TIMEOUT cycle=%0d", cycle);
+                $fatal(1);
+            end
+        end
+    end
+
+    // ---- 查找表流：写口不会反压，valid 即写 ----
+    vec_source #(.RB(LUT_RB), .ARG("lut"), .SALT(2)) lut_src (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (lut_valid),
+        .ready (lut_ready),
+        .data  (lut_data),
+        .done  (lut_done)
+    );
+
+    assign lut_ready = 1'b1;
+    assign lut_we    = lut_valid;
+    assign lut_addr  = lut_data[LUT_ADDR_LSB +: LUT_ADDR_W];
+    assign lut_wdata = lut_data[LUT_DATA_LSB +: LUT_DATA_W];
+
+    // ---- 相机流：1 条记录，收到就锁存 ----
+    vec_source #(.RB(CAM_RB), .ARG("cam"), .SALT(3)) cam_src (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (cam_valid),
+        .ready (cam_ready),
+        .data  (cam_data),
+        .done  (cam_done)
+    );
+
+    assign cam_ready = 1'b1;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            cam_focal       <= 16'd0;
+            cam_near16_ctrl <= 32'd0;
+            cam_near16      <= 32'd0;
+            cam_width       <= 12'd0;
+            cam_height      <= 12'd0;
+            cfg_g_q4        <= 8'd0;
+            cfg_bspline     <= 1'b0;
+        end else if (cam_valid) begin
+            cam_focal       <= cam_data[CAM_FOCAL_LSB +: CAM_FOCAL_W];
+            cam_near16_ctrl <= cam_data[CAM_NEAR16_CTRL_LSB +: CAM_NEAR16_CTRL_W];
+            cam_near16      <= cam_data[CAM_NEAR16_LSB +: CAM_NEAR16_W];
+            cam_width       <= cam_data[CAM_WIDTH_LSB +: CAM_WIDTH_W];
+            cam_height      <= cam_data[CAM_HEIGHT_LSB +: CAM_HEIGHT_W];
+            cfg_g_q4        <= cam_data[CAM_G_Q4_LSB +: CAM_G_Q4_W];
+            cfg_bspline     <= cam_data[CAM_BSPLINE_LSB +: CAM_BSPLINE_W];
+        end
+    end
+
+    // ---- 数据流：run 之前不放行（valid 压 0、ready 压 0，源会保持第一条记录） ----
+    vec_source #(.RB(IN_RB), .ARG("in"), .SALT(0)) src (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (src_valid),
+        .ready (src_ready),
+        .data  (src_data),
+        .done  (src_done)
+    );
+
+    assign s_valid   = src_valid && run;
+    assign src_ready = s_ready && run;
+    assign s_pid     = src_data[IN_PID_LSB +: 14];
+
+    `DP_CTRL(0, 0, 0)
+    `DP_CTRL(0, 0, 1)
+    `DP_CTRL(0, 0, 2)
+    `DP_CTRL(0, 1, 0)
+    `DP_CTRL(0, 1, 1)
+    `DP_CTRL(0, 1, 2)
+    `DP_CTRL(0, 2, 0)
+    `DP_CTRL(0, 2, 1)
+    `DP_CTRL(0, 2, 2)
+    `DP_CTRL(0, 3, 0)
+    `DP_CTRL(0, 3, 1)
+    `DP_CTRL(0, 3, 2)
+    `DP_CTRL(1, 0, 0)
+    `DP_CTRL(1, 0, 1)
+    `DP_CTRL(1, 0, 2)
+    `DP_CTRL(1, 1, 0)
+    `DP_CTRL(1, 1, 1)
+    `DP_CTRL(1, 1, 2)
+    `DP_CTRL(1, 2, 0)
+    `DP_CTRL(1, 2, 1)
+    `DP_CTRL(1, 2, 2)
+    `DP_CTRL(1, 3, 0)
+    `DP_CTRL(1, 3, 1)
+    `DP_CTRL(1, 3, 2)
+    `DP_CTRL(2, 0, 0)
+    `DP_CTRL(2, 0, 1)
+    `DP_CTRL(2, 0, 2)
+    `DP_CTRL(2, 1, 0)
+    `DP_CTRL(2, 1, 1)
+    `DP_CTRL(2, 1, 2)
+    `DP_CTRL(2, 2, 0)
+    `DP_CTRL(2, 2, 1)
+    `DP_CTRL(2, 2, 2)
+    `DP_CTRL(2, 3, 0)
+    `DP_CTRL(2, 3, 1)
+    `DP_CTRL(2, 3, 2)
+    `DP_CTRL(3, 0, 0)
+    `DP_CTRL(3, 0, 1)
+    `DP_CTRL(3, 0, 2)
+    `DP_CTRL(3, 1, 0)
+    `DP_CTRL(3, 1, 1)
+    `DP_CTRL(3, 1, 2)
+    `DP_CTRL(3, 2, 0)
+    `DP_CTRL(3, 2, 1)
+    `DP_CTRL(3, 2, 2)
+    `DP_CTRL(3, 3, 0)
+    `DP_CTRL(3, 3, 1)
+    `DP_CTRL(3, 3, 2)
+
+    // ---- 被测顶层 ----
+    sru_depth_pipe #(.NPIX(480000), .AW(AW)) dut (
+        .clk             (clk),
+        .rst             (rst),
+        .lut_we          (lut_we),
+        .lut_addr        (lut_addr),
+        .lut_wdata       (lut_wdata),
+        .cam_focal       (cam_focal),
+        .cam_near16_ctrl (cam_near16_ctrl),
+        .cam_near16      (cam_near16),
+        .cam_width       (cam_width),
+        .cam_height      (cam_height),
+        .cfg_g_q4        (cfg_g_q4),
+        .cfg_bspline     (cfg_bspline),
+        .start_clear     (start_clear),
+        .start_dump      (start_dump),
+        .zbuf_busy       (zbuf_busy),
+        .idle            (idle),
+        .s_valid         (s_valid),
+        .s_ready         (s_ready),
+        .s_pid           (s_pid),
+        .s_p             (s_p),
+        .m_valid         (m_valid),
+        .m_ready         (m_ready),
+        .m_addr          (m_addr),
+        .m_filled        (m_filled),
+        .m_depth         (m_depth),
+        .m_last          (m_last),
+        .err_overflow    (err_overflow),
+        .err_range       (err_range)
+    );
+
+    // ---- 输出记录：addr(32 无符号) filled(1) depth(28) ----
+    // 不足一字节的字段在字节槽里右对齐（与 tb_zbuf 相同）。
+    always_comb begin
+        snk_data = '0;
+        snk_data[OUT_ADDR_LSB   +: OUT_ADDR_W]   = 32'(m_addr);
+        snk_data[OUT_FILLED_LSB +: OUT_FILLED_W] = m_filled;
+        snk_data[OUT_DEPTH_LSB  +: OUT_DEPTH_W]  = m_depth;
+    end
+
+    assign snk_valid = m_valid;
+    assign m_ready   = snk_ready;
+
+    vec_sink #(.RB(OUT_RB), .ARG("out"), .SALT(1)) sink (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (snk_valid),
+        .ready (snk_ready),
+        .data  (snk_data),
+        .done  (snk_done),
+        .count (sink_count)
+    );
+
+    // ---- 帧控制 ----
+    task automatic wait_busy_high();
+        do @(posedge clk); while (!zbuf_busy);
+    endtask
+
+    task automatic wait_busy_low();
+        do @(posedge clk); while (zbuf_busy);
+    endtask
+
+    initial begin
+        run           = 1'b0;
+        start_clear   = 1'b0;
+        start_dump    = 1'b0;
+        render_start  = 0;
+        render_cycles = 0;
+
+        wait (rst == 1'b0);
+        repeat (2) @(posedge clk);
+
+        // 1) 清空 z-buffer（存储器没有初值）
+        start_clear = 1'b1;
+        @(posedge clk);
+        start_clear = 1'b0;
+        wait_busy_high();
+        wait_busy_low();
+
+        // 2) 查找表与相机参数都装好之后放行 in 流
+        wait (lut_done && cam_done);
+        render_start = cycle;
+        run = 1'b1;
+
+        // 3) in 送完，再等整条通路排空（idle 连续 64 拍）
+        wait (src_done);
+        wait (idle);
+        render_cycles = cycle - render_start;
+
+        // 4) 读出深度图
+        start_dump = 1'b1;
+        @(posedge clk);
+        start_dump = 1'b0;
+        wait (snk_done);
+
+        repeat (200) @(posedge clk);
+        sink.close();
+        if (err_overflow || err_range) begin
+            $display("TB_PIPE_ERROR overflow=%0b range=%0b", err_overflow, err_range);
+            $fatal(1);
+        end
+        $display("TB_STAT render_cycles=%0d", render_cycles);
+        $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
+        $finish;
+    end
+
+endmodule
+
+`undef DP_CTRL
+`default_nettype wire
