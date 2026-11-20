@@ -2,7 +2,7 @@
 
 覆盖：
 - `sru/dsm.py` 的默认节点数是 8（DEFAULT_NODES / DSMParams / compress 默认值）；
-- `sru/lighting.render_lit` 的默认值是 dsm / N=8 / 1024² / 偏移 4 LSB / 2×2 双线性；
+- `sru/lighting.render_lit` 的默认值是 dsm / N=8 / 1024² / 偏移 4 LSB / 2×2 双线性 / 颜色模式；
 - `shadow=None` 时与直接调 `shade.shade` 逐位相同（新入口没有偷偷改着色）；
 - `shadow="dsm"` 能出图、返回中间量；同一输入走缓存时结果逐位相同；
 - CPU / CUDA 的 `render_lit` 输出逐位相同（无 CUDA 跳过）。
@@ -75,9 +75,9 @@ def test_render_lit_defaults():
     assert sig.parameters["res"].default == 1024
     assert sig.parameters["bias_lsb"].default == 4
     assert sig.parameters["bilinear"].default is True
-    # 颜色贴图在填充阶段采样（已定事项第 40 条）：实现了，但默认不启用——
-    # 深度并列的裁决键低 16 位从 u8v8 变成 RGB565，实测脸部机位有 1 个像素翻转。
-    assert sig.parameters["bind_color"].default is False
+    # 颜色贴图在填充阶段采样（已定事项第 40 条）：2026-11-20 用户看过脸部机位
+    # 1 个像素的差别后决定默认启用（深度并列的裁决键低 16 位从 u8v8 变成 RGB565）。
+    assert sig.parameters["bind_color"].default is True
 
 
 def test_render_lit_bind_color_vs_parameter_mode():
@@ -109,6 +109,49 @@ def test_render_lit_bind_color_vs_parameter_mode():
                           b.frame.gbuffer >> np.uint64(16))
     # 200×150 实测 1 个像素（107,30）不同
     assert np.count_nonzero(np.any(a.rgb != b.rgb, axis=-1)) <= 1
+
+
+def test_render_lit_default_is_color_mode():
+    """默认（不传 `bind_color`）就是颜色模式；显式 False 仍是参数模式。"""
+    asset, ctrl, cam, cmap = tiny_asset()
+    kw = dict(disp_map=None, color_map=cmap, shadow=None)
+    default = lighting.render_lit(asset, ctrl, cam, **kw)
+    bound = lighting.render_lit(asset, ctrl, cam, bind_color=True, **kw)
+    param = lighting.render_lit(asset, ctrl, cam, bind_color=False, **kw)
+    assert default.stats["color_bound"] is True
+    assert bound.stats["color_bound"] is True
+    assert param.stats["color_bound"] is False
+    assert np.array_equal(default.rgb, bound.rgb)
+    assert np.array_equal(default.frame.gbuffer, bound.frame.gbuffer)
+    # 贴图是纯白，两种模式算出的颜色相同（差别只在 G-buffer 低 16 位的语义）。
+    assert np.array_equal(default.rgb, param.rgb)
+    assert np.array_equal(default.frame.depth, param.frame.depth)
+
+
+def test_render_lit_without_color_map_is_parameter_mode():
+    """没有颜色贴图时不绑颜色：`color_bound` 为假，帧与直接调 core 逐位相同。"""
+    from sru.core import golden, quantize
+
+    asset, ctrl, cam, cmap = tiny_asset()
+    # `render_lit` 一直要求 color_map（默认值改动前后都是同一个 ValueError），
+    # 不会因为 bind_color 默认 True 就静默改变这一点。
+    dm = np.zeros((int(asset.num_patches), 2, 2), dtype=np.int64)
+    for kwargs in ({}, {"bind_color": False}):
+        with pytest.raises(ValueError):
+            lighting.render_lit(asset, ctrl, cam, shadow=None, disp_map=dm,
+                                color_map=None, **kwargs)
+    param = lighting.render_lit(asset, ctrl, cam, disp_map=None, color_map=cmap,
+                                shadow=None, bind_color=False)
+    plain = golden.render_stencil(
+        ctrl, asset.patch_neighbors, asset.patch_row_template,
+        asset.patch_row_local, asset.stencil_weights,
+        quantize.quantize_camera(cam, rate=1.0),
+        stencil_frac_bits=int(asset.stencil_frac_bits),
+        double_sided=np.asarray(asset.patch_double_sided),
+        flip=np.asarray(asset.patch_flip), visibility="microquad")
+    assert plain.color_bound is False
+    assert np.array_equal(plain.gbuffer, param.frame.gbuffer)
+    assert np.array_equal(plain.depth, param.frame.depth)
 
 
 def test_no_shadow_matches_direct_shade():
