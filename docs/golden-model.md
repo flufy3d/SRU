@@ -180,10 +180,10 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
 
 **改了哪些函数。**
 
-- `sru/core/fill.py::_resolve`：整批向量化地给每条写入算 G-buffer 字。CPU 路径的排序键从
-  `(pixel, depth, seq)` 改为 `(pixel, depth, word, seq)`；键全部统一成 `uint64`——int64 与
-  uint64 混用会被 numpy 提升为 float64（53 位尾数），字只差几十也会被当成相等。
-  GPU 路径在「每像素最小深度」之后、「最小子片号」之前插入「候选里取最小字」。
+- `sru/core/fill.py::_resolve`：CPU 路径先按 `(pixel, depth, seq)` 排序，只对「同一像素、深度并列最小且不止一条」的写入
+  算 G-buffer 字，在并列组内按 `(word, seq)` 选赢家（茶壶整帧只有 2 个这样的像素，圆环 7 个）。比较字时键统一成 `uint64`——
+  int64 与 uint64 混用会被 numpy 提升为 float64（53 位尾数），字只差几十也会被当成相等。
+  GPU 路径在「每像素最小深度」之后、「最小子片号」之前插入「候选里取最小字」（没有 CuPy，未实测）。
 - `sru/core/fill.py::_render_incremental`：按桶合并时维护运行中的 `word_buf`（uint64），
   深度相等时按字比较；掩码在更新 `depth_buf` / `word_buf` 之前算好。只对
   `flat == depth_buf` 的像素算 `word_new`（其余像素的字不参与裁决）。
@@ -200,7 +200,7 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
 .venv/Scripts/python.exe -m pytest -q
 ```
 
-**实测（2026-11-20，建模机 Windows 11；改前改后在同一轮里连续跑）。**
+**实测（2026-11-20，FPGA 机；当时机器上同时有 Quartus 编译和别的仿真在跑，耗时波动约 ±20%）。**
 
 | 项 | 改前 | 改后 |
 |---|---|---|
@@ -209,10 +209,8 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
 | 茶壶 800×600，`gbuffer` 不同的像素 | — | 1 / 480 000 |
 | 圆环 800×600，`depth` 不同的像素 | — | 0 / 480 000 |
 | 圆环 800×600，`gbuffer` 不同的像素 | — | 2 / 480 000 |
-| 茶壶 800×600 每帧渲染（3 次取最小，两轮） | 1.10 / 1.12 s | 1.33 / 1.34 s |
-| 圆环 800×600 每帧渲染（3 次取最小，两轮） | 2.18 / 2.19 s | 2.61 / 2.67 s |
-| `_resolve`（茶壶 262 652 条写入） | 0.091 s | 0.191 s |
-| `_resolve`（圆环 497 354 条写入） | 0.184 s | 0.369 s |
+| 茶壶 800×600 每帧渲染（5 次取最小，改前改后交替跑两轮） | 1.43 / 1.40 s | 1.34 / 1.60 s |
+| 圆环 800×600 每帧渲染（同上） | 2.81 / 2.97 s | 2.63 / 3.47 s |
 
 3 个变化的像素逐个核对过：深度完全相同，新的字恰为该像素全部候选写入里的最小字（茶壶 1 个、
 圆环 2 个，都是重合表面/缝合边上的并列写入）。其余 479 997 个像素逐位不变。
@@ -220,8 +218,8 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
 单遍增量 Hi-Z 与不剔除的差（800×600，`hiz_level="patch"`，茶壶/圆环）：深度图都是 0 个像素；
 G-buffer 改前是 0 / 4 个像素，改后都是 0。新增测试锁定的就是这一点。
 
-整帧慢约 20%，全部来自新建的「逐写算字」：茶壶 262 652 条写入的 `_pack_gbuffer` 约 0.10 s，
-圆环约 0.19 s；排序键多一列没有可测开销（uint64 四键与 int64 三键同量级）。全量测试总时间不变。
+出图耗时改前改后的差别在测量噪声之内（上表两轮互有快慢）。第一版实现给每条写入都算字，整帧慢约 20%
+（茶壶 1.10 → 1.33 s），改成只给并列像素算字后这部分开销消失。机器空闲时没有重测；茶壶「1 秒内」的参考速度当时测不出来。
 
 **新增测试**（都在已有文件里）：
 
@@ -230,8 +228,8 @@ G-buffer 改前是 0 / 4 个像素，改后都是 0。新增测试锁定的就�
   forward_depth=4`，结果全部相同且等于「每地址取 `(depth, payload)` 字典序最小」。
 - `tests/test_fill_microquad.py::test_incremental_hiz_bitwise_matches_no_hiz`：茶壶 200×150，
   `hiz_mode="incremental", hiz_block=8` 与 `hiz_block=0` 的深度图、G-buffer 逐位相同。
-- `tests/test_fill_microquad.py::test_microquad_patch_order_permutation_bitwise`：同一场景面片提交
-  顺序随机置换，深度图、G-buffer 逐位相同。
+- `tests/test_fill_microquad.py::test_microquad_patch_order_permutation_bitwise`：同一个面片提交两次（几何重合、片号不同），
+  交换提交顺序，深度图、G-buffer 逐位相同（旧规则下 2116 个像素随顺序翻转）。
 - `tests/test_fill_microquad.py::test_resolve_tie_picks_smallest_gbuffer_word`：4 条写入落在同一像素、
   同深度、字只差 1–4（只差 v8），4 种排列各调一次 `_resolve`，赢家都是最小字。这条同时锁住
   「键必须是全 uint64」：改回混合 dtype 时 float64 提升会把它变成按 `seq` 裁决，测试会失败。
@@ -243,3 +241,17 @@ G-buffer 改前是 0 / 4 个像素，改后都是 0。新增测试锁定的就�
 - 点采样路径仍是旧规则，与 0.7.0 的硬件契约不一致，只作历史对照（`visibility="point"`）。
 - 逐写算字让整帧慢约 20%；没有做「只给最小深度候选算字」之类的优化。
 
+
+
+**验证时做的破坏实验（2026-11-20）。** 把 `_resolve` 退回「相等时先发射者胜」，`test_microquad_patch_order_permutation_bitwise` 与
+`test_resolve_tie_picks_smallest_gbuffer_word` 失败；去掉 `ZBufferModel` 的载荷比较，`test_zbuffer_model_tie_is_order_independent` 失败。
+
+## 11. 金模型里还在用浮点的两处（2026-11-20 记录，未改）
+
+`AGENTS.md` 规定 `sru/` 里对应硬件的运算只用整数。写 RTL 接口时读到两处例外，结果是整数语义，但实现走了浮点：
+
+- `sru/core/golden.py::view_transform` 的 CPU 路径：`np.rint(acc / 4096.0)`（半到偶）。`acc` 小于 2^53 时与整数版逐位相同；
+  同一函数的 GPU 分支已经是纯整数写法。RTL 按「乘加后除以 2^12、半到偶舍入」做。
+- `sru/core/golden.py::_estimate_lengths_batch`：用 `np.inf` 作可见包围盒最小 / 最大值的哨兵。
+
+两处都没有改，等用户决定要不要改成纯整数（改了要重新核对基线）。
