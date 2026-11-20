@@ -46,4 +46,5 @@ python tools/evaluate_bake.py --shots upper
 | `capture_server.py` | 查看器 capture 接收端 |
 | `export_motion_clip.py` | 片段导出给查看器 |
 | `inventory_vrm.py` | VRM 清点 |
+| `rtl_sim.py` | RTL 仿真入口：导出向量 → vlog 编译 → vsim 仿真 → 逐位比较（Questa 串行） |
 | `cage/` | 从 VRM 重建控制笼（`build.py` 主入口，`rd.py` / `components.py` / `alloc.py` / `audit.py`） |
