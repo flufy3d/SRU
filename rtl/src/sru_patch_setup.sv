@@ -26,20 +26,21 @@
 
 module sru_patch_setup
     import sru_pkg::*;
+#(parameter int TW = 32)                                 // 标签位宽（顶层串联时带局部原点与子片位置）
 (
     input  wire logic                           clk,
     input  wire logic                           rst,
     // 上游：每个子片一条
     input  wire logic                           s_valid,
     output logic                                s_ready,
-    input  wire logic [31:0]                    s_tag,     // 原样带到输出（片号等）
+    input  wire logic [TW-1:0]                  s_tag,     // 原样带到输出（片号等）
     input  wire logic [2:0]                     s_ku,      // 1..4
     input  wire logic [2:0]                     s_kv,      // 1..4
     input  wire logic [48*48-1:0]               s_ctrl,    // P[a][b][c]，48 位有符号
     // 下游：接 sru_fd_dicer 的 s_*
     output logic                                m_valid,
     input  wire logic                           m_ready,
-    output logic [31:0]                         m_tag,
+    output logic [TW-1:0]                       m_tag,
     output logic [2:0]                          m_ku,
     output logic [2:0]                          m_kv,
     output logic [48*DICER_REG_BITS-1:0]        m_d        // 排法与 sru_fd_dicer 的 s_d 相同
@@ -140,7 +141,7 @@ module sru_patch_setup
     // ---------------------------------------------------------------- 流水线寄存器
 
     logic                       q1_valid, q2_valid, q3_valid, q4_valid;
-    logic [31:0]                q1_tag, q2_tag, q3_tag, q4_tag;
+    logic [TW-1:0]              q1_tag, q2_tag, q3_tag, q4_tag;
     logic [2:0]                 q1_ku, q1_kv, q2_ku, q2_kv, q3_ku, q3_kv, q4_ku, q4_kv;
     logic signed [P_W-1:0]      q1_a [4][4][3];   // [i][b][c]
     logic signed [P_W-1:0]      q2_e [4][4][3];   // [i][b][c]
