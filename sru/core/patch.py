@@ -134,6 +134,36 @@ def required_bits(ctrl_max_abs: int, ku: int, kv: int, basis: str = "bspline") -
     return bound.bit_length() + 1
 
 
+def fd_init_state(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline") -> np.ndarray:
+    """控制点 (N,4,4,C) -> t=0 处的差分初值 d (N,4,4,C)。
+
+    d[n, i, j, c]：u 方向第 i 阶差分的 v 方向第 j 阶差分，整体放大 fd_scale(ku, kv)。
+    位宽不超过 63 位时是 int64，否则是 object（Python 大整数）。
+    """
+    ctrl = np.asarray(ctrl)
+    if not (np.issubdtype(ctrl.dtype, np.integer) or ctrl.dtype == object):
+        raise TypeError("fd_init_state() 只接受整数控制点；先做定点量化")
+    if ctrl.ndim != 4 or ctrl.shape[1:3] != (4, 4):
+        raise ValueError("ctrl 形状必须是 (N, 4, 4, C)")
+    max_abs = int(max(abs(int(ctrl.max())), abs(int(ctrl.min())))) if ctrl.size else 0
+    dtype = np.int64 if required_bits(max_abs, ku, kv, basis) <= 63 else object
+
+    m = _basis_matrix(basis).astype(object)
+    eu = fd_init_matrix(ku)
+    ev = fd_init_matrix(kv)
+    mu = (eu @ m).astype(object)
+    mv = (ev @ m).astype(object)
+    # 用两次矩阵乘法（BLAS）替代 einsum，加速大批量子片。
+    if dtype != object:
+        N, _, _, C = ctrl.shape
+        ctrl_r = np.asarray(ctrl).astype(dtype).transpose(0, 3, 1, 2).reshape(N * C, 4, 4)
+        mu64 = np.asarray(mu).astype(dtype)
+        mv64 = np.asarray(mv).astype(dtype)
+        d_r = mu64 @ ctrl_r @ mv64.T
+        return d_r.reshape(N, C, 4, 4).transpose(0, 2, 3, 1).astype(dtype)
+    return np.einsum("ia,nabc,jb->nijc", mu, ctrl.astype(object), mv).astype(dtype)
+
+
 def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline", tangents: bool = False):
     if tangents:
         return dice_with_tangents(ctrl, ku, kv, basis=basis)
@@ -149,30 +179,10 @@ def dice(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline", tangents: b
     if ctrl.ndim != 4 or ctrl.shape[1:3] != (4, 4):
         raise ValueError("ctrl 形状必须是 (N, 4, 4, C)")
     n, _, _, c = ctrl.shape
-    max_abs = int(max(abs(int(ctrl.max())), abs(int(ctrl.min())))) if ctrl.size else 0
-    dtype = np.int64 if required_bits(max_abs, ku, kv, basis) <= 63 else object
-
-    m = _basis_matrix(basis).astype(object)
-    eu = fd_init_matrix(ku)
-    ev = fd_init_matrix(kv)
-    mu = (eu @ m).astype(object)
-    mv = (ev @ m).astype(object)
-    ctrl_o = ctrl.astype(object)
-    # d[n, i, j, c]：u 方向第 i 阶差分的 v 方向第 j 阶差分。
-    # 用两次矩阵乘法（BLAS）替代 einsum，加速大批量子片。
-    if dtype != object:
-        # int/float fast path
-        N, _, _, C = ctrl.shape
-        ctrl_r = np.asarray(ctrl).astype(dtype).transpose(0, 3, 1, 2).reshape(N * C, 4, 4)
-        mu64 = np.asarray(mu).astype(dtype)
-        mv64 = np.asarray(mv).astype(dtype)
-        d_r = mu64 @ ctrl_r @ mv64.T
-        d = d_r.reshape(N, C, 4, 4).transpose(0, 2, 3, 1).astype(dtype)
-    else:
-        d = np.einsum("ia,nabc,jb->nijc", mu, ctrl_o, mv).astype(dtype)
+    d = fd_init_state(ctrl, ku, kv, basis)
 
     nu, nv = 1 << ku, 1 << kv
-    out = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
+    out = np.empty((n, nv + 1, nu + 1, c), dtype=d.dtype)
     for j in range(nv + 1):
         row = d[:, :, 0, :].copy()  # (N, 4, C)：本行的 f, du1, du2, du3
         for i in range(nu + 1):
@@ -379,30 +389,12 @@ def dice_with_tangents(ctrl: np.ndarray, ku: int, kv: int, basis: str = "bspline
     if ctrl.ndim != 4 or ctrl.shape[1:3] != (4, 4):
         raise ValueError("ctrl 形状必须是 (N, 4, 4, C)")
     n, _, _, c = ctrl.shape
-    max_abs = int(max(abs(int(ctrl.max())), abs(int(ctrl.min())))) if ctrl.size else 0
-    dtype = np.int64 if required_bits(max_abs, ku, kv, basis) <= 63 else object
-
-    m = _basis_matrix(basis).astype(object)
-    eu = fd_init_matrix(ku)
-    ev = fd_init_matrix(kv)
-    mu = (eu @ m).astype(object)
-    mv = (ev @ m).astype(object)
-    ctrl_o = ctrl.astype(object)
-
-    if dtype != object:
-        N, _, _, C = ctrl.shape
-        ctrl_r = np.asarray(ctrl).astype(dtype).transpose(0, 3, 1, 2).reshape(N * C, 4, 4)
-        mu64 = np.asarray(mu).astype(dtype)
-        mv64 = np.asarray(mv).astype(dtype)
-        d_r = mu64 @ ctrl_r @ mv64.T
-        d = d_r.reshape(N, C, 4, 4).transpose(0, 2, 3, 1).astype(dtype)
-    else:
-        d = np.einsum("ia,nabc,jb->nijc", mu, ctrl_o, mv).astype(dtype)
+    d = fd_init_state(ctrl, ku, kv, basis)
 
     nu, nv = 1 << ku, 1 << kv
-    pos = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
-    du = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
-    dv = np.empty((n, nv + 1, nu + 1, c), dtype=dtype)
+    pos = np.empty((n, nv + 1, nu + 1, c), dtype=d.dtype)
+    du = np.empty((n, nv + 1, nu + 1, c), dtype=d.dtype)
+    dv = np.empty((n, nv + 1, nu + 1, c), dtype=d.dtype)
 
     for j in range(nv + 1):
         row = d[:, :, 0, :].copy()
