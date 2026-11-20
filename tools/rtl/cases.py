@@ -90,6 +90,159 @@ def _stream_reg_export(params: dict) -> tuple[list[Stream], list[Stream]]:
     return [stream_in], [stream_out]
 
 
+# --------------------------------------------------------------------------- fd_dicer
+
+_FD_DICER_REG_BITS = 48
+_FD_DICER_TAN_BITS = 52
+
+FD_DICER_IN_FIELDS = [
+    Field("tag", 32, False),
+    Field("ku", 3, False),
+    Field("kv", 3, False),
+] + [Field(f"d_{i}_{j}_{c}", _FD_DICER_REG_BITS, True)
+     for i in range(4) for j in range(4) for c in range(3)]
+
+FD_DICER_OUT_FIELDS = [
+    Field("tag", 32, False),
+    Field("iu", 5, False),
+    Field("iv", 5, False),
+    Field("last", 1, False),
+] + [Field(name, _FD_DICER_REG_BITS, True) for name in ("px", "py", "pz")] + [
+    Field(name, _FD_DICER_TAN_BITS, True) for name in
+    ("dux", "duy", "duz", "dvx", "dvy", "dvz")
+]
+
+FD_DICER_SOURCE_IN = "sru.core.patch.fd_init_state"
+FD_DICER_SOURCE_OUT = "sru.core.patch.dice_with_tangents"
+
+
+def _fd_dicer_pieces():
+    """两个场景的全部子片：局部原点、相对控制点、每片的 (ku, kv)。
+
+    返回 (rel (P,4,4,3) int64, ks 列表，元素是 (ku,kv) 或 None（位宽不够、跳过）)。
+    """
+    from sru.core import golden, patch, quantize
+    from sru.scene.raster import Camera, look_at
+    from sru.scene.scenes import teapot, torus
+
+    cam = Camera(width=800, height=600,
+                 view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    blocks = []
+    for scene in (teapot(), torus()):
+        ctrl_q, index, basis = quantize.quantize_scene(scene)
+        cam_q = quantize.quantize_camera(cam, rate=1.0)
+        ctrl_view = golden.view_transform(ctrl_q, np.asarray(cam_q.view))
+        if basis == "bspline":
+            blocks.append(patch.bspline_to_bezier_int(ctrl_view[index] * golden.BSPLINE_SCALE))
+        else:
+            blocks.append(np.ascontiguousarray(ctrl_view[index], dtype=np.int64))
+    pc = np.concatenate(blocks, axis=0)
+    count = pc.shape[0]
+    flat = pc.reshape(count, -1, 3)
+    origin = (flat.min(axis=1) + flat.max(axis=1)) // 2
+    rel = pc - origin[:, None, None, :]
+    max_abs = np.abs(rel).reshape(count, -1).max(axis=1)
+
+    ks: list = []
+    for pos in range(count):
+        combo = pos % 16
+        ku, kv = 1 + combo % 4, 1 + combo // 4
+        bits = int(max_abs[pos])
+        while patch.required_bits(bits, ku, kv, "bezier") > _FD_DICER_REG_BITS and (ku > 1 or kv > 1):
+            if ku >= kv:
+                ku -= 1
+            else:
+                kv -= 1
+        if patch.required_bits(bits, ku, kv, "bezier") > _FD_DICER_REG_BITS:
+            ks.append(None)
+        else:
+            ks.append((ku, kv))
+    return rel, ks
+
+
+def _fd_dicer_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """切分器向量：每片一条输入（差分初值），每个采样点一条期望输出（位置 + 两个切向量）。
+
+    输入输出都必须走金模型函数，期望值不在导出脚本里重算。
+    """
+    from sru.core import patch
+
+    n_max = int(params["n"])
+    rel, ks = _fd_dicer_pieces()
+    total = rel.shape[0]
+    sel = list(range(total)) if n_max <= 0 else list(range(min(n_max, total)))
+    pieces = [(pos, ks[pos]) for pos in sel if ks[pos] is not None]
+    skipped = len(sel) - len(pieces)
+    print(f"fd_dicer 向量：片数 {len(pieces)}，跳过（位宽 > {_FD_DICER_REG_BITS}）{skipped}"
+          f"（候选 {len(sel)}，场景共 {total} 片）", flush=True)
+    if not pieces:
+        raise ValueError(
+            f"没有可切分的片：候选 {len(sel)} 片的切分寄存器都超过 {_FD_DICER_REG_BITS} 位")
+
+    # 按 (ku, kv) 分组整批调用金模型函数，再按片号顺序排回去。
+    groups: dict = {}
+    for slot, (pos, ks_pos) in enumerate(pieces):
+        groups.setdefault(ks_pos, []).append(slot)
+
+    count = len(pieces)
+    d_all = np.zeros((count, 4, 4, 3), dtype=np.int64)
+    pos_parts: list = [None] * count
+    du_parts: list = [None] * count
+    dv_parts: list = [None] * count
+    for (ku, kv), slots in groups.items():
+        idxs = [pieces[slot][0] for slot in slots]
+        ctrl = rel[idxs]
+        d_all[slots] = patch.fd_init_state(ctrl, ku, kv, basis="bezier")
+        pos, du, dv = patch.dice_with_tangents(ctrl, ku, kv, basis="bezier")
+        for m, slot in enumerate(slots):
+            pos_parts[slot] = np.asarray(pos[m]).reshape(-1, 3)
+            du_parts[slot] = np.asarray(du[m]).reshape(-1, 3)
+            dv_parts[slot] = np.asarray(dv[m]).reshape(-1, 3)
+
+    pos_all = np.concatenate(pos_parts, axis=0)
+    du_all = np.concatenate(du_parts, axis=0)
+    dv_all = np.concatenate(dv_parts, axis=0)
+
+    tag_col = np.concatenate([np.full(len(pos_parts[slot]), pieces[slot][0], dtype=np.int64)
+                              for slot in range(count)])
+    iu_parts, iv_parts, last_parts = [], [], []
+    for slot in range(count):
+        ku, kv = pieces[slot][1]
+        nu, nv = 1 << ku, 1 << kv
+        iu_parts.append(np.tile(np.arange(nu + 1, dtype=np.int64), nv + 1))
+        iv_parts.append(np.repeat(np.arange(nv + 1, dtype=np.int64), nu + 1))
+        last = np.zeros((nv + 1) * (nu + 1), dtype=np.int64)
+        last[-1] = 1
+        last_parts.append(last)
+    iu_col = np.concatenate(iu_parts)
+    iv_col = np.concatenate(iv_parts)
+    last_col = np.concatenate(last_parts)
+
+    in_cols = {"tag": np.array([pieces[slot][0] for slot in range(count)], dtype=np.int64),
+               "ku": np.array([pieces[slot][1][0] for slot in range(count)], dtype=np.int64),
+               "kv": np.array([pieces[slot][1][1] for slot in range(count)], dtype=np.int64)}
+    for i in range(4):
+        for j in range(4):
+            for c in range(3):
+                in_cols[f"d_{i}_{j}_{c}"] = d_all[:, i, j, c]
+
+    out_cols = {
+        "tag": tag_col,
+        "iu": iu_col,
+        "iv": iv_col,
+        "last": last_col,
+        "px": pos_all[:, 0], "py": pos_all[:, 1], "pz": pos_all[:, 2],
+        "dux": du_all[:, 0], "duy": du_all[:, 1], "duz": du_all[:, 2],
+        "dvx": dv_all[:, 0], "dvy": dv_all[:, 1], "dvz": dv_all[:, 2],
+    }
+
+    stream_in = Stream(arg="in", fields=list(FD_DICER_IN_FIELDS),
+                       columns=in_cols, source=FD_DICER_SOURCE_IN)
+    stream_out = Stream(arg="out", fields=list(FD_DICER_OUT_FIELDS),
+                        columns=out_cols, source=FD_DICER_SOURCE_OUT, mode="ordered")
+    return [stream_in], [stream_out]
+
+
 CASES: dict[str, Case] = {
     "stream_reg": Case(
         name="stream_reg",
@@ -103,5 +256,19 @@ CASES: dict[str, Case] = {
         ],
         export=_stream_reg_export,
         default_n=2000,
+    ),
+    "fd_dicer": Case(
+        name="fd_dicer",
+        top="tb_fd_dicer",
+        sources=[
+            "rtl/src/sru_pkg.sv",
+            "rtl/tb/tb_clkrst.sv",
+            "rtl/tb/vec_source.sv",
+            "rtl/tb/vec_sink.sv",
+            "rtl/src/sru_fd_dicer.sv",
+            "rtl/tb/tb_fd_dicer.sv",
+        ],
+        export=_fd_dicer_export,
+        default_n=0,
     ),
 }
