@@ -35,6 +35,13 @@
 //   valid/ready 送出；m_addr 严格递增、m_last 标最后一个像素。下游可反压。
 // 空像素（有效位 0）的 m_filled = 0、m_depth = m_payload = 0。
 //
+// 写入被接受事件（给 Hi-Z 块表用，不影响本单元的行为与时序）：
+//   s_user 是随片段走的附带数据（位宽 UW），赢的那一条随事件送出。S3 那拍出现
+//   一个片段赢了的单拍事件：acc_valid = 1，acc_depth / acc_user 是赢的片段的深度
+//   与附带数据，acc_first = 该像素原来是空的（已算上前递：连续两拍写同一个空像素，
+//   只有第一条的 acc_first 为 1）。输掉的片段不发事件。事件与写口同拍（下一个沿
+//   落盘）。
+//
 // 同步高有效复位；没有上电初值；valid 拉高后保持到握手、数据不变；
 // valid 不组合依赖 ready；不用乘法器。
 
@@ -42,7 +49,8 @@ module sru_zbuf #(
     parameter int AW   = 19,          // 地址位宽
     parameter int NPIX = 480000,      // 像素数（<= 2^AW）
     parameter int DW   = 28,          // 深度位宽（无符号 Q16）
-    parameter int PW   = 64           // 载荷位宽（G-buffer 字）
+    parameter int PW   = 64,          // 载荷位宽（G-buffer 字）
+    parameter int UW   = 1            // 附带数据位宽（s_user / acc_user）
 ) (
     input  wire logic            clk,
     input  wire logic            rst,
@@ -56,6 +64,12 @@ module sru_zbuf #(
     input  wire logic [AW-1:0]   s_addr,
     input  wire logic [DW-1:0]   s_depth,
     input  wire logic [PW-1:0]   s_payload,
+    input  wire logic [UW-1:0]   s_user,        // 随片段走的附带数据（原样带回 acc_user）
+    // 写入被接受事件：单拍，跟赢的片段在写口那一拍
+    output logic                 acc_valid,     // 有一个片段赢了（它将被写进存储器）
+    output logic                 acc_first,     // 这个像素原来是空的（已算前递）
+    output logic [DW-1:0]        acc_depth,     // 赢的片段的深度
+    output logic [UW-1:0]        acc_user,      // 赢的片段的 s_user
     // 读出流：每个像素一条，按地址递增
     output logic                 m_valid,
     input  wire logic            m_ready,
@@ -109,16 +123,23 @@ module sru_zbuf #(
     logic [AW-1:0]   a1;
     logic [DW-1:0]   d1;
     logic [PW-1:0]   p1;
+    logic [UW-1:0]   u1;
 
     logic            v2;
     logic [AW-1:0]   a2;
     logic [DW-1:0]   d2;
     logic [PW-1:0]   p2;
+    logic [UW-1:0]   u2;
 
     logic            v3;
     logic [AW-1:0]   a3;
     logic [DW-1:0]   d3;
     logic [PW-1:0]   p3;
+    logic [UW-1:0]   u3;
+
+    // 写入被接受事件寄存器（与 v3 / d3 同拍）
+    logic            w3;                        // 本片段赢了
+    logic            af3;                       // 赢且像素原来是空的
 
     // 前递影子：第 2 级（第 1 级就是 S3 本身）
     logic            fv2;
@@ -170,27 +191,40 @@ module sru_zbuf #(
     assign win_d = win ? d2 : cur_d;
     assign win_p = win ? p2 : cur_p;
 
+    // 赢家的深度在 S3 的 d3 里（win 时 d3 = d2）；附带数据与 first 一起打过去。
+    assign acc_valid = w3;
+    assign acc_first = af3;
+    assign acc_depth = d3;
+    assign acc_user  = u3;
+
     always_ff @(posedge clk) begin
         if (rst) begin
             v1  <= 1'b0;
             v2  <= 1'b0;
             v3  <= 1'b0;
             fv2 <= 1'b0;
+            w3  <= 1'b0;
+            af3 <= 1'b0;
         end else begin
             v1  <= accept;
             a1  <= s_addr;
             d1  <= s_depth;
             p1  <= s_payload;
+            u1  <= s_user;
 
             v2  <= v1;
             a2  <= a1;
             d2  <= d1;
             p2  <= p1;
+            u2  <= u1;
 
             v3  <= v2;
             a3  <= a2;
             d3  <= win_d;
             p3  <= win_p;
+            u3  <= u2;
+            w3  <= v2 && win;
+            af3 <= v2 && win && !cur_filled;
 
             // 影子只在不做清空 / 读出时跟随 S3；否则清掉，免得上一轮残留。
             if (state == ST_IDLE) begin
