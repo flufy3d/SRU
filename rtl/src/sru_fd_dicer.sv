@@ -16,20 +16,21 @@
 
 module sru_fd_dicer
     import sru_pkg::*;
+#(parameter int TW = 32)                                 // 标签位宽（顶层串联时带局部原点与子片位置）
 (
     input  wire logic                           clk,
     input  wire logic                           rst,
     // 上游：每个子片一条
     input  wire logic                           s_valid,
     output logic                                s_ready,
-    input  wire logic [31:0]                    s_tag,     // 原样带到输出（片号等）
+    input  wire logic [TW-1:0]                  s_tag,     // 原样带到输出（片号等）
     input  wire logic [2:0]                     s_ku,      // 1..4
     input  wire logic [2:0]                     s_kv,      // 1..4
     input  wire logic [48*DICER_REG_BITS-1:0]   s_d,       // d[i][j][c] 见下面的排法
     // 下游：每个采样点一条
     output logic                                m_valid,
     input  wire logic                           m_ready,
-    output logic [31:0]                         m_tag,
+    output logic [TW-1:0]                       m_tag,
     output logic [4:0]                          m_iu,      // 0..2^ku
     output logic [4:0]                          m_iv,      // 0..2^kv
     output logic                                m_last,    // 该子片的最后一个采样点
@@ -56,7 +57,7 @@ module sru_fd_dicer
     typedef enum logic {ST_IDLE, ST_ACTIVE} state_e;
 
     state_e st;
-    logic [31:0] tag_q;
+    logic [TW-1:0] tag_q;
     logic [2:0]  ku_q;
     logic [2:0]  kv_q;
     wire logic [4:0] nu;             // 2^ku，1..16
