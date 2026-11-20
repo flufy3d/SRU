@@ -5,7 +5,7 @@
 着色」这一段就有四种组合（无阴影 / M4.2 单层 / M4.3 深度阴影 / 之后 M4.4 的
 alpha），每个脚本抄一遍必然会漏参数。本模块把它们收成一个函数：
 
-    lit = render_lit(asset, ctrl, camera)        # 默认：深度阴影、N=8、1024²
+    lit = render_lit(asset, ctrl, camera)        # 默认：深度阴影、N=8、1024²、颜色模式
     lit.rgb                                      # 8 位 RGB
     lit.vis, lit.frame, lit.camq, lit.timings    # 中间量
 
@@ -20,6 +20,8 @@ alpha），每个脚本抄一遍必然会漏参数。本模块把它们收成一
 - 偏移 4 LSB、2×2 双线性足迹：直接沿用 `sru/shadow.py` 的默认常数，不在这里
   另写一份。
 - `shadow="single"` 是 M4.2 单层深度图，`shadow=None` 是不投影，两条都保留。
+- 相机通道默认在填充阶段绑定颜色贴图（`bind_color=True`，2026-11-20 起）；参数模式
+  （G-buffer 低 16 位存 u8/v8，RTL 对拍用）仍可显式传 `bind_color=False`。
 
 光源方向默认取查看器的 key 光（`sru.shading.shade.VIEWER_LIGHT_POS[0]`），可用
 `light_yaw` / `light_pitch` 绕世界 Y / X 旋转，与查看器 `?lightyaw=` /
@@ -158,17 +160,17 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
                unlit_eyes: bool = False,
                outline: bool = False,
                background: int = 235,
-               bind_color: bool = False,
+               bind_color: bool = True,
                light_cache: Optional[dict] = None) -> LitFrame:
     """渲一帧：相机通道 -> 光源通道 -> 查询 -> MToon 着色。
 
     `shadow`：`"dsm"`（默认，M4.3）、`"single"`（M4.2 单层）或 `None`（不投影）。
-    `bind_color`：True 时相机通道以**颜色模式**渲染——填充阶段就把颜色贴图采样成
-    RGB565 写进 G-buffer 的低 16 位，着色时直接用；False（默认）是原来的参数模式
+    `bind_color`：True（默认）时相机通道以**颜色模式**渲染——填充阶段就把颜色贴图采样成
+    RGB565 写进 G-buffer 的低 16 位，着色时直接用；False 是原来的参数模式
     （G-buffer 存 u8/v8，着色时再采样）。两种模式只差深度并列时的裁决键低 16 位；
-    实测脸部机位有 1 个并列像素因此换了赢家（颜色差 1 个 5/6 位级），不满足
-    「改前改后整帧颜色逐位相同」，所以默认不启用（见 docs/golden-model.md）。
-    光源通道从不绑颜色。
+    实测脸部机位有 1 个并列像素因此换了赢家（颜色差 1 个 5/6 位级），
+    2026-11-20 用户看过这个结果后决定默认启用颜色模式（见 docs/golden-model.md 第 12 节）。
+    `bind_color=False` 保留给参数模式的 RTL 对拍。光源通道从不绑颜色。
 
     光源通道降成本开关（2026-11-20，实测见 docs/shading-shadow.md 第 9 节；
     默认只开 `refine_q4=80`，`refine_q4=None` 是 M4.3 的整图 4×4）：
