@@ -55,9 +55,11 @@ module sru_fill_lane #(
     input  wire logic [11:0]        cam_width,
     input  wire logic [11:0]        cam_height,
     // 上游：每个微四边形一条（与 sru_quad_front 的输出同一格式；已经过 Hi-Z）
+//   s_pad 是 Q4 外扩量：普通微四边形 0，缝合三角形 1（金模型的 qpad）。
     input  wire logic               s_valid,
     output logic                    s_ready,
     input  wire logic               s_keep,
+    input  wire logic [3:0]         s_pad,           // Q4 外扩量：普通四边形 0，缝合三角形 1
     input  wire logic [4*20-1:0]    s_x,
     input  wire logic [4*20-1:0]    s_y,
     input  wire logic [4*32-1:0]    s_d,
@@ -173,7 +175,7 @@ module sru_fill_lane #(
         .s_ready    (rt_s_ready),
         .s_tag      (quad_tag),
         .s_keep     (s_keep),
-        .s_pad      (4'd0),
+        .s_pad      (s_pad),
         .s_x        (qd_x),
         .s_y        (qd_y),
         .m_valid    (rt_valid),

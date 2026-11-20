@@ -247,6 +247,7 @@ module sru_gbuf_lanes
         .m_pid           (q_pid),
         .m_local         (q_local),
         .m_slast         (q_slast),
+        .tap_ready       (1'b1),
         .busy            (front_busy),
         .err_overflow    (err_overflow),
         .err_range       (err_range)
@@ -517,6 +518,7 @@ module sru_gbuf_lanes
                 .s_valid     (lq_valid[gi]),
                 .s_ready     (lane_s_ready[gi]),
                 .s_keep      (lq_dout[gi][HZ_KEEP_LSB]),
+                .s_pad       ('0),
                 .s_x         (lq_dout[gi][HZ_X_LSB   +: 4*20]),
                 .s_y         (lq_dout[gi][HZ_Y_LSB   +: 4*20]),
                 .s_d         (lq_dout[gi][HZ_D_LSB   +: 4*32]),

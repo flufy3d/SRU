@@ -326,6 +326,7 @@ module tb_fill_lanes #(
         .m_pid           (q_pid),
         .m_local         (q_local),
         .m_slast         (q_slast),
+        .tap_ready       (1'b1),
         .busy            (front_busy),
         .err_overflow    (err_overflow),
         .err_range       (err_range)
@@ -349,6 +350,7 @@ module tb_fill_lanes #(
                 .s_valid     (q_valid),
                 .s_ready     (lane_s_ready[gi]),
                 .s_keep      (q_keep),
+                .s_pad       ('0),
                 .s_x         (q_x),
                 .s_y         (q_y),
                 .s_d         (q_d),

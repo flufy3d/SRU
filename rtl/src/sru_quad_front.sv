@@ -15,6 +15,13 @@
 //   m_ext（四个角点各 48 位，法线 {nz, ny, nx}，每个 16 位有符号 Q1.14）、m_pid、
 //   m_local、m_slast。
 //
+// 旁听口 tap_*：内容就是送进 sru_quad_assemble 的那一路顶点（缝合单元 `sru_stitch` 的
+// v_* 输入格式）。截法与组装单元入口逐位一致：x / y 取 s_px_sub / s_py_sub 的低 20 位
+// （Q4 有符号），深度取 s_d_q 的低 28 位（z-buffer 的深度位宽；keep = 1 的顶点深度都在
+// [0, 2^28) 内，由 sru_gbuf_pipe 的仿真断言检查）。握手照分叉那一段：组装单元的
+// s_valid 与本口的 tap_ready 相与，本口的 tap_valid 与组装单元的 s_ready 相与，
+// FIFO 只在两边都收下时弹出。tap_ready 接 1 时逐拍行为与没有旁听口时相同。
+//
 // 分叉 / 汇合的握手（原样）：
 //   分叉：`f_ready = r1p_ready && r1t_ready`；每一路的输入 valid 再与另一路的 ready 相与
 //   （`r1p_s_valid = f_valid && r1t_ready`、`r1t_s_valid = f_valid && r1p_ready`），
@@ -66,6 +73,23 @@ module sru_quad_front (
     output logic [13:0]             m_pid,
     output logic [7:0]              m_local,
     output logic                    m_slast,
+    // 旁听口：与送进 sru_quad_assemble 的同一路顶点（缝合单元用）
+    output logic                    tap_valid,
+    input  wire logic               tap_ready,
+    output logic [13:0]             tap_pid,
+    output logic [2:0]              tap_ku,
+    output logic [2:0]              tap_kv,
+    output logic [3:0]              tap_su,
+    output logic [3:0]              tap_sv,
+    output logic [7:0]              tap_iu,
+    output logic [7:0]              tap_iv,
+    output logic [4:0]              tap_ju,
+    output logic [4:0]              tap_jv,
+    output logic signed [19:0]      tap_x,          // Q4 有符号（低 20 位）
+    output logic signed [19:0]      tap_y,
+    output logic [27:0]             tap_d,          // Q16 深度（低 28 位）
+    output logic                    tap_dvalid,
+    output logic [47:0]             tap_n,          // {nz, ny, nx} 各 16 位有符号 Q1.14
     // 状态与错误（粘滞）
     output logic                    busy,            // 这一段里还有数据
     output logic                    err_overflow,    // sru_patch_split 的栈溢出
@@ -424,15 +448,33 @@ module sru_quad_front (
     logic                    as_slast;
 
     wire logic join_valid = fa_m_valid && fb_m_valid;
-    wire logic join_ready = as_s_ready;
+    wire logic join_ready = as_s_ready && tap_ready;
 
     assign fa_m_ready = join_valid && join_ready;
     assign fb_m_ready = fa_m_ready;
 
+    // 旁听口的握手（照分叉那一段）：组装单元收下时本口也能收，本口收下时组装单元
+    // 也能收，两边同时成立才从 FIFO 弹出。tap_valid / tap_* 不组合依赖 tap_ready。
+    assign tap_valid  = join_valid && as_s_ready;
+    assign tap_pid    = ja_t2[T2_PID_LSB +: 14];
+    assign tap_ku     = ja_t2[T2_KU_LSB  +: 3];
+    assign tap_kv     = ja_t2[T2_KV_LSB  +: 3];
+    assign tap_su     = ja_t2[T2_SU_LSB  +: 4];
+    assign tap_sv     = ja_t2[T2_SV_LSB  +: 4];
+    assign tap_iu     = ja_t2[T2_IU_LSB  +: 8];
+    assign tap_iv     = ja_t2[T2_IV_LSB  +: 8];
+    assign tap_ju     = ja_t2[T2_JU_LSB  +: 5];
+    assign tap_jv     = ja_t2[T2_JV_LSB  +: 5];
+    assign tap_x      = ja_px[19:0];        // 与 sru_quad_assemble 的 s_px_sub[XW-1:0] 相同
+    assign tap_y      = ja_py[19:0];
+    assign tap_d      = ja_r3[27:0];        // 与 sru_quad_assemble 的 s_d_q[31:0] 同源
+    assign tap_dvalid = ja_dv;
+    assign tap_n      = jb_n;
+
     sru_quad_assemble #(.TW(14), .XW(20), .EXTW(48)) u_assemble (
         .clk       (clk),
         .rst       (rst),
-        .s_valid   (join_valid),
+        .s_valid   (join_valid && tap_ready),
         .s_ready   (as_s_ready),
         .s_tag     (ja_t2[T2_PID_LSB +: 14]),
         .s_ku      (ja_t2[T2_KU_LSB +: 3]),

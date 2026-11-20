@@ -36,7 +36,8 @@ from tools.rtl.cases import (CASES, RECIP_LUT_FIELDS, RECIP_LUT_SOURCE, Case,
 from tools.rtl.cases_depth import (CAM_FIELDS, G_Q4, HEIGHT, IN_FIELDS, NPIX,
                                    WIDTH, _SOURCE_CAM, _SOURCE_IN)
 from tools.rtl.cases_dice_front import _scene
-from tools.rtl.cases_gbuf_pipe import OUT_FIELDS, _SOURCE_OUT, _SOURCES
+from tools.rtl.cases_gbuf_pipe import (GBUF_IN_FIELDS, OUT_FIELDS, _SOURCE_OUT,
+                                       _SOURCES)
 from tools.rtl.cases_hiz import HizModel
 from tools.rtl.cases_normal import RSQRT_LUT_FIELDS, RSQRT_LUT_SOURCE
 
@@ -239,7 +240,7 @@ def _gbuf_hiz_export(params: dict, label: str, scene_name: str, eye, target,
         for b in range(4):
             for c in range(3):
                 in_cols[f"p_{a}_{b}_{c}"] = pcs_in[:, a, b, c]
-    in_stream = Stream(arg="in", fields=list(IN_FIELDS),
+    in_stream = Stream(arg="in", fields=list(GBUF_IN_FIELDS),
                        columns=in_cols, source=_SOURCE_IN)
 
     out_stream = Stream(
