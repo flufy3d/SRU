@@ -1,0 +1,81 @@
+# RTL 与仿真
+
+一句话：M5（RTL 与仿真）还没开始写代码；本文记录 RTL 子系统的现状、每个子项从哪里取金模型、
+以及写 RTL 要遵守的设计原则。RTL 的验收只有一条：仿真输出与金模型逐位一致（`AGENTS.md`）。
+（2026-11-20 由原 `rtl-handoff.md` 第 5、8 节改写；该文件已删除，原文见 git 历史。）
+
+相关文档：里程碑与验收见 [计划书](SRU-总体计划书.md) 第四节「M5 RTL 与仿真」；模块划分与编码约定见
+`rtl/README.md`；板卡实测与预算见 [hardware-budget.md](hardware-budget.md)；环境与资产见 [setup.md](setup.md)。
+
+## 1. 工具与板卡
+
+- 仿真：Questa 2024.1（FPGA 机，`D:\questasim64_2024.1` 或环境变量 `QUESTA_ROOTDIR`）。计划书已定事项第 33 条的
+  「用户自备商用仿真器」就是它。硬件实验室的 05、06 工程用它跑过批处理仿真（`vlib` / `vlog` / `vsim -c`）。
+- 综合：Quartus Prime Pro 25.1，器件字符串 `10AXF40AA`（10AX115 级；不认时退回 `10AX115N4F40E3SG`）。
+- 两个工具由用户安装维护，代理不安装、不升级。
+- 板卡事实（时钟、DDR 接口、PR 区、外壳占用、速度等级、散热）见 [hardware-budget.md](hardware-budget.md) 第 1 节，
+  来源是硬件实验室仓库 `../MS-FPGA1768-Hardware-Lab`，有冲突时以那边为准。
+
+## 2. 各子项从哪里取金模型
+
+| 子项 | 金模型入口 | 测试数据 | 要不要溟月资产 |
+|---|---|---|---|
+| M5.0 仿真环境 | — | 最小模块 | 不要 |
+| M5.1 切分器 | 选切分幂次与拆分：`sru/core/fill.py::prepare`（内部的 `_ks_from_lengths` 与拆分循环）；面片设置与前向差分：`sru/core/patch.py`（基变换 `bspline_to_bezier_int`、差分初值 `fd_init_matrix`、`dice`、`dice_with_tangents`） | 茶壶、圆环（仓库内，`sru/scene/scenes.py`） | 不要 |
+| M5.2 透视、填充与 z-buffer | `sru/core/golden.py`（`project`、`reciprocal`）、`sru/core/fill.py::render_prepared`（微四边形填充、裁决）、`sru/core/stitch.py`（缝合扇形）、`sru/core/zbuffer.py`（读-改-写与前递） | 同上 | 不要 |
+| M5.2b 性能单元 | `sru/core/fill.py`（`bucket_of_patch`、`hiz_cull`）、`sru/core/golden.py`（`depth_bucket_order`、周期模型 `frame_cycles`） | 茶壶、圆环、溟月三机位 | 周期对比要 |
+| M5.3 G-buffer 与延迟着色 | `sru/core/golden.py` 的 G-buffer 打包、`sru/core/normal.py`、`sru/shading/shade.py` | 茶壶 / 圆环；着色对拍用 `tmp/m41_shade.sru`，关闭阴影（已定事项第 37 条） | 着色部分要 |
+| M5.4 贴图与 DDR | `sru/asset/textures.py::render_kwargs`（位移、颜色等级表）、`sru/asset/format.py` | `tmp/mingyue_5000.sru` | 要 |
+| M5 之后：阴影 | `sru/shading/shadow.py`、`sru/shading/dsm.py`（默认按接收面分块，已定事项第 39 条）、`sru/shading/lighting.py` | 同上 | 要 |
+| M5 之后：控制点更新 | `sru/rig/control_update.py`、`sru/rig/motion.py` | `tmp/m3_1_mingyue.sru`、正式资产 | 要 |
+
+写 RTL 之前要先落地的金模型改动（各自单独提交，变了的基线如实写进 [golden-model.md](golden-model.md)）：
+
+- 已定事项第 34 条：z-buffer 深度相等时的裁决与顺序无关。M5.0 之后、M5.2 之前。
+- 已定事项第 40 条：颜色贴图在填充阶段采样，G-buffer 的 u8、v8 换成 RGB565。M5.3 之前（见第 3 节第 9 条）。
+
+规范依据：`docs/spec/primitive-fd-bicubic-v0.md`（0.6.1；位宽、舍入、公共边位移第 14 节）、
+`docs/spec/asset-format-v0.md`（0.5.2）、`docs/spec/motion-state-v1.md`（1.1.0）、
+`docs/spec/fixed-point-v0.md`、`docs/spec/gbuffer-v0.md`。
+金模型与规范不一致时以金模型为准，并在对应子系统的现状文档里单独提出。
+
+## 3. 设计原则
+
+2026-11-20 与用户讨论后整理。第 1–8 条是写 RTL 的原则，第 9 条是一处金模型改动。
+术语（选切分幂次、拆分、面片设置、前向差分、填充、缝合、路）见计划书 M5 节和 [golden-model.md](golden-model.md)。
+
+1. **先定外壳，再写核心。** 静态区放 PCIe Gen3 x8 + DMA、两路 DDR4（加宽口，支持长突发和多个主端口）、
+   PR 控制器、PLL 与复位、寄存器块（SHELL_ID/CAPS）、温度监控与过温停时钟；渲染核心整个放在 PR 区。
+   外壳 ↔ 核心的接口（DDR 口数量 / 位宽 / 突发、寄存器口、帧缓冲布局）在 M5.1 之前写成规范，定了就不改——
+   改了就要重编所有 persona，还要走 JTAG 加重启。
+2. **PR 区里没有初值。** 倒数表、rsqrt 表、sRGB 表等查找表，由主机在 persona 启动时写入，或复位后由状态机生成。
+   M20K 能否用 .mif 初始化，先查 Intel 文档确认再定写法。
+3. **全部做成流。** 每级每拍处理一个元素（II=1）；片、四边形、像素三级数量差几十倍，级间用 FIFO 解耦。
+   帧时间由最慢的一级决定，不是各级相加。
+4. **随机访问只在片上 M20K。** DDR 只做顺序突发：按片的顺序成块读控制点和贴图，帧按顺序写出。
+5. **拿乘法器换周期。** DSP 很充裕（1518 块，原预算只用约 3%）。四边形建立做成每拍一个，
+   不照搬周期模型（`golden.frame_cycles`）里的 12 拍串行。
+6. **填充 + z-buffer 做成 N 路并行，路数是参数。** 屏幕按小方块交错分给各路，每路独占自己那份 z-buffer，
+   总存储量不变；深度相等的裁决与顺序无关（计划书已定事项第 34 条），所以多路结果仍与金模型逐位一致。
+   先用 1 路做逐位一致验收，再扩到 2、4 路；目标 4 路。上游（切分、投影）1 路就够。
+   2026-11-19 正式资产实测：脸部特写每帧 208 万次写入，1 路约等于整帧预算，4 路约 40%（含着色这一遍）。
+7. **一切有上界。** 拆分深度、每片采样数、每纹素层数都要有最坏情况的上限；不接受无界链表、无界递归。
+8. **主机算少、FPGA 算多。** 骨骼姿态和摇摆骨骼（`sru/rig/spring.py` 本来就是浮点）在主机算，每帧只传几 KB 矩阵；
+   控制点更新及之后的一切在 FPGA 上。
+9. **颜色贴图在填充阶段采样（计划书已定事项第 40 条）。** 现在 `sru/shading/shade.py` 在延迟着色时按（片号, u, v）对每个像素随机读 DDR。
+   改为填充时按片的顺序预取贴图块、当场采样，RGB565 写进 G-buffer 原来 u8、v8 的 16 位（u、v 只有这一处在用），
+   G-buffer 仍是 64 位。条件（用户 2026-11-20 定）：**不影响画质和速度**才改——改前改后整帧颜色要逐位相同，
+   金模型出图时间不变慢；同时改 `docs/spec/gbuffer-v0.md` 并升版本。在写 M5.3 的 RTL 之前完成。
+
+## 4. 现状
+
+| 子项 | 状态 |
+|---|---|
+| M5.0 仿真环境 | 未开始 |
+| M5.1 – M5.5 | 未开始 |
+
+## 5. 没做到 / 待定
+
+- 外壳 ↔ 核心接口规范（第 3 节第 1 条）尚未写。
+- 05_ddr4 外壳的 PR 区装不下 G-buffer，SRU 的外壳布局（重新划 PR 区或整体平铺）待定，见 hardware-budget 第 1 节。
+- 器件速度等级未定（2 级或 3 级），影响 M5.5 主频结论。

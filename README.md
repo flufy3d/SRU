@@ -35,7 +35,7 @@ M0–M4 与关卡 G3、G4 已完成。详细结论见 [总览](docs/overview.md)
 | M4 | 材质、光照、阴影 | ✅ 2026-11-19。全整数 MToon 着色、单层阴影、深度阴影 N=8（默认；2026-11-20 起光源通道按接收面分块，每帧写入 1469 万 → 约 88 万）、贴图 alpha 随机覆盖；统一入口 `sru/shading/lighting.py::render_lit`（[shading-shadow](docs/shading-shadow.md)） |
 | G3 | 运动中有无接缝、孔洞、蒙皮错误 | ✅ 2026-11-19 用户决定直接标记通过（[animation](docs/animation.md)） |
 | G4 | 画质是否值得上硬件 | ✅ 2026-11-19 用户看图通过；七机位 IoU 0.914–0.995、MAE 7.15–10.56（[shading-shadow](docs/shading-shadow.md) 第 6 节） |
-| M5 | RTL 与仿真 | 未开始；在 FPGA 机上做，Questa 2024.1 + Quartus Prime Pro 25.1，器件 `10AXF40AA`（[rtl-handoff](docs/rtl-handoff.md)） |
+| M5 | RTL 与仿真 | 未开始；在 FPGA 机上做，Questa 2024.1 + Quartus Prime Pro 25.1，器件 `10AXF40AA`（[rtl](docs/rtl.md)） |
 | M6 | 上板 | M6.0 板卡点亮 ✅ 2026-11-19 由[硬件实验室](https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab)完成（PCIe Gen3 x8、两路 DDR4、局部重配置；帧回传 DMA 未做）；其余未开始 |
 
 ## 快速开始
@@ -52,7 +52,7 @@ uv pip install -r requirements.txt
 .venv/Scripts/python.exe -X utf8 -m sru.cli.render --scene torus  --out tmp/torus.png
 .venv/Scripts/python.exe -X utf8 -m sru.cli.render --scene teapot --out tmp/teapot.png
 
-# 用正式资产出图（需要 tmp/mingyue_5000.sru，见 docs/rtl-handoff.md）
+# 用正式资产出图（需要 tmp/mingyue_5000.sru，见 docs/setup.md）
 .venv/Scripts/python.exe -X utf8 -m sru.cli.render --asset tmp/mingyue_5000.sru \
     --preset upper --out tmp/mingyue_upper.png
 
@@ -110,7 +110,7 @@ tools/              # 可重复运行的构建/验收工具（不做运行时依
 tests/              # 按被测模块/子系统命名；conftest 只放共享夹具
 vrm-viewer/         # 参考渲染器：three.js + three-vrm
 rtl/                # RTL（M5 开始）
-docs/               # 八份现状文档 + spec/ + images/ + 计划书 + rtl-handoff
+docs/               # 现状文档 + spec/ + images/ + 计划书
 tmp/                # 本地输出，不进仓库；正式资产与控制笼在这里
 ```
 
@@ -126,6 +126,8 @@ tmp/                # 本地输出，不进仓库；正式资产与控制笼在�
 - [验收与评估](docs/acceptance.md)
 - [硬件预算与限制](docs/hardware-budget.md)
 - [参考查看器与面捕](docs/reference-viewer.md)
+- [RTL 与仿真](docs/rtl.md)
+- [环境与资产](docs/setup.md)
 
 规范：
 
@@ -138,7 +140,6 @@ tmp/                # 本地输出，不进仓库；正式资产与控制笼在�
 - [Motion State v1](docs/spec/motion-state-v1.md)
 - [Motion State v0 → VRM 1.0 桥接](docs/spec/vrm-motion-bridge-v0.md)
 
-交接与约定：
+约定：
 
-- [RTL 交接说明](docs/rtl-handoff.md)
 - [给实现代理的工作约定](AGENTS.md)

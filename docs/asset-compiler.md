@@ -146,7 +146,7 @@ VRM/OBJ ──→ 部件单元 ──→ 控制笼（按分量选路线）
 ```
 
 META 块记录 `--cage-dir` / `--fit-dir` 的字符串：内容相同但路径写法不同会改 META，
-MD5 就对不上。资产与控制笼不进仓库，见 [rtl-handoff.md](rtl-handoff.md)。
+MD5 就对不上。资产与控制笼不进仓库，见 [setup.md](setup.md)。
 
 现行数字（正式资产，2026-11-18/19）：
 

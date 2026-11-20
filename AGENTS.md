@@ -44,13 +44,14 @@
 ## 交付
 
 - 工作结果写进对应子系统的现状文档：`docs/overview.md`、`golden-model.md`、`asset-compiler.md`、
-  `animation.md`、`shading-shadow.md`、`acceptance.md`、`hardware-budget.md`、`reference-viewer.md`。
+  `animation.md`、`shading-shadow.md`、`acceptance.md`、`hardware-budget.md`、`reference-viewer.md`、`rtl.md`；
+  环境与资产写进 `setup.md`。
   需要新文档时按子系统命名（例如 `texture-streaming.md`，仍放在 `docs/` 下），**不要按里程碑编号建结果文档**。
   内容：一句话结论、运行命令、实测数字（注明日期）、图片、没做到的部分。
 - 实验脚本放 `tmp/` 或分支里，不进 `tools/`。`tools/` 只放可重复运行的构建/验收工具。
 - 测试按被测模块/子系统命名（`tests/test_cage_alloc.py`、`tests/test_shading.py`），文件名不出现里程碑编号。
 - 改动后核对基线：全量 `python -m pytest` 通过；动了资产编译默认值就重编正式资产并核对
-  MD5 `f399d243c28851d43e8111feb4805bf7`（见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md) 第 4 节）。
+  MD5 `f399d243c28851d43e8111feb4805bf7`（见 [`docs/setup.md`](docs/setup.md) 第 3 节）。
 - 完成后更新 `README.md` 的状态表和计划书里对应里程碑的状态。
 - 提交信息：摘要行一句话说清改了什么，细节放正文短要点；不加任何 AI 署名行。
 
@@ -72,4 +73,4 @@
   `../MS-FPGA1768-Hardware-Lab`（<https://github.com/flufy3d/MS-FPGA1768-Hardware-Lab>）。
   SRU 的板级工程建在本仓库里，可以参考、复制那里的工程文件（在文件头注明来源），不跨仓库引用文件。
   上板只用 `.sof` 易失加载；写配置 flash 必须先问用户。板卡通电超过几分钟要有风扇。
-- 溟月的资产和控制笼不在仓库里，换机器时单独拷到 `tmp/`，见 [`docs/rtl-handoff.md`](docs/rtl-handoff.md)。
+- 溟月的资产和控制笼不在仓库里，换机器时单独拷到 `tmp/`，见 [`docs/setup.md`](docs/setup.md)。

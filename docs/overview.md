@@ -4,10 +4,11 @@
 由面捕和动捕驱动，渲染不经过 GPU。** 原语不是三角形，而是双三次面片加位移图；可见性一级是
 2×2 采样点构成的微四边形精确覆盖填充，不是点采样。
 
-本文是八份现状文档的入口。其余七份： [golden-model](golden-model.md)、
+本文是现状文档的入口。其余： [golden-model](golden-model.md)、
 [asset-compiler](asset-compiler.md)、[animation](animation.md)、
 [shading-shadow](shading-shadow.md)、 [acceptance](acceptance.md)、
-[hardware-budget](hardware-budget.md)、[reference-viewer](reference-viewer.md)。
+[hardware-budget](hardware-budget.md)、[reference-viewer](reference-viewer.md)、
+[rtl](rtl.md)（RTL 与仿真）；环境与资产见 [setup](setup.md)。
 
 ![VRM 查看器里的溟月](images/reference_viewer.png)
 
@@ -65,8 +66,8 @@
 
 ## 5. 当前状态
 
-M0–M4 与关卡 G3、G4 已完成；M5（RTL 与仿真）尚未开始，从另一台机器接手，
-见 [rtl-handoff.md](rtl-handoff.md)。里程碑的产出/验收原文与日期保留在
+M0–M4 与关卡 G3、G4 已完成；M5（RTL 与仿真）尚未开始，在 FPGA 机上做，
+见 [rtl.md](rtl.md)。里程碑的产出/验收原文与日期保留在
 [总体计划书](SRU-总体计划书.md) 第四节；本套文档只记录**现在是什么样**。
 
 - **M0–M1（2026-11-14）**：位精确的整数前向差分切分器（与多项式精确值逐位相等，相邻面片公共边无接缝）；
@@ -98,7 +99,7 @@ uv pip install -r requirements.txt
 .venv/Scripts/python.exe -X utf8 -m sru.cli.render --scene torus  --out tmp/torus.png
 .venv/Scripts/python.exe -X utf8 -m sru.cli.render --scene teapot --out tmp/teapot.png
 
-# 用正式资产出一帧（需要 tmp/mingyue_5000.sru，见 rtl-handoff.md）
+# 用正式资产出一帧（需要 tmp/mingyue_5000.sru，见 setup.md）
 .venv/Scripts/python.exe -X utf8 -m sru.cli.render --asset tmp/mingyue_5000.sru \
     --preset upper --out tmp/mingyue_upper.png
 

@@ -29,6 +29,6 @@ rtl/vec/    从金模型导出的测试向量（不提交，已忽略）
 rtl/syn/    Quartus 工程：只综合 SRU 核心（M5.5），器件字符串 10AXF40AA（10AX115 级）
 ```
 
-工具：Questa 2024.1 仿真、Quartus Prime Pro 25.1 综合，都在 FPGA 机上（见 `docs/rtl-handoff.md` 第 3 节）。
+工具：Questa 2024.1 仿真、Quartus Prime Pro 25.1 综合，都在 FPGA 机上（见 `docs/rtl.md` 第 1 节；金模型入口与设计原则见同一文档）。
 M6 的板级工程（外壳、DDR4、PCIe）也建在本仓库，参考硬件实验室仓库 `../MS-FPGA1768-Hardware-Lab`
 的 `projects/05_ddr4` 等工程，复制过来的文件在文件头注明来源（计划书已定事项第 36 条）；目录到 M6 再定。
