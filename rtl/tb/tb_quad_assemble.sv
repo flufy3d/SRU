@@ -122,6 +122,7 @@ module tb_quad_assemble;
         .s_py_sub (s_py_sub),
         .s_d_q    (s_d_q),
         .s_dvalid (s_dvalid),
+        .s_ext    ('0),
         .m_valid  (m_valid),
         .m_ready  (m_ready),
         .m_tag    (m_tag),
@@ -132,6 +133,7 @@ module tb_quad_assemble;
         .m_d      (m_d),
         .m_u      (m_u),
         .m_v      (m_v),
+        .m_ext    (),
         .m_slast  (m_slast),
         .err_range(err_range)
     );

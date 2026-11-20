@@ -26,8 +26,13 @@
 // 某个角点坐标超出 XW 位有符号范围的四边形（设计上不应出现，数据错误）。
 // 坐标按低 XW 位截短（超出范围只置 err_range，不做饱和）；这种四边形的 keep 一定为假
 // 或已被 err_range 标出，所以截短的值不会进入下游的可见结果。
+//
+// 附加数据 s_ext（EXTW 位）：随顶点一起存进行缓冲，组成四边形时四个角点各自带出，
+// 角点 k 的在 m_ext[k*EXTW +: EXTW]。本单元不解释它的内容（顶层用它带顶点法线）。
+// keep 为假的四边形 m_ext 也写 0。
 
-module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
+module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20,
+                           parameter int EXTW = 1) (
     input  wire logic                   clk,
     input  wire logic                   rst,
     // 上游：每个顶点一条（子片内行 j 外层、列 i 内层；一个子片的顶点连续到达）
@@ -46,6 +51,7 @@ module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
     input  wire logic signed [63:0]     s_py_sub,  // 屏幕 y，Q4
     input  wire logic signed [39:0]     s_d_q,     // 深度 Q16
     input  wire logic                   s_dvalid,  // 深度有效
+    input  wire logic [EXTW-1:0]         s_ext,     // 随顶点走的附加数据（本单元不解释）
     // 下游：每个四边形一条
     output logic                        m_valid,
     input  wire logic                   m_ready,
@@ -57,6 +63,7 @@ module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
     output logic [4*32-1:0]             m_d,       // 角点 k 的深度在 [k*32 +: 32]，32 位有符号
     output logic [4*32-1:0]             m_u,       // u_q16，32 位有符号（0..65536）
     output logic [4*32-1:0]             m_v,
+    output logic [4*EXTW-1:0]           m_ext,     // 角点 k 的附加数据在 [k*EXTW +: EXTW]
     output logic                        m_slast,   // 该子片的最后一个四边形
     output logic                        err_range  // 粘滞：keep 为真但角点坐标超出 XW 位有符号范围
 );
@@ -72,6 +79,7 @@ module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
         logic [31:0]   v;                  // v_q16，32 位有符号
         logic          dvalid;             // 深度有效
         logic          ovf;                // 坐标截短（超出 XW 位有符号范围）
+        logic [EXTW-1:0] ext;              // 附加数据（原样带到角点）
     } vtx_t;
 
     vtx_t row_q [NROW];                    // 上一行的顶点，按列号索引
@@ -106,6 +114,7 @@ module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
     assign s_vtx.v      = v_val;
     assign s_vtx.dvalid = s_dvalid;
     assign s_vtx.ovf    = x_ovf || y_ovf;
+    assign s_vtx.ext    = s_ext;
 
     // 行缓冲的读列号：角点 1 在列号 i，角点 0 在 i-1（i = 0 时不用这两个角点，钳到 0 只为
     // 不读到 17 项以外）。输入约定 ju <= 2^ku，钳到 16 同理。
@@ -144,6 +153,7 @@ module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
             m_d      <= '0;
             m_u      <= '0;
             m_v      <= '0;
+            m_ext    <= '0;
             m_slast  <= 1'b0;
             err_range <= 1'b0;
         end else begin
@@ -174,12 +184,14 @@ module sru_quad_assemble #(parameter int TW = 32, parameter int XW = 20) (
                         m_d <= {c3.d, c2.d, c1.d, c0.d};
                         m_u <= {c3.u, c2.u, c1.u, c0.u};
                         m_v <= {c3.v, c2.v, c1.v, c0.v};
+                        m_ext <= {c3.ext, c2.ext, c1.ext, c0.ext};
                     end else begin
                         m_x <= '0;
                         m_y <= '0;
                         m_d <= '0;
                         m_u <= '0;
                         m_v <= '0;
+                        m_ext <= '0;
                     end
                     if (keep_w && ovf_w) begin
                         err_range <= 1'b1;
