@@ -395,3 +395,113 @@ CASES: dict[str, Case] = {
         default_n=0,
     ),
 }
+
+
+# --------------------------------------------------------------------------- recip
+
+RECIP_LUT_FIELDS = [
+    Field("addr", 8, False),
+    Field("data", 10, False),
+]
+
+RECIP_IN_FIELDS = [
+    Field("tag", 32, False),
+    Field("d", 28, False),
+]
+
+RECIP_OUT_FIELDS = [
+    Field("tag", 32, False),
+    Field("r", 25, False),
+    Field("s", 6, False),
+]
+
+RECIP_LUT_SOURCE = "sru.core.golden.RECIP_LUT"
+RECIP_IN_SOURCE = "tools.rtl.cases.recip（固定边界值 + 随机 d）"
+RECIP_OUT_SOURCE = "sru.core.golden.reciprocal"
+
+
+def _recip_boundary() -> np.ndarray:
+    """固定的边界输入：0、1..3、2^28-1、每个位长的 2^k-1/2^k/2^k+1，以及每个查找表区间的两端。"""
+    from sru.core import golden
+
+    vals = [0, 1, 2, 3, (1 << golden.RECIP_INPUT_MAX_BITS) - 1]
+    for k in range(1, golden.RECIP_INPUT_MAX_BITS):
+        vals += [(1 << k) - 1, 1 << k, (1 << k) + 1]
+    span = 1 << (golden.RECIP_MANTISSA_BITS - golden.RECIP_LUT_INDEX_BITS - 1)   # 2^15
+    base = 1 << (golden.RECIP_MANTISSA_BITS - 1)                                # 2^23
+    for i in range(1 << golden.RECIP_LUT_INDEX_BITS):
+        vals += [base + i * span, base + i * span + span - 1]
+    return np.array(vals, dtype=np.int64)
+
+
+def _recip_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """倒数单元向量：lut 流是 256 项查找表，in 流是边界值加随机 d，期望输出整批走金模型。"""
+    from sru.core import golden
+
+    n = int(params["n"])
+    seed = int(params["seed"])
+    if n < 0:
+        raise ValueError(f"n 不能为负：{n}")
+    rng = np.random.default_rng(seed)
+
+    fixed = _recip_boundary()
+    if n <= fixed.size:
+        d = fixed[:n].copy()
+    else:
+        extra = n - fixed.size
+        half = extra // 2
+        # 一半：位长在 [1, 28] 上均匀，位长内均匀（取 28 位随机数的低位当尾数）。
+        bl = rng.integers(1, golden.RECIP_INPUT_MAX_BITS + 1, half, dtype=np.int64)
+        top = np.int64(1) << (bl - 1)
+        raw = rng.integers(0, 1 << golden.RECIP_INPUT_MAX_BITS, half, dtype=np.int64)
+        v_in_bl = top | (raw & (top - 1))
+        # 另一半：[1, 2^28) 上均匀。
+        v_flat = rng.integers(1, 1 << golden.RECIP_INPUT_MAX_BITS, extra - half,
+                              dtype=np.int64)
+        d = np.concatenate([fixed, v_in_bl, v_flat])
+        if d.size != n:
+            raise ValueError(f"向量条数 {d.size} 与 n = {n} 不符")
+
+    tag = np.arange(d.size, dtype=np.int64)
+    r, s = golden.reciprocal(d)
+    print(f"recip 向量：{d.size} 条（固定边界 {min(fixed.size, n)} 条，seed={seed}）", flush=True)
+
+    lut_stream = Stream(
+        arg="lut",
+        fields=list(RECIP_LUT_FIELDS),
+        columns={
+            "addr": np.arange(1 << golden.RECIP_LUT_INDEX_BITS, dtype=np.int64),
+            "data": np.asarray(golden.RECIP_LUT, dtype=np.int64),
+        },
+        source=RECIP_LUT_SOURCE,
+    )
+    in_stream = Stream(
+        arg="in",
+        fields=list(RECIP_IN_FIELDS),
+        columns={"tag": tag, "d": d},
+        source=RECIP_IN_SOURCE,
+    )
+    out_stream = Stream(
+        arg="out",
+        fields=list(RECIP_OUT_FIELDS),
+        columns={"tag": tag.copy(), "r": np.asarray(r, dtype=np.int64),
+                 "s": np.asarray(s, dtype=np.int64)},
+        source=RECIP_OUT_SOURCE,
+        mode="ordered",
+    )
+    return [lut_stream, in_stream], [out_stream]
+
+
+CASES["recip"] = Case(
+    name="recip",
+    top="tb_recip",
+    sources=[
+        "rtl/tb/tb_clkrst.sv",
+        "rtl/tb/vec_source.sv",
+        "rtl/tb/vec_sink.sv",
+        "rtl/src/sru_recip.sv",
+        "rtl/tb/tb_recip.sv",
+    ],
+    export=_recip_export,
+    default_n=200000,
+)
