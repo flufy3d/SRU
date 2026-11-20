@@ -1,0 +1,808 @@
+`default_nettype none
+// 缝合单元顶层：面片信息 + 顶点流 → 这一帧的缝合三角形流（固定拓扑的退化四边形）。
+//
+// 结构（已定，本文件只做连接与调度，三块的逻辑不在里重写）：
+//
+//   sru_edge_capture ──PIECE / PATCH_DONE 事件──► sru_stitch_dir ──配对──► 配对 FIFO ──► sru_stitch_pair
+//          └──顶点记录──► 顶点存储器（坐标 / 属性两块，同一个写口）◄──读口── 输出级（三个顶点）
+//                                                        ▲
+//                                                        └──80 位坐标读口── sru_stitch_pair
+//
+// 一个接口片的处理顺序（顶层状态机，逐条处理 sru_edge_capture 的输出）：
+//   1. PIECE 事件送 sru_stitch_dir；
+//   2. 收它的输出：配对记录先压进配对 FIFO（深度 PDEPTH，默认 32；一条边上同时最多挂
+//      12 片，一个事件最多 12 条配对），直到收到应答；
+//   3. 应答 stored = 1：把紧跟的 n + 1 条顶点记录写进两块存储器的 slot × 17 + t；
+//      stored = 0：这些顶点记录读掉不存；
+//   4. 把配对 FIFO 里的配对逐个交给 sru_stitch_pair，等它出完（m_last）；每个三角形
+//      （三个地址）依次读属性存储器的三个顶点，拼成一条输出；
+//   5. 然后才处理下一条事件。PATCH_DONE 事件送给目录、等应答（它释放槽；第 4 步已经
+//      做完，被释放的槽里的顶点不会再被读）。所以写顶点一定先于读它。
+//
+// 因为每一步都等上一件做完，这里没有「事件流水」：一个接口片从进到出要
+//   1（收事件）+ 目录处理（2..6 + 2k，k = 边上已挂的片数）+ 1（应答）
+//   + n + 1（顶点记录，一拍一条）+ 配对阶段（每对约 4 拍固定 + 每个三角形约 6 拍）
+// 拍。见 rtl/src/sru_stitch_dir.sv 与 sru_stitch_pair.sv 各自的拍数说明。
+// 本层的固定开销只有每对 1 拍（从 FIFO 取出）、每个三角形 4 拍（三次属性读 + 拼装，
+// 另加输出握手那 1 拍）与每条事件 1 拍的状态切换。不追求快，先把顺序做对。
+//
+// 顶点存储器（同步读、单写口、无初值；两块在同一个写口同时写）：
+//   坐标存储器 coord_mem  SLOTS*17 × 80   位 {iy, ix, y, x}，给 sru_stitch_pair 的 vm_* 读口，
+//                                          读延迟 2 拍（发出、等 1 拍、取数，与它要求一致）
+//   属性存储器 attr_mem   SLOTS*17 × 221  位 整条顶点记录（与 sru_edge_capture 的 m_vtx 同排法），
+//                                          给输出级读三个顶点，读延迟 1 拍
+//   SLOTS = 2048 时：34816 项，80 + 221 = 301 位/项，合计 10 479 616 位（约 10.5 Mb）。
+//   注意 sru_stitch_dir 的配对记录里槽基地址只有 15 位（槽号 × 17），它能寻址的槽号
+//   上限是 1927（1927 × 17 = 32759）。所以顶点存储器按 SLOTS 个槽建，目录只接
+//   DIR_SLOTS = min(SLOTS, 1927) 个槽（默认 SLOTS = 2048 → DIR_SLOTS = 1927）：
+//   目录分配到 1927 号槽为止，不会截断地址；多出来的 121 个槽目录用不到（存储器仍
+//   按 SLOTS 建）。四个机位实测峰值 126 槽，离上限很远。
+//
+// 输出记录（与 sru_quad_front 的微四边形流同格式，角点 k 在 [k*W +: W]）：
+//   角点顺序 {apex, a, b, apex}；keep = 三个顶点的 dvalid 都为真；
+//   pid = 细侧接口片的原始面片号（fine_is_a ? a_orig : b_orig，随配对带过来）；
+//   local = 配对的 local；corner / pad 单独给端口（pad 恒 1）。
+//
+// frame_start（单拍）：给目录发 FRAME_START 事件并等它完成；期间不收别的。
+// 状态输出（给测试平台统计用，不参与数据通路）：
+//   st_pairs  从应答累计的配对数；st_slots  应答里见过的最小空闲槽数对应的占用峰值；
+//   st_frame  FRAME_START 应答那一拍。
+//
+// busy：截取单元 busy、目录 busy、本层状态机非 IDLE、配对 FIFO 非空、有一对在出、
+//   输出级有记录，全部或起来。
+// 错误标志（粘滞）：目录的 err_full / err_lines（来自应答）、截取单元的 err_pi、
+//   配对 FIFO 溢出 err_pairq。err_pairq 置位时那一条配对不存（设计错误，容量参数
+//   应覆盖最坏情况；默认 32 > 一条边最多 12 片）。
+//
+// 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；没有除法器；
+// 本层没有乘法器（槽号乘 17 用移位加）。
+
+module sru_stitch #(
+    parameter int SLOTS  = 2048,    // 顶点存储器槽数（每槽 17 项）
+    parameter int PDEPTH = 32,      // 配对 FIFO 深度（一条边最多同时 12 片）
+    parameter int PIQ    = 64,      // sru_edge_capture 的面片信息 FIFO 深度
+    parameter int EIDW   = 16,      // sru_stitch_dir 的边号位宽
+    parameter int LINES  = 16,      // sru_stitch_dir 的线目录项数
+    localparam int EVW   = 152,     // 事件位宽（同 sru_edge_capture / sru_stitch_dir）
+    localparam int VW    = 221,     // 顶点记录位宽（同 sru_edge_capture）
+    localparam int AW    = $clog2(SLOTS * 17),   // 顶点存储器地址位宽
+    localparam int SLOTW = $clog2(SLOTS),
+    // sru_stitch_dir 的配对记录里槽基地址只有 15 位（槽号 × 17），所以它能寻址的槽号
+    // 上限是 1927（1927 × 17 = 32759）。顶点存储器仍有 SLOTS 个槽，目录只用前
+    // DIR_SLOTS 个（超过 1927 时后面的槽目录分配不到，见模块头）。
+    localparam int DIR_SLOTS = (SLOTS < 1927) ? SLOTS : 1927,
+    localparam int DIRW  = $clog2(DIR_SLOTS),
+    localparam int PQW   = $clog2(PDEPTH)
+) (
+    input  wire logic            clk,
+    input  wire logic            rst,
+    // 面片信息流：每个提交的根面片一条，按提交顺序（包括之后会被剔除的面片）
+    input  wire logic            pi_valid,
+    output logic                 pi_ready,
+    input  wire logic [13:0]     pi_pid,
+    input  wire logic [4*16-1:0] pi_eid,     // 槽位 0 = u0，1 = u1，2 = v0，3 = v1
+    input  wire logic [3:0]      pi_flip,
+    input  wire logic [4*3-1:0]  pi_count,   // 各边被几个面片用到（饱和到 7）
+    // 顶点流：与送进微四边形组装单元的同一路
+    input  wire logic            v_valid,
+    output logic                 v_ready,
+    input  wire logic [13:0]     v_pid,
+    input  wire logic [2:0]      v_ku,  v_kv,
+    input  wire logic [3:0]      v_su,  v_sv,
+    input  wire logic [7:0]      v_iu,  v_iv,
+    input  wire logic [4:0]      v_ju,  v_jv,
+    input  wire logic signed [19:0] v_x, v_y,
+    input  wire logic [27:0]     v_d,
+    input  wire logic            v_dvalid,
+    input  wire logic [47:0]     v_n,
+    input  wire logic            flush,       // 单拍：这一帧不会再有顶点
+    input  wire logic            frame_start, // 单拍：这一帧开始（给目录发 FRAME_START）
+    output logic                 busy,
+    // 输出流：每个缝合三角形一条（固定拓扑的退化四边形）
+    output logic                 m_valid,
+    input  wire logic            m_ready,
+    output logic                 m_keep,
+    output logic [4*20-1:0]      m_x,         // 角点 k 在 [k*20 +: 20]，Q4 有符号
+    output logic [4*20-1:0]      m_y,
+    output logic [4*28-1:0]      m_d,         // Q16，同顶点记录
+    output logic [4*32-1:0]      m_u,         // 同顶点记录
+    output logic [4*32-1:0]      m_v,
+    output logic [4*48-1:0]      m_ext,       // 法线 {nz, ny, nx}，各 16 位有符号 Q1.14
+    output logic [13:0]          m_pid,       // 细侧接口片的原始面片号
+    output logic [7:0]           m_local,     // 配对的 local
+    output logic                 m_corner,    // 末端角落三角形
+    output logic                 m_pad,       // 恒 1（同金模型的 qpad）
+    // 错误（粘滞）
+    output logic                 err_full,    // 目录：槽用光
+    output logic                 err_lines,   // 目录：线目录满
+    output logic                 err_pi,      // 截取单元：面片信息 FIFO 取空还没匹配到
+    output logic                 err_pairq,   // 配对 FIFO 溢出（设计错误）
+    // 状态（给测试平台统计；不参与数据通路）
+    output logic [31:0]          st_pairs,    // 累计配对数（来自应答）
+    output logic [SLOTW:0]       st_slots,    // 应答里见到的占用峰值（DIR_SLOTS - 最小 nfree）
+    output logic                 st_frame     // FRAME_START 应答那一拍
+);
+
+    // ---------------------------------------------------------------- 位宽与字段位置
+
+    // m_event 的字段位置（与 sru_edge_capture 的 EV_* 逐位相同）
+    localparam int EV_EV_LSB     = 0;      // 2
+    localparam int EV_KIND_LSB   = 2;      // 1
+    localparam int EV_KEY_LSB    = 3;      // 21
+    localparam int EV_ORIG_LSB   = 24;     // 14
+    localparam int EV_HI_LSB     = 38;     // 1
+    localparam int EV_COUNT_LSB  = 39;     // 3
+    localparam int EV_N_LSB      = 42;     // 6
+    localparam int EV_NUM0_LSB   = 48;     // 13
+    localparam int EV_E_LSB      = 61;     // 14
+    localparam int EV_FLIP_LSB   = 75;     // 1
+    localparam int EV_KEY0_LSB   = 76;     // 16 × 4
+    localparam int EV_KEY1_LSB   = 92;
+    localparam int EV_KEY2_LSB   = 108;
+    localparam int EV_KEY3_LSB   = 124;
+    localparam int EV_COUNT0_LSB = 140;    // 3 × 4
+    localparam int EV_COUNT1_LSB = 143;
+    localparam int EV_COUNT2_LSB = 146;
+    localparam int EV_COUNT3_LSB = 149;
+
+    // 顶点记录的字段位置：{dvalid, n(48), v(32), u(32), d(28), iy(20), ix(20), y(20), x(20)}
+    localparam int VX_X_LSB      = 0;
+    localparam int VX_Y_LSB      = 20;
+    localparam int VX_D_LSB      = 80;
+    localparam int VX_U_LSB      = 108;
+    localparam int VX_V_LSB      = 140;
+    localparam int VX_N_LSB      = 172;
+    localparam int VX_DVALID_LSB = 220;
+
+    localparam int NW    = 6;              // 段数（同 sru_stitch_pair）
+    localparam int NUMW  = 13;             // num0
+    localparam int EW    = 14;             // 幂次 E
+
+    localparam logic [1:0]
+        EV_PIECE      = 2'd0,
+        EV_PATCH_DONE = 2'd1,
+        EV_FRAME      = 2'd2;
+
+    localparam logic [1:0]
+        REC_PIECE  = 2'd0,      // sru_edge_capture 的 m_rec
+        REC_VERT   = 2'd1,
+        REC_PATCHD = 2'd2;
+
+    // ---------------------------------------------------------------- 顶层状态机 / 输出级的寄存器
+
+    localparam logic [2:0]
+        T_IDLE = 3'd0,      // 等截取单元的下一条记录 / frame_start
+        T_FRAME = 3'd1,     // 给目录发 FRAME_START，等应答
+        T_EV   = 3'd2,      // 给目录发当前事件，收配对 + 应答
+        T_VERT = 3'd3,      // 收 n + 1 条顶点记录（写或丢）
+        T_PAIR = 3'd4;      // 把配对 FIFO 里的配对逐个交给配对单元
+
+    logic [2:0]       t_state;
+
+    logic             frame_req;        // 收到 frame_start，还没处理完
+    logic             st_frame_r;
+    logic [EVW-1:0]   dir_ev_r;         // 送给目录的当前事件
+    logic             dir_valid_r;
+    logic [6:0]       vert_need;        // n + 1
+    logic [6:0]       vert_cnt;
+    logic             stored_r;
+    logic [DIRW-1:0]  slot_r;
+    logic             pair_active;      // 已取出一对，结束记录还没收到
+    logic [13:0]      cur_a_orig, cur_b_orig;
+
+    // 输出级
+    localparam logic [2:0]
+        O_IDLE = 3'd0,
+        O_RD0  = 3'd1,      // 发 apex 的属性读
+        O_RD1  = 3'd2,      // 收 apex，发 a 的读
+        O_RD2  = 3'd3,      // 收 a，发 b 的读
+        O_RD3  = 3'd4,      // 收 b，拼输出
+        O_OUT  = 3'd5;      // 输出寄存器在等 m_ready
+
+    logic [2:0]       o_state;
+    logic [AW-1:0]    tri_apex_r, tri_a_r, tri_b_r;
+    logic [7:0]       tri_local_r;
+    logic             tri_corner_r, tri_fine_r;
+    logic [VW-1:0]    v_apex_r, v_a_r;
+
+    logic             o_valid;
+    logic             o_keep;
+    logic [4*20-1:0]  o_x, o_y;
+    logic [4*28-1:0]  o_d;
+    logic [4*32-1:0]  o_u, o_v;
+    logic [4*48-1:0]  o_n;
+    logic [13:0]      o_pid;
+    logic [7:0]       o_local;
+    logic             o_corner;
+
+    // 错误与状态
+    logic             err_full_r, err_lines_r, err_pairq_r;
+    logic [31:0]      st_pairs_r;
+    logic [DIRW:0]    min_nfree_r;
+
+    // ---------------------------------------------------------------- 截取单元
+
+    logic             cap_m_valid;
+    logic             cap_m_ready;
+    logic [1:0]       cap_m_rec;
+    logic [EVW-1:0]   cap_m_event;
+    logic [4:0]       cap_m_t;
+    logic [VW-1:0]    cap_m_vtx;
+    logic             cap_busy;
+    logic             cap_err_pi;
+
+    sru_edge_capture #(.PIQ(PIQ)) u_cap (
+        .clk      (clk),
+        .rst      (rst),
+        .pi_valid (pi_valid),
+        .pi_ready (pi_ready),
+        .pi_pid   (pi_pid),
+        .pi_eid   (pi_eid),
+        .pi_flip  (pi_flip),
+        .pi_count (pi_count),
+        .v_valid  (v_valid),
+        .v_ready  (v_ready),
+        .v_pid    (v_pid),
+        .v_ku     (v_ku),
+        .v_kv     (v_kv),
+        .v_su     (v_su),
+        .v_sv     (v_sv),
+        .v_iu     (v_iu),
+        .v_iv     (v_iv),
+        .v_ju     (v_ju),
+        .v_jv     (v_jv),
+        .v_x      (v_x),
+        .v_y      (v_y),
+        .v_d      (v_d),
+        .v_dvalid (v_dvalid),
+        .v_n      (v_n),
+        .flush    (flush),
+        .busy     (cap_busy),
+        .m_valid  (cap_m_valid),
+        .m_ready  (cap_m_ready),
+        .m_rec    (cap_m_rec),
+        .m_event  (cap_m_event),
+        .m_t      (cap_m_t),
+        .m_vtx    (cap_m_vtx),
+        .err_pi   (cap_err_pi)
+    );
+
+    // ---------------------------------------------------------------- 目录
+
+    logic             dir_s_valid;
+    logic             dir_s_ready;
+    logic [1:0]       dir_s_ev;
+    logic             dir_s_kind;
+    logic [20:0]      dir_s_key;
+    logic [13:0]      dir_s_orig;
+    logic             dir_s_hi;
+    logic [2:0]       dir_s_count;
+    logic [5:0]       dir_s_n;
+    logic [12:0]      dir_s_num0;
+    logic [13:0]      dir_s_e;
+    logic             dir_s_flip;
+    logic [15:0]      dir_s_key0, dir_s_key1, dir_s_key2, dir_s_key3;
+    logic [2:0]       dir_s_count0, dir_s_count1, dir_s_count2, dir_s_count3;
+
+    logic             dir_m_valid;
+    logic             dir_m_ready;
+    logic             dir_m_rec;
+    logic [14:0]      dir_m_a_base, dir_m_b_base;
+    logic [5:0]       dir_m_a_n, dir_m_b_n;
+    logic [12:0]      dir_m_a_num0, dir_m_b_num0;
+    logic [13:0]      dir_m_a_e, dir_m_b_e;
+    logic             dir_m_a_flip, dir_m_b_flip, dir_m_a_first;
+    logic [13:0]      dir_m_a_orig, dir_m_b_orig;
+    logic [1:0]       dir_m_ev;
+    logic             dir_m_stored;
+    logic [DIRW-1:0]  dir_m_slot;
+    logic [DIRW:0]    dir_m_npairs;
+    logic [DIRW:0]    dir_m_nfree;
+    logic             dir_m_err_full, dir_m_err_lines;
+    logic             dir_busy;
+
+    sru_stitch_dir #(
+        .SLOTS(DIR_SLOTS), .EIDW(EIDW), .LINES(LINES)
+    ) u_dir (
+        .clk         (clk),
+        .rst         (rst),
+        .s_valid     (dir_s_valid),
+        .s_ready     (dir_s_ready),
+        .s_ev        (dir_s_ev),
+        .s_kind      (dir_s_kind),
+        .s_key       (dir_s_key),
+        .s_orig      (dir_s_orig),
+        .s_hi        (dir_s_hi),
+        .s_count     (dir_s_count),
+        .s_n         (dir_s_n),
+        .s_num0      (dir_s_num0),
+        .s_e         (dir_s_e),
+        .s_flip      (dir_s_flip),
+        .s_key0      (dir_s_key0),
+        .s_key1      (dir_s_key1),
+        .s_key2      (dir_s_key2),
+        .s_key3      (dir_s_key3),
+        .s_count0    (dir_s_count0),
+        .s_count1    (dir_s_count1),
+        .s_count2    (dir_s_count2),
+        .s_count3    (dir_s_count3),
+        .m_valid     (dir_m_valid),
+        .m_ready     (dir_m_ready),
+        .m_rec       (dir_m_rec),
+        .m_a_base    (dir_m_a_base),
+        .m_b_base    (dir_m_b_base),
+        .m_a_n       (dir_m_a_n),
+        .m_b_n       (dir_m_b_n),
+        .m_a_num0    (dir_m_a_num0),
+        .m_b_num0    (dir_m_b_num0),
+        .m_a_e       (dir_m_a_e),
+        .m_b_e       (dir_m_b_e),
+        .m_a_flip    (dir_m_a_flip),
+        .m_b_flip    (dir_m_b_flip),
+        .m_a_first   (dir_m_a_first),
+        .m_a_orig    (dir_m_a_orig),
+        .m_b_orig    (dir_m_b_orig),
+        .m_ev        (dir_m_ev),
+        .m_stored    (dir_m_stored),
+        .m_slot      (dir_m_slot),
+        .m_npairs    (dir_m_npairs),
+        .m_nfree     (dir_m_nfree),
+        .m_err_full  (dir_m_err_full),
+        .m_err_lines (dir_m_err_lines),
+        .busy        (dir_busy)
+    );
+
+    // 送给目录的当前事件（PIECE / PATCH_DONE 来自截取单元，FRAME_START 由 frame_start 装）
+    assign dir_s_valid   = dir_valid_r;
+    assign dir_s_ev      = dir_ev_r[EV_EV_LSB      +: 2];
+    assign dir_s_kind    = dir_ev_r[EV_KIND_LSB    +: 1];
+    assign dir_s_key     = dir_ev_r[EV_KEY_LSB     +: 21];
+    assign dir_s_orig    = dir_ev_r[EV_ORIG_LSB    +: 14];
+    assign dir_s_hi      = dir_ev_r[EV_HI_LSB      +: 1];
+    assign dir_s_count   = dir_ev_r[EV_COUNT_LSB   +: 3];
+    assign dir_s_n       = dir_ev_r[EV_N_LSB       +: 6];
+    assign dir_s_num0    = dir_ev_r[EV_NUM0_LSB    +: 13];
+    assign dir_s_e       = dir_ev_r[EV_E_LSB       +: 14];
+    assign dir_s_flip    = dir_ev_r[EV_FLIP_LSB    +: 1];
+    assign dir_s_key0    = dir_ev_r[EV_KEY0_LSB    +: 16];
+    assign dir_s_key1    = dir_ev_r[EV_KEY1_LSB    +: 16];
+    assign dir_s_key2    = dir_ev_r[EV_KEY2_LSB    +: 16];
+    assign dir_s_key3    = dir_ev_r[EV_KEY3_LSB    +: 16];
+    assign dir_s_count0  = dir_ev_r[EV_COUNT0_LSB  +: 3];
+    assign dir_s_count1  = dir_ev_r[EV_COUNT1_LSB  +: 3];
+    assign dir_s_count2  = dir_ev_r[EV_COUNT2_LSB  +: 3];
+    assign dir_s_count3  = dir_ev_r[EV_COUNT3_LSB  +: 3];
+
+    // ---------------------------------------------------------------- 配对 FIFO
+
+    // 一项：dir 的配对字段 + 两侧原始面片号（pid 要用）
+    typedef struct packed {
+        logic [13:0]     a_orig;
+        logic [13:0]     b_orig;
+        logic [14:0]     a_base;        // 15 位（槽号 × 17，见模块头的说明）
+        logic [14:0]     b_base;
+        logic [NW-1:0]   a_n;
+        logic [NW-1:0]   b_n;
+        logic [NUMW-1:0] a_num0;
+        logic [NUMW-1:0] b_num0;
+        logic [EW-1:0]   a_e;
+        logic [EW-1:0]   b_e;
+        logic            a_flip;
+        logic            b_flip;
+        logic            a_first;
+    } pair_t;
+
+    pair_t            pairq_mem [PDEPTH];
+    logic [PQW-1:0]   pairq_wp, pairq_rp;
+    logic [PQW:0]     pairq_cnt;
+    logic             pairq_full;
+    logic             pairq_push;
+    logic             pairq_pop;
+
+    assign pairq_full = (pairq_cnt == (PQW+1)'(PDEPTH));
+
+    // 目录的输出只有当配对 FIFO 有位置时才收；应答（rec = 1）永远能收。
+    assign dir_m_ready = !pairq_full || dir_m_rec;
+
+    wire logic dir_ack  = dir_m_valid && dir_m_ready &&  dir_m_rec;
+    wire logic dir_pair = dir_m_valid && dir_m_ready && !dir_m_rec;
+
+    pair_t            pair_in;
+    pair_t            pair_head;
+
+    assign pair_in = '{
+        a_orig:  dir_m_a_orig,
+        b_orig:  dir_m_b_orig,
+        a_base:  dir_m_a_base,
+        b_base:  dir_m_b_base,
+        a_n:     dir_m_a_n,
+        b_n:     dir_m_b_n,
+        a_num0:  dir_m_a_num0,
+        b_num0:  dir_m_b_num0,
+        a_e:     dir_m_a_e,
+        b_e:     dir_m_b_e,
+        a_flip:  dir_m_a_flip,
+        b_flip:  dir_m_b_flip,
+        a_first: dir_m_a_first
+    };
+
+    assign pair_head = pairq_mem[pairq_rp];
+
+    wire logic pairq_err = dir_pair && pairq_full;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            pairq_wp    <= '0;
+            pairq_rp    <= '0;
+            pairq_cnt   <= '0;
+            err_pairq_r <= 1'b0;
+        end else begin
+            if (pairq_push) begin
+                pairq_mem[pairq_wp] <= pair_in;
+                pairq_wp <= pairq_wp + PQW'(1);
+            end
+            if (pairq_pop) begin
+                pairq_rp <= pairq_rp + PQW'(1);
+            end
+            pairq_cnt <= pairq_cnt
+                       + (pairq_push ? (PQW+1)'(1) : '0)
+                       - (pairq_pop  ? (PQW+1)'(1) : '0);
+            if (pairq_err) err_pairq_r <= 1'b1;
+        end
+    end
+
+    assign pairq_push = dir_pair && !pairq_full;
+
+    // ---------------------------------------------------------------- 配对单元
+
+    logic             pair_s_valid;
+    logic             pair_s_ready;
+    logic             pair_m_valid;
+    logic             pair_m_ready;
+    logic             pair_m_tri;
+    logic             pair_m_last;
+    logic [AW-1:0]    pair_m_apex, pair_m_a, pair_m_b;
+    logic [NW-1:0]    pair_m_local;
+    logic             pair_m_corner;
+    logic             pair_m_fine_is_a;
+    logic             pair_vm_re;
+    logic [AW-1:0]    pair_vm_addr;
+    logic [79:0]      pair_vm_rdata;
+
+    assign pair_s_valid = (t_state == T_PAIR) && (pairq_cnt != '0);
+
+    sru_stitch_pair #(.AW(AW), .TW(1)) u_pair (
+        .clk         (clk),
+        .rst         (rst),
+        .s_valid     (pair_s_valid),
+        .s_ready     (pair_s_ready),
+        .s_tag       (1'b0),
+        .s_a_base    (AW'(pair_head.a_base)),
+        .s_b_base    (AW'(pair_head.b_base)),
+        .s_a_n       (pair_head.a_n),
+        .s_b_n       (pair_head.b_n),
+        .s_a_num0    (pair_head.a_num0),
+        .s_b_num0    (pair_head.b_num0),
+        .s_a_e       (pair_head.a_e),
+        .s_b_e       (pair_head.b_e),
+        .s_a_flip    (pair_head.a_flip),
+        .s_b_flip    (pair_head.b_flip),
+        .s_a_first   (pair_head.a_first),
+        .vm_re       (pair_vm_re),
+        .vm_addr     (pair_vm_addr),
+        .vm_rdata    (pair_vm_rdata),
+        .m_valid     (pair_m_valid),
+        .m_ready     (pair_m_ready),
+        .m_tag       (),
+        .m_tri       (pair_m_tri),
+        .m_last      (pair_m_last),
+        .m_apex      (pair_m_apex),
+        .m_a         (pair_m_a),
+        .m_b         (pair_m_b),
+        .m_local     (pair_m_local),
+        .m_corner    (pair_m_corner),
+        .m_fine_is_a (pair_m_fine_is_a)
+    );
+
+    assign pairq_pop = (t_state == T_PAIR) && (pairq_cnt != '0) && pair_s_ready;
+
+    // ---------------------------------------------------------------- 顶点存储器
+
+    logic [79:0]      coord_mem [SLOTS*17];
+    logic [VW-1:0]    attr_mem  [SLOTS*17];
+
+    logic             coord_we;
+    logic [AW-1:0]    coord_wa;
+    logic [79:0]      coord_wd;
+
+    logic             attr_we;
+    logic [AW-1:0]    attr_wa;
+    logic [VW-1:0]    attr_wd;
+
+    logic [79:0]      coord_d1, coord_d2;
+
+    logic             attr_re;
+    logic [AW-1:0]    attr_ra;
+    logic [VW-1:0]    attr_q;
+
+    // 坐标存储器：同步读 + 一级输出寄存器 = 2 拍延迟（sru_stitch_pair 的要求）
+    always_ff @(posedge clk) begin
+        if (coord_we) coord_mem[coord_wa] <= coord_wd;
+        if (pair_vm_re) coord_d1 <= coord_mem[pair_vm_addr];
+        coord_d2 <= coord_d1;
+    end
+
+    // 属性存储器：同步读 1 拍
+    always_ff @(posedge clk) begin
+        if (attr_we) attr_mem[attr_wa] <= attr_wd;
+        if (attr_re) attr_q <= attr_mem[attr_ra];
+    end
+
+    assign pair_vm_rdata = coord_d2;
+
+    // ---------------------------------------------------------------- 截取单元握手 / 顶点写入
+
+    // T_IDLE 只在不处理 frame_start 时收记录；T_VERT 一直在收顶点记录。
+    assign cap_m_ready = (t_state == T_VERT) ||
+                         ((t_state == T_IDLE) && !frame_req);
+
+    wire logic cap_take = cap_m_valid && cap_m_ready;
+
+    // 当前接口片的顶点基地址：槽号 × 17 = (槽号 << 4) + 槽号
+    wire logic [AW-1:0] vert_base = (AW'(slot_r) << 4) + AW'(slot_r);
+
+    assign attr_we  = cap_take && (t_state == T_VERT) && stored_r;
+    assign attr_wa  = vert_base + AW'(cap_m_t);
+    assign attr_wd  = cap_m_vtx;
+    assign coord_we = attr_we;
+    assign coord_wa = attr_wa;
+    assign coord_wd = cap_m_vtx[79:0];
+
+    // ---------------------------------------------------------------- 输出级
+
+    assign pair_m_ready = (o_state == O_IDLE);
+
+    wire logic tri_take = pair_m_valid && pair_m_ready;
+
+    always_comb begin
+        attr_re = 1'b0;
+        attr_ra = '0;
+        case (o_state)
+            O_RD0: begin attr_re = 1'b1; attr_ra = tri_apex_r; end
+            O_RD1: begin attr_re = 1'b1; attr_ra = tri_a_r;    end
+            O_RD2: begin attr_re = 1'b1; attr_ra = tri_b_r;    end
+            default: ;
+        endcase
+    end
+
+    // 角点顺序 {apex, a, b, apex}：corner 3 = apex，2 = b，1 = a，0 = apex。
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            o_state     <= O_IDLE;
+            o_valid     <= 1'b0;
+            o_keep      <= 1'b0;
+            o_x         <= '0;
+            o_y         <= '0;
+            o_d         <= '0;
+            o_u         <= '0;
+            o_v         <= '0;
+            o_n         <= '0;
+            o_pid       <= '0;
+            o_local     <= '0;
+            o_corner    <= 1'b0;
+            tri_apex_r  <= '0;
+            tri_a_r     <= '0;
+            tri_b_r     <= '0;
+            tri_local_r <= '0;
+            tri_corner_r<= 1'b0;
+            tri_fine_r  <= 1'b0;
+            v_apex_r    <= '0;
+            v_a_r       <= '0;
+        end else begin
+            case (o_state)
+                O_IDLE: begin
+                    if (tri_take && pair_m_tri) begin
+                        tri_apex_r   <= pair_m_apex;
+                        tri_a_r      <= pair_m_a;
+                        tri_b_r      <= pair_m_b;
+                        tri_local_r  <= 8'(pair_m_local);
+                        tri_corner_r <= pair_m_corner;
+                        tri_fine_r   <= pair_m_fine_is_a;
+                        o_state      <= O_RD0;
+                    end
+                end
+                O_RD0: o_state <= O_RD1;
+                O_RD1: begin
+                    v_apex_r <= attr_q;
+                    o_state  <= O_RD2;
+                end
+                O_RD2: begin
+                    v_a_r   <= attr_q;
+                    o_state <= O_RD3;
+                end
+                O_RD3: begin
+                    // 位段：x 0、y 20、d 80、u 108、v 140、n 172、dvalid 220
+                    o_keep   <= attr_q[VX_DVALID_LSB] & v_apex_r[VX_DVALID_LSB]
+                              & v_a_r[VX_DVALID_LSB];
+                    o_x      <= {v_apex_r[VX_X_LSB +: 20], attr_q[VX_X_LSB +: 20],
+                                 v_a_r[VX_X_LSB +: 20], v_apex_r[VX_X_LSB +: 20]};
+                    o_y      <= {v_apex_r[VX_Y_LSB +: 20], attr_q[VX_Y_LSB +: 20],
+                                 v_a_r[VX_Y_LSB +: 20], v_apex_r[VX_Y_LSB +: 20]};
+                    o_d      <= {v_apex_r[VX_D_LSB +: 28], attr_q[VX_D_LSB +: 28],
+                                 v_a_r[VX_D_LSB +: 28], v_apex_r[VX_D_LSB +: 28]};
+                    o_u      <= {v_apex_r[VX_U_LSB +: 32], attr_q[VX_U_LSB +: 32],
+                                 v_a_r[VX_U_LSB +: 32], v_apex_r[VX_U_LSB +: 32]};
+                    o_v      <= {v_apex_r[VX_V_LSB +: 32], attr_q[VX_V_LSB +: 32],
+                                 v_a_r[VX_V_LSB +: 32], v_apex_r[VX_V_LSB +: 32]};
+                    o_n      <= {v_apex_r[VX_N_LSB +: 48], attr_q[VX_N_LSB +: 48],
+                                 v_a_r[VX_N_LSB +: 48], v_apex_r[VX_N_LSB +: 48]};
+                    o_pid    <= tri_fine_r ? cur_a_orig : cur_b_orig;
+                    o_local  <= tri_local_r;
+                    o_corner <= tri_corner_r;
+                    o_valid  <= 1'b1;
+                    o_state  <= O_OUT;
+                end
+                O_OUT: begin
+                    if (m_ready) begin
+                        o_valid <= 1'b0;
+                        o_state <= O_IDLE;
+                    end
+                end
+                default: o_state <= O_IDLE;
+            endcase
+        end
+    end
+
+    assign m_valid  = o_valid;
+    assign m_keep   = o_keep;
+    assign m_x      = o_x;
+    assign m_y      = o_y;
+    assign m_d      = o_d;
+    assign m_u      = o_u;
+    assign m_v      = o_v;
+    assign m_ext    = o_n;
+    assign m_pid    = o_pid;
+    assign m_local  = o_local;
+    assign m_corner = o_corner;
+    assign m_pad    = 1'b1;
+
+    // ---------------------------------------------------------------- 顶层状态机
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            t_state     <= T_IDLE;
+            frame_req   <= 1'b0;
+            st_frame_r  <= 1'b0;
+            dir_ev_r    <= '0;
+            dir_valid_r <= 1'b0;
+            vert_need   <= '0;
+            vert_cnt    <= '0;
+            stored_r    <= 1'b0;
+            slot_r      <= '0;
+            pair_active <= 1'b0;
+            cur_a_orig  <= '0;
+            cur_b_orig  <= '0;
+            err_full_r  <= 1'b0;
+            err_lines_r <= 1'b0;
+            st_pairs_r  <= '0;
+            min_nfree_r <= (DIRW+1)'(DIR_SLOTS);
+        end else begin
+            // 事件只发一拍：握手后撤掉 valid
+            if (dir_s_valid && dir_s_ready) dir_valid_r <= 1'b0;
+            st_frame_r <= 1'b0;
+            if (frame_start) frame_req <= 1'b1;
+
+            // 配对 FIFO 弹出：记下这一对的两侧原始面片号（输出级的 pid 要用）
+            if (pairq_pop) begin
+                pair_active <= 1'b1;
+                cur_a_orig  <= pair_head.a_orig;
+                cur_b_orig  <= pair_head.b_orig;
+            end
+            // 一对的结束记录（m_last）收下后这一对才算完
+            if (tri_take && pair_m_last) pair_active <= 1'b0;
+
+            // 目录应答：粘滞错误、配对计数、峰值槽数
+            if (dir_ack) begin
+                if (dir_m_err_full)  err_full_r  <= 1'b1;
+                if (dir_m_err_lines) err_lines_r <= 1'b1;
+                st_pairs_r <= st_pairs_r + 32'(dir_m_npairs);
+                if (dir_m_nfree < min_nfree_r) min_nfree_r <= dir_m_nfree;
+            end
+
+            case (t_state)
+                T_IDLE: begin
+                    if (frame_req) begin
+                        // FRAME_START 事件：其余字段全 0
+                        dir_ev_r <= '0;
+                        dir_ev_r[EV_EV_LSB +: 2] <= EV_FRAME;
+                        dir_valid_r <= 1'b1;
+                        t_state     <= T_FRAME;
+                    end else if (cap_take) begin
+                        dir_ev_r    <= cap_m_event;
+                        dir_valid_r <= 1'b1;
+                        vert_need   <= 7'(cap_m_event[EV_N_LSB +: 6]) + 7'd1;
+                        vert_cnt    <= '0;
+                        stored_r    <= 1'b0;
+                        slot_r      <= '0;
+                        t_state     <= T_EV;
+                    end
+                end
+
+                T_FRAME: begin
+                    if (dir_ack) begin
+                        frame_req  <= 1'b0;
+                        st_frame_r <= 1'b1;
+                        t_state    <= T_IDLE;
+                    end
+                end
+
+                T_EV: begin
+                    if (dir_ack) begin
+                        stored_r <= dir_m_stored;
+                        slot_r   <= dir_m_slot;
+                        vert_cnt <= '0;
+                        if (dir_m_ev == EV_PATCH_DONE) begin
+                            t_state <= T_IDLE;
+                        end else begin
+                            t_state <= T_VERT;
+                        end
+                    end
+                end
+
+                T_VERT: begin
+                    if (cap_take) begin
+                        vert_cnt <= vert_cnt + 7'd1;
+                        if (vert_cnt + 7'd1 == vert_need) t_state <= T_PAIR;
+                    end
+                end
+
+                T_PAIR: begin
+                    if (!pair_active && (pairq_cnt == '0) && (o_state == O_IDLE)) begin
+                        t_state <= T_IDLE;
+                    end
+                end
+
+                default: t_state <= T_IDLE;
+            endcase
+        end
+    end
+
+    // 状态输出
+    assign busy      = cap_busy | dir_busy | (t_state != T_IDLE) | frame_req
+                     | (pairq_cnt != '0) | pair_active | (o_state != O_IDLE);
+    assign err_full  = err_full_r;
+    assign err_lines = err_lines_r;
+    assign err_pi    = cap_err_pi;
+    assign err_pairq = err_pairq_r;
+    assign st_pairs  = st_pairs_r;
+    assign st_slots  = (DIRW+1)'(DIR_SLOTS) - min_nfree_r;
+    assign st_frame  = st_frame_r;
+
+    // synthesis translate_off
+    // 顺序断言：顶点记录只能出现在 T_VERT；stored 的 PIECE 才有顶点；t 必须连续。
+    always_ff @(posedge clk) begin
+        if (!rst) begin
+            if ((t_state == T_VERT) && cap_m_valid && (cap_m_rec != REC_VERT)) begin
+                $display("STITCH_BAD_STREAM want_vert got=%0d", cap_m_rec);
+                $fatal(2);
+            end
+            if ((t_state == T_IDLE) && !frame_req && cap_m_valid &&
+                (cap_m_rec == REC_VERT)) begin
+                $display("STITCH_BAD_STREAM vert_in_idle");
+                $fatal(2);
+            end
+            if ((t_state == T_VERT) && cap_take && stored_r &&
+                (cap_m_t != 5'(vert_cnt))) begin
+                $display("STITCH_VERT_T t=%0d cnt=%0d", cap_m_t, vert_cnt);
+                $fatal(2);
+            end
+            if (dir_ack && dir_m_stored && (dir_m_ev == EV_PATCH_DONE)) begin
+                $display("STITCH_BAD_ACK stored_patch_done");
+                $fatal(2);
+            end
+        end
+    end
+    // synthesis translate_on
+
+endmodule
+`default_nettype wire
