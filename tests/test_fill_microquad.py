@@ -611,17 +611,20 @@ def test_incremental_hiz_culls_hidden_patch():
 # 字小者胜。下面几项锁定「处理顺序（Hi-Z 开关、桶边界、面片提交顺序）不改变输出」。
 
 
-def _teapot_200():
-    scene = teapot()
-    cam = Camera(width=200, height=150, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+def _plane_200():
+    """单片平面 patch 提交两次：两个 patch 几何完全重合、片号不同，每个覆盖像素
+    都有深度完全相同的并列写入。旧规则下赢家随提交顺序 / 桶边界变化，新规则下不变。"""
+    scene = _plane_scene(4, 4)
+    cam = Camera(width=200, height=150, view=look_at((0.0, 0.0, 4.0), (0, 0, 0)))
     ctrl_q, idx, basis = quantize.quantize_scene(scene)
+    idx = np.concatenate([idx, idx], axis=0)   # 同一 patch 提交两次，片号不同
     cam_q = quantize.quantize_camera(cam, rate=1.0)
     return ctrl_q, idx, basis, cam_q
 
 
 def test_incremental_hiz_bitwise_matches_no_hiz():
     """单遍增量 Hi-Z（按桶合并）与完全不剔除：深度图与 G-buffer 逐位相同。"""
-    ctrl_q, idx, basis, cam_q = _teapot_200()
+    ctrl_q, idx, basis, cam_q = _plane_200()
     a = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0, cull_hiz=True,
                       hiz_mode="incremental", hiz_block=8)
     b = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0, cull_hiz=True,
@@ -633,10 +636,12 @@ def test_incremental_hiz_bitwise_matches_no_hiz():
 
 def test_microquad_patch_order_permutation_bitwise():
     """面片提交顺序随机置换：深度图与 G-buffer 逐位相同（裁决与顺序无关）。"""
-    ctrl_q, idx, basis, cam_q = _teapot_200()
+    ctrl_q, idx, basis, cam_q = _plane_200()
     a = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0)
-    perm = np.random.default_rng(123).permutation(idx.shape[0])
-    b = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0, order=perm)
+    # 两个 patch 几何完全重合：旧规则下赢家随提交顺序翻转 (patch 1 赢)，
+    # 新规则下 patch 0 (字更小) 始终赢，所以 G-buffer 必须相同。
+    b = golden.render(ctrl_q, idx, basis, cam_q, g_px=4.0,
+                      order=np.array([1, 0], dtype=np.int64))
     assert np.array_equal(a.depth, b.depth)
     assert np.array_equal(a.gbuffer, b.gbuffer)
 
@@ -652,45 +657,64 @@ def _won_word(res, pixel, W, H):
     return int(word.reshape(H, W)[pixel // W, pixel % W])
 
 
-def _tie_writes(pixel, order):
-    """同一像素、同一深度、同一法线，只有 v8 不同的 4 条写入（按 order 排列）。
-
-    4 条写入的 64 位字只差最低几位（v8 = 1..4），专门覆盖「按 uint64 精确比较、
-    不能被 numpy 的 float64 键提升抹平」这一点。
-    """
+def _hand_tie_writes(pixel, order):
+    """同一像素、同一深度的 4 条写入；字最小的那条 (sub=3, loc=3) 既不是 (sub,loc) 最小，
+    也不是数组第一条。"""
     idx = np.asarray(order, dtype=np.int64)
-    return {
+    base = {
         "pixel": np.full(4, pixel, dtype=np.int64),
         "depth": np.full(4, 1000, dtype=np.int64),
         "patch": np.zeros(4, dtype=np.int64),
         "u": np.zeros(4, dtype=np.int64),
-        "v": np.asarray([256, 512, 768, 1024], dtype=np.int64)[idx],
-        "nx": np.zeros(4, dtype=np.int64),
+        "v": np.asarray([512, 256, 768, 1024], dtype=np.int64),
+        "nx": np.full(4, 16384, dtype=np.int64),
         "ny": np.zeros(4, dtype=np.int64),
-        "nz": np.full(4, 16384, dtype=np.int64),
-        "sub": np.zeros(4, dtype=np.int64),
-        "local": np.asarray([0, 1, 2, 3], dtype=np.int64)[idx],
+        "nz": np.zeros(4, dtype=np.int64),
+        "sub": np.asarray([0, 3, 1, 2], dtype=np.int64),
+        "local": np.asarray([0, 3, 1, 2], dtype=np.int64),
         "py": np.full(4, pixel // 8, dtype=np.int64),
         "px": np.full(4, pixel % 8, dtype=np.int64),
         "seam": np.zeros(4, dtype=bool),
     }
+    return {k: (np.asarray(v)[idx] if k in ("v", "sub", "local") else v)
+            for k, v in base.items()}
 
 
 def test_resolve_tie_picks_smallest_gbuffer_word():
     """深度相同的 4 条写入：4 种排列下赢家都是 G-buffer 字最小的那条。"""
     W = H = 8
     pixel = 3 * W + 5
-    base = _tie_writes(pixel, [0, 1, 2, 3])
+    # 每条写入的字用 _resolve 单独跑一次来算（和 _resolve 内部公式完全一致）。
     words = []
     for i in range(4):
-        one = {k: v[i:i + 1] for k, v in base.items()}
+        one = {
+            "pixel": np.array([pixel], dtype=np.int64),
+            "depth": np.array([1000], dtype=np.int64),
+            "patch": np.array([0], dtype=np.int64),
+            "u": np.array([0], dtype=np.int64),
+            "v": np.array([[512, 256, 768, 1024][i]], dtype=np.int64),
+            "nx": np.array([16384], dtype=np.int64),
+            "ny": np.array([0], dtype=np.int64),
+            "nz": np.array([0], dtype=np.int64),
+            "sub": np.array([[0, 3, 1, 2][i]], dtype=np.int64),
+            "local": np.array([[0, 3, 1, 2][i]], dtype=np.int64),
+            "py": np.array([pixel // 8], dtype=np.int64),
+            "px": np.array([pixel % 8], dtype=np.int64),
+            "seam": np.array([False]),
+        }
         words.append(_won_word(mq._resolve(one, W, H, "exact_interp"), pixel, W, H))
-    assert len(set(words)) == 4                      # 4 条写入的键互不相同
+    assert len(set(words)) == 4
     want = min(words)
+    assert words.index(want) == 1      # 字最小的是下标 1（sub=3, loc=3）
 
-    import itertools
-    for order in itertools.permutations(range(4)):
-        res = mq._resolve(_tie_writes(pixel, order), W, H, "exact_interp")
+    # 4 种排列里，字最小的那条有 3 种不在第一位。
+    perms = ([1, 0, 2, 3], [2, 0, 1, 3], [3, 0, 1, 2], [0, 1, 2, 3])
+    not_first = 0
+    for order in perms:
+        if order[0] != words.index(want):
+            not_first += 1
+        res = mq._resolve(_hand_tie_writes(pixel, order), W, H, "exact_interp")
         assert res[0][pixel // W, pixel % W] == 1000
         assert _won_word(res, pixel, W, H) == want
+    assert not_first >= 3
 

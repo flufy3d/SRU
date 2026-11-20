@@ -2200,11 +2200,17 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
         n_writes += int(nw)
         n_quads += int(sum(a.size for a in w["pixel"]))
         flat = d.reshape(-1)
-        # 这一桶赢家的 64 位 G-buffer 字（`flat == -1` 的像素得到 0，不参与裁决）。
-        u8 = np.clip((u_.reshape(-1) * 256 + (1 << 15)) >> 16, 0, 255)
-        v8 = np.clip((v_.reshape(-1) * 256 + (1 << 15)) >> 16, 0, 255)
-        word_new = golden._pack_gbuffer(flat, nrm.reshape(-1, 3), p_.reshape(-1),
-                                        u8, v8, W, H)
+        # 这一桶赢家的 64 位 G-buffer 字：只有「深度与运行缓冲相同」的像素才需要比较字。
+        word_new = np.zeros(n, dtype=np.uint64)
+        need = (flat != -1) & (flat == depth_buf)
+        if bool(need.any()):
+            idx = np.nonzero(need)[0]
+            u8c = np.clip((u_.reshape(-1)[idx] * 256 + (1 << 15)) >> 16, 0, 255)
+            v8c = np.clip((v_.reshape(-1)[idx] * 256 + (1 << 15)) >> 16, 0, 255)
+            wc = golden._pack_gbuffer(
+                flat[idx], nrm.reshape(-1, 3)[idx], p_.reshape(-1)[idx],
+                u8c, v8c, W, H)
+            word_new[idx] = wc
         sub_new = sub.reshape(-1)
         # 硬件键 = (深度, G-buffer 字)：深度小者胜；深度相等时字小者胜；两者都相等时
         # 再比子片号，只为调试字段（sub_id、接缝标记）确定，不是硬件契约。

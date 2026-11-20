@@ -185,7 +185,8 @@ STL/资产编译与阴影不在此列。`python -m sru.cli.render --scene teapot
   uint64 混用会被 numpy 提升为 float64（53 位尾数），字只差几十也会被当成相等。
   GPU 路径在「每像素最小深度」之后、「最小子片号」之前插入「候选里取最小字」。
 - `sru/core/fill.py::_render_incremental`：按桶合并时维护运行中的 `word_buf`（uint64），
-  深度相等时按字比较；掩码在更新 `depth_buf` / `word_buf` 之前算好。
+  深度相等时按字比较；掩码在更新 `depth_buf` / `word_buf` 之前算好。只对
+  `flat == depth_buf` 的像素算 `word_new`（其余像素的字不参与裁决）。
 - `sru/core/fill.py::_merge_into`：无调用方，删除。
 - `sru/core/zbuffer.py::ZBufferModel`：载荷是整数时按键 `(depth, payload)` 裁决（载荷就是
   G-buffer 字）；载荷不是整数时保持原来的「相等保留当前值」。
