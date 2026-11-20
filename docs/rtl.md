@@ -74,7 +74,7 @@
 | 子项 | 状态 |
 |---|---|
 | M5.0 仿真环境 | ✅ 2026-11-20 |
-| 外壳 ↔ 核心接口规范 | 草案 0.1.0，待用户确认（[`spec/shell-core-interface-v0.md`](spec/shell-core-interface-v0.md)） |
+| 外壳 ↔ 核心接口规范 | 0.1.1，用户已确认（2026-11-20；外壳布局一条留到综合后）（[`spec/shell-core-interface-v0.md`](spec/shell-core-interface-v0.md)） |
 | M5.1 切分器 | ✅ 2026-11-20（没覆盖到的分支见 4.2） |
 | 金模型：深度相等的裁决与顺序无关（已定事项第 34 条） | ✅ 2026-11-20，见 [golden-model.md](golden-model.md) 第 10 节 |
 | 金模型：颜色贴图在填充阶段采样（已定事项第 40 条） | 实现完成但**默认未启用**（2026-11-20，脸部机位 1 个像素不逐位相同），见 [golden-model.md](golden-model.md) 第 12 节 |
@@ -242,7 +242,6 @@ SRU_RTL_SIM=all python -m pytest -q            # pytest 里也跑全部仿真（
 
 ## 5. 没做到 / 待定
 
-- 外壳 ↔ 核心接口规范（第 3 节第 1 条）已写成草案，等用户确认；确认前不做 M5.4。
 - 局部重配置下 M20K 能否用 `.mif` 初始化还没查 Intel 文档；接口规范按「不能」设计（查找表由主机写入）。
 - z-buffer 比较用完整的 Q16 深度（倒数单元输入上限 28 位），而 [hardware-budget.md](hardware-budget.md) 第 3 节的 G-buffer 30.7 Mb 只含 16 位截短深度：
   每像素实际要存约 76 位（28 位深度 + 48 位其余字段），约 36.5 Mb。列入 G5 材料。
