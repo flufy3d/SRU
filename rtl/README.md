@@ -21,6 +21,7 @@ rtl/syn/    Quartus 工程：只综合 SRU 核心，器件字符串 10AXF40AA（
 ```bash
 python -m tools.rtl_sim --list            # 列出用例
 python -m tools.rtl_sim stream_reg        # 导出向量 → vlog → vsim -c → 逐位比较
+python -m tools.rtl_sim --all             # 全部用例的完整回归
 ```
 
 退出码：0 逐位一致，1 不一致，2 工具问题（找不到 Questa、编译或仿真出错、等仿真器超时）。
@@ -57,7 +58,8 @@ python -m tools.rtl_sim stream_reg        # 导出向量 → vlog → vsim -c �
 | `ctrl_update` | 骨骼矩阵 + 表情增量 → 控制点，乘加阵列 | `sru.rig.control_update` | M5 之后 |
 | `shadow` | 阴影深度与 Deep Shadow Maps | `sru.shading.shadow`、`sru.shading.dsm` | M5 之后 |
 
-表里的模块名是计划，写到时以实际文件为准；每个模块对应 `tools/rtl/cases.py` 里至少一个仿真用例。
+已经写出来的模块以 `docs/rtl.md` 第 4 节的清单为准（`sru_view_xform`、`sru_bs2bz`、`sru_recip`、`sru_project`、`sru_k_select`、`sru_bezier_split`、
+`sru_patch_split`、`sru_patch_setup`、`sru_fd_dicer`、`sru_dice_front`、`sru_vertex_q16`）；表里其余的模块名是计划，写到时以实际文件为准；每个模块对应 `tools/rtl/cases.py` 里至少一个仿真用例。
 
 ## 编码约定
 
@@ -90,4 +92,6 @@ python -m tools.rtl_sim stream_reg        # 导出向量 → vlog → vsim -c �
 - 期望值只从金模型函数导出（JSON 头的 `source` 字段记是哪个函数）；测试平台不自己算期望值。
 - `rtl/tb/vec_source.sv`、`rtl/tb/vec_sink.sv` 是通用的数据源和接收端，带可复现的随机空拍 / 反压（`+seed`、`+bp`）。
   每个模块的测试平台顶层只做连线。
+- 新用例写在 `tools/rtl/cases_<名字>.py` 里（`tools/rtl/cases.py` 末尾自动导入），不要都往 `cases.py` 末尾追加。
+- pytest 默认只启动两次仿真（`stream_reg` 和 `dice_front_teapot`），其余仿真测试在 `SRU_RTL_SIM=all` 时才跑；完整回归用 `python -m tools.rtl_sim --all`。
 - 比较有两种方式：按顺序逐条比较；或两边各自按键排序后比较（输出顺序不是契约的模块用，例如多路填充）。
