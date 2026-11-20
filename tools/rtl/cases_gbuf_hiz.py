@@ -40,8 +40,8 @@ from tools.rtl.cases_gbuf_pipe import OUT_FIELDS, _SOURCE_OUT, _SOURCES
 from tools.rtl.cases_hiz import HizModel
 from tools.rtl.cases_normal import RSQRT_LUT_FIELDS, RSQRT_LUT_SOURCE
 
-# `sru_hiz` 是这一组用例比 gbuf_pipe_* 多编译的唯一一个源文件。
-_SOURCES_HIZ = list(_SOURCES[:-1]) + ["rtl/src/sru_hiz.sv"] + list(_SOURCES[-1:])
+# 源文件表与 gbuf_pipe_* 相同（`sru_gbuf_pipe` 里实例化了 `sru_hiz`）。
+_SOURCES_HIZ = list(_SOURCES)
 
 
 def _estimate_hiz_cull(prep, submit_pids: np.ndarray, width: int, height: int):
@@ -283,12 +283,3 @@ for _scene_name, _real_scene, _eye, _target in _CAMERAS:
             export=_export_for(_name, _real_scene, _eye, _target, _on),
             default_n=0,
         )
-
-# `sru_gbuf_pipe` 现在实例化 `sru_hiz`；原有的 gbuf_pipe_* 用例的源文件表里还没有
-# 这一项（它们登记在 cases_gbuf_pipe.py，本任务不改那个文件），所以在这里给它们
-# 补上，vlog 才能解析到 u_hiz。
-for _name in ("gbuf_pipe_teapot", "gbuf_pipe_torus",
-              "gbuf_pipe_teapot_close", "gbuf_pipe_torus_inside"):
-    _case = CASES.get(_name)
-    if _case is not None and "rtl/src/sru_hiz.sv" not in _case.sources:
-        _case.sources.insert(len(_case.sources) - 1, "rtl/src/sru_hiz.sv")
