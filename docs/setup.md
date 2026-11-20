@@ -69,6 +69,7 @@ md5sum tmp/check.sru        # 应为 f399d243c28851d43e8111feb4805bf7
 | 2026-11-20 | FPGA 机（加入 RTL 仿真环境后） | 519 passed、6 skipped（都是 CUDA），62 s；其中调用 Questa 的测试 1 次仿真 | 同上 |
 | 2026-11-20 | FPGA 机（切分器 RTL 完成后） | 557 passed、15 skipped（6 个 CUDA + 9 个只在 `SRU_RTL_SIM=all` 时跑的仿真），71 s | 同上 |
 | 2026-11-20 | FPGA 机（G-buffer 通路顶层合并后） | 593 passed、27 skipped（6 个 CUDA + 21 个只在 `SRU_RTL_SIM=all` 时跑的仿真），93 s——离 100 秒预算只剩 7 秒，下次加测试前要先找慢的（`--durations=10`） | 同上 |
+| 2026-11-20 | FPGA 机（Hi-Z 接入、缝合流式模型与配对单元合并后） | 614 passed、30 skipped，92 s——余量仍然只有 8 秒 | 没有重编资产 |
 
 全量 pytest 预算 100 秒（`AGENTS.md`）。
 
