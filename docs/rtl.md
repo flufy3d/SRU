@@ -31,10 +31,10 @@
 
 写 RTL 之前要先落地的金模型改动（各自单独提交，变了的基线如实写进 [golden-model.md](golden-model.md)）：
 
-- 已定事项第 34 条：z-buffer 深度相等时的裁决与顺序无关。M5.0 之后、M5.2 之前。
+- 已定事项第 34 条：z-buffer 深度相等时的裁决与顺序无关。M5.0 之后、M5.2 之前（已完成，2026-11-20，见 golden-model.md）。
 - 已定事项第 40 条：颜色贴图在填充阶段采样，G-buffer 的 u8、v8 换成 RGB565。M5.3 之前（见第 3 节第 9 条）。
 
-规范依据：`docs/spec/primitive-fd-bicubic-v0.md`（0.6.1；位宽、舍入、公共边位移第 14 节）、
+规范依据：`docs/spec/primitive-fd-bicubic-v0.md`（0.7.0；位宽、舍入、公共边位移第 14 节）、
 `docs/spec/asset-format-v0.md`（0.5.2）、`docs/spec/motion-state-v1.md`（1.1.0）、
 `docs/spec/fixed-point-v0.md`、`docs/spec/gbuffer-v0.md`。
 金模型与规范不一致时以金模型为准，并在对应子系统的现状文档里单独提出。

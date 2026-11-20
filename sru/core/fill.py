@@ -17,7 +17,9 @@
 
 发射顺序：面片提交顺序 -> 子片遍历顺序 -> 微四边形行 j -> 列 i ->
 四边形内像素扫描顺序（先 py 后 px）-> 该子片的缝合扇形（在全部四边形之后）。
-z-buffer 裁决沿用 M1.5：深度严格更小者胜，相等时先发射者胜（seq 小者胜）。
+z-buffer 裁决（0.7.0，计划书已定事项第 34 条）：深度小者胜；深度相等时 64 位
+G-buffer 字（无符号）小者胜；两者都相等的片段在硬件可见的输出上不可区分。
+裁决与处理顺序无关，所以发射顺序只影响周期，不影响画面。
 """
 
 from __future__ import annotations
@@ -681,8 +683,9 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 一帧的估计次数降到「层数」量级。判定与拆分都是逐元素的整数运算，批量
     # 处理不改变任何一个结果。
     #
-    # ready 的顺序决定微四边形发射顺序（进而决定深度相等时的裁决）。每个子片
-    # 带上是「第几个被处理的面片」（ppos）：同一面片内的 pending 本来就是 BFS 序，
+    # ready 的顺序决定微四边形发射顺序（进而影响周期与调试字段的兜底选择）；
+    # 深度相等的裁决键是 G-buffer 字，与顺序无关。每个子片带上是「第几个被处理
+    # 的面片」（ppos）：同一面片内的 pending 本来就是 BFS 序，
     # 整批算完后对接受的子片按 ppos 做稳定排序，就还原成逐面片推进时的顺序。
     fk_u = fk_v = None
     if force_ks is not None:
@@ -1657,13 +1660,21 @@ def _fill_points(prep, clip=False):
 
 
 def _resolve(writes, W, H, rule):
-    """z-buffer 裁决：深度严格更小者胜，相等时先发射者胜。
+    """z-buffer 裁决：深度小者胜；深度相等时 64 位 G-buffer 字（无符号）小者胜。
+
+    「硬件键」= (Q16 深度, 64 位 G-buffer 字)，与处理顺序无关（计划书已定事项
+    第 34 条、原语规范 0.7.0）。深度与字都相等时两个片段在硬件可见的输出上
+    不可区分；金模型为了让调试字段（sub_id、u/v、法线、接缝标记）也确定，
+    再按原来的（子片号 sub、局部序号 loc、数组顺序）取最小，这一步不是硬件
+    契约。`rule == "point"` 是历史对照路径（逐位对齐 `golden._render_integer`），
+    仍是旧规则「深度严格更小者胜，相等时先发射者胜」。
 
     GPU 后端时输入是显卡上的写入流，裁决也在卡上做（结果逐位相同）：
-    每个像素先散射取最小深度，再在该深度的候选里依次取最小的
-    「局部序号 -> 子片号 -> 全局发射序号」，得到唯一赢家。整数最小值是
-    结合的，散射顺序不影响结果，所以不依赖排序稳定性；发射流本身仍用
-    `lexsort`（CuPy 文档保证稳定排序，tests/test_backend_cuda.py 逐位对照）。
+    每个像素先散射取最小深度，再在候选里散射取最小 G-buffer 字，最后在该
+    字相同的候选里依次取最小的「子片号 -> 局部序号 -> 全局发射序号」，得到
+    唯一赢家。整数最小值是结合的，散射顺序不影响结果，所以不依赖排序稳定性；
+    发射流本身仍用 `lexsort`（CuPy 文档保证稳定排序，tests/test_backend_cuda.py
+    逐位对照）。
     """
     pixel = writes["pixel"]
     if isinstance(pixel, list):
@@ -1707,6 +1718,18 @@ def _resolve(writes, W, H, rule):
                 np.zeros((H, W, 3), dtype=np.int64), np.full((H, W), -1, dtype=np.int64),
                 np.zeros(n, dtype=np.int64), 0, np.zeros((H, W), dtype=bool))
 
+    # 硬件裁决键的第二半：每条写入的 64 位 G-buffer 字（与 `_pack_frame` 同一公式）。
+    # 整批向量化；深度无效的写入在 `_pack_gbuffer` 里得到 0，但这类写入不参与裁决。
+    # 点采样路径是历史对照（与 `golden._render_integer` 逐位一致），不按字裁决。
+    use_word = (rule != "point")
+    if use_word:
+        u8 = xp.clip((u_a * 256 + (1 << 15)) >> 16, 0, 255)
+        v8 = xp.clip((v_a * 256 + (1 << 15)) >> 16, 0, 255)
+        word = golden._pack_gbuffer(depth, xp.stack([nx_a, ny_a, nz_a], axis=1),
+                                    patch_a, u8, v8, H, W)
+    else:
+        word = None
+
     if rule == "point":
         seq_order = xp.lexsort(xp.stack([loc_a, sub_a]))
     else:
@@ -1715,8 +1738,17 @@ def _resolve(writes, W, H, rule):
     seq[seq_order] = xp.arange(n, dtype=xp.int64)
 
     if xp is np:
-        # CPU 路径保持原来的一步到位：按 (pixel, depth, seq) 排序后每像素取首条。
-        order = np.lexsort((seq, depth, pixel))
+        # CPU 路径保持原来的一步到位：按 (pixel, depth, word, seq) 升序后每像素取首条。
+        # lexsort 最后一个键最优先：先 pixel，再 depth，再 word，最后 seq（同键时
+        # 的调试确定性，不是硬件契约）。点采样路径仍是旧的 (pixel, depth, seq)。
+        # 所有键统一成 uint64：int64 与 uint64 混用会被 numpy 提升为 float64
+        # （53 位尾数），字只差几十也会被当成相等。depth/pixel/seq 都非负。
+        if use_word:
+            order = np.lexsort((seq.astype(np.uint64), word,
+                                depth.astype(np.uint64),
+                                pixel.astype(np.uint64)))
+        else:
+            order = np.lexsort((seq, depth, pixel))
         p_s = pixel[order]
         uniq, first = np.unique(p_s, return_index=True)
         win = order[first]
@@ -1756,9 +1788,15 @@ def _resolve(writes, W, H, rule):
     dmin = xp.full(npix, big, dtype=xp.int64)
     xp.minimum.at(dmin, pixel, depth)
     cand = depth == dmin[pixel]
-    # 深度相等者里先取最小子片号，再取最小局部序号——CPU 的发射序是
+    # 深度相等者里取最小 G-buffer 字（uint64，无符号比较）——硬件裁决键的第二半。
+    if use_word:
+        wbig = xp.full(npix, xp.uint64(2 ** 64 - 1), dtype=xp.uint64)
+        xp.minimum.at(wbig, pixel[cand], word[cand])
+        cand = cand & (word == wbig[pixel])
+    # 深度与字都相等的候选在硬件输出上不可区分：再取最小子片号、最小局部序号，
+    # 只为调试字段（sub_id、接缝标记）确定。CPU 的发射序是
     # `lexsort((px, py, loc, sub))`，主键是最后一个 sub，其次 loc，所以
-    # 「先发射」= (sub, loc) 字典序最小。
+    # 这里的兜底 = (sub, loc) 字典序最小。
     smin = xp.full(npix, big, dtype=xp.int64)
     xp.minimum.at(smin, pixel[cand], sub_a[cand])
     cand = cand & (sub_a == smin[pixel])
@@ -2068,16 +2106,6 @@ def _pack_frame(prep, depth, patch_id, u_q16, v_q16, nrm, sub_id, emit, nwrites,
     return frame
 
 
-def _merge_into(buf, depth_buf, new_depth, new_vals):
-    """把一批写入合并进运行缓冲：深度严格更小者胜（相等保留先到的）。"""
-    better = (new_depth != -1) & ((depth_buf == -1) | (new_depth < depth_buf))
-    idx = np.nonzero(better)[0]
-    if idx.size:
-        depth_buf[idx] = new_depth[idx]
-        buf[idx] = new_vals[idx]
-    return int(idx.size)
-
-
 def _quad_cull_mask(prep, mx, bh, bw, block):
     """四边形级保守剔除掩码（与 hiz_cull 的四边形判据相同，表由调用方给）。"""
     b = int(block)
@@ -2108,13 +2136,16 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
     流程：按深度桶从小到大（由前到后）处理；每一桶
       1. 用**上一桶结束时**的块最大深度表做片级判定（level="patch"）；
       2. 用同一张表做四边形级判定，填剩下的四边形与它们的缝合扇形；
-      3. 解析这一桶的写入并合并进运行深度缓冲（深度严格更小者胜，相等先到者胜）；
+      3. 解析这一桶的写入并合并进运行缓冲（深度小者胜；深度相等时 64 位
+         G-buffer 字小者胜；两者都相等时再比子片号，只为调试字段确定）；
       4. 用**已经写入**的深度重建块表（块 8×8，整块全部覆盖才有效）。
     因为判据只用「已经写入的、且只会变近的」深度，剔除永远不会改变画面。
+    裁决与合并顺序无关，所以桶边界不会改变深度图与 G-buffer。
     """
     W, H = int(prep.width), int(prep.height)
     n = W * H
     depth_buf = np.full(n, -1, dtype=np.int64)
+    word_buf = np.zeros(n, dtype=np.uint64)
     patch_buf = np.full(n, -1, dtype=np.int64)
     u_buf = np.zeros(n, dtype=np.int64)
     v_buf = np.zeros(n, dtype=np.int64)
@@ -2169,15 +2200,32 @@ def _render_incremental(prep, rule, normal_mode, dilate_q4, grazing_q4,
         n_writes += int(nw)
         n_quads += int(sum(a.size for a in w["pixel"]))
         flat = d.reshape(-1)
-        # 深度严格更小者胜；相等时保留**先到**的（也就是之前桶里的）——所以掩码必须在
-        # 更新 depth_buf 之前算，否则同行把它当成「相等也更新」，属性会来自错误的片。
-        better = (flat != -1) & ((depth_buf == -1) | (flat < depth_buf))
+        # 这一桶赢家的 64 位 G-buffer 字：只有「深度与运行缓冲相同」的像素才需要比较字。
+        word_new = np.zeros(n, dtype=np.uint64)
+        need = (flat != -1) & (flat == depth_buf)
+        if bool(need.any()):
+            idx = np.nonzero(need)[0]
+            u8c = np.clip((u_.reshape(-1)[idx] * 256 + (1 << 15)) >> 16, 0, 255)
+            v8c = np.clip((v_.reshape(-1)[idx] * 256 + (1 << 15)) >> 16, 0, 255)
+            wc = golden._pack_gbuffer(
+                flat[idx], nrm.reshape(-1, 3)[idx], p_.reshape(-1)[idx],
+                u8c, v8c, W, H)
+            word_new[idx] = wc
+        sub_new = sub.reshape(-1)
+        # 硬件键 = (深度, G-buffer 字)：深度小者胜；深度相等时字小者胜；两者都相等时
+        # 再比子片号，只为调试字段（sub_id、接缝标记）确定，不是硬件契约。
+        # 掩码必须在更新 depth_buf / word_buf 之前算好。
+        better = ((flat != -1) & ((depth_buf == -1) | (flat < depth_buf)
+                  | ((flat == depth_buf) & (word_new < word_buf))
+                  | ((flat == depth_buf) & (word_new == word_buf)
+                     & (sub_new < sub_buf))))
         if bool(better.any()):
             depth_buf[better] = flat[better]
+            word_buf[better] = word_new[better]
             patch_buf[better] = p_.reshape(-1)[better]
             u_buf[better] = u_.reshape(-1)[better]
             v_buf[better] = v_.reshape(-1)[better]
-            sub_buf[better] = sub.reshape(-1)[better]
+            sub_buf[better] = sub_new[better]
             nrm_buf[better] = nrm.reshape(-1, 3)[better]
         seam_mask |= np.asarray(seam).reshape(-1) & better
         emits.append(np.asarray(emit, dtype=np.int64))
