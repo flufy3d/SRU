@@ -719,3 +719,178 @@ CASES["project"] = Case(
     export=_project_export,
     default_n=100000,
 )
+
+
+# --------------------------------------------------------------------------- k_select
+
+K_SELECT_G_Q4 = 64          # 目标间距 4 像素（Q4）
+
+K_SELECT_CAM_FIELDS = [
+    Field("focal", 16, False),
+    Field("near16", 32, False),
+    Field("width", 12, False),
+    Field("height", 12, False),
+    Field("g_q4", 8, False),
+]
+
+K_SELECT_IN_FIELDS = [Field("tag", 32, False)] + [
+    Field(f"p_{a}_{b}_{c}", 48, True)
+    for a in range(4) for b in range(4) for c in range(3)
+]
+
+K_SELECT_OUT_FIELDS = [
+    Field("tag", 32, False),
+    Field("maxdu", 13, False),
+    Field("maxdv", 13, False),
+    Field("visible", 1, False),
+    Field("crossing", 1, False),
+    Field("ku_need", 5, False),
+    Field("kv_need", 5, False),
+]
+
+K_SELECT_CAM_SOURCE = "tools.rtl.cases.k_select（fd_dicer 用例的相机；near 乘圆环 scale）"
+K_SELECT_IN_SOURCE = ("tools.rtl.cases.k_select（圆环根片、拆 2 层子片、四组整体平移）")
+K_SELECT_OUT_SOURCE = "sru.core.fill._estimate_lengths + _ks_from_lengths"
+
+
+def _k_select_groups() -> tuple:
+    """圆环的几组子片控制点，返回 (pc 拼接, scale, 各组条数)。
+
+    1) 全部 1152 个根片；
+    2) 每个根片沿 u 拆一次、两半各沿 v 拆一次，最后一层的 4 个（共 4608）；
+    3) 把第 1 组整体平移：z += 6/3/4 个世界单位、x += 8 个世界单位（各 1152）。
+    平移对已经在视图空间的整数控制点直接做加法，只用于造「相机后面 / 跨近平面 /
+    画面外」的输入。缩放：pc 是 Q12 再乘了 BSPLINE_SCALE，所以 1 个世界单位 =
+    4096 * scale。
+    """
+    from sru.core import patch
+
+    cam_q, scenes = _project_scene_pc()
+    pc, scale = scenes["torus"]
+
+    u_left, u_right = patch.split_bezier_ctrl(pc, axis=0)
+    v_ll, v_lr = patch.split_bezier_ctrl(u_left, axis=1)
+    v_rl, v_rr = patch.split_bezier_ctrl(u_right, axis=1)
+    sub = np.concatenate([v_ll, v_lr, v_rl, v_rr], axis=0)
+
+    step = 4096 * int(scale)
+    shifts = (
+        np.array([0, 0, 6 * step], dtype=np.int64),      # 整片到相机后面
+        np.array([0, 0, 3 * step], dtype=np.int64),      # 部分点靠近近平面
+        np.array([0, 0, 4 * step], dtype=np.int64),      # 更多点越过近平面
+        np.array([8 * step, 0, 0], dtype=np.int64),      # 整片到画面右侧外
+    )
+    moved = [pc + s[None, None, None, :] for s in shifts]
+    pcs = np.concatenate([pc, sub] + moved, axis=0)
+    counts = [pc.shape[0], sub.shape[0]] + [pc.shape[0]] * len(shifts)
+    return pcs, scale, counts
+
+
+def _k_select_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """选切分幂次向量：每片一条输入（48 个控制点），每片一条期望输出。
+
+    期望值整批走金模型：`fill._estimate_lengths` 给出 maxdu/maxdv/visible/crossing，
+    `fill._ks_from_lengths` 再按 g_q4 给出 ku_need/kv_need。一次仿真只有一组相机参数，
+    所以只用圆环（B 样条，scale = BSPLINE_SCALE）。
+    """
+    from sru.core import fill, golden
+
+    n = int(params["n"])
+    if n < 0:
+        raise ValueError(f"n 不能为负：{n}")
+
+    cam_q, _ = _project_scene_pc()
+    pcs, scale, counts = _k_select_groups()
+    if n > 0:
+        pcs = pcs[:n]
+    total = int(pcs.shape[0])
+    g_q4 = K_SELECT_G_Q4
+
+    width, height = int(cam_q.width), int(cam_q.height)
+    focal = int(cam_q.focal)
+    near16 = int(cam_q.near) * int(scale) * 16
+    if focal >= (1 << 16):
+        raise ValueError(f"focal = {focal} 超出 16 位")
+    if near16 >= (1 << 32):
+        raise ValueError(f"near16 = {near16} 超出 32 位")
+
+    maxdu, maxdv, visible, crossing = fill._estimate_lengths(pcs, scale, cam_q)
+    ku_need, kv_need = fill._ks_from_lengths(
+        maxdu, maxdv, fill.density_from_g(g_q4))
+
+    inv = int((~visible).sum())
+    cro = int(crossing.sum())
+    both_false = int(((~visible) & (~crossing)).sum())
+    print(f"k_select 向量：{total} 条（根片 {counts[0]}、拆 2 层 {counts[1]}、"
+          f"平移 4 组 {sum(counts[2:])}，seed={params['seed']}，focal={focal} "
+          f"near16={near16} g_q4={g_q4}）", flush=True)
+    print(f"  期望分布：visible 假 {inv} 条，crossing 真 {cro} 条，两者都为假 "
+          f"{both_false} 条；ku_need 范围 {int(ku_need.min())}..{int(ku_need.max())}，"
+          f"kv_need 范围 {int(kv_need.min())}..{int(kv_need.max())}", flush=True)
+    if n <= 0:
+        # 全量导出必须同时覆盖「不可见」「跨近平面」「画面外但可投影」三类。
+        assert inv > 0, "没有 visible 为假的输入"
+        assert cro > 0, "没有 crossing 为真的输入"
+        assert both_false > 0, "没有 visible 假且 crossing 假的输入"
+
+    tag = np.arange(total, dtype=np.int64)
+    in_cols = {"tag": tag}
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                in_cols[f"p_{a}_{b}_{c}"] = pcs[:, a, b, c]
+
+    out_cols = {
+        "tag": tag.copy(),
+        "maxdu": np.asarray(maxdu, dtype=np.int64),
+        "maxdv": np.asarray(maxdv, dtype=np.int64),
+        "visible": np.asarray(visible, dtype=np.int64),
+        "crossing": np.asarray(crossing, dtype=np.int64),
+        "ku_need": np.asarray(ku_need, dtype=np.int64),
+        "kv_need": np.asarray(kv_need, dtype=np.int64),
+    }
+
+    lut_stream = Stream(
+        arg="lut",
+        fields=list(RECIP_LUT_FIELDS),
+        columns={
+            "addr": np.arange(1 << golden.RECIP_LUT_INDEX_BITS, dtype=np.int64),
+            "data": np.asarray(golden.RECIP_LUT, dtype=np.int64),
+        },
+        source=RECIP_LUT_SOURCE,
+    )
+    cam_stream = Stream(
+        arg="cam",
+        fields=list(K_SELECT_CAM_FIELDS),
+        columns={
+            "focal": np.array([focal], dtype=np.int64),
+            "near16": np.array([near16], dtype=np.int64),
+            "width": np.array([width], dtype=np.int64),
+            "height": np.array([height], dtype=np.int64),
+            "g_q4": np.array([g_q4], dtype=np.int64),
+        },
+        source=K_SELECT_CAM_SOURCE,
+    )
+    in_stream = Stream(arg="in", fields=list(K_SELECT_IN_FIELDS),
+                       columns=in_cols, source=K_SELECT_IN_SOURCE)
+    out_stream = Stream(arg="out", fields=list(K_SELECT_OUT_FIELDS),
+                        columns=out_cols, source=K_SELECT_OUT_SOURCE,
+                        mode="ordered")
+    return [lut_stream, cam_stream, in_stream], [out_stream]
+
+
+CASES["k_select"] = Case(
+    name="k_select",
+    top="tb_k_select",
+    sources=[
+        "rtl/tb/tb_clkrst.sv",
+        "rtl/tb/vec_source.sv",
+        "rtl/tb/vec_sink.sv",
+        "rtl/src/sru_recip.sv",
+        "rtl/src/sru_project.sv",
+        "rtl/src/sru_k_select.sv",
+        "rtl/tb/tb_k_select.sv",
+    ],
+    export=_k_select_export,
+    default_n=0,
+)
