@@ -357,13 +357,33 @@ def build_light_samples(asset, ctrl_q12, frustum: _shadow.ShadowFrustum, *,
                         disp_map=None, subsample: int = DEFAULT_SUBSAMPLE,
                         layers: int = 4, g_px: int = 16, stitch: bool = True,
                         patch_alpha: np.ndarray | None = None,
-                        alpha_map=None) -> LightSamples:
+                        alpha_map=None,
+                        opaque_subsample: int | None = None,
+                        plan: "BlockPlan | None" = None,
+                        coarse_slope: bool = True) -> LightSamples:
     """光源通道：细网格上跑一遍填充，把写入流按子样本分桶、每个子样本留 K 层。
 
     `g_px` 是**细网格**的切分间距；默认 `16×subsample`，物理间距与 M4.2 的
     1024²/g=16 相同。只在 `fill.prepare` / `fill._fill_quads` 上调参数，
     没有改填充逻辑。
+
+    降成本开关（2026-11-20，默认都关，关时输出逐位不变）：
+
+    - `opaque_subsample`：不透明面片（`patch_alpha == 255`）在这个更粗的网格上
+      单独渲一遍，每个写入复制到所在纹素的全部子样本；头发/睫毛仍按 `subsample`。
+    - `plan`：按接收面分块（`plan_blocks`），细网格只建在 `plan.fine` 的块里，
+      其余有接收像素的块用 `plan.coarse_subsample`，没有接收像素的块不建。
+    - `coarse_slope`：粗网格写入复制到细网格时按相邻纹素外推子样本深度
+      （`_replicate_sloped`）；关掉就是直接复制。
+    两者可以叠加，见 `_build_grouped`。
     """
+    if opaque_subsample is not None or plan is not None:
+        return _build_grouped(asset, ctrl_q12, frustum, disp_map=disp_map,
+                              subsample=subsample, layers=layers, g_px=g_px,
+                              stitch=stitch, patch_alpha=patch_alpha,
+                              alpha_map=alpha_map,
+                              opaque_subsample=opaque_subsample, plan=plan,
+                              coarse_slope=coarse_slope)
     from ..core import fill
     from ..asset.textures import render_kwargs
 
@@ -408,6 +428,363 @@ def build_light_samples(asset, ctrl_q12, frustum: _shadow.ShadowFrustum, *,
     return LightSamples(z=z, alpha=alpha, frustum=frustum, stats=stats)
 
 
+# ---- 降成本：按面片子集 / 按块分组渲染（2026-11-20） ----------------------
+#
+# 两个开关都只是「按面片子集多跑几次 fill.prepare / _fill_quads」，在这里合并
+# 写入流；`fill.py` 的填充逻辑不动（子集用 `prepare(order=...)`，片号保持原值）。
+#
+# 每一组 = (面片子集, 该组网格的子样本数 s_g, 生产纹素掩码)。组内写入先按
+# (细像素, 面片) 去重——这就是「每帧写入」的计数口径（与 `build_light_samples`
+# 的 stats["writes"] 相同）——再只保留落在掩码内的；然后把 s_g 网格上的写入
+# 复制到 `subsample` 网格的 (subsample/s_g)² 个子样本（硬件上是压缩时按粗网格
+# 读同一个值，不是额外写入），合并后走原来的 `_layers_per_cell` / `compress`。
+
+
+DEFAULT_BLOCK = 16            # 16×16 纹素一块（1024² -> 64×64 块）
+
+
+@dataclass
+class BlockPlan:
+    """按接收面的分块计划（生产纹素网格上，`block`×`block` 纹素一块）。
+
+    `built` (nb,nb) bool：有接收像素（含 2×2 双线性的相邻纹素）的块，要建；
+    `fine` (nb,nb) bool：需求密度达到阈值、用细网格的块（`fine ⊆ built`）；
+    `pixels` / `texels` (nb,nb) int：每块的接收像素数 / 被接收像素命中的纹素数；
+    `coarse_subsample`：`built & ~fine` 的块用的子样本数（默认 1×1）。
+    """
+
+    block: int
+    built: np.ndarray
+    fine: np.ndarray
+    pixels: np.ndarray
+    texels: np.ndarray
+    coarse_subsample: int = 1
+    threshold_q4: int = 0
+    stats: dict = field(default_factory=dict)
+
+    def texel_mask(self, blocks: np.ndarray) -> np.ndarray:
+        b = int(self.block)
+        return np.repeat(np.repeat(np.asarray(blocks, bool), b, 0), b, 1)
+
+
+def receiver_blocks(frame, cam_q12, fr: _shadow.ShadowFrustum,
+                    block: int = DEFAULT_BLOCK):
+    """相机 G-buffer -> 每块的 (接收像素数, 命中纹素数, 双线性足迹块掩码)。
+
+    坐标变换与 `query` 同一份（`_light_coords`）。双线性足迹的 4 个纹素都算进
+    「要建」，否则块边上的像素会读到没建的纹素。返回 numpy 数组。
+    """
+    xp = _xp.pick_arrs(frame.gbuffer)
+    px_l, py_l, _zq, covered = _light_coords(frame, cam_q12, fr, xp)
+    px_l = np.asarray(_xp.asnumpy(px_l), np.int64)
+    py_l = np.asarray(_xp.asnumpy(py_l), np.int64)
+    cov = np.asarray(_xp.asnumpy(covered), bool)
+    res = int(fr.res)
+    b = int(block)
+    nb = res // b
+    tx = np.right_shift(px_l[cov], 8)
+    ty = np.right_shift(py_l[cov], 8)
+    ins = (tx >= 0) & (tx < res) & (ty >= 0) & (ty < res)
+    tx, ty = tx[ins], ty[ins]
+    pixels = np.zeros((nb, nb), np.int64)
+    np.add.at(pixels, (ty // b, tx // b), 1)
+    tid = np.unique(ty * res + tx)
+    texels = np.zeros((nb, nb), np.int64)
+    np.add.at(texels, ((tid // res) // b, (tid % res) // b), 1)
+    # 双线性足迹：x0 = (px-128)>>8 与 x0+1
+    x0 = np.right_shift(px_l[cov] - 128, 8)
+    y0 = np.right_shift(py_l[cov] - 128, 8)
+    foot = np.zeros((nb, nb), bool)
+    for gx in (0, 1):
+        for gy in (0, 1):
+            xx = x0 + gx
+            yy = y0 + gy
+            ok = (xx >= 0) & (xx < res) & (yy >= 0) & (yy < res)
+            foot[yy[ok] // b, xx[ok] // b] = True
+    return pixels, texels, foot
+
+
+def plan_blocks(frame, cam_q12, fr: _shadow.ShadowFrustum, *,
+                threshold_q4: int = 16, block: int = DEFAULT_BLOCK,
+                coarse_subsample: int = 1) -> BlockPlan:
+    """需求密度 = 块内接收像素数 / 被命中的纹素数（1 个纹素盖多少相机像素）。
+
+    `pixels·16 ≥ threshold_q4·texels` 的块用细网格（阈值 Q4，16 = 1 px/纹素）；
+    `threshold_q4 = 0` 等于所有建了的块都细；没有接收像素的块不建。
+    全整数比较，没有除法。
+    """
+    pixels, texels, foot = receiver_blocks(frame, cam_q12, fr, block)
+    built = foot | (pixels > 0)
+    if int(threshold_q4) <= 0:
+        fine = built.copy()
+    else:
+        fine = built & (pixels > 0) & (
+            pixels * 16 >= int(threshold_q4) * np.maximum(texels, 1))
+    st = {"blocks_total": int(built.size), "blocks_built": int(built.sum()),
+          "blocks_fine": int(fine.sum()), "receiver_pixels": int(pixels.sum()),
+          "receiver_texels": int(texels.sum())}
+    return BlockPlan(block=int(block), built=built, fine=fine, pixels=pixels,
+                     texels=texels, coarse_subsample=int(coarse_subsample),
+                     threshold_q4=int(threshold_q4), stats=st)
+
+
+def patch_light_bbox(C, P: int, fr: _shadow.ShadowFrustum,
+                     margin_q12: int = _shadow.SHADOW_MARGIN_Q12):
+    """每片的光空间纹素包围盒 (tx0, ty0, tx1, ty1)，闭区间。
+
+    Bézier 凸包：16 个控制点（`_stencil_controls` 之后的世界坐标 Q12）投到光空间
+    取 min/max，不先切分；外加位移余量 `margin_q12`（与 `fit_light_camera` 同一个
+    16 mm）换成纹素，再外扩 1 个纹素给填充的覆盖规则和投影舍入。
+    """
+    pts = np.asarray(_xp.asnumpy(C), np.int64).reshape(int(P), 16, 3)
+    px, py, _ = project_light(pts, fr, np)
+    m_q8 = (int(margin_q12) * 256 + int(fr.texel_q12) - 1) // int(fr.texel_q12) + 256
+    x0 = np.right_shift(px.min(1) - m_q8, 8)
+    x1 = np.right_shift(px.max(1) + m_q8, 8)
+    y0 = np.right_shift(py.min(1) - m_q8, 8)
+    y1 = np.right_shift(py.max(1) + m_q8, 8)
+    return x0, y0, x1, y1
+
+
+def bin_patches(bbox, res: int, block: int = DEFAULT_BLOCK):
+    """包围盒 -> (面片号, 块号) 对，块号 = by·nb + bx。全部向量化。"""
+    x0, y0, x1, y1 = [np.asarray(a, np.int64) for a in bbox]
+    b = int(block)
+    nb = int(res) // b
+    bx0 = np.clip(x0 // b, 0, nb - 1)
+    bx1 = np.clip(x1 // b, 0, nb - 1)
+    by0 = np.clip(y0 // b, 0, nb - 1)
+    by1 = np.clip(y1 // b, 0, nb - 1)
+    off = (x1 < 0) | (y1 < 0) | (x0 >= res) | (y0 >= res)
+    nx = np.where(off, 0, bx1 - bx0 + 1)
+    ny = np.where(off, 0, by1 - by0 + 1)
+    cnt = nx * ny
+    pid = np.repeat(np.arange(cnt.size, dtype=np.int64), cnt)
+    start = np.cumsum(cnt) - cnt
+    k = np.arange(int(cnt.sum()), dtype=np.int64) - np.repeat(start, cnt)
+    nxr = np.repeat(np.maximum(nx, 1), cnt)
+    bx = np.repeat(bx0, cnt) + k % nxr
+    by = np.repeat(by0, cnt) + k // nxr
+    return pid, by * nb + bx
+
+
+_WKEYS = ("pixel", "depth", "patch", "u", "v")
+
+
+def _flat(writes, key):
+    if not writes[key]:
+        return np.zeros(0, np.int64)
+    return np.concatenate([np.asarray(_xp.asnumpy(a), dtype=np.int64)
+                           for a in writes[key]])
+
+
+def _group_writes(C, index, frustum, order, s_g: int, g_px: int, kw,
+                  stitch: bool, texel_mask):
+    """一组面片在 s_g 网格上的写入：去重 -> 计数 -> 掩码。返回 (dict, 统计)。"""
+    from ..core import fill
+    res = int(frustum.res)
+    R = res * int(s_g)
+    empty = {k: np.zeros(0, np.int64) for k in _WKEYS}
+    order = np.asarray(order, np.int64)
+    st = {"patches": int(order.size), "subsample": int(s_g), "samples": 0,
+          "writes_all": 0, "writes": 0}
+    if order.size == 0:
+        return empty, st
+    fine = fine_frustum(frustum, int(s_g))
+    prep = fill.prepare(C, index, "bezier", fine.cam,
+                        fill.density_from_g(int(g_px) * int(s_g) * 16, 0),
+                        order=order, **kw)
+    if stitch:
+        fill.stitch_prepared(prep)
+    st["samples"] = int(prep.n_vertices)
+    w = fill._fill_quads(prep, "exact_interp", 0, "interp")
+    if w is None or not w["pixel"]:
+        return empty, st
+    out = {k: _flat(w, k) for k in _WKEYS}
+    # 同一 (细像素, 面片) 只留最近一次：与 `_layers_per_cell` 同一口径
+    o = np.lexsort((out["depth"], out["patch"], out["pixel"]))
+    out = {k: v[o] for k, v in out.items()}
+    pix, pat = out["pixel"], out["patch"]
+    first = np.r_[True, (pix[1:] != pix[:-1]) | (pat[1:] != pat[:-1])]
+    out = {k: v[first] for k, v in out.items()}
+    st["writes_all"] = int(out["pixel"].size)
+    if texel_mask is not None:
+        py, px = out["pixel"] // R, out["pixel"] % R
+        keep = np.asarray(texel_mask, bool)[py // int(s_g), px // int(s_g)]
+        out = {k: v[keep] for k, v in out.items()}
+    st["writes"] = int(out["pixel"].size)
+    return out, st
+
+
+def _replicate(w, res: int, s_from: int, s_to: int):
+    """s_from 网格的写入复制到 s_to 网格（每个写入 -> (s_to/s_from)² 个子样本）。"""
+    r = int(s_to) // int(s_from)
+    if r == 1 or w["pixel"].size == 0:
+        return w
+    R0 = res * int(s_from)
+    R1 = res * int(s_to)
+    py, px = w["pixel"] // R0, w["pixel"] % R0
+    dy, dx = np.divmod(np.arange(r * r, dtype=np.int64), r)
+    npix = (py[:, None] * r + dy[None, :]) * R1 + px[:, None] * r + dx[None, :]
+    out = {k: np.repeat(v, r * r) for k, v in w.items()}
+    out["pixel"] = npix.reshape(-1)
+    return out
+
+
+def _replicate_sloped(w, res: int, s_from: int, s_to: int):
+    """同 `_replicate`，但每个子样本的深度按同一面片在相邻纹素上的深度差外推。
+
+    1×1 写入只有纹素中心一个深度；直接复制会让 16 个子样本深度完全相同，
+    压缩器的质量分位节点全部挤到同一深度，「上一个节点 -> 这个不透明节点」的
+    线性段把紧贴在它前面的接收点压暗（实测脸部皮肤 MAE 0.020 -> 0.048）。
+    这里在压缩时读 3×3 邻域里**同一面片**的写入（层记录带片号），
+    `gx2 = z(x+1) - z(x-1)`（缺一边用单边差 ×2，都缺为 0），
+    子样本偏移 `(2d+1-r)/(2r)` 纹素：`z += (gx2·(2d+1-r) + 2r) >> log2(4r)`。
+    全整数；不增加光源通道写入，只是压缩时多读邻居。
+    """
+    r = int(s_to) // int(s_from)
+    if r == 1 or w["pixel"].size == 0:
+        return w
+    R0 = res * int(s_from)
+    R1 = res * int(s_to)
+    pix, dep, pat = w["pixel"], w["depth"], w["patch"]
+    npix = R0 * R0
+    key = pat * npix + pix
+    o = np.argsort(key, kind="stable")
+    ks = key[o]
+    ds = dep[o]
+    py, px = pix // R0, pix % R0
+
+    def look(dx, dy):
+        nx, ny = px + dx, py + dy
+        ok = (nx >= 0) & (nx < R0) & (ny >= 0) & (ny < R0)
+        k2 = pat * npix + np.clip(ny, 0, R0 - 1) * R0 + np.clip(nx, 0, R0 - 1)
+        i = np.clip(np.searchsorted(ks, k2), 0, ks.size - 1)
+        found = ok & (ks[i] == k2)
+        return np.where(found, ds[i], 0), found
+
+    def grad2(a, fa, b, fb):
+        return np.where(fa & fb, b - a,
+                        np.where(fb, 2 * (b - dep),
+                                 np.where(fa, 2 * (dep - a), 0)))
+
+    zl, fl = look(-1, 0)
+    zr, fr = look(1, 0)
+    zu, fu = look(0, -1)
+    zd, fd = look(0, 1)
+    gx2 = grad2(zl, fl, zr, fr)
+    gy2 = grad2(zu, fu, zd, fd)
+    sh = int(4 * r).bit_length() - 1
+    dy, dx = np.divmod(np.arange(r * r, dtype=np.int64), r)
+    ox = 2 * dx + 1 - r
+    oy = 2 * dy + 1 - r
+    zsub = dep[:, None] + np.right_shift(gx2[:, None] * ox[None, :]
+                                         + gy2[:, None] * oy[None, :] + 2 * r, sh)
+    npx = (py[:, None] * r + dy[None, :]) * R1 + px[:, None] * r + dx[None, :]
+    out = {k: np.repeat(v, r * r) for k, v in w.items()}
+    out["pixel"] = npx.reshape(-1)
+    out["depth"] = np.maximum(zsub.reshape(-1), 0)
+    return out
+
+
+def _build_grouped(asset, ctrl_q12, frustum, *, disp_map, subsample, layers,
+                   g_px, stitch, patch_alpha, alpha_map, opaque_subsample, plan,
+                   coarse_slope=True):
+    """`opaque_subsample` / `plan` 两个开关的实现（见 `build_light_samples`）。"""
+    from ..asset.textures import render_kwargs
+
+    s = int(subsample)
+    K = int(layers)
+    res = int(frustum.res)
+    kw = render_kwargs(asset, disp_map=disp_map)
+    C, index = _stencil_controls(asset, np.asarray(ctrl_q12, dtype=np.int64))
+    P = int(index.shape[0])
+    if patch_alpha is None:
+        patch_alpha = patch_shadow_alpha(asset)
+    patch_alpha = np.asarray(patch_alpha, dtype=np.uint8)
+    pa = patch_alpha if patch_alpha.size == P else np.full(P, 255, np.uint8)
+    allp = np.arange(P, dtype=np.int64)
+    if opaque_subsample is not None:
+        s_op = int(opaque_subsample)
+        if s_op < 1 or s % s_op:
+            raise ValueError("opaque_subsample 必须整除 subsample")
+        hair = allp[pa < 255]
+        opaque = allp[pa == 255]
+    else:
+        s_op = s
+        hair, opaque = allp, np.zeros(0, np.int64)
+
+    groups = []          # (名字, 面片, s_g, 纹素掩码)
+    bin_stats = {}
+    if plan is None:
+        groups.append(("fine", hair, s, None))
+        if opaque.size:
+            groups.append(("opaque", opaque, s_op, None))
+    else:
+        b = int(plan.block)
+        nb = res // b
+        pid, blk = bin_patches(patch_light_bbox(C, P, frustum), res, b)
+        built = np.asarray(plan.built, bool).reshape(-1)
+        fine = np.asarray(plan.fine, bool).reshape(-1)
+        coarse = built & ~fine
+        in_built = built[blk]
+        n_in = int(np.unique(pid).size)
+        n_built = int(np.unique(pid[in_built]).size)
+        bin_stats = {
+            "bin_pairs_all": int(pid.size),
+            "bin_patches_in_map": n_in,
+            "bin_pairs_built": int(in_built.sum()),
+            "bin_patches_built": n_built,
+            "bin_pairs_fine": int(fine[blk].sum()),
+            "bin_pairs_coarse": int(coarse[blk].sum()),
+            "bin_blocks_per_patch": round(pid.size / max(n_in, 1), 3),
+            "bin_blocks_per_patch_built": round(int(in_built.sum()) / max(n_built, 1), 3),
+        }
+        hit_fine = np.zeros(P, bool)
+        hit_fine[pid[fine[blk]]] = True
+        hit_coarse = np.zeros(P, bool)
+        hit_coarse[pid[coarse[blk]]] = True
+        fmask = plan.texel_mask(fine.reshape(nb, nb))
+        cmask = plan.texel_mask(coarse.reshape(nb, nb))
+        s_c = int(plan.coarse_subsample)
+        if s % s_c:
+            raise ValueError("coarse_subsample 必须整除 subsample")
+        groups.append(("fine", hair[hit_fine[hair]], s, fmask))
+        if opaque.size:
+            groups.append(("opaque", opaque[hit_fine[opaque]], s_op, fmask))
+        groups.append(("coarse", allp[hit_coarse], s_c, cmask))
+
+    parts = []
+    gstats = {}
+    for name, sel, s_g, mask in groups:
+        w, st = _group_writes(C, index, frustum, sel, s_g, g_px, kw, stitch, mask)
+        gstats[name] = st
+        rep = _replicate_sloped if coarse_slope else _replicate
+        parts.append(rep(w, res, s_g, s))
+    if sum(int(p["pixel"].size) for p in parts) == 0:
+        z = np.full((res, res, s * s, K), DSM_DEPTH_EMPTY, dtype=np.uint16)
+        alpha = np.zeros((res, res, s * s, K), dtype=np.uint8)
+    else:
+        merged = {k: [p[k] for p in parts] for k in _WKEYS}
+        z, alpha, _n = _layers_per_cell(
+            merged, res, s, K, patch_alpha, int(frustum.depth_base_q12),
+            alpha_map=alpha_map)
+    stats = {
+        "samples": int(sum(g["samples"] for g in gstats.values())),
+        "patches": P, "subsample": s, "layers": K,
+        "fine_res": res * s, "g_px_fine": int(g_px) * s,
+        "writes": int(sum(g["writes"] for g in gstats.values())),
+        "groups": gstats,
+        "opaque_subsample": None if opaque_subsample is None else int(s_op),
+        "coarse_slope": bool(coarse_slope),
+        "light_texels_covered": int((z[..., 0] != DSM_DEPTH_EMPTY).any(-1).sum()),
+    }
+    if plan is not None:
+        stats["plan"] = dict(plan.stats)
+        stats["plan"].update(bin_stats)
+    return LightSamples(z=z, alpha=alpha, frustum=frustum, stats=stats)
+
+
 # ---- 压缩 -----------------------------------------------------------------
 
 
@@ -430,9 +807,13 @@ def compress(samples: LightSamples, nodes: int = DEFAULT_NODES) -> DeepShadowMap
     z = np.asarray(samples.z, dtype=np.int64)          # (R,R,S,K)
     a = np.asarray(samples.alpha, dtype=np.int64)
     R0, R1, S, K = z.shape
-    M = R0 * R1
-    zs3 = z.reshape(M, S, K)
-    as3 = a.reshape(M, S, K)
+    M_all = R0 * R1
+    # 只算有层的纹素（空纹素的结果固定是 (0xFFFF, 255)，与逐个算相同）；
+    # 纯粹是金模型的速度优化，输出逐位不变。
+    live = np.nonzero((z.reshape(M_all, S * K) != DSM_DEPTH_EMPTY).any(-1))[0]
+    M = int(live.size)
+    zs3 = z.reshape(M_all, S, K)[live]
+    as3 = a.reshape(M_all, S, K)[live]
     zf = zs3.reshape(M, S * K)
     af = as3.reshape(M, S * K)
     order = np.argsort(zf, axis=-1, kind="stable")
@@ -468,8 +849,12 @@ def compress(samples: LightSamples, nodes: int = DEFAULT_NODES) -> DeepShadowMap
         node_t[:, t] = np.clip(tau, 0, 255)
         node_z[~valid, t] = DSM_DEPTH_EMPTY
         node_t[~valid, t] = DSM_TAU_ONE
-    zz = node_z.reshape(R0, R1, n).astype(np.uint16)
-    tt = node_t.astype(np.uint8).reshape(R0, R1, n)
+    zfull = np.full((M_all, n), DSM_DEPTH_EMPTY, dtype=np.int64)
+    tfull = np.full((M_all, n), DSM_TAU_ONE, dtype=np.int64)
+    zfull[live] = node_z
+    tfull[live] = node_t
+    zz = zfull.reshape(R0, R1, n).astype(np.uint16)
+    tt = tfull.astype(np.uint8).reshape(R0, R1, n)
     stats = dict(samples.stats)
     stats.update({"nodes": n, "bytes_per_texel": 3 * n,
                   "storage_bits": int(zz.size) * 24,
@@ -504,6 +889,16 @@ def _bias_lsb(frame, fr, params: DSMParams, xp):
 def _light_coords(frame, cam_q12, fr, xp):
     """相机 G-buffer -> 光空间连续纹素坐标 (px_l,py_l,Q8) 与深度 zq。"""
     world, covered = _shadow.world_position(frame, cam_q12)
+    px_l, py_l, zq = project_light(world, fr, xp)
+    return px_l, py_l, zq, covered
+
+
+def project_light(world, fr, xp=np):
+    """世界坐标 (…,3) Q12 -> 光空间连续纹素坐标 (px_l, py_l, Q8) 与深度 zq。
+
+    查询（`_light_coords`）和面片分块（`patch_light_bbox`）共用这一份变换。
+    """
+    world = world.astype(xp.int64) if world.dtype != xp.int64 else world
     uq = xp.asarray(fr.u_q12, dtype=xp.int64)
     vq = xp.asarray(fr.v_q12, dtype=xp.int64)
     wq = xp.asarray(fr.w_q12, dtype=xp.int64)
@@ -525,7 +920,7 @@ def _light_coords(frame, cam_q12, fr, xp):
     cx = (fr.res << 7)
     px_l = cx + xp.right_shift(to_texel(su - int(fr.uc_q12)) * corr_q16, 16)
     py_l = cx - xp.right_shift(to_texel(sv - int(fr.vc_q12)) * corr_q16, 16)
-    return px_l, py_l, zq, covered
+    return px_l, py_l, zq
 
 
 def _eval_nodes(z_eval, idx, zmap, tmap, xp):

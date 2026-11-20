@@ -266,3 +266,127 @@ def test_dsm_off_is_m41_default():
     full = shade.shade(frame, white_map(), table, np.zeros(8, dtype=np.int64), lig, CAM,
                        shadow=np.full((8, 8), 256, np.int64))
     assert np.array_equal(base, full)
+
+
+# ---- 光源通道降成本开关（2026-11-20）：按面片子集 / 按块分组 ---------------
+
+
+def _bumpy_light_case(res=64, n=5):
+    """5×5 网格、高低起伏的小资产 + 斜上方光源视锥（有自遮挡）。"""
+    import tests.test_lighting as TL
+    from tests.test_stencil_render import grid_case
+    v, q = grid_case(n)
+    v[:, 2] = 0.35 * np.sin(1.7 * v[:, 0]) * np.cos(1.3 * v[:, 1])
+    old = TL.grid_case
+    TL.grid_case = lambda _n: (v, q)
+    try:
+        asset, ctrl, _cam, _cm = TL.tiny_asset()
+    finally:
+        TL.grid_case = old
+    fr = shadow.fit_light_camera(ctrl, np.array([0.3, 0.2, 1.0]), res)
+    P = int(np.asarray(asset.patch_material).size)
+    return asset, ctrl, fr, P
+
+
+def test_grouped_build_with_same_grid_is_bit_identical():
+    """不透明组也用同一子样本数、或分块计划覆盖全图时，与原路径逐位相同。"""
+    asset, ctrl, fr, P = _bumpy_light_case()
+    pa = np.full(P, 255, np.uint8)
+    pa[::3] = 217
+    base = dsm.build_light_samples(asset, ctrl, fr, subsample=2, patch_alpha=pa)
+    same = dsm.build_light_samples(asset, ctrl, fr, subsample=2, patch_alpha=pa,
+                                   opaque_subsample=2)
+    nb = 64 // dsm.DEFAULT_BLOCK
+    full = dsm.BlockPlan(block=dsm.DEFAULT_BLOCK, built=np.ones((nb, nb), bool),
+                         fine=np.ones((nb, nb), bool), pixels=np.ones((nb, nb), int),
+                         texels=np.ones((nb, nb), int))
+    planned = dsm.build_light_samples(asset, ctrl, fr, subsample=2, patch_alpha=pa,
+                                      plan=full)
+    assert base.stats["writes"] > 0
+    for s in (same, planned):
+        assert np.array_equal(s.z, base.z)
+        assert np.array_equal(s.alpha, base.alpha)
+        assert s.stats["writes"] == base.stats["writes"]
+
+
+def test_opaque_coarse_cuts_writes():
+    """不透明 1×1：写入 = 头发细网格写入 + 不透明 1×1 写入，远少于全部细网格。"""
+    asset, ctrl, fr, P = _bumpy_light_case()
+    pa = np.full(P, 255, np.uint8)
+    pa[::4] = 217
+    base = dsm.build_light_samples(asset, ctrl, fr, subsample=4, patch_alpha=pa)
+    split = dsm.build_light_samples(asset, ctrl, fr, subsample=4, patch_alpha=pa,
+                                    opaque_subsample=1)
+    g = split.stats["groups"]
+    assert split.stats["writes"] == g["fine"]["writes"] + g["opaque"]["writes"]
+    assert split.stats["writes"] < base.stats["writes"] * 0.6
+    cov_b = (base.z[..., 0] != dsm.DSM_DEPTH_EMPTY).any(-1)
+    cov_s = (split.z[..., 0] != dsm.DSM_DEPTH_EMPTY).any(-1)
+    assert (cov_b ^ cov_s).sum() <= 0.1 * cov_b.sum()
+
+
+def test_sloped_replicate_is_exact_on_a_plane():
+    """平面深度 z = 1000 + 24x + 40y（1×1）：外推出的 4×4 子样本深度在平面上（±1）。"""
+    res = 8
+    yy, xx = np.mgrid[0:res, 0:res]
+    z = 1000 + 24 * xx + 40 * yy
+    n = res * res
+    w = {"pixel": (yy * res + xx).ravel(), "depth": z.ravel(),
+         "patch": np.zeros(n, np.int64), "u": np.zeros(n, np.int64),
+         "v": np.zeros(n, np.int64)}
+    out = dsm._replicate_sloped(w, res, 1, 4)
+    R = res * 4
+    fy, fx = out["pixel"] // R, out["pixel"] % R
+    want = 1000 + 24 * ((fx + 0.5) / 4 - 0.5) + 40 * ((fy + 0.5) / 4 - 0.5)
+    assert np.abs(out["depth"] - want).max() <= 1
+    flat = dsm._replicate(w, res, 1, 4)
+    assert np.array_equal(np.sort(flat["pixel"]), np.sort(out["pixel"]))
+
+
+def test_bin_patches_is_conservative():
+    """面片包围盒分块：细网格上每个写入都落在它所属面片被分到的块里。"""
+    from sru.asset.textures import render_kwargs
+    asset, ctrl, fr, P = _bumpy_light_case(res=64)
+    C, index = dsm._stencil_controls(asset, ctrl)
+    pid, blk = dsm.bin_patches(dsm.patch_light_bbox(C, P, fr), 64, 16)
+    allowed = set(zip(pid.tolist(), blk.tolist()))
+    w, st = dsm._group_writes(C, index, fr, np.arange(P), 4, 16,
+                              render_kwargs(asset), True, None)
+    R = 64 * 4
+    bx = (w["pixel"] % R) // 4 // 16
+    by = (w["pixel"] // R) // 4 // 16
+    pairs = set(zip(w["patch"].tolist(), (by * 4 + bx).tolist()))
+    assert st["writes"] > 0
+    assert pairs <= allowed
+
+
+def test_plan_blocks_follows_receivers():
+    """只建有接收像素的块；阈值越高细块越少。"""
+    frame, camq, fr, _single, _inside = setup_scene(64)
+    plan0 = dsm.plan_blocks(frame, camq, fr, threshold_q4=0, block=8)
+    assert plan0.built.sum() > 0
+    assert np.array_equal(plan0.fine, plan0.built)
+    hi = dsm.plan_blocks(frame, camq, fr, threshold_q4=10_000, block=8)
+    assert hi.fine.sum() == 0 and np.array_equal(hi.built, plan0.built)
+    px, py, _z, cov = dsm._light_coords(frame, camq, fr, np)
+    tx = np.asarray(px)[np.asarray(cov)] >> 8
+    ty = np.asarray(py)[np.asarray(cov)] >> 8
+    ok = (tx >= 0) & (tx < 64) & (ty >= 0) & (ty < 64)
+    assert plan0.built[ty[ok] // 8, tx[ok] // 8].all()
+
+
+def test_render_lit_cost_switches_default_off():
+    """`render_lit` 的新开关默认关闭；打开后能出图并报告分组写入。"""
+    import inspect
+    from sru.shading import lighting
+    from tests.test_lighting import tiny_asset
+    sig = inspect.signature(lighting.render_lit).parameters
+    assert sig["opaque_subsample"].default is None
+    assert sig["refine_q4"].default is None
+    asset, ctrl, cam, cmap = tiny_asset()
+    kw = dict(color_map=cmap, res=64, subsample=2)
+    a = lighting.render_lit(asset, ctrl, cam, **kw)
+    b = lighting.render_lit(asset, ctrl, cam, opaque_subsample=1, refine_q4=0, **kw)
+    assert b.rgb.shape == a.rgb.shape
+    assert "light_groups" in b.stats and "light_plan" in b.stats
+    assert b.stats["writes"] <= a.stats["writes"]

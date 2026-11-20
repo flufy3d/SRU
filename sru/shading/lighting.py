@@ -132,6 +132,10 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
                subsample: int = _dsm.DEFAULT_SUBSAMPLE,
                layers: int = 4,
                g_px: int = 16,
+               opaque_subsample: Optional[int] = None,
+               refine_q4: Optional[int] = None,
+               refine_coarse: int = 1,
+               coarse_slope: bool = True,
                bias_lsb: int = _shadow.DEFAULT_CONST_BIAS_LSB,
                slope: bool = True,
                bilinear: bool = _shadow.DEFAULT_BILINEAR,
@@ -152,6 +156,15 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
     """渲一帧：相机通道 -> 光源通道 -> 查询 -> MToon 着色。
 
     `shadow`：`"dsm"`（默认，M4.3）、`"single"`（M4.2 单层）或 `None`（不投影）。
+
+    光源通道降成本开关（2026-11-20 实验，默认全关 = M4.3 默认逐位不变；
+    实测见 docs/shading-shadow.md 第 9 节）：
+
+    - `opaque_subsample`：不透明面片在这个子样本数上渲（例如 1），头发/睫毛仍按
+      `subsample`；`coarse_slope=True` 时复制到细网格的深度按相邻纹素外推。
+    - `refine_q4`：按接收面分块（16×16 纹素），只建有接收像素的块；需求密度
+      ≥ `refine_q4/16` 相机像素/纹素的块用 `subsample`，其余用 `refine_coarse`。
+      0 表示所有建了的块都用细网格。
     `disp_map` / `color_map` 为 `None` 且两个都没给时，从资产展开烘焙贴图
     （`asset.render.dense_maps`，很占内存，逐帧调用时应由调用方传入）。
     只给 `color_map`、不给 `disp_map` 表示这一帧不做位移。
@@ -240,7 +253,14 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
         if light_cache is not None:
             key = (_ctrl_key(ctrl), float(light_yaw), float(light_pitch),
                    int(res), int(subsample), int(layers), int(g_px),
-                   int(nodes), disp_map is not None, alpha_map is not None)
+                   int(nodes), disp_map is not None, alpha_map is not None,
+                   opaque_subsample, refine_q4, int(refine_coarse),
+                   bool(coarse_slope))
+            if refine_q4 is not None:
+                # 分块计划跟着相机走，缓存键要带上相机
+                key = key + (hashlib.blake2b(np.ascontiguousarray(
+                    np.asarray(camq.view, dtype=np.int64)).tobytes(),
+                    digest_size=8).hexdigest(), int(camq.focal))
             hit = light_cache.get(key)
             if hit is not None:
                 deep = hit["dsm"]
@@ -250,11 +270,18 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
             t0 = time.perf_counter()
             frustum = _shadow.fit_light_camera(
                 ctrl, key_direction(light_yaw, light_pitch), int(res))
+            plan = None
+            if refine_q4 is not None:
+                plan = _dsm.plan_blocks(frame, camq, frustum,
+                                        threshold_q4=int(refine_q4),
+                                        coarse_subsample=int(refine_coarse))
             samples = _dsm.build_light_samples(
                 asset, ctrl, frustum, disp_map=disp_map, subsample=int(subsample),
                 layers=int(layers), g_px=int(g_px),
                 alpha_map=(alpha_map if (alpha and alpha_test is not None) else None),
-                patch_alpha=_dsm.patch_shadow_alpha(asset, table))
+                patch_alpha=_dsm.patch_shadow_alpha(asset, table),
+                opaque_subsample=opaque_subsample, plan=plan,
+                coarse_slope=bool(coarse_slope))
             _sync()
             timings["light_build_s"] = time.perf_counter() - t0
             t0 = time.perf_counter()
@@ -281,6 +308,9 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
             "bytes_per_texel": int(deep.bytes_per_texel),
             "storage_bits": int(deep.bits),
         })
+        for k in ("groups", "plan"):
+            if s.get(k) is not None:
+                stats["light_" + k] = s[k]
     else:
         raise ValueError(f"未知 shadow={shadow!r}（可选 'dsm' / 'single' / None）")
 
