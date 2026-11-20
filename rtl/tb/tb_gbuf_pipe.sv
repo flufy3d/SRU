@@ -11,7 +11,12 @@
 //
 // 流程：复位 → 装两组查找表、锁存相机 → start_clear → 等 zbuf_busy 落下 → 放行 in →
 // in 送完 → 等 idle（连续 64 拍没有数据）→ start_dump → 收完 NPIX 条 → 检查两个
-// 错误标志 → TB_DONE。打印 TB_STAT render_cycles=<放行输入到 idle 的拍数>。
+// 错误标志 → TB_DONE。打印 TB_STAT render_cycles=<放行输入到 idle 的拍数>，以及
+// TB_STAT quads=<进到 Hi-Z 这一级的四边形数> hiz_culled=<被剔掉的四边形数>。
+//
+// 参数 HIZ_EN（默认 0）：是否打开 DUT 的 cfg_hiz_en。顶层 `tb_gbuf_pipe_hiz` 用
+// HIZ_EN = 1 再包一层，用例 gbuf_hiz_*_on 用它；原有 4 个 gbuf_pipe_* 用例仍用默认值。
+// 开关两种情况的数据通路完全一样（四边形照样经过 Hi-Z 级），只是开的时候会丢。
 //
 // 时钟 / 复位 / 看门狗写在文件里（不用 tb_clkrst）：清空 480000 个像素加读出
 // 480000 个像素就要约 100 万拍；这条通路比深度通路多了法线与打包两级（NCH = 6、
@@ -29,7 +34,9 @@
     assign s_p[(((a)*4 + (b))*3 + (c))*32 +: 32] = \
         src_data[IN_P_``a``_``b``_``c``_LSB +: 32];
 
-module tb_gbuf_pipe;
+module tb_gbuf_pipe #(
+    parameter int HIZ_EN = 0            // 1 = 打开四边形级 Hi-Z（默认关，原有 4 个用例不变）
+) ();
 
     localparam int AW         = 19;
     localparam int DW         = 28;
@@ -92,6 +99,10 @@ module tb_gbuf_pipe;
     logic              start_dump;
     logic              zbuf_busy;
     logic              idle;
+    logic [31:0]       stat_quads;
+    logic [31:0]       stat_hiz_culled;
+
+    localparam logic   CFG_HIZ_EN = (HIZ_EN != 0);
 
     logic              s_valid;
     logic              s_ready;
@@ -279,10 +290,13 @@ module tb_gbuf_pipe;
         .cam_height      (cam_height),
         .cfg_g_q4        (cfg_g_q4),
         .cfg_bspline     (cfg_bspline),
+        .cfg_hiz_en      (CFG_HIZ_EN),
         .start_clear     (start_clear),
         .start_dump      (start_dump),
         .zbuf_busy       (zbuf_busy),
         .idle            (idle),
+        .stat_quads      (stat_quads),
+        .stat_hiz_culled (stat_hiz_culled),
         .s_valid         (s_valid),
         .s_ready         (s_ready),
         .s_pid           (s_pid),
@@ -370,10 +384,16 @@ module tb_gbuf_pipe;
             $fatal(1);
         end
         $display("TB_STAT render_cycles=%0d", render_cycles);
+        $display("TB_STAT quads=%0d hiz_culled=%0d", stat_quads, stat_hiz_culled);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end
 
+endmodule
+
+// 打开 Hi-Z 的顶层：用例 `gbuf_hiz_*_on` 用它，其余与 tb_gbuf_pipe 完全相同。
+module tb_gbuf_pipe_hiz ();
+    tb_gbuf_pipe #(.HIZ_EN(1)) u_tb ();
 endmodule
 
 `undef GP_CTRL

@@ -13,6 +13,11 @@
 // 输入记录：addr(32) depth(28) payload(64)；输出记录：addr(32) filled(1)
 // depth(28) payload(64)。格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。
 //
+// 另外接上 sru_zbuf 新增的 acc_* 事件做两条断言（不动输入向量）：
+//   1. 上一次清空以来 acc_first 的事件数 = 读出时 filled = 1 的像素数（清空前
+//      的垃圾写不算：那批写入随后被清掉了）；
+//   2. 每个像素最后一条 acc 事件的深度 = 读出的深度；空像素没有 acc 事件。
+//
 // 时钟 / 复位 / 看门狗写在本文件里，没有用 tb_clkrst：默认的 2,000,000 拍看门狗
 // 装不下 NPIX=480000 的三段（垃圾写 + 清空 + 读出）加输入与反压，这里放宽到
 // 20,000,000 拍。
@@ -138,6 +143,17 @@ module tb_zbuf_core #(
     logic              start_dump;
     logic              busy;
 
+    // ---- 写入被接受事件（新的 acc_* 输出）----
+    logic              acc_valid;
+    logic              acc_first;
+    logic [DW-1:0]     acc_depth;
+    logic              acc_user;        // UW = 默认 1；本用例不关心附带数据
+
+    longint unsigned   first_events;  // 上一次清空以来的 acc_first 事件数
+    longint unsigned   filled_out;    // 读出时 filled = 1 的像素数
+    logic [DW-1:0]     last_acc_depth [0:NPIX-1];
+    logic              last_acc_seen  [0:NPIX-1];
+
     int                in_handshakes;   // in 流的握手条数（= 真实写入数）
     longint unsigned   out_count;
 
@@ -177,6 +193,11 @@ module tb_zbuf_core #(
         .s_addr      (s_addr),
         .s_depth     (s_depth),
         .s_payload   (s_payload),
+        .s_user      ('0),
+        .acc_valid   (acc_valid),
+        .acc_first   (acc_first),
+        .acc_depth   (acc_depth),
+        .acc_user    (acc_user),
         .m_valid     (m_valid),
         .m_ready     (m_ready),
         .m_addr      (m_addr),
@@ -185,6 +206,56 @@ module tb_zbuf_core #(
         .m_payload   (m_payload),
         .m_last      (m_last)
     );
+
+    // 断言 1：上一次清空以来 acc_first 的事件数 = 最终非空像素数。
+    // 断言 2：每个像素最后一条 acc 事件的深度 = 读出的深度（acc_valid 那一拍
+    //         DUT 的写地址正是 dut.a3，用它认像素；s_user 本用例接 0）。
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            first_events <= 0;
+        end else if (start_clear) begin
+            first_events <= 0;
+        end else if (acc_valid && acc_first) begin
+            first_events <= first_events + 1;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            for (int i = 0; i < NPIX; i++) last_acc_seen[i] <= 1'b0;
+        end else if (acc_valid) begin
+            last_acc_seen[dut.a3]  <= 1'b1;
+            last_acc_depth[dut.a3] <= acc_depth;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            filled_out <= 0;
+        end else if (m_valid && m_ready && m_filled) begin
+            filled_out <= filled_out + 1;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst && m_valid && m_ready) begin
+            if (m_filled) begin
+                if (!last_acc_seen[m_addr]) begin
+                    $display("TB_ZBUF_ACC_MISS addr=%0d filled=%0b", m_addr, m_filled);
+                    $fatal(1);
+                end
+                if (last_acc_depth[m_addr] != m_depth) begin
+                    $display("TB_ZBUF_ACC_DEPTH addr=%0d acc=%0d out=%0d",
+                             m_addr, last_acc_depth[m_addr], m_depth);
+                    $fatal(1);
+                end
+            end else if (last_acc_seen[m_addr]) begin
+                $display("TB_ZBUF_ACC_EMPTY addr=%0d acc=%0d",
+                         m_addr, last_acc_depth[m_addr]);
+                $fatal(1);
+            end
+        end
+    end
 
     task automatic wait_busy_high();
         do @(posedge clk); while (!busy);
@@ -245,8 +316,13 @@ module tb_zbuf_core #(
 
         repeat (200) @(posedge clk);
         sink.close();
-        $display("TB_DONE records=%0d writes=%0d cycles=%0d",
-                 sink_count, in_handshakes, cycle);
+        if (first_events != filled_out) begin
+            $display("TB_ZBUF_FIRST first_events=%0d filled=%0d",
+                     first_events, filled_out);
+            $fatal(1);
+        end
+        $display("TB_DONE records=%0d writes=%0d cycles=%0d first_events=%0d",
+                 sink_count, in_handshakes, cycle, first_events);
         $finish;
     end
 

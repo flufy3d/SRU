@@ -471,6 +471,7 @@ module sru_depth_pipe
         .s_addr      (frag_addr),
         .s_depth     (frag_depth),
         .s_payload   (64'd0),
+        .s_user      ('0),
         .m_valid     (m_valid),
         .m_ready     (m_ready),
         .m_addr      (m_addr),

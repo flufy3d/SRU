@@ -11,11 +11,20 @@
 //   法线一路  sru_normal_tan  两个切向量 → 顶点法线 Q1.14（3 x 16 位）
 //   ── 汇合（两个同步 FIFO，各深 64，都非空时同时弹出一条）──
 //   sru_quad_assemble  EXTW = 48（附加数据 = 顶点法线）→ 微四边形（keep / x / y / d / u / v / 四个角点法线）
+//   sru_hiz            四边形级 Hi-Z 查询（7 拍），cfg_hiz_en = 1 且 m_cull = 1 的丢掉
 //   sru_quad_raster    覆盖判定 → 每个被覆盖像素
 //   sru_quad_interp    NCH = 6（深度、u、v、nx、ny、nz）
 //   sru_normalize_q14  插值后的法线归一化
 //   sru_gbuf_pack      u8 / v8 + 八面体编码 → (深度, 64 位字)
 //   sru_zbuf           字地址 = py * cam_width + px，深度取插值深度的低 28 位，载荷 = 64 位字
+//
+// Hi-Z 只是省工：被剔掉的四边形不可能赢任何像素，开关它不改变画面。四边形的全部数据
+// （四个角点的 x / y / d / u / v / 法线、pid、local、keep、slast，共 760 位）放进
+// sru_hiz 的 TW 里带过 7 拍的查询延迟，没有另加旁路 FIFO。cfg_hiz_en = 0 时四边形
+// 照样走这一级（延迟一样），只是不丢。块表由 z-buffer 的 acc_* 更新（s_user 里带
+// 像素的 (x, y)），帧开始时与 z-buffer 一起清空；两者都清完才开始收面片。
+// 角点深度与 z-buffer 里存的深度同为 Q16：角点深度是 32 位有符号，片段深度取插值
+// 结果的低 28 位（keep = 1 的四边形角点深度都在 [0, 2^28) 内，仿真里有断言）。
 //
 // 分叉 / 汇合的握手（这是本模块唯一自己写的流水线部分）：
 //   分叉：`f_ready = r1p_ready && r1t_ready`；每一路的输入 valid 再与另一路的 ready 相与
@@ -44,7 +53,9 @@ module sru_gbuf_pipe
     import sru_pkg::*;
 #(
     parameter int NPIX = 480000,
-    parameter int AW   = 19
+    parameter int AW   = 19,
+    parameter int W    = 800,        // 画面宽（Hi-Z 块表尺寸，编译期常数）
+    parameter int H    = 600         // 画面高
 ) (
     input  wire logic               clk,
     input  wire logic               rst,
@@ -61,11 +72,14 @@ module sru_gbuf_pipe
     input  wire logic [11:0]        cam_height,
     input  wire logic [7:0]         cfg_g_q4,
     input  wire logic               cfg_bspline,
+    input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效
     // 帧控制（单拍脉冲）
-    input  wire logic               start_clear,     // 清空 z-buffer
+    input  wire logic               start_clear,     // 清空 z-buffer 与 Hi-Z 块表
     input  wire logic               start_dump,      // 读出深度图与 G-buffer（调用方先等 idle）
-    output logic                    zbuf_busy,       // sru_zbuf 的 busy
+    output logic                    zbuf_busy,       // z-buffer 或 Hi-Z 在忙（清空 / 读出 / 流水线未空）
     output logic                    idle,            // 整条通路里没有数据，且已连续保持 64 拍
+    output logic [31:0]             stat_quads,      // 进到 Hi-Z 这一级的四边形数（keep = 1）
+    output logic [31:0]             stat_hiz_culled, // 被 Hi-Z 剔掉的四边形数（cfg_hiz_en = 1 时）
     // 上游：每个根面片一条
     input  wire logic               s_valid,
     output logic                    s_ready,
@@ -510,26 +524,211 @@ module sru_gbuf_pipe
     end
     // synthesis translate_on
 
+    // ---------------------------------------------------------------- 第 4.5 级：四边形级 Hi-Z
+    // 四边形全部字段压进 sru_hiz 的 tag（TW = 760），随查询流水线一起走 7 拍。
+    // 角点坐标是 20 位有符号 Q4；包围盒按算术右移 4 位换成像素坐标（与金模型的
+    // `// 16` 相同，负数也是向下取整）。dmin 取四个角点深度的最小值，再按 z-buffer
+    // 的 28 位截短（keep = 1 时角点深度都在 [0, 2^28)，见下面的断言）。
+
+    localparam int HZ_X_LSB     = 0;
+    localparam int HZ_Y_LSB     = HZ_X_LSB + 4*20;      // 80
+    localparam int HZ_D_LSB     = HZ_Y_LSB + 4*20;      // 160
+    localparam int HZ_U_LSB     = HZ_D_LSB + 4*32;      // 288
+    localparam int HZ_V_LSB     = HZ_U_LSB + 4*32;      // 416
+    localparam int HZ_EXT_LSB   = HZ_V_LSB + 4*32;      // 544
+    localparam int HZ_PID_LSB   = HZ_EXT_LSB + 4*48;    // 736
+    localparam int HZ_LOCAL_LSB = HZ_PID_LSB + 14;      // 750
+    localparam int HZ_KEEP_LSB  = HZ_LOCAL_LSB + 8;     // 758
+    localparam int HZ_SLAST_LSB = HZ_KEEP_LSB + 1;      // 759
+    localparam int HZ_TAG_W     = HZ_SLAST_LSB + 1;     // 760
+
+    wire logic [HZ_TAG_W-1:0] hz_s_tag;
+    assign hz_s_tag[HZ_X_LSB     +: 4*20] = as_x;
+    assign hz_s_tag[HZ_Y_LSB     +: 4*20] = as_y;
+    assign hz_s_tag[HZ_D_LSB     +: 4*32] = as_d;
+    assign hz_s_tag[HZ_U_LSB     +: 4*32] = as_u;
+    assign hz_s_tag[HZ_V_LSB     +: 4*32] = as_v;
+    assign hz_s_tag[HZ_EXT_LSB   +: 4*48] = as_ext;
+    assign hz_s_tag[HZ_PID_LSB   +: 14]   = as_pid;
+    assign hz_s_tag[HZ_LOCAL_LSB +: 8]    = as_local;
+    assign hz_s_tag[HZ_KEEP_LSB]          = as_keep;
+    assign hz_s_tag[HZ_SLAST_LSB]         = as_slast;
+
+    function automatic logic signed [19:0] min4_20(input logic signed [19:0] a,
+                                                     input logic signed [19:0] b,
+                                                     input logic signed [19:0] c,
+                                                     input logic signed [19:0] d);
+        logic signed [19:0] m;
+        m = a;
+        if (b < m) m = b;
+        if (c < m) m = c;
+        if (d < m) m = d;
+        return m;
+    endfunction
+
+    function automatic logic signed [19:0] max4_20(input logic signed [19:0] a,
+                                                     input logic signed [19:0] b,
+                                                     input logic signed [19:0] c,
+                                                     input logic signed [19:0] d);
+        logic signed [19:0] m;
+        m = a;
+        if (b > m) m = b;
+        if (c > m) m = c;
+        if (d > m) m = d;
+        return m;
+    endfunction
+
+    function automatic logic signed [31:0] min4_32(input logic signed [31:0] a,
+                                                     input logic signed [31:0] b,
+                                                     input logic signed [31:0] c,
+                                                     input logic signed [31:0] d);
+        logic signed [31:0] m;
+        m = a;
+        if (b < m) m = b;
+        if (c < m) m = c;
+        if (d < m) m = d;
+        return m;
+    endfunction
+
+    wire logic signed [19:0] hz_x0 = $signed(as_x[0*20 +: 20]);
+    wire logic signed [19:0] hz_x1 = $signed(as_x[1*20 +: 20]);
+    wire logic signed [19:0] hz_x2 = $signed(as_x[2*20 +: 20]);
+    wire logic signed [19:0] hz_x3 = $signed(as_x[3*20 +: 20]);
+    wire logic signed [19:0] hz_y0 = $signed(as_y[0*20 +: 20]);
+    wire logic signed [19:0] hz_y1 = $signed(as_y[1*20 +: 20]);
+    wire logic signed [19:0] hz_y2 = $signed(as_y[2*20 +: 20]);
+    wire logic signed [19:0] hz_y3 = $signed(as_y[3*20 +: 20]);
+
+    // 算术右移 4 位 = 金模型的 `// 16`（Q4 → 像素）
+    wire logic signed [19:0] hz_xmin = min4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
+    wire logic signed [19:0] hz_xmax = max4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
+    wire logic signed [19:0] hz_ymin = min4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
+    wire logic signed [19:0] hz_ymax = max4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
+
+    wire logic signed [31:0] hz_d0 = $signed(as_d[0*32 +: 32]);
+    wire logic signed [31:0] hz_d1 = $signed(as_d[1*32 +: 32]);
+    wire logic signed [31:0] hz_d2 = $signed(as_d[2*32 +: 32]);
+    wire logic signed [31:0] hz_d3 = $signed(as_d[3*32 +: 32]);
+    wire logic [DW-1:0]      hz_dmin = DW'(min4_32(hz_d0, hz_d1, hz_d2, hz_d3));
+
+    logic                    hz_s_ready;
+    logic                    hz_m_valid;
+    logic                    hz_m_ready;
+    logic                    hz_m_cull;
+    logic [HZ_TAG_W-1:0]     hz_m_tag;
+    logic                    hz_busy;
+    logic                    hz_upd_idle;          // 没用到：zbuf 的 busy 已覆盖在途写入
+
+    // z-buffer 的写入被接受事件（acc_*），在本文件后面接到 u_zbuf。
+    logic             zb_acc_valid;
+    logic             zb_acc_first;
+    logic [DW-1:0]    zb_acc_depth;
+    logic [19:0]      zb_acc_user;
+
+    sru_hiz #(.W(W), .H(H), .DW(DW), .TW(HZ_TAG_W)) u_hiz (
+        .clk         (clk),
+        .rst         (rst),
+        .start_clear (start_clear),
+        .busy        (hz_busy),
+        .upd_idle    (hz_upd_idle),
+        .upd_valid   (zb_acc_valid),
+        .upd_x       (zb_acc_user[9:0]),
+        .upd_y       (zb_acc_user[19:10]),
+        .upd_depth   (zb_acc_depth),
+        .upd_first   (zb_acc_first),
+        .s_valid     (as_valid),
+        .s_ready     (hz_s_ready),
+        .s_tag       (hz_s_tag),
+        .s_xmin      (hz_xmin),
+        .s_xmax      (hz_xmax),
+        .s_ymin      (hz_ymin),
+        .s_ymax      (hz_ymax),
+        .s_dmin      (hz_dmin),
+        .m_valid     (hz_m_valid),
+        .m_ready     (hz_m_ready),
+        .m_tag       (hz_m_tag),
+        .m_cull      (hz_m_cull)
+    );
+
+    wire logic hz_keep = hz_m_tag[HZ_KEEP_LSB];
+    // 被剔掉：只看 keep = 1 的四边形（keep = 0 的本来就不进光栅化）。
+    wire logic hz_drop = hz_m_valid && hz_m_cull && cfg_hiz_en && hz_keep;
+
+    // 组装单元的 ready 就是 Hi-Z 的 ready。
+    assign as_m_ready = hz_s_ready;
+
+    // 丢掉的四边形直接吃掉 hiz 的输出；其余照原样交给光栅化单元。
+    logic rt_s_ready;                 // 光栅化单元的 s_ready
+    logic rt_s_valid;                 // 光栅化单元的 s_valid（剔除后的四边形不送）
+    assign hz_m_ready = hz_drop || rt_s_ready;
+
+    // ---------------------------------------------------------------- 统计
+    // 帧开始时（start_clear）归零。stat_quads 数 hiz 输入握手且 keep = 1 的四边形。
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            stat_quads      <= 32'd0;
+            stat_hiz_culled <= 32'd0;
+        end else begin
+            if (as_valid && hz_s_ready && as_keep) begin
+                stat_quads <= stat_quads + 32'd1;
+            end
+            if (hz_drop) begin
+                stat_hiz_culled <= stat_hiz_culled + 32'd1;
+            end
+        end
+    end
+
+    // synthesis translate_off
+    // keep = 1 的四边形四个角点深度必须都能装进 28 位无符号（z-buffer 的深度位宽），
+    // 否则 Hi-Z 的 dmin 截短后与片段深度不是同一个量，比较就不再保守。
+    // 另外块表尺寸是编译期常数：相机尺寸必须与 W / H 一致（不一致时表覆盖的画面不同）。
+    always_ff @(posedge clk) begin
+        if (!rst && as_valid && hz_s_ready) begin
+            if ((int'(cam_width) != W) || (int'(cam_height) != H)) begin
+                $display("GBUF_PIPE_HIZ_SIZE cam=%0dx%0d table=%0dx%0d",
+                         cam_width, cam_height, W, H);
+                $fatal(1);
+            end
+            if (as_keep && ((hz_d0 < 0) || (hz_d0 >= (1 << 28)) ||
+                            (hz_d1 < 0) || (hz_d1 >= (1 << 28)) ||
+                            (hz_d2 < 0) || (hz_d2 >= (1 << 28)) ||
+                            (hz_d3 < 0) || (hz_d3 >= (1 << 28)))) begin
+                $display("GBUF_PIPE_HIZ_DEPTH d=%0d,%0d,%0d,%0d",
+                         hz_d0, hz_d1, hz_d2, hz_d3);
+                $fatal(1);
+            end
+        end
+    end
+    // synthesis translate_on
+
     // ---------------------------------------------------------------- 第 5 级：覆盖判定
+
+    wire logic [4*20-1:0] qd_x   = hz_m_tag[HZ_X_LSB   +: 4*20];
+    wire logic [4*20-1:0] qd_y   = hz_m_tag[HZ_Y_LSB   +: 4*20];
+    wire logic [4*32-1:0] qd_d   = hz_m_tag[HZ_D_LSB   +: 4*32];
+    wire logic [4*32-1:0] qd_u   = hz_m_tag[HZ_U_LSB   +: 4*32];
+    wire logic [4*32-1:0] qd_v   = hz_m_tag[HZ_V_LSB   +: 4*32];
+    wire logic [4*48-1:0] qd_ext = hz_m_tag[HZ_EXT_LSB +: 4*48];
+    wire logic [13:0]     qd_pid = hz_m_tag[HZ_PID_LSB +: 14];
 
     logic [TAG_RW-1:0]       quad_tag;
 
     genvar gk;
     generate
         for (gk = 0; gk < 4; gk++) begin : g_quad_tag
-            assign quad_tag[(0*4 + gk)*AW32 +: AW32] = as_d[gk*AW32 +: AW32];
-            assign quad_tag[(1*4 + gk)*AW32 +: AW32] = as_u[gk*AW32 +: AW32];
-            assign quad_tag[(2*4 + gk)*AW32 +: AW32] = as_v[gk*AW32 +: AW32];
+            assign quad_tag[(0*4 + gk)*AW32 +: AW32] = qd_d[gk*AW32 +: AW32];
+            assign quad_tag[(1*4 + gk)*AW32 +: AW32] = qd_u[gk*AW32 +: AW32];
+            assign quad_tag[(2*4 + gk)*AW32 +: AW32] = qd_v[gk*AW32 +: AW32];
             // 法线的三个分量是 16 位有符号 Q1.14，符号扩展到 32 位
-            assign quad_tag[(3*4 + gk)*AW32 +: AW32] = {{16{as_ext[gk*48 + 15]}},
-                                                         as_ext[gk*48 + 0 +: 16]};
-            assign quad_tag[(4*4 + gk)*AW32 +: AW32] = {{16{as_ext[gk*48 + 31]}},
-                                                         as_ext[gk*48 + 16 +: 16]};
-            assign quad_tag[(5*4 + gk)*AW32 +: AW32] = {{16{as_ext[gk*48 + 47]}},
-                                                         as_ext[gk*48 + 32 +: 16]};
+            assign quad_tag[(3*4 + gk)*AW32 +: AW32] = {{16{qd_ext[gk*48 + 15]}},
+                                                         qd_ext[gk*48 + 0 +: 16]};
+            assign quad_tag[(4*4 + gk)*AW32 +: AW32] = {{16{qd_ext[gk*48 + 31]}},
+                                                         qd_ext[gk*48 + 16 +: 16]};
+            assign quad_tag[(5*4 + gk)*AW32 +: AW32] = {{16{qd_ext[gk*48 + 47]}},
+                                                         qd_ext[gk*48 + 32 +: 16]};
         end
     endgenerate
-    assign quad_tag[ATTR_W +: 14] = as_pid;
+    assign quad_tag[ATTR_W +: 14] = qd_pid;
 
     logic                    rt_valid, rt_ready;
     logic [TAG_RW-1:0]       rt_tag;
@@ -538,18 +737,20 @@ module sru_gbuf_pipe
     logic signed [1:0]       rt_s1, rt_s2;
     logic signed [43:0]      rt_e01, rt_e12, rt_e23, rt_e30, rt_ed;
 
+    assign rt_s_valid = hz_m_valid && !hz_drop;
+
     sru_quad_raster #(.TW(TAG_RW), .XW(20), .EW(44)) u_raster (
         .clk        (clk),
         .rst        (rst),
         .cam_width  (cam_width),
         .cam_height (cam_height),
-        .s_valid    (as_valid),
-        .s_ready    (as_m_ready),
+        .s_valid    (rt_s_valid),
+        .s_ready    (rt_s_ready),
         .s_tag      (quad_tag),
-        .s_keep     (as_keep),
+        .s_keep     (hz_m_tag[HZ_KEEP_LSB]),
         .s_pad      (4'd0),
-        .s_x        (as_x),
-        .s_y        (as_y),
+        .s_x        (qd_x),
+        .s_y        (qd_y),
         .m_valid    (rt_valid),
         .m_ready    (rt_ready),
         .m_tag      (rt_tag),
@@ -737,6 +938,8 @@ module sru_gbuf_pipe
     logic [AW-1:0]    frag_addr;
     logic [DW-1:0]    frag_depth;
     logic [63:0]      frag_payload;
+    logic [11:0]      frag_px;
+    logic [11:0]      frag_py;
 
     wire logic frag_free = !frag_valid || zb_s_ready;
 
@@ -750,20 +953,30 @@ module sru_gbuf_pipe
             frag_addr    <= frag_addr_w[AW-1:0];
             frag_depth   <= pk_depth;              // 插值深度的低 28 位
             frag_payload <= pk_word;
+            frag_px      <= pk_tag[PK_PX_LSB +: 12];
+            frag_py      <= pk_tag[PK_PY_LSB +: 12];
         end
     end
 
-    sru_zbuf #(.AW(AW), .NPIX(NPIX), .DW(DW), .PW(64)) u_zbuf (
+    // z-buffer 的写入被接受事件送进 Hi-Z 块表；s_user 带像素的 (x, y)（各 10 位）。
+    wire logic zbuf_only_busy;
+
+    sru_zbuf #(.AW(AW), .NPIX(NPIX), .DW(DW), .PW(64), .UW(20)) u_zbuf (
         .clk         (clk),
         .rst         (rst),
         .start_clear (start_clear),
         .start_dump  (start_dump),
-        .busy        (zbuf_busy),
+        .busy        (zbuf_only_busy),
         .s_valid     (frag_valid),
         .s_ready     (zb_s_ready),
         .s_addr      (frag_addr),
         .s_depth     (frag_depth),
         .s_payload   (frag_payload),
+        .s_user      ({frag_py[9:0], frag_px[9:0]}),
+        .acc_valid   (zb_acc_valid),
+        .acc_first   (zb_acc_first),
+        .acc_depth   (zb_acc_depth),
+        .acc_user    (zb_acc_user),
         .m_valid     (m_valid),
         .m_ready     (m_ready),
         .m_addr      (m_addr),
@@ -773,16 +986,20 @@ module sru_gbuf_pipe
         .m_last      (m_last)
     );
 
+    // 清空时 zbuf 与 Hi-Z 一起清；两者都清完（busy 落下）才允许收面片。
+    assign zbuf_busy = zbuf_only_busy || hz_busy;
+
     // ---------------------------------------------------------------- idle
-    // 各级 valid + 拆分控制器 busy + 覆盖单元在忙（它的 s_ready 为低）+ FIFO 非空 + z-buffer busy。
+    // 各级 valid + 拆分控制器 busy + 覆盖单元在忙（它的 s_ready 为低）+ FIFO 非空 + z-buffer busy
+    // + Hi-Z 在清空 / 查询在途或输出未收。
     wire logic pipe_busy = f_valid | f_busy
                          | r1p_valid | r1t_valid | vx_valid | nt_valid
                          | r2_valid | pj_valid | r3_valid
                          | (fa_cnt != '0) | (fb_cnt != '0)
                          | as_valid | rt_valid | ip_valid
                          | nz_valid | pk_valid | frag_valid
-                         | m_valid | zbuf_busy
-                         | !as_m_ready;
+                         | hz_m_valid | !hz_s_ready | !rt_s_ready
+                         | m_valid | zbuf_busy;
 
     logic [5:0] idle_cnt;
 
