@@ -1,7 +1,8 @@
-"""Bézier 子片对半拆分单元（`sru_bezier_split`）与金模型 `patch.split_bezier_ctrl` 的对拍测试。
+"""Bézier 子片对半拆分单元（`sru_bezier_split`）与自适应拆分控制器
+（`sru_patch_split`）对金模型的对拍测试。
 
 纯 Python 部分始终跑；需要 Questa 的部分在没有仿真器或仿真器正忙时跳过，
-整个文件只在 module 级夹具里启动一次仿真（`bezier_split` 用例的 1500 条记录）。
+整个文件只在 module 级夹具里启动两次仿真（`bezier_split` 与 `patch_split_teapot`）。
 """
 
 from __future__ import annotations
@@ -11,7 +12,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from sru.core import fill, golden, patch, quantize
+from sru.scene.raster import Camera, look_at
+from sru.scene.scenes import teapot
 from tools import rtl_sim
+from tools.rtl import gen_consts
 from tools.rtl import questa as Q
 from tools.rtl.cases import CASES
 
@@ -19,6 +24,7 @@ REPO = Path(__file__).resolve().parents[1]
 QUESTA = Q.find_questa()
 
 RECHECK = 100          # 用纯 Python 整数重算的条数
+G_Q4 = 64              # 目标间距 4 像素（Q4），与用例相同
 
 
 # --------------------------------------------------------------------------- 纯 Python
@@ -139,6 +145,160 @@ def test_bezier_split_export_matches_definition():
                     right[:, a, b, c]), name
 
 
+# --------------------------------------------------------------------------- 自适应拆分（纯 Python）
+
+def test_bw_thresh_svh_matches_generator():
+    """`rtl/src/sru_bw_thresh.svh` 必须与生成函数逐字相同，且表里的常数等于金模型阈值。"""
+    path = REPO / "rtl" / "src" / "sru_bw_thresh.svh"
+    assert path.is_file(), "缺少 rtl/src/sru_bw_thresh.svh（python -m tools.rtl.gen_consts 生成）"
+    text = path.read_text(encoding="utf-8")
+    assert text == gen_consts.bw_thresh_svh(), "文件与生成函数不一致，重新跑 python -m tools.rtl.gen_consts"
+    assert text.splitlines()[0].startswith("// 由 tools/rtl/gen_consts.py 生成")
+
+    # 直接按 `case ({ku, kv})` 的解码（选择子 = ku*8 + kv）检查提交的文件。
+    import re
+    entries = re.findall(r"6'd(\d+): bw_thresh = 48'd(\d+);", text)
+    assert len(entries) == 16
+    seen = set()
+    for sel_s, val_s in entries:
+        sel, val = int(sel_s), int(val_s)
+        ku, kv = sel >> 3, sel & 7
+        assert 1 <= ku <= 4 and 1 <= kv <= 4, f"选择子 {sel} 解出的 ku={ku} kv={kv} 越界"
+        assert val == fill._bw_exceed_threshold(ku, kv), f"bw_thresh({ku},{kv}) 与金模型不符"
+        assert val < (1 << 48)
+        seen.add((ku, kv))
+    assert seen == {(ku, kv) for ku in range(1, 5) for kv in range(1, 5)}
+
+
+@pytest.fixture(scope="module")
+def teapot_prep():
+    """茶壶的全量 `fill.prepare` 结果（纯 Python 测试共用一份）。"""
+    cam = Camera(width=800, height=600, view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    ctrl_q, index, basis = quantize.quantize_scene(teapot())
+    assert basis == "bezier"
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    prep = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(G_Q4))
+    return cam_q, np.asarray(prep.pc_all), prep
+
+
+def test_sub_pc_shape_and_bitwidth(teapot_prep):
+    """`prep.sub_pc` 与 `prep.subs` 同序同条数；每个子片的 required_bits 不超过 48。"""
+    _, _, prep = teapot_prep
+    n = len(prep.subs)
+    assert n > 0
+    assert prep.sub_pc.shape == (n, 4, 4, 3)
+    assert prep.sub_pc.dtype == np.int64
+
+    worst = 0
+    for k, sub in enumerate(prep.subs):
+        pc = np.asarray(prep.sub_pc[k], dtype=np.int64)
+        flat = pc.reshape(-1, 3)
+        # 照抄 prepare 里位宽判据那两行：origin = (min + max) // 2，max_abs_rel = max|pc - origin|
+        origin = (flat.min(axis=0) + flat.max(axis=0)) // 2
+        max_abs_rel = int(np.abs(pc - origin).max())
+        bits = int(patch.required_bits(max_abs_rel, int(sub["ku"]), int(sub["kv"]), "bezier"))
+        assert bits <= golden.DICER_REG_BITS, f"子片 {k} 的 required_bits = {bits} > 48"
+        worst = max(worst, bits)
+    assert worst <= golden.DICER_REG_BITS
+
+
+# 按金模型判定公式写的深度优先参考实现（与 `fill.prepare` 的广度优先集合相同）。
+
+def _judge(pc, su, sv, iu, iv, scale, cam_q, density):
+    """一个工作项的判定结果；照抄 `fill.prepare` 拆分循环里的公式。"""
+    maxdu, maxdv, vis, cross = fill._estimate_lengths(pc.reshape(1, 4, 4, 3), scale, cam_q)
+    if not bool(vis[0]) or bool(cross[0]):
+        return None
+    ku_need, kv_need = fill._ks_from_lengths(maxdu, maxdv, density)
+    ku_need, kv_need = int(ku_need[0]), int(kv_need[0])
+    ku_sub = max(min(ku_need, int(golden.K_CAP)), 1)
+    kv_sub = max(min(kv_need, int(golden.K_CAP)), 1)
+
+    flat = pc.reshape(-1, 3)
+    origin = (flat.min(axis=0) + flat.max(axis=0)) // 2
+    max_abs_rel = int(np.abs(pc - origin).max())
+    bw_exceed = bool(fill._bw_exceed(np.array([max_abs_rel]), np.array([ku_sub]),
+                                     np.array([kv_sub]))[0])
+
+    ku_gt = ku_need > int(golden.K_CAP)
+    kv_gt = kv_need > int(golden.K_CAP)
+    su_ok = su < int(golden.SPLIT_MAX_DEPTH)
+    sv_ok = sv < int(golden.SPLIT_MAX_DEPTH)
+    su_d = ku_gt and su_ok
+    sv_d = kv_gt and sv_ok
+    extra_bw = bw_exceed and not (ku_gt or kv_gt)
+    su_bw = (extra_bw and su_ok) or (bw_exceed and sv_d and not su_d and su_ok)
+    sv_bw = (extra_bw and not su_ok and sv_ok) or (bw_exceed and su_d and not sv_d and sv_ok)
+    return {
+        "ku": ku_sub, "kv": kv_sub,
+        "split_u": su_d or su_bw, "split_v": sv_d or sv_bw,
+    }
+
+
+def _dfs_split(pc_roots, scale, cam_q, density):
+    """深度优先跑完整棵拆分树，返回接受的子片 (pid, su, sv, iu, iv, ku, kv, pc)。"""
+    accepted = []
+    for pid, root in enumerate(pc_roots):
+        stack = [(np.asarray(root, dtype=np.int64).copy(), 0, 0, 0, 0)]
+        while stack:
+            pc, su, sv, iu, iv = stack.pop()
+            dec = _judge(pc, su, sv, iu, iv, scale, cam_q, density)
+            if dec is None:
+                continue
+            if not (dec["split_u"] or dec["split_v"]):
+                accepted.append((pid, su, sv, iu, iv, dec["ku"], dec["kv"], pc))
+                continue
+            children = []
+            if dec["split_u"] and dec["split_v"]:
+                left, right = patch.split_bezier_ctrl(pc, 0)
+                l0, l1 = patch.split_bezier_ctrl(left, 1)
+                r0, r1 = patch.split_bezier_ctrl(right, 1)
+                children = [(l0, su + 1, sv + 1, 2 * iu, 2 * iv),
+                            (l1, su + 1, sv + 1, 2 * iu, 2 * iv + 1),
+                            (r0, su + 1, sv + 1, 2 * iu + 1, 2 * iv),
+                            (r1, su + 1, sv + 1, 2 * iu + 1, 2 * iv + 1)]
+            elif dec["split_u"]:
+                left, right = patch.split_bezier_ctrl(pc, 0)
+                children = [(left, su + 1, sv, 2 * iu, iv),
+                            (right, su + 1, sv, 2 * iu + 1, iv)]
+            else:
+                left, right = patch.split_bezier_ctrl(pc, 1)
+                children = [(left, su, sv + 1, iu, 2 * iv),
+                            (right, su, sv + 1, iu, 2 * iv + 1)]
+            stack.extend(children)
+    return accepted
+
+
+def _key(row):
+    return tuple(int(v) for v in row[:5])
+
+
+def test_dfs_matches_prepare(teapot_prep):
+    """深度优先（RTL 的处理方式）与 prepare 的广度优先：子片集合与每条内容逐位相同。
+
+    这一条同时确认判定公式抄对了、两种遍历顺序的接受集合相同。
+    """
+    cam_q, pc_all, prep = teapot_prep
+    scale = 1                      # 茶壶是 Bézier
+    density = fill.density_from_g(G_Q4)
+
+    ref = _dfs_split(pc_all, scale, cam_q, density)
+    ref.sort(key=_key)
+
+    got = []
+    for k, sub in enumerate(prep.subs):
+        got.append((int(sub["orig"]), int(sub["su"]), int(sub["sv"]), int(sub["iu"]),
+                    int(sub["iv"]), int(sub["ku"]), int(sub["kv"]),
+                    np.asarray(prep.sub_pc[k], dtype=np.int64)))
+    got.sort(key=_key)
+
+    assert len(ref) == len(got), f"子片数不同：DFS {len(ref)}，prepare {len(got)}"
+    for i, (a, b) in enumerate(zip(ref, got)):
+        assert _key(a) == _key(b), f"第 {i} 条的键不同：DFS {_key(a)}，prepare {_key(b)}"
+        assert a[5] == b[5] and a[6] == b[6], f"第 {i} 条的 (ku,kv) 不同"
+        assert np.array_equal(a[7], b[7]), f"第 {i} 条的控制点不同"
+
+
 # --------------------------------------------------------------------------- 需要 Questa
 
 @pytest.fixture(scope="module")
@@ -157,3 +317,22 @@ def bezier_split_run():
 
 def test_bezier_split_sim(bezier_split_run):
     assert bezier_split_run == 0
+
+
+@pytest.fixture(scope="module")
+def patch_split_run():
+    if QUESTA is None:
+        pytest.skip("没有 Questa")
+    try:
+        with Q.questa_session(wait_s=0):
+            pass
+    except Q.QuestaBusy:
+        pytest.skip("Questa 正忙")
+    rc = rtl_sim.run_case("patch_split_teapot", n=8, seed=1, bp=50, wait_s=0)
+    assert rc == 0
+    return rc
+
+
+def test_patch_split_sim(patch_split_run):
+    assert patch_split_run == 0
+
