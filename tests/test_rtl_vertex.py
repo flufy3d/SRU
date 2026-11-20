@@ -248,7 +248,9 @@ def test_teapot_real_samples_match_prepare_vd(teapot_prep):
 # --------------------------------------------------------------------------- 需要 Questa
 
 @pytest.fixture(scope="module")
-def vertex_q16_run():
+def vertex_q16_run(rtl_sim_level):
+    if rtl_sim_level != "all":
+        pytest.skip("RTL 全量仿真：设置 SRU_RTL_SIM=all")
     if QUESTA is None:
         pytest.skip("没有 Questa")
     try:
