@@ -511,4 +511,5 @@ M5.2 产出「倒数单元、像素坐标、M20K 读-改-写带前递」，两�
     同时升 `gbuffer-v0` 规范版本。在写 M5.3 的 RTL 之前完成。实现建议汇总见 [rtl.md](rtl.md) 第 3 节。
     实施结果（2026-11-20）：金模型已完成（`gbuffer-v0` 0.2.0），速度更快（三个机位 −7.0%～−9.9%），
     但脸部机位有 1 个深度并列像素因裁决键低 16 位从 u8v8 变成 RGB565 换了赢家，不满足「整帧逐位相同」，
-    所以 `render_lit` 的 `bind_color` 默认 `False`（实现了但没有启用）。见 [golden-model.md](golden-model.md) 第 12 节。
+    所以先保持 `bind_color` 默认 `False`。**2026-11-20 用户看过这 1 个像素的结果后决定启用**：`render_lit` 默认改为颜色模式
+    （`bind_color=True`），参数模式保留给 RTL 对拍。见 [golden-model.md](golden-model.md) 第 12 节。
