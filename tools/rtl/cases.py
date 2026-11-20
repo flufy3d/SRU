@@ -505,3 +505,165 @@ CASES["recip"] = Case(
     export=_recip_export,
     default_n=200000,
 )
+
+
+# --------------------------------------------------------------------------- bezier_split
+
+# 拆分单元一次处理一片：控制点 4x4x3 个 48 位有符号整数，axis 选拆分方向。
+BEZIER_SPLIT_IN_FIELDS = [
+    Field("tag", 32, False),
+    Field("axis", 1, False),
+] + [Field(f"p_{a}_{b}_{c}", _FD_DICER_REG_BITS, True)
+     for a in range(4) for b in range(4) for c in range(3)]
+
+BEZIER_SPLIT_OUT_FIELDS = [
+    Field("tag", 32, False),
+] + [Field(f"l_{a}_{b}_{c}", _FD_DICER_REG_BITS, True)
+     for a in range(4) for b in range(4) for c in range(3)] + [
+    Field(f"r_{a}_{b}_{c}", _FD_DICER_REG_BITS, True)
+    for a in range(4) for b in range(4) for c in range(3)]
+
+BEZIER_SPLIT_SOURCE_IN = "tools.rtl.cases.bezier_split（真实子片 3 层拆分 + 舍入用例 + 随机控制点）"
+BEZIER_SPLIT_SOURCE_OUT = "sru.core.patch.split_bezier_ctrl"
+
+# 专门测舍入的固定控制点取值：半数正好落在 .5 上的最小组合。
+_BEZIER_SPLIT_ROUND_VALS = (-3, -2, -1, 0, 1, 2, 3)
+
+
+def _bezier_split_roots() -> np.ndarray:
+    """茶壶与圆环每片的整数 Bézier 控制点 pc（没有减局部原点）。
+
+    取法与 `_fd_dicer_pieces` 的前半段相同——那个函数只返回减了局部原点的 rel，
+    这里要的是原始的 pc，所以按同样的调用重新取一遍。
+    """
+    from sru.core import golden, patch, quantize
+    from sru.scene.raster import Camera, look_at
+    from sru.scene.scenes import teapot, torus
+
+    cam = Camera(width=800, height=600,
+                 view=look_at((0.0, 2.2, 4.0), (0, 0, 0)))
+    blocks = []
+    for scene in (teapot(), torus()):
+        ctrl_q, index, basis = quantize.quantize_scene(scene)
+        cam_q = quantize.quantize_camera(cam, rate=1.0)
+        ctrl_view = golden.view_transform(ctrl_q, np.asarray(cam_q.view))
+        if basis == "bspline":
+            blocks.append(patch.bspline_to_bezier_int(ctrl_view[index] * golden.BSPLINE_SCALE))
+        else:
+            blocks.append(np.ascontiguousarray(ctrl_view[index], dtype=np.int64))
+    return np.concatenate(blocks, axis=0)
+
+
+def _bezier_split_layers() -> tuple[np.ndarray, np.ndarray]:
+    """从每个根片做 3 层拆分的输入记录：每片 7 条（第 1 层 1 条、第 2 层 2 条、第 3 层 4 条）。
+
+    第 1 层每片沿 u 拆；第 2 层把上一层的 left / right 各沿 v 拆；第 3 层再各沿 u 拆。
+    拆分一律整批调用金模型 `patch.split_bezier_ctrl`。返回 (ctrl (N,4,4,3), axis (N,))。
+    """
+    from sru.core import patch
+
+    pc = _bezier_split_roots()
+    root = pc.shape[0]
+
+    l1, r1 = patch.split_bezier_ctrl(pc, 0)
+    in2 = np.concatenate([l1, r1], axis=0)
+    l2, r2 = patch.split_bezier_ctrl(in2, 1)
+    in3 = np.concatenate([l2, r2], axis=0)   # 第 3 层的输入；它的输出不再往下一层用
+
+    ctrl = np.concatenate([pc, in2, in3], axis=0)
+    axis = np.concatenate([np.zeros(root, dtype=np.int64),
+                           np.ones(2 * root, dtype=np.int64),
+                           np.zeros(4 * root, dtype=np.int64)])
+    return ctrl, axis
+
+
+def _bezier_split_export(params: dict) -> tuple[list[Stream], list[Stream]]:
+    """拆分向量：一条输入 = 一片控制点 + axis，一条期望输出 = 拆出的 left 和 right。
+
+    三部分输入（合起来 n 条）：
+      1. 真实子片：茶壶与圆环的根片做 3 层拆分，每个根片 7 条；
+      2. 固定舍入用例：所有控制点取 _BEZIER_SPLIT_ROUND_VALS 里的同一个值各一条，
+         再加 20 条每个控制点独立取自这 7 个值；
+      3. 随机：控制点在 ±2^40 上均匀，axis 随机，补足到 n。
+    期望输出按 axis 分两组整批调用 `patch.split_bezier_ctrl`，再按原顺序排回。
+    """
+    from sru.core import patch
+
+    n = int(params["n"])
+    seed = int(params["seed"])
+    if n < 0:
+        raise ValueError(f"n 不能为负：{n}")
+    rng = np.random.default_rng(seed)
+
+    round_vals = np.array(_BEZIER_SPLIT_ROUND_VALS, dtype=np.int64)
+    n_fixed_total = round_vals.size + 20
+    fixed = np.empty((n_fixed_total, 4, 4, 3), dtype=np.int64)
+    fixed[:round_vals.size] = round_vals[:, None, None, None]
+    fixed[round_vals.size:] = round_vals[rng.integers(0, round_vals.size,
+                                                      (20, 4, 4, 3))]
+    fixed_axis = (np.arange(n_fixed_total, dtype=np.int64) % 2)
+
+    real_ctrl, real_axis = _bezier_split_layers()
+    root = real_ctrl.shape[0] // 7
+
+    # 固定舍入用例优先保留（n 很小时也不会被截掉），然后是真实子片，最后是随机。
+    n_fixed = min(n_fixed_total, n)
+    n_real = min(real_ctrl.shape[0], n - n_fixed)
+    n_rand = n - n_fixed - n_real
+
+    rand_ctrl = rng.integers(-(1 << 40), 1 << 40, (n_rand, 4, 4, 3), dtype=np.int64)
+    rand_axis = rng.integers(0, 2, n_rand, dtype=np.int64)
+
+    ctrl = np.concatenate([real_ctrl[:n_real], fixed[:n_fixed], rand_ctrl], axis=0)
+    axis = np.concatenate([real_axis[:n_real], fixed_axis[:n_fixed], rand_axis])
+
+    left = np.zeros((n, 4, 4, 3), dtype=np.int64)
+    right = np.zeros((n, 4, 4, 3), dtype=np.int64)
+    for ax in (0, 1):
+        sel = np.flatnonzero(axis == ax)
+        if sel.size:
+            l, r = patch.split_bezier_ctrl(ctrl[sel], ax)
+            left[sel] = l
+            right[sel] = r
+
+    print(f"bezier_split 向量：{n} 条（真实子片 {n_real} 条 / 根片 {root}；"
+          f"固定舍入 {n_fixed} 条；随机 {n_rand} 条，seed={seed}）", flush=True)
+
+    tag = np.arange(n, dtype=np.int64)
+    in_cols = {"tag": tag, "axis": axis}
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                in_cols[f"p_{a}_{b}_{c}"] = ctrl[:, a, b, c]
+
+    out_cols = {"tag": tag.copy()}
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                out_cols[f"l_{a}_{b}_{c}"] = left[:, a, b, c]
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                out_cols[f"r_{a}_{b}_{c}"] = right[:, a, b, c]
+
+    stream_in = Stream(arg="in", fields=list(BEZIER_SPLIT_IN_FIELDS),
+                       columns=in_cols, source=BEZIER_SPLIT_SOURCE_IN)
+    stream_out = Stream(arg="out", fields=list(BEZIER_SPLIT_OUT_FIELDS),
+                        columns=out_cols, source=BEZIER_SPLIT_SOURCE_OUT,
+                        mode="ordered")
+    return [stream_in], [stream_out]
+
+
+CASES["bezier_split"] = Case(
+    name="bezier_split",
+    top="tb_bezier_split",
+    sources=[
+        "rtl/tb/tb_clkrst.sv",
+        "rtl/tb/vec_source.sv",
+        "rtl/tb/vec_sink.sv",
+        "rtl/src/sru_bezier_split.sv",
+        "rtl/tb/tb_bezier_split.sv",
+    ],
+    export=_bezier_split_export,
+    default_n=20000,
+)
