@@ -365,3 +365,6 @@ SRU_RTL_SIM=all python -m pytest -q            # pytest 里也跑全部仿真（
   没覆盖到：四个机位里没有深度无效的边界顶点（把 `dvalid` 恒置 1 抓不到）；面片信息落后于顶点流时的 `err_pi`、`count` 饱和没有用例。
   还没做：顶点存储器、把这三块连起来、把三角形送进填充、整帧带缝合的对拍；正式资产的事件流只跑了模型，没跑 RTL。
 - 器件速度等级未定（2 级或 3 级），影响 M5.5 主频结论。
+- **综合还跑不起来（2026-11-20）。** 综合脚本 `rtl/syn/syn.tcl`（单个模块建工程、端口全设虚拟引脚、`quartus_syn`，可选布局布线与时序）已写好，
+  但在 FPGA 机上从代理的 shell 里跑 `quartus_sh -t rtl/syn/syn.tcl sru_recip` 报 `Error (19286): No license for family Arria 10`：
+  这个 shell 的环境变量里没有任何许可证设置。工具由用户维护，代理没有去动许可证，等用户处理；脚本在拿到许可证之前没有跑通过。
