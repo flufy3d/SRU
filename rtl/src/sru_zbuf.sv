@@ -35,6 +35,19 @@
 //   valid/ready 送出；m_addr 严格递增、m_last 标最后一个像素。下游可反压。
 // 空像素（有效位 0）的 m_filled = 0、m_depth = m_payload = 0。
 //
+// 随机读口：与片段流、读出共用存储器的那一个读口（存储器仍然只有一个读口、
+// 一个写口）。rd_valid 是单拍输入，只许在 busy = 0 且没有片段在送的时候给
+// （调用方保证）。rd_valid 之后固定第 3 拍 rd_ack = 1，rd_filled / rd_depth /
+// rd_payload 在那一拍有效；可以连续每拍给一个地址（II = 1）。空像素读出
+// rd_filled = 0、rd_depth = rd_payload = 0。
+//   第 t   拍：rd_valid，锁存 rd_addr（ra_q）；
+//   第 t+1 拍：地址在存储器读口上；
+//   第 t+2 拍：rd_q 是该地址的数据；
+//   第 t+3 拍：rd_ack = 1，输出寄存器是 rd_q 的内容。
+// 随机读与片段流共用 ra_q / rd_q：rd_req 只在 state == ST_IDLE、流水线空、
+// 且本拍没有片段握手时发出，所以片段流的时序与原来逐拍相同（rd_valid = 0
+// 时 ra_q 的行为不变）。
+//
 // 写入被接受事件（给 Hi-Z 块表用，不影响本单元的行为与时序）：
 //   s_user 是随片段走的附带数据（位宽 UW），赢的那一条随事件送出。S3 那拍出现
 //   一个片段赢了的单拍事件：acc_valid = 1，acc_depth / acc_user 是赢的片段的深度
@@ -77,7 +90,14 @@ module sru_zbuf #(
     output logic                 m_filled,      // 像素非空
     output logic [DW-1:0]        m_depth,       // 空像素为 0
     output logic [PW-1:0]        m_payload,     // 空像素为 0
-    output logic                 m_last         // 最后一个像素
+    output logic                 m_last,        // 最后一个像素
+    // 随机读口：单拍请求；rd_valid 之后第 3 拍 rd_ack = 1，rd_* 有效
+    input  wire logic            rd_valid,      // 只在 busy = 0 且没有片段在送时用
+    input  wire logic [AW-1:0]   rd_addr,
+    output logic                 rd_ack,
+    output logic                 rd_filled,     // 像素非空
+    output logic [DW-1:0]        rd_depth,      // 空像素为 0
+    output logic [PW-1:0]        rd_payload     // 空像素为 0
 );
 
     localparam int MEMW = 1 + DW + PW;          // {有效位, 深度, 载荷}
@@ -117,6 +137,12 @@ module sru_zbuf #(
     assign s_ready    = (state == ST_IDLE);
     assign pipe_empty = (inflight == 3'd0);
     assign busy       = (state != ST_IDLE) || !pipe_empty;
+
+    // 随机读请求：只在空闲、流水线空、且本拍没有片段握手时发。调用方保证
+    // rd_valid 只在 busy = 0 且没有片段在送时给；这里再挡一道，免得与片段
+    // 流的读地址抢同一个读口。
+    logic rand_rd_req;
+    assign rand_rd_req = rd_valid && (state == ST_IDLE) && pipe_empty && !accept;
 
     // ---- 片段流水线：S1 / S2 / S3 ----
     logic            v1;
@@ -282,7 +308,7 @@ module sru_zbuf #(
                 ra_q <= issue_addr[AW-1:0];
             end
         end else if (state == ST_IDLE) begin
-            ra_q <= s_addr;
+            ra_q <= rand_rd_req ? rd_addr : s_addr;
         end
     end
 
@@ -320,6 +346,35 @@ module sru_zbuf #(
             dvB     <= 1'b0;
             m_valid <= 1'b0;
             m_last  <= 1'b0;
+        end
+    end
+
+    // ---- 随机读口：地址已发（A）、数据在 rd_q（B），输出再打一拍 ----
+    // rd_valid 那一拍 rd_req 进 ra_q；第 2 拍 rd_q 是数据；第 3 拍输出寄存器。
+    logic rdvA;
+    logic rdvB;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            rdvA       <= 1'b0;
+            rdvB       <= 1'b0;
+            rd_ack     <= 1'b0;
+            rd_filled  <= 1'b0;
+            rd_depth   <= '0;
+            rd_payload <= '0;
+        end else begin
+            rdvA <= rand_rd_req;
+            rdvB <= rdvA;
+            rd_ack <= rdvB;
+            if (rdvB) begin
+                rd_filled  <= rd_q[PW+DW];
+                rd_depth   <= rd_q[PW+DW] ? rd_q[PW +: DW] : '0;
+                rd_payload <= rd_q[PW+DW] ? rd_q[0 +: PW]  : '0;
+            end else begin
+                rd_filled  <= 1'b0;
+                rd_depth   <= '0;
+                rd_payload <= '0;
+            end
         end
     end
 

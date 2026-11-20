@@ -983,7 +983,9 @@ module sru_gbuf_pipe
         .m_filled    (m_filled),
         .m_depth     (m_depth),
         .m_payload   (m_word),
-        .m_last      (m_last)
+        .m_last      (m_last),
+        .rd_valid    (1'b0),
+        .rd_addr     ('0)
     );
 
     // 清空时 zbuf 与 Hi-Z 一起清；两者都清完（busy 落下）才允许收面片。
