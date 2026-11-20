@@ -14,6 +14,9 @@ alpha），每个脚本抄一遍必然会漏参数。本模块把它们收成一
 - `shadow="dsm"`：M4.3 深度阴影，每纹素 `nodes=8` 个 (深度 16 位, 透光率 8 位)
   节点；`res=1024`、`subsample=4`（4×4 子样本）、每子样本 `layers=4` 层、
   光源通道切分间距 `g_px=16`（物理间距与 M4.2 相同）。
+- `refine_q4=80`（2026-11-20 起默认）：光源通道按接收面分块，只建相机读到的 16×16 纹素块，
+  1 个纹素盖 ≥5 个相机像素的块用 4×4，其余用 1×1（深度按相邻纹素外推）；`refine_q4=None`
+  回到整图 4×4（M4.3 的旧默认）。
 - 偏移 4 LSB、2×2 双线性足迹：直接沿用 `sru/shadow.py` 的默认常数，不在这里
   另写一份。
 - `shadow="single"` 是 M4.2 单层深度图，`shadow=None` 是不投影，两条都保留。
@@ -54,6 +57,9 @@ from ..asset.textures import dense_maps
 
 DEFAULT_RES = 1024
 DEFAULT_SHADOW = "dsm"
+# 2026-11-20 用户定：光源通道按接收面分块，≥5 相机像素/纹素的块用 4×4，其余 1×1（深度外推），
+# 没有接收像素的块不建（docs/shading-shadow.md 第 9 节）。None = 旧的整图 4×4。
+DEFAULT_REFINE_Q4 = 80
 
 
 def key_direction(yaw_deg: float = 0.0, pitch_deg: float = 0.0) -> np.ndarray:
@@ -133,7 +139,7 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
                layers: int = 4,
                g_px: int = 16,
                opaque_subsample: Optional[int] = None,
-               refine_q4: Optional[int] = None,
+               refine_q4: Optional[int] = DEFAULT_REFINE_Q4,
                refine_coarse: int = 1,
                coarse_slope: bool = True,
                bias_lsb: int = _shadow.DEFAULT_CONST_BIAS_LSB,
@@ -157,8 +163,8 @@ def render_lit(asset, ctrl, camera, lights: Optional[shade.Lights] = None, *,
 
     `shadow`：`"dsm"`（默认，M4.3）、`"single"`（M4.2 单层）或 `None`（不投影）。
 
-    光源通道降成本开关（2026-11-20 实验，默认全关 = M4.3 默认逐位不变；
-    实测见 docs/shading-shadow.md 第 9 节）：
+    光源通道降成本开关（2026-11-20，实测见 docs/shading-shadow.md 第 9 节；
+    默认只开 `refine_q4=80`，`refine_q4=None` 是 M4.3 的整图 4×4）：
 
     - `opaque_subsample`：不透明面片在这个子样本数上渲（例如 1），头发/睫毛仍按
       `subsample`；`coarse_slope=True` 时复制到细网格的深度按相邻纹素外推。

@@ -375,17 +375,20 @@ def test_plan_blocks_follows_receivers():
     assert plan0.built[ty[ok] // 8, tx[ok] // 8].all()
 
 
-def test_render_lit_cost_switches_default_off():
-    """`render_lit` 的新开关默认关闭；打开后能出图并报告分组写入。"""
+def test_render_lit_cost_switches_defaults():
+    """默认按接收面分块（refine_q4=80，2026-11-20 用户定）；None 回到整图细网格。"""
     import inspect
     from sru.shading import lighting
     from tests.test_lighting import tiny_asset
     sig = inspect.signature(lighting.render_lit).parameters
     assert sig["opaque_subsample"].default is None
-    assert sig["refine_q4"].default is None
+    assert sig["refine_q4"].default == 80 == lighting.DEFAULT_REFINE_Q4
     asset, ctrl, cam, cmap = tiny_asset()
     kw = dict(color_map=cmap, res=64, subsample=2)
-    a = lighting.render_lit(asset, ctrl, cam, **kw)
+    a = lighting.render_lit(asset, ctrl, cam, refine_q4=None, **kw)
+    assert "light_plan" not in a.stats
+    d = lighting.render_lit(asset, ctrl, cam, **kw)
+    assert d.stats["light_plan"]["blocks_built"] > 0
     b = lighting.render_lit(asset, ctrl, cam, opaque_subsample=1, refine_q4=0, **kw)
     assert b.rgb.shape == a.rgb.shape
     assert "light_groups" in b.stats and "light_plan" in b.stats

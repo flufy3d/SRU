@@ -32,7 +32,7 @@ M0–M4 与关卡 G3、G4 已完成。详细结论见 [总览](docs/overview.md)
 | M1 | 切分器与定点金模型（茶壶、圆环） | ✅ 2026-11-14。可见性一级是微四边形填充加缝合；CPU / CuPy 逐位一致，800×600 茶壶 126 880 采样点（[golden-model](docs/golden-model.md)） |
 | M2 | 资产编译器（溟月 VRM → 面片资产） | ✅ 2026-11-18。正式资产 16 128 片 / 19 446 点 / 15.1 MB；三镜头 IoU 0.986 / 1.000 / 0.991，表情转移 40/40（[asset-compiler](docs/asset-compiler.md)） |
 | M3 | 动画与驱动（18 维、iPad、身体动作） | ✅ 2026-11-18。控制点更新 18/18、摇摆骨骼、片段回放、带位移孔洞 0.0345%、Motion State v1.1.0；iPad 真机未测（[animation](docs/animation.md)） |
-| M4 | 材质、光照、阴影 | ✅ 2026-11-19。全整数 MToon 着色、单层阴影、深度阴影 N=8（默认）、贴图 alpha 随机覆盖；统一入口 `sru/shading/lighting.py::render_lit`（[shading-shadow](docs/shading-shadow.md)） |
+| M4 | 材质、光照、阴影 | ✅ 2026-11-19。全整数 MToon 着色、单层阴影、深度阴影 N=8（默认；2026-11-20 起光源通道按接收面分块，每帧写入 1469 万 → 约 88 万）、贴图 alpha 随机覆盖；统一入口 `sru/shading/lighting.py::render_lit`（[shading-shadow](docs/shading-shadow.md)） |
 | G3 | 运动中有无接缝、孔洞、蒙皮错误 | ✅ 2026-11-19 用户决定直接标记通过（[animation](docs/animation.md)） |
 | G4 | 画质是否值得上硬件 | ✅ 2026-11-19 用户看图通过；七机位 IoU 0.914–0.995、MAE 7.15–10.56（[shading-shadow](docs/shading-shadow.md) 第 6 节） |
 | M5 | RTL 与仿真 | 未开始；在 FPGA 机上做，Questa 2024.1 + Quartus Prime Pro 25.1，器件 `10AXF40AA`（[rtl-handoff](docs/rtl-handoff.md)） |
