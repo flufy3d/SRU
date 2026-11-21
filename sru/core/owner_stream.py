@@ -46,6 +46,72 @@ def _degenerate(de) -> np.ndarray:
     return deg
 
 
+def edge_lookups(prep, table=None, stats=None) -> list:
+    """每个子片要向边缓冲发的查询，以及每个顶点查到的是谁（只看结构，不看位置数值）。
+
+    返回的列表按 `prep.subs` 的顺序，每个子片一项：这个子片的查询列表（按边 0..3，
+    只含落在面片边界上、`edge_count >= 2` 的边）。一条查询是一个字典：
+      side、edge_id、E、num0、flip、n   接口片描述符（同 `stitch_stream._sub_edge_piece`）
+      n0      规范方向上的起点（flip 时是 `2^E - (num0 + n)`，否则是 num0）
+      vi      长 n + 1：规范方向上第 t 个顶点在 `prep` 里的下标
+      hit     长 n + 1：查到的顶点在 `prep` 里的下标；没查到、或这个点是笼顶点（`n0 + t`
+              等于 0 或 `2^E`，归角点表）时是 -1
+    硬件的查询口（`sru_stitch` 的 oq_* / or_*）照这个定义：按到达顺序扫这条边上已缓冲的
+    接口片，第一个含这个参数点的就是。
+    """
+    if table is None:
+        table = stitch_stream.edge_table(prep.pc_all)
+    ecount = np.asarray(table["edge_count"], dtype=np.int64)
+    if stats is None:
+        stats = {}
+    for k in ("edge_lookups", "edge_hits", "pieces_scanned", "max_pieces_on_edge"):
+        stats.setdefault(k, 0)
+    edge_bufs: dict = {}        # 边号 -> 已缓冲的接口片（到达顺序）
+    out = []
+    for rank, sub in enumerate(prep.subs):
+        queries = []
+        for side in range(4):
+            p = stitch_stream._sub_edge_piece(sub, rank, side, table)
+            if int(p["kind"]) != 0:
+                continue
+            eid = int(p["edge_id"])
+            if int(ecount[eid]) < 2:
+                continue
+            e = int(p["E"])
+            n = int(p["n"])
+            vs, vstep = int(p["Vs"]), int(p["Vstep"])       # 已按规范方向排（flip 时反向）
+            n0 = ((1 << e) - (int(p["num0"]) + n)) if p["flip"] else int(p["num0"])
+            buf = edge_bufs.get(eid, ())
+            if len(buf) > stats["max_pieces_on_edge"]:
+                stats["max_pieces_on_edge"] = len(buf)
+            vi = vs + np.arange(n + 1, dtype=np.int64) * vstep
+            hit = np.full(n + 1, -1, dtype=np.int64)
+            for t in range(n + 1):
+                num = n0 + t
+                if num == 0 or num == (1 << e):
+                    continue                                 # 笼顶点，归角点表
+                stats["edge_lookups"] += 1
+                for q in buf:
+                    stats["pieces_scanned"] += 1
+                    qe, qn0, qn, qvs, qvstep = q
+                    d = e if e > qe else qe
+                    off = (num << (d - e)) - (qn0 << (d - qe))
+                    sh = d - qe
+                    if off < 0 or off > (qn << sh) or (off & ((1 << sh) - 1)):
+                        continue
+                    hit[t] = qvs + (off >> sh) * qvstep
+                    stats["edge_hits"] += 1
+                    break
+            queries.append({"side": side, "edge_id": eid, "E": e, "num0": int(p["num0"]),
+                            "flip": bool(p["flip"]), "n": n, "n0": n0, "vi": vi, "hit": hit,
+                            "piece": (e, n0, n, vs, vstep)})
+        # 这个子片的四条边都查完之后才挂进边缓冲
+        for q in queries:
+            edge_bufs.setdefault(q["edge_id"], []).append(q["piece"])
+        out.append(queries)
+    return out
+
+
 def fix_positions(prep, de, table=None) -> dict:
     """就地把 `prep.vx / vy / vd` 改成属主复制之后的值，返回统计。
 
@@ -55,16 +121,15 @@ def fix_positions(prep, de, table=None) -> dict:
     """
     if table is None:
         table = stitch_stream.edge_table(prep.pc_all)
-    ecount = np.asarray(table["edge_count"], dtype=np.int64)
     pcorner = np.asarray(de["patch_corner_vid"], dtype=np.int64)
     pdeg = _degenerate(de)
     vx, vy, vd = prep.vx, prep.vy, prep.vd
 
-    edge_bufs: dict = {}        # 边号 -> 已缓冲的接口片（到达顺序）
     corner_tab: dict = {}       # 笼顶点号 -> (x, y, 深度)
     stats = {"edge_lookups": 0, "edge_hits": 0, "edge_changed": 0,
              "corner_lookups": 0, "corner_hits": 0, "corner_changed": 0,
              "pieces_scanned": 0, "max_pieces_on_edge": 0}
+    lookups = edge_lookups(prep, table, stats)
 
     for rank, sub in enumerate(prep.subs):
         orig = int(sub["orig"])
@@ -94,46 +159,13 @@ def fix_positions(prep, de, table=None) -> dict:
                         stats["corner_changed"] += 1
                     vx[vi], vy[vi], vd[vi] = got
 
-        # 2) 边界点
-        arrived = []
-        for side in range(4):
-            p = stitch_stream._sub_edge_piece(sub, rank, side, table)
-            if int(p["kind"]) != 0:
-                continue
-            eid = int(p["edge_id"])
-            if int(ecount[eid]) < 2:
-                continue
-            e = int(p["E"])
-            n = int(p["n"])
-            vs, vstep = int(p["Vs"]), int(p["Vstep"])       # 已按规范方向排（flip 时反向）
-            n0 = ((1 << e) - (int(p["num0"]) + n)) if p["flip"] else int(p["num0"])
-            buf = edge_bufs.get(eid, ())
-            if len(buf) > stats["max_pieces_on_edge"]:
-                stats["max_pieces_on_edge"] = len(buf)
-            for t in range(n + 1):
-                num = n0 + t
-                if num == 0 or num == (1 << e):
-                    continue                                 # 笼顶点，归角点表
-                vi = vs + t * vstep
-                stats["edge_lookups"] += 1
-                for q in buf:
-                    stats["pieces_scanned"] += 1
-                    qe, qn0, qn, qvs, qvstep = q
-                    d = e if e > qe else qe
-                    off = (num << (d - e)) - (qn0 << (d - qe))
-                    sh = d - qe
-                    if off < 0 or off > (qn << sh) or (off & ((1 << sh) - 1)):
-                        continue
-                    vj = qvs + (off >> sh) * qvstep
-                    stats["edge_hits"] += 1
-                    if (vx[vi] != vx[vj]) or (vy[vi] != vy[vj]) or (vd[vi] != vd[vj]):
-                        stats["edge_changed"] += 1
-                    vx[vi], vy[vi], vd[vi] = vx[vj], vy[vj], vd[vj]
-                    break
-            arrived.append((eid, (e, n0, n, vs, vstep)))
-
-        # 3) 挂进边缓冲
-        for eid, q in arrived:
-            edge_bufs.setdefault(eid, []).append(q)
+        # 2) 边界点：复制查到的那个顶点**当前**的位置
+        for q in lookups[rank]:
+            for vi, vj in zip(q["vi"].tolist(), q["hit"].tolist()):
+                if vj < 0:
+                    continue
+                if (vx[vi] != vx[vj]) or (vy[vi] != vy[vj]) or (vd[vi] != vd[vj]):
+                    stats["edge_changed"] += 1
+                vx[vi], vy[vi], vd[vi] = vx[vj], vy[vj], vd[vj]
 
     return stats
