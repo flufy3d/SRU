@@ -1,15 +1,19 @@
 #!/usr/bin/env python
 """贴图采样单元 `sru_tex_sample` 的仿真用例。
 
-一片贴图块 = 等级 `lvl`（L = 1 << lvl，0..6）+ L×L 个纹素。输入流是两类记录按
-「先装载整片、再采样 2000 次」的顺序排好的一段：
+一片贴图块按 DDR 的排块约定（`sru/asset/ddrimage.py`）是行优先、从字边界开始的
+连续 512 位字：位移 / alpha 每字节一个纹素（每字 64 个），颜色每 2 字节一个 RGB565
+（每字 32 个，小端）。输入流按「先装载整片的字、再采样 2000 次」的顺序排好：
 
-    ld  lvl  idx  texel  u  v  user
+    ld  lvl  word  wdata  u  v  user
 
-`ld = 1` 是装载记录（`idx` = 块内行优先下标 iv*L + iu，`texel` = 纹素值），
-`ld = 0` 是采样记录（`u`、`v` 是坐标，KIND 0/1 是 Q16，KIND 2 只用低 8 位）。
-测试平台按顺序执行：装载记录等流水排空后写一个纹素，采样记录发一次采样请求。
-输出流每条采样一条：`user`（原样带回）、`data`。
+`ld = 1` 是装载记录（`word` = 块内字号，`wdata` = 512 位字）；`ld = 0` 是采样记录
+（`lvl` 是等级，`u`、`v` 是坐标，KIND 0/1 是 Q16，KIND 2 只用低 8 位）。测试平台
+按顺序执行：装载记录等流水排空后写一个字，采样记录发一次采样请求。输出流每条采样
+一条：`user`（原样带回）、`data`。
+
+一片的装载字数：位移 / alpha `ceil(L*L / 64)`，颜色 `ceil(L*L / 32)`；不足一个字
+的部分补 0（与 `ddrimage.build_image` 的零填充一致）。
 
 三个用例：
 
@@ -40,12 +44,13 @@ from tools.rtl.vec import Field
 
 SAMPLES_PER_TILE = 2000          # 每片贴图块的采样数
 TILE_LEVELS = 7                  # 等级 0..6
+WORD_BYTES = 64                  # DDR 一字 64 字节
 
 IN_FIELDS = [
     Field("ld", 1, False),
     Field("lvl", 3, False),
-    Field("idx", 12, False),
-    Field("texel", 16, False),
+    Field("word", 7, False),
+    Field("wdata", 512, False),
     Field("u", 16, False),
     Field("v", 16, False),
     Field("user", 16, False),
@@ -56,7 +61,8 @@ OUT_FIELDS = [
     Field("data", 16, False),
 ]
 
-TEX_SOURCE_IN = ("tools.rtl.cases_tex_sample._tile_records（随机纹素 + 均匀 / 边界采样）")
+TEX_SOURCE_IN = ("tools.rtl.cases_tex_sample._tile_records（随机纹素按 ddrimage 的字排法"
+                 " + 均匀 / 边界采样）")
 TEX_SOURCE_OUT = ("sru.core.texfetch.disp_sample / alpha_sample / color_sample_565"
                   "（颜色打包成 {r5,g6,b5}）")
 
@@ -69,6 +75,31 @@ _SOURCES = [
 ]
 
 _KIND_NAME = {0: "disp", 1: "alpha", 2: "color"}
+
+
+# --------------------------------------------------------------------------- 排块
+
+def tile_bytes(tile, kind: int) -> bytes:
+    """一块贴图的连续字节：行优先；颜色每个纹素 2 字节小端（ddrimage 的写法）。"""
+    arr = np.asarray(tile)
+    if kind == 2:
+        return np.ascontiguousarray(arr.astype("<u2")).tobytes()
+    return np.ascontiguousarray(arr.astype(np.uint8)).tobytes()
+
+
+def tile_words(tile, kind: int) -> list[int]:
+    """一块贴图按 64 字节切成 512 位字（小端），不足补 0；返回 Python 整数列表。
+
+    位移 / alpha 每字 64 个纹素，颜色每字 32 个。与 `ddrimage.build_image` 里
+    `image[off:off+nbytes] = tile.tobytes()` 的字节顺序相同。
+    """
+    raw = tile_bytes(tile, kind)
+    tpw = 32 if kind == 2 else 64
+    n_tex = int(np.asarray(tile).size)
+    nw = (n_tex + tpw - 1) // tpw
+    padded = raw + b"\x00" * (nw * WORD_BYTES - len(raw))
+    return [int.from_bytes(padded[WORD_BYTES * w:WORD_BYTES * (w + 1)], "little")
+            for w in range(nw)]
 
 
 # --------------------------------------------------------------------------- 采样坐标
@@ -136,7 +167,7 @@ def _sample_coords(kind: int, n: int, rng) -> tuple[np.ndarray, np.ndarray]:
 # --------------------------------------------------------------------------- 向量
 
 def _tile_records(kind: int, params: dict):
-    """拼出 n 片贴图块的记录：每片先装载 L×L 个纹素，再 2000 个采样。"""
+    """拼出 n 片贴图块的记录：每片先装载若干个字，再 2000 个采样。"""
     from sru.core import texfetch
 
     n_tiles = int(params["n"])
@@ -148,8 +179,8 @@ def _tile_records(kind: int, params: dict):
 
     ld = []
     lvl_col = []
-    idx_col = []
-    texel_col = []
+    word_col = []
+    wdata_col = []
     u_col = []
     v_col = []
     user_col = []
@@ -157,22 +188,24 @@ def _tile_records(kind: int, params: dict):
     exp_user = []
     lvl_count = [0] * TILE_LEVELS
     total_samples = 0
-    total_loads = 0
+    total_words = 0
 
     for t in range(n_tiles):
         lvl = t % TILE_LEVELS
         L = 1 << lvl
         tile = rng.integers(0, texel_max, (L, L), dtype=np.int64)
-        n_tex = L * L
 
-        ld.append(np.ones(n_tex, dtype=np.int64))
-        lvl_col.append(np.full(n_tex, lvl, dtype=np.int64))
-        idx_col.append(np.arange(n_tex, dtype=np.int64))
-        texel_col.append(tile.reshape(-1))
-        u_col.append(np.zeros(n_tex, dtype=np.int64))
-        v_col.append(np.zeros(n_tex, dtype=np.int64))
-        user_col.append(np.zeros(n_tex, dtype=np.int64))
-        total_loads += n_tex
+        words = tile_words(tile, kind)
+        n_word = len(words)
+        ld.append(np.ones(n_word, dtype=np.int64))
+        # 装载记录的 lvl 只是向量里的元数据（硬件装载口不接收等级），给测试重建块用。
+        lvl_col.append(np.full(n_word, lvl, dtype=np.int64))
+        word_col.append(np.arange(n_word, dtype=np.int64))
+        wdata_col.append(np.array(words, dtype=object))
+        u_col.append(np.zeros(n_word, dtype=np.int64))
+        v_col.append(np.zeros(n_word, dtype=np.int64))
+        user_col.append(np.zeros(n_word, dtype=np.int64))
+        total_words += n_word
         lvl_count[lvl] += 1
 
         u, v = _sample_coords(kind, SAMPLES_PER_TILE, rng)
@@ -195,8 +228,8 @@ def _tile_records(kind: int, params: dict):
 
         ld.append(np.zeros(n_samp, dtype=np.int64))
         lvl_col.append(np.full(n_samp, lvl, dtype=np.int64))
-        idx_col.append(np.zeros(n_samp, dtype=np.int64))
-        texel_col.append(np.zeros(n_samp, dtype=np.int64))
+        word_col.append(np.zeros(n_samp, dtype=np.int64))
+        wdata_col.append(np.zeros(n_samp, dtype=object))
         u_col.append(u)
         v_col.append(v)
         user_col.append(user)
@@ -210,8 +243,8 @@ def _tile_records(kind: int, params: dict):
     cols = {
         "ld": np.concatenate(ld),
         "lvl": np.concatenate(lvl_col),
-        "idx": np.concatenate(idx_col),
-        "texel": np.concatenate(texel_col),
+        "word": np.concatenate(word_col),
+        "wdata": np.concatenate(wdata_col),
         "u": np.concatenate(u_col),
         "v": np.concatenate(v_col),
         "user": np.concatenate(user_col),
@@ -220,13 +253,13 @@ def _tile_records(kind: int, params: dict):
         "user": np.concatenate(exp_user),
         "data": np.concatenate(exp_data),
     }
-    if cols["ld"].size != total_loads + total_samples:
+    if cols["ld"].size != total_words + total_samples:
         raise AssertionError("输入记录条数不符")
 
     name = _KIND_NAME[kind]
     print(f"tex_{name} 向量：{n_tiles} 片贴图块（等级分布 {lvl_count}）、"
-          f"{total_loads} 个装载、{total_samples} 个采样（seed={seed}）", flush=True)
-    return cols, out_cols, total_loads, total_samples
+          f"{total_words} 个字、{total_samples} 个采样（seed={seed}）", flush=True)
+    return cols, out_cols, total_words, total_samples
 
 
 def _export(kind: int, params: dict):

@@ -5,18 +5,16 @@
 // tb_tex_disp / tb_tex_alpha / tb_tex_color；用例在 tools/rtl/cases_tex_sample.py。
 //
 // 一路输入流 in（一条记录一次操作，按文件顺序执行）：
-//   ld（1 = 装载一个纹素、0 = 采样）、lvl、idx、texel、u、v、user。
-//   装载记录：等流水排空（inflight == 0）后把 texel 写进块内行优先下标 idx，
-//             ld_valid 一拍，无反压。
+//   ld（1 = 装载一个字、0 = 采样）、lvl、word、wdata、u、v、user。
+//   装载记录：等流水排空（inflight == 0）后把 512 位字 wdata 写进块内第 word 个字，
+//             ld_valid 一拍，无反压。字的内容按 sru/asset/ddrimage.py 的排块约定：
+//             位移 / alpha 每字节一个纹素，颜色每 2 字节一个 RGB565（小端）。
 //   采样记录：发一次采样请求，握手后 m_user 原样带回。
 // 一路输出流 out：user、data（每条采样记录对应一条，顺序相同）。
 //
 // 装载与采样不同拍：src_ready 在装载记录上只在流水排空时为高；本文件另有一条
-// 断言抓两者同拍、以及装载时流水非空。
-//
-// 复位后测试平台先通过装载口把 64×64 缓冲全写 0（lvl = 6、4096 拍），再开始执行
-// 记录：存储器没有上电初值，设计读错块内下标时先得到 0 而不是 X，比较器报的是
-// 值不一致，不会被 X 检查提前打断。正常设计只读已装载的 L×L 区域，不受影响。
+// 断言抓两者同拍、以及装载时流水非空。复位后不做清零：正常设计只读已装载的字，
+// 读到没装载的位置出 X 就说明地址算错了。
 //
 // 随机空拍 / 反压由 vec_source / vec_sink 的 +bp 做（+seed 同）。
 // 时钟 / 复位 / 看门狗用 tb_clkrst。记录格式见 tools/rtl/vec.py，
@@ -56,24 +54,23 @@ module tb_tex_sample #(parameter int KIND = 0) ();
 
     logic          is_load;
     logic [2:0]    rec_lvl;
-    logic [11:0]   rec_idx;
-    logic [15:0]   rec_texel;
+    logic [6:0]    rec_word;
+    logic [511:0]  rec_wdata;
     logic [15:0]   rec_u, rec_v;
     logic [UW-1:0] rec_user;
 
     assign is_load   = src_data[IN_LD_LSB    +: IN_LD_W];
     assign rec_lvl   = src_data[IN_LVL_LSB   +: IN_LVL_W];
-    assign rec_idx   = src_data[IN_IDX_LSB   +: IN_IDX_W];
-    assign rec_texel = src_data[IN_TEXEL_LSB +: IN_TEXEL_W];
+    assign rec_word  = src_data[IN_WORD_LSB  +: IN_WORD_W];
+    assign rec_wdata = src_data[IN_WDATA_LSB +: IN_WDATA_W];
     assign rec_u     = src_data[IN_U_LSB     +: IN_U_W];
     assign rec_v     = src_data[IN_V_LSB     +: IN_V_W];
     assign rec_user  = src_data[IN_USER_LSB  +: IN_USER_W];
 
     // ---- 被测模块 ----
     logic          ld_valid;
-    logic [2:0]    ld_lvl;
-    logic [11:0]   ld_idx;
-    logic [DW-1:0] ld_data;
+    logic [6:0]    ld_word;
+    logic [511:0]  ld_data;
     logic          s_valid, s_ready;
     logic [2:0]    s_lvl;
     logic [15:0]   s_u, s_v;
@@ -86,32 +83,14 @@ module tb_tex_sample #(parameter int KIND = 0) ();
     int          inflight;
     logic        pipe_empty;
 
-    // 上电后先把 4 个体全写 0（4096 个纹素，lvl = 6，行优先）：存储器没有上电初值
-    // （rtl/README 编码约定第 3 条），不先写一遍的话，设计读错块内下标时会读到 X，
-    // 比较器只能看到 VEC_SINK_X 而不是值不一致。正常设计只读已装载的 L×L 区域，
-    // 这次清零不影响它的结果。
-    logic        init_done;
-    logic [11:0] init_idx;
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            init_done <= 1'b0;
-            init_idx  <= 12'd0;
-        end else if (!init_done) begin
-            init_idx <= init_idx + 12'd1;
-            if (init_idx == 12'd4095) init_done <= 1'b1;
-        end
-    end
-
     assign pipe_empty = (inflight == 0);
-    assign ld_valid   = !init_done || (src_valid && is_load && pipe_empty);
-    assign s_valid    = src_valid && !is_load && init_done;
+    assign ld_valid   = src_valid && is_load && pipe_empty;
+    assign s_valid    = src_valid && !is_load;
     // 装载记录只在流水排空时从源取走；采样记录与 DUT 的 s_ready 同步取走。
-    assign src_ready  = init_done && src_valid && (is_load ? pipe_empty : s_ready);
+    assign src_ready  = src_valid && (is_load ? pipe_empty : s_ready);
 
-    assign ld_lvl  = init_done ? rec_lvl : 3'd6;
-    assign ld_idx  = init_done ? rec_idx : init_idx;
-    assign ld_data = init_done ? DW'(rec_texel) : '0;
+    assign ld_word = rec_word;
+    assign ld_data = rec_wdata;
     assign s_lvl   = rec_lvl;
     assign s_u     = rec_u;
     assign s_v     = rec_v;
@@ -121,8 +100,7 @@ module tb_tex_sample #(parameter int KIND = 0) ();
         .clk      (clk),
         .rst      (rst),
         .ld_valid (ld_valid),
-        .ld_lvl   (ld_lvl),
-        .ld_idx   (ld_idx),
+        .ld_word  (ld_word),
         .ld_data  (ld_data),
         .s_valid  (s_valid),
         .s_ready  (s_ready),
@@ -182,13 +160,13 @@ module tb_tex_sample #(parameter int KIND = 0) ();
             n_loads   <= 0;
         end else begin
             if (s_valid && s_ready) n_samples <= n_samples + 1;
-            if (ld_valid && init_done) n_loads <= n_loads + 1;
+            if (ld_valid)           n_loads   <= n_loads + 1;
         end
     end
 
     // 装载与采样不同拍；装载只能在流水排空时发生（上层契约）。
     always_ff @(posedge clk) begin
-        if (!rst && init_done) begin
+        if (!rst) begin
             if (ld_valid && s_valid && s_ready) begin
                 $display("TB_TEX_BOTH 装载与采样同拍");
                 $fatal(1);

@@ -3,8 +3,9 @@
 两部分：
 
 1. 纯 Python（numpy 整批）：`tex_disp / tex_alpha / tex_color` 的用例登记；小规模
-   导出把输入流里的装载记录重建成贴图块，再逐条对 `sru.core.texfetch` 的金模型；
-   地址的「四个抽头两两不同体」性质（对全部等级、边界值与随机坐标）。不启动仿真。
+   导出把输入流里的装载字重建成贴图块，再逐条对 `sru.core.texfetch` 的金模型；
+   字的内容与 `sru.asset.ddrimage.build_image / read_tile` 的排块往返一致；
+   四个抽头的字号奇偶性质（所有等级、所有帧内下标组合穷举）。不启动仿真。
 2. 需要 Questa（没有设置 `SRU_RTL_SIM=all`、没有仿真器或仿真器正忙就跳过）：
    三个用例各用小片数跑一遍，返回 0。
 """
@@ -23,7 +24,10 @@ from tools.rtl.cases import CASES
 from tools.rtl.cases_tex_sample import (
     SAMPLES_PER_TILE,
     TILE_LEVELS,
+    WORD_BYTES,
     _boundary_values,
+    tile_bytes,
+    tile_words,
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -32,13 +36,15 @@ RTL_SIM_LEVEL = os.environ.get("SRU_RTL_SIM", "")
 
 KINDS = (("tex_disp", 0), ("tex_alpha", 1), ("tex_color", 2))
 ADDR_FN = {0: "disp_addr", 1: "alpha_addr", 2: "color_addr"}
+KIND_NAME = {0: "disp", 1: "alpha", 2: "color"}
 
 
 # --------------------------------------------------------------------------- 纯 Python
 
-def _decode_tiles(cols):
-    """按装载记录把输入流重建成贴图块：[(lvl, tile, 采样数据的 slice), ...]。"""
+def _decode_tiles(cols, kind: int):
+    """按装载字把输入流重建成贴图块：[(lvl, tile, 采样数据的 slice), ...]。"""
     n = int(cols["ld"].size)
+    tpw = 32 if kind == 2 else 64
     pos = 0
     out = []
     while pos < n:
@@ -46,9 +52,17 @@ def _decode_tiles(cols):
         lvl = int(cols["lvl"][pos])
         L = 1 << lvl
         n_tex = L * L
-        assert np.array_equal(cols["idx"][pos:pos + n_tex], np.arange(n_tex))
-        tile = cols["texel"][pos:pos + n_tex].astype(np.int64).reshape(L, L)
-        s = pos + n_tex
+        n_word = (n_tex + tpw - 1) // tpw
+        assert np.array_equal(cols["word"][pos:pos + n_word], np.arange(n_word))
+        raw = b"".join(int(cols["wdata"][pos + w]).to_bytes(WORD_BYTES, "little")
+                       for w in range(n_word))
+        if kind == 2:
+            tile = np.frombuffer(raw[:2 * n_tex], dtype="<u2").reshape(L, L)
+            tile = tile.astype(np.int64)
+        else:
+            tile = np.frombuffer(raw[:n_tex], dtype=np.uint8).reshape(L, L)
+            tile = tile.astype(np.int64)
+        s = pos + n_word
         e = s
         while e < n and int(cols["ld"][e]) == 0:
             e += 1
@@ -93,13 +107,15 @@ def test_tex_export_matches_texfetch(name, kind):
     assert exps[0].mode == "ordered"
     assert [f.name for f in exps[0].fields] == ["user", "data"]
 
-    tiles = _decode_tiles(cols)
+    tiles = _decode_tiles(cols, kind)
     levels = [lvl for lvl, _t, _s in tiles]
     assert levels == [0, 1]
     n_samples = int((cols["ld"] == 0).sum())
-    n_loads = int((cols["ld"] == 1).sum())
+    n_words = int((cols["ld"] == 1).sum())
+    tpw = 32 if kind == 2 else 64
+    expect_words = sum(((1 << lvl) ** 2 + tpw - 1) // tpw for lvl in (0, 1))
+    assert n_words == expect_words == 2
     assert n_samples == 2 * SAMPLES_PER_TILE
-    assert n_loads == 1 + 4
     assert exp["data"].size == n_samples
 
     done = 0
@@ -116,6 +132,55 @@ def test_tex_export_matches_texfetch(name, kind):
         assert np.array_equal(exp["user"][done:done + ref.size], cols["user"][sl])
         done += ref.size
     assert done == n_samples
+
+
+class _FakeAsset:
+    """给 ddrimage.build_image 用的小资产：七个等级各一片、非常数块。"""
+
+    def __init__(self, seed: int = 3):
+        rng = np.random.default_rng(seed)
+        levels = np.arange(TILE_LEVELS, dtype=np.uint8)
+        self.num_patches = TILE_LEVELS
+        self.bake_level_log2 = levels.copy()
+        self.bake_disp_level_log2 = levels.copy()
+        self.bake_flags = np.zeros(TILE_LEVELS, dtype=np.uint8)
+        self.bake_disp_step_q16 = np.zeros(TILE_LEVELS, dtype=np.int32)
+        self.bake_disp = []
+        self.bake_color = []
+        self.bake_alpha = []
+        for lvl in range(TILE_LEVELS):
+            L = 1 << lvl
+            self.bake_disp.append(rng.integers(0, 256, (L, L), dtype=np.uint8))
+            self.bake_color.append(rng.integers(0, 1 << 16, (L, L), dtype=np.uint16))
+            self.bake_alpha.append(rng.integers(0, 256, (L, L), dtype=np.uint8))
+        self.bake_color_mode = 1
+
+    def level_log2_tables(self):
+        return self.bake_level_log2, self.bake_disp_level_log2
+
+
+def test_tex_words_match_ddrimage():
+    """字的字节序与 ddrimage 排块一致：build_image 的块字节 == tile_words，且 read_tile 往返。"""
+    from sru.asset import ddrimage
+
+    asset = _FakeAsset()
+    image, meta = ddrimage.build_image(asset)
+    for p in range(asset.num_patches):
+        lvl = int(asset.bake_disp_level_log2[p])
+        L = 1 << lvl
+        for kind, key in ((0, "disp"), (1, "alpha"), (2, "color")):
+            tile, got_L = ddrimage.read_tile(image, meta, p, key)
+            assert got_L == L
+            ref = np.asarray(getattr(asset, "bake_" + key)[p])
+            assert np.array_equal(tile, ref)
+            words = tile_words(ref, kind)
+            nbytes = len(tile_bytes(ref, kind))
+            off = int(meta[key + "_off"][p])
+            block = image[off:off + len(words) * WORD_BYTES]
+            expect = b"".join(w.to_bytes(WORD_BYTES, "little") for w in words)
+            assert block == expect, (p, key)
+            # 不足一字的尾巴补 0（build_image 的映像本来就是 0 填充）。
+            assert block[nbytes:] == b"\x00" * (len(block) - nbytes)
 
 
 @pytest.mark.parametrize("kind", (0, 1, 2))
@@ -136,38 +201,30 @@ def test_tex_boundary_values_cover_grid(kind):
 
 
 @pytest.mark.parametrize("kind", (0, 1, 2))
-def test_tex_address_and_bank_property(kind):
-    """地址性质：四个抽头的块内下标只差 0 或 1，体号相同当且仅当是同一个纹素。"""
-    from sru.core import texfetch
-
-    fn = getattr(texfetch, ADDR_FN[kind])
-    vals = _boundary_values(kind)
-    hi = 256 if kind == 2 else 65536
-    rng = np.random.default_rng(0)
+def test_tex_word_parity_and_ports(kind):
+    """穷举：所有等级、所有帧内下标组合，每个奇偶最多 2 个不同的字（两个读口够用）。"""
+    sh = 5 if kind == 2 else 6
     for lvl in range(TILE_LEVELS):
         L = 1 << lvl
-        u = np.concatenate([vals, vals[::-1], vals, rng.integers(0, hi, 512)])
-        v = np.concatenate([vals, vals, vals[::-1], rng.integers(0, hi, 512)])
-        w = fn(L, u, v)
-        iu0 = np.asarray(w["iu0"], np.int64)
-        iu1 = np.asarray(w["iu1"], np.int64)
-        iv0 = np.asarray(w["iv0"], np.int64)
-        iv1 = np.asarray(w["iv1"], np.int64)
-        # 块内下标 = 稠密下标 >> (6 - lvl)，差只能是 0 或 1。
-        assert np.all(iu0 < L) and np.all(iu1 < L)
-        assert np.all(iv0 < L) and np.all(iv1 < L)
-        d_iu = iu1 - iu0
-        d_iv = iv1 - iv0
-        assert np.all((d_iu == 0) | (d_iu == 1))
-        assert np.all((d_iv == 0) | (d_iv == 1))
-        # 体号 = (iv&1, iu&1)。两个抽头的体号相同当且仅当它们是同一个纹素。
-        taps = ((iv0, iu0), (iv0, iu1), (iv1, iu0), (iv1, iu1))
-        banks = [((iv & 1) * 2 + (iu & 1)) for iv, iu in taps]
-        for a in range(4):
-            for b in range(a + 1, 4):
-                same_tap = (taps[a][0] == taps[b][0]) & (taps[a][1] == taps[b][1])
-                same_bank = banks[a] == banks[b]
-                assert np.array_equal(same_tap, same_bank)
+        for iv0 in range(L):
+            for iu0 in range(L):
+                iv1 = min(iv0 + 1, L - 1)
+                iu1 = min(iu0 + 1, L - 1)
+                idxs = (iv0 * L + iu0, iv0 * L + iu1,
+                        iv1 * L + iu0, iv1 * L + iu1)
+                words = [i >> sh for i in idxs]
+                ev = {w for w in words if w % 2 == 0}
+                od = {w for w in words if w % 2 == 1}
+                assert len(ev) <= 2, (kind, lvl, iv0, iu0, words)
+                assert len(od) <= 2, (kind, lvl, iv0, iu0, words)
+                # 硬件的选口：口 0 = 该体第一个抽头的字，口 1 = 第一个不同的字。
+                for bank in (0, 1):
+                    taps = [w for w in words if w % 2 == bank]
+                    if not taps:
+                        continue
+                    p0 = taps[0]
+                    p1 = next((w for w in taps if w != p0), p0)
+                    assert all(w == p0 or w == p1 for w in taps)
 
 
 def test_tex_sampling_mix_is_half_boundary():
@@ -175,7 +232,7 @@ def test_tex_sampling_mix_is_half_boundary():
     ins, _exps = CASES["tex_disp"].export({"n": 2, "seed": 9})
     cols = ins[0].columns
     vals = _boundary_values(0)
-    for _lvl, _tile, sl in _decode_tiles(cols):
+    for _lvl, _tile, sl in _decode_tiles(cols, 0):
         u = cols["u"][sl]
         v = cols["v"][sl]
         on_u = np.isin(u, vals)
