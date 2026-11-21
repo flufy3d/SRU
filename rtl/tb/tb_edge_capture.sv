@@ -188,6 +188,7 @@ module tb_edge_capture;
                     pi_data[PI_COUNT2_LSB +: PI_COUNT2_W],
                     pi_data[PI_COUNT1_LSB +: PI_COUNT1_W],
                     pi_data[PI_COUNT0_LSB +: PI_COUNT0_W]}),
+        .pi_culled(1'b0),
         .v_valid  (src_valid && v_enable),
         .v_ready  (v_ready),
         .v_pid    (src_data[IN_PID_LSB +: IN_PID_W]),

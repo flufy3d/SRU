@@ -375,7 +375,7 @@ module sru_quad_raster #(parameter int TW = 32, parameter int XW = 20, parameter
                     bpxhi   <= pxhi_w;
                     bpylo   <= pylo_w;
                     bpyhi   <= pyhi_w;
-                    padpos  <= (s_pad != 4'd0);
+                    padpos  <= (pad_r != 4'd0);
                     if (!keep_r || box_empty_w) begin
                         state <= ST_IDLE;
                     end else begin

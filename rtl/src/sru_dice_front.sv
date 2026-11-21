@@ -56,7 +56,12 @@ module sru_dice_front
     output logic [3*DICER_TAN_BITS-1:0] m_du,
     output logic [3*DICER_TAN_BITS-1:0] m_dv,
     output logic                    err_overflow,  // 来自 sru_patch_split
-    output logic                    busy           // sru_patch_split 的 busy（有根面片正在处理）
+    output logic                    busy,          // sru_patch_split 的 busy（有根面片正在处理）
+    // 根面片事件（单拍，给缝合通路用；不用时悬空）。sru_patch_split 一次只处理一个根面片，
+    // 每个根面片恰好出其中一个：root_first = 它的第一个子片离开拆分单元那一拍；
+    // root_cull = 它处理完了而一个子片都没出（被剔除），在 busy 落下的那一拍。
+    output logic                    root_first,
+    output logic                    root_cull
 );
 
     localparam int CW     = DICER_REG_BITS;         // 48：控制点 / 差分初值 / 位置
@@ -193,6 +198,23 @@ module sru_dice_front
         .busy         (busy),
         .err_overflow (err_overflow)
     );
+
+    // 根面片事件：root_emit = 当前根面片已经出过子片。拆分单元收下一个根面片时清零；
+    // busy 至少高 16 拍（送控制点），所以 busy_d && !busy 每个根面片恰好出现一次，且出现时
+    // root_emit 还是这个根面片的（下一个根面片最早在同一拍被收下，清零在下一个时钟沿）。
+    logic root_emit, busy_d;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            root_emit <= 1'b0;
+            busy_d    <= 1'b0;
+        end else begin
+            busy_d <= busy;
+            if (r1_valid && sp_ready)      root_emit <= 1'b0;
+            else if (sp_valid && r2_ready) root_emit <= 1'b1;
+        end
+    end
+    assign root_first = sp_valid && r2_ready && !root_emit;
+    assign root_cull  = busy_d && !busy && !root_emit;
 
     // ---------------------------------------------------------------- 寄存器片 2
 

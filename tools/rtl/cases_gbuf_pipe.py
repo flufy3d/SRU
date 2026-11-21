@@ -38,6 +38,23 @@ from tools.rtl.cases_normal import RSQRT_LUT_FIELDS, RSQRT_LUT_SOURCE
 from tools.rtl.vec import Field
 
 _SOURCE_OUT = "sru.core.fill.render_prepared（不缝合的 depth + gbuffer）"
+_SOURCE_OUT_STITCH = ("sru.core.fill.stitch_prepared + render_prepared"
+                      "（缝合后的 depth + gbuffer）")
+_SOURCE_IN_STITCH = ("tools.rtl.cases_gbuf_stitch（stitch_stream.edge_table 的边号 / "
+                     "方向位 / 使用计数，按 depth_bucket_order 提交）")
+
+# 根面片记录：pid + 48 个视图空间控制点。不缝合的用例保持这个格式不变。
+GBUF_IN_FIELDS = ([Field("pid", 14, False)] +
+                  [f for f in IN_FIELDS if f.name != "pid"])
+
+# 缝合用例的根面片记录：pid + 邻接表（eid0..3 / flip / count0..3）+ 控制点。
+# 邻接表字段插在 pid 后面，TB 用相对 IN_PID_LSB 的偏移读（旧格式没有这些字段，
+# 偏移为负，只在 cfg_stitch_en = 1 时使用）。
+GBUF_IN_FIELDS_STITCH = ([Field("pid", 14, False)] +
+                         [Field(f"eid{s}", 16, False) for s in range(4)] +
+                         [Field("flip", 4, False)] +
+                         [Field(f"count{s}", 3, False) for s in range(4)] +
+                         [f for f in IN_FIELDS if f.name != "pid"])
 
 OUT_FIELDS = [
     Field("addr", 32, False),
@@ -63,8 +80,14 @@ def _tie_pixels(prep) -> int:
     return int((cnt >= 2).sum())
 
 
-def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target):
-    """一个机位的向量：in = 全部根面片，out = 每像素的 (filled, depth, word)。"""
+def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target,
+                      stitch: bool = False):
+    """一个机位的向量：in = 全部根面片，out = 每像素的 (filled, depth, word)。
+
+    stitch = True 时面片按 `golden.depth_bucket_order` 提交，金模型先补缝合扇形
+    （`fill.stitch_prepared`）再填充；邻接表字段（eid / flip / count）随面片一起导出。
+    stitch = False 时按自然顺序提交，邻接表字段全 0。
+    """
     from sru.core import fill, golden, normal, quantize
     from sru.scene.raster import Camera, look_at
 
@@ -83,12 +106,42 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target):
     total_roots = len(index)
     count = total_roots if n <= 0 else min(n, total_roots)
     patch_index = np.asarray(index[:count])
-    pcs_in = np.ascontiguousarray(ctrl_view[patch_index], dtype=np.int64)
 
-    # 期望：金模型的整帧，不追加缝合扇形。
-    prep = fill.prepare(ctrl_q, patch_index, basis, cam_q,
-                        fill.density_from_g(G_Q4))
-    frame = fill.render_prepared(prep, "exact_interp", "interp")
+    n_seam = 0
+    n_diff = 0
+    if stitch:
+        # 提交顺序：与金模型 `golden.depth_bucket_order` 逐位相同（同桶按面片号升序）。
+        order = np.asarray(golden.depth_bucket_order(ctrl_q, patch_index, cam_q),
+                           dtype=np.int64)
+        if order.size != count or np.unique(order).size != count:
+            raise ValueError(f"{scene_name}：depth_bucket_order 不是 {count} 个面片的排列")
+        pids_in = order.copy()
+        pcs_in = np.ascontiguousarray(ctrl_view[patch_index[order]], dtype=np.int64)
+        prep = fill.prepare(ctrl_q, patch_index, basis, cam_q,
+                            fill.density_from_g(G_Q4), order=order)
+        # 缝合前后的对照：同一份 prep 先渲染一次（render_prepared 不改 prep 的数组），
+        # 再补扇形、再渲染。差值就是这一帧里缝合真正改变了的像素。
+        frame0 = fill.render_prepared(prep, "exact_interp", "interp")
+        st = fill.stitch_prepared(prep)
+        n_seam = int(st["triangles"])
+        frame = fill.render_prepared(prep, "exact_interp", "interp")
+        d0 = np.asarray(frame0.depth, dtype=np.int64).reshape(-1)
+        d1 = np.asarray(frame.depth, dtype=np.int64).reshape(-1)
+        w0 = (np.zeros(NPIX, dtype=np.uint64) if frame0.gbuffer is None
+              else np.asarray(frame0.gbuffer, dtype=np.uint64).reshape(-1))
+        w1 = (np.zeros(NPIX, dtype=np.uint64) if frame.gbuffer is None
+              else np.asarray(frame.gbuffer, dtype=np.uint64).reshape(-1))
+        n_diff = int(((d0 != d1) | (w0 != w1)).sum())
+        if int((d1 != -1).sum()) != int((d0 != -1).sum()) and n_diff == 0:
+            raise ValueError(f"{scene_name}：缝合前后覆盖不同但深度差为 0")
+    else:
+        pids_in = np.arange(count, dtype=np.int64)
+        pcs_in = np.ascontiguousarray(ctrl_view[patch_index], dtype=np.int64)
+        # 期望：金模型的整帧，不追加缝合扇形。
+        prep = fill.prepare(ctrl_q, patch_index, basis, cam_q,
+                            fill.density_from_g(G_Q4))
+        frame = fill.render_prepared(prep, "exact_interp", "interp")
+
     fdepth = np.asarray(frame.depth, dtype=np.int64).reshape(-1)
     fgbuf = frame.gbuffer
     if fdepth.size != NPIX:
@@ -127,11 +180,14 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target):
     print(f"{label} 向量：根面片 {count}（场景共 {total_roots}，"
           f"basis={basis}，g_q4={G_Q4}，机位 {tuple(eye)} -> {tuple(target)}），"
           f"子片 {n_sub}，覆盖像素 {int(filled.sum())} / {NPIX}，"
-          f"深度并列最小的像素 {n_tie}（seed={seed}）",
-          flush=True)
+          f"深度并列最小的像素 {n_tie}（seed={seed}）", flush=True)
     print(f"  stats：discarded={stats['discarded']} "
           f"bitwidth_splits={stats['bitwidth_splits']} dicer_bits={stats['dicer_bits']}",
           flush=True)
+    if stitch:
+        print(f"  缝合：三角形 {n_seam}，缝合前后不同的像素 {n_diff} / {NPIX}"
+              f"（覆盖 {int((np.asarray(frame0.depth) != -1).sum())} -> "
+              f"{int(filled.sum())}）", flush=True)
 
     lut_stream = Stream(
         arg="lut",
@@ -166,13 +222,31 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target):
         source=_SOURCE_CAM,
     )
 
-    in_cols = {"pid": np.arange(count, dtype=np.int64)}
+    in_cols = {"pid": pids_in.copy()}
+    if stitch:
+        from sru.core import stitch_stream
+
+        table = stitch_stream.edge_table(prep.pc_all)
+        ecnt = np.asarray(table["edge_count"], dtype=np.int64)
+        eids = np.asarray(table["edge_id"], dtype=np.int64)
+        eflip = np.asarray(table["edge_flip"], dtype=bool)
+        for s in range(4):
+            e = eids[pids_in, s]
+            in_cols[f"eid{s}"] = e
+            in_cols[f"count{s}"] = np.minimum(ecnt[e], 7)
+        in_cols["flip"] = np.sum(eflip[pids_in].astype(np.int64)
+                                 << np.arange(4, dtype=np.int64), axis=1)
+        in_source = _SOURCE_IN_STITCH
+        in_fields = GBUF_IN_FIELDS_STITCH
+    else:
+        in_source = _SOURCE_IN
+        in_fields = GBUF_IN_FIELDS
     for a in range(4):
         for b in range(4):
             for c in range(3):
                 in_cols[f"p_{a}_{b}_{c}"] = pcs_in[:, a, b, c]
-    in_stream = Stream(arg="in", fields=list(IN_FIELDS),
-                       columns=in_cols, source=_SOURCE_IN)
+    in_stream = Stream(arg="in", fields=list(in_fields),
+                       columns=in_cols, source=in_source)
 
     out_stream = Stream(
         arg="out",
@@ -183,7 +257,7 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target):
             "depth": depth,
             "word": word,
         },
-        source=_SOURCE_OUT,
+        source=_SOURCE_OUT_STITCH if stitch else _SOURCE_OUT,
         mode="ordered",
     )
     return [lut_stream, rlut_stream, cam_stream, in_stream], [out_stream]
@@ -219,6 +293,10 @@ _SOURCES = [
     "rtl/src/sru_lane_map.sv",
     "rtl/src/sru_quad_front.sv",
     "rtl/src/sru_fill_lane.sv",
+    "rtl/src/sru_edge_capture.sv",
+    "rtl/src/sru_stitch_dir.sv",
+    "rtl/src/sru_stitch_pair.sv",
+    "rtl/src/sru_stitch.sv",
     "rtl/src/sru_gbuf_pipe.sv",
     "rtl/tb/tb_gbuf_pipe.sv",
 ]

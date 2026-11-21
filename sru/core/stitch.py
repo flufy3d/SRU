@@ -341,8 +341,10 @@ def build(prep):
         n_pairs_skipped = int(np.count_nonzero(~ok))
         n_interfaces = int(np.count_nonzero(ok))
 
-        # 细侧 = E 大；相等时取 rank 小的一侧
-        fine_b = (Eb > Ea) | ((Eb == Ea) & (prank[pb] < prank[pa]))
+        # 细侧 = E 大；相等时：片内拆分线（kind == 1）上 hi 为真的一侧算细侧，
+        # 面片边界（kind == 0）上仍按先到的一侧（面片提交顺序在金模型与硬件里相同）。
+        ptie = np.where(pkind == 1, np.where(phi, 0, 1), prank)
+        fine_b = (Eb > Ea) | ((Eb == Ea) & (ptie[pb] < ptie[pa]))
         c_idx = np.where(fine_b, pa, pb)
         f_idx = np.where(fine_b, pb, pa)
 

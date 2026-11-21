@@ -36,7 +36,7 @@
 //   v_q16 = ((iv*2^kv + jv) * 65536 + 2^(sv+kv-1)) >> (sv+kv)
 //
 // 存储：
-//   pi_mem  PIQ × 94 位          面片信息 FIFO（提交顺序，含之后被剔除的面片）
+//   pi_mem  PIQ × 95 位          面片信息 FIFO（提交顺序，含之后被剔除的面片）
 //   bank_rec[2][4][17] × 181 位  两套边缓冲的记录部分（dvalid + 法线 + u/v + d + y + x）
 //   bank_ix/bank_iy[2][4][17] × 20 位  两套边缓冲的向内坐标
 //   prow_x/prow_y[17] × 20 位    上一行的坐标（v1 边的向内一排）
@@ -48,7 +48,12 @@
 //
 // 面片信息匹配：一个新面片的第一个顶点到达时（v_pid 变了），从面片信息 FIFO 里依次
 // 取：pi_pid != v_pid 的是被剔除的面片，各输出一条 PATCH_DONE；取到 pi_pid == v_pid
-// 的那条作为当前面片。当前面片结束（下一个面片的第一个顶点到达，或 flush）时输出
+// 的那条作为当前面片。面片信息另带一位 pi_culled：上游在送这条信息时已经知道该面片被
+// 剔除（它不会有顶点）。这样的条目一排到队头、生成器空闲且没有工作项时就直接弹出并输出
+// PATCH_DONE，不等后面面片的顶点——否则连续被剔除的面片多于 PIQ 时队列永远不出、上游
+// 停住。这条 PATCH_DONE 可能插在当前面片的两个子片之间；被剔除面片的 PATCH_DONE 只减
+// 引用计数，早出晚出不改变配对集合（金模型 build_stream 把它们当作最先处理完）。
+// pi_culled 恒 0 时行为与原来相同。当前面片结束（下一个面片的第一个顶点到达，或 flush）时输出
 // 它的 PATCH_DONE——在它最后一个子片的 4 个接口片之后、下一个面片的任何输出之前。
 // FIFO 取空了还没匹配到：粘住的 err_pi 置位并停住（不再收顶点 / 面片信息）。
 // 面片信息流必须跑在顶点流前面（第一个面片的第一个顶点到达时它的那条已经在 FIFO 里），
@@ -81,6 +86,7 @@ module sru_edge_capture #(
     input  wire logic [4*16-1:0] pi_eid,     // 槽位 0 = u0，1 = u1，2 = v0，3 = v1
     input  wire logic [3:0]      pi_flip,
     input  wire logic [4*3-1:0]  pi_count,   // 各边被几个面片用到（饱和到 7）
+    input  wire logic            pi_culled,  // 1 = 上游已经知道这个面片被剔除（见模块头）
     // 顶点流：与送进 sru_quad_assemble 的同一路
     input  wire logic            v_valid,
     output logic                 v_ready,
@@ -148,8 +154,9 @@ module sru_edge_capture #(
     localparam int RECW  = 2 + EVW + 5 + VW;
     localparam int PIQW  = (PIQ > 1) ? $clog2(PIQ) : 1;
 
-    // 面片信息（94 位）
+    // 面片信息（95 位）
     typedef struct packed {
+        logic        culled;               // 上游已知被剔除：排到队头且生成器空闲时直接出 PATCH_DONE
         logic [13:0] pid;
         logic [63:0] eid;                  // 槽位 s 在 [s*16 +: 16]
         logic [3:0]  flip;
@@ -198,7 +205,8 @@ module sru_edge_capture #(
         G_FL_PREV    = 4'd7,
         G_FL_POP     = 4'd8,
         G_FL_EMIT    = 4'd9,
-        G_HALT       = 4'd10;
+        G_HALT       = 4'd10,
+        G_CD_EMIT    = 4'd11;
 
     // ---------------------------------------------------------------- 面片信息 FIFO
 
@@ -474,10 +482,19 @@ module sru_edge_capture #(
                 gen_rec   = 2'd2;
                 gen_event = ev_pd_r;
             end
+            G_CD_EMIT: begin
+                gen       = 1'b1;
+                gen_rec   = 2'd2;
+                gen_event = ev_pd_r;
+            end
             default: begin
             end
         endcase
     end
+
+    // 队头是「已知被剔除」的面片、生成器空闲且没有工作项：直接弹出并输出它的 PATCH_DONE
+    wire logic cd_take = (g_state == G_IDLE) && (wq_cnt == '0)
+                       && (pi_cnt != '0) && pi_head.culled;
 
     wire logic rf_full = (rf_cnt == (RFW+1)'(RFQ));
     wire logic gen_push = gen && !rf_full;
@@ -491,7 +508,8 @@ module sru_edge_capture #(
     // 面片信息弹出 / 工作队列弹出
     wire logic pi_pop = gen_adv &&
         (((g_state == G_SW_POP) && (pi_cnt != '0)) ||
-         ((g_state == G_FL_POP) && (pi_cnt != '0)));
+         ((g_state == G_FL_POP) && (pi_cnt != '0)) ||
+         cd_take);
     wire logic wq_pop = (g_state == G_IDLE) && (wq_cnt != '0) && gen_adv;
 
     // ---------------------------------------------------------------- 顺序逻辑
@@ -545,7 +563,7 @@ module sru_edge_capture #(
         end else begin
             // ---- 面片信息 FIFO ----
             if (pi_push) begin
-                pi_mem[pi_wp] <= '{pid: pi_pid, eid: pi_eid,
+                pi_mem[pi_wp] <= '{culled: pi_culled, pid: pi_pid, eid: pi_eid,
                                    flip: pi_flip, cnt: pi_count};
                 pi_wp <= pi_wp + PIQW'(1);
             end
@@ -666,7 +684,13 @@ module sru_edge_capture #(
                                     g_state <= G_FL_PREV;
                                 end
                             endcase
+                        end else if (cd_take) begin
+                            pd_r    <= pi_head;
+                            g_state <= G_CD_EMIT;
                         end
+                    end
+                    G_CD_EMIT: begin
+                        g_state <= G_IDLE;
                     end
                     G_BANK_PIECE: begin
                         g_vert  <= 5'd0;
