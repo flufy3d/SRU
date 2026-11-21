@@ -12,6 +12,9 @@
 - `PATCH_DONE` 把 4 条边里不同的边号各计一次完成，达到 `count` 时按链表顺序释放；
   然后释放全部 `kind = 1` 的槽（按线在相联表里的登记顺序、线内按链表顺序）。
 - `FRAME_START` 把全部槽按 `0..SLOTS-1` 放回空闲表，清掉边/线状态与错误标志。
+- `QUERY`（`ev = 3`）只看 `key` 的低 16 位（边号），**不改任何状态**：这条边在本帧有
+  链表时按链表顺序对每一片（不管 orig）输出一条只有 a 侧字段的查询记录，然后输出
+  应答（`npairs` = 查询记录条数）；否则只输出应答。
 
 事件与输出记录的字段定义在本文件前面；与 `sru_stitch_pair` 的端口位宽一致
 （n 6、num0 13、e 14、flip 1），槽号乘 17 得到顶点地址（15 位）。
@@ -21,12 +24,13 @@
 - `stitch_dir_scenes`（默认 `n = 0` = 四个 800x600 机位的全部事件；`n > 0` 时只取前
   n 条事件）：茶壶、圆环、近景茶壶、圆环内部，按 `golden.depth_bucket_order` 的
   提交顺序，四帧连在一起，每帧前一条 `FRAME_START`。事件由 `events_from_prep` 从
-  真实 `prep`、邻接表与提交顺序生成。
-- `stitch_dir_random`（默认 20000 条事件）：合成的事件流，专门覆盖真实场景里少见或
-  没有的情况：一条边上挂 12 片、`count = 3` 的非流形边、同一个面片的两条边是同一个
-  边号、`count <= 1`、槽用光（测试平台顶层 `tb_stitch_dir_small`，`SLOTS = 24`：
-  17 条线同时打开要占 17 个槽，16 不够同时测槽用光与线目录满）、
-  线超过 `LINES`、连续多帧、`PATCH_DONE` 时边上没有任何接口片。期望输出就是
+  真实 `prep`、邻接表与提交顺序生成（不含 QUERY，向量与加 QUERY 之前逐字节相同）。
+- `stitch_dir_random`（默认 20000 条事件，之后再掺入约 15% 的 QUERY）：合成的事件流，
+  专门覆盖真实场景里少见或没有的情况：一条边上挂 12 片、`count = 3` 的非流形边、
+  同一个面片的两条边是同一个边号、`count <= 1`、槽用光（测试平台顶层
+  `tb_stitch_dir_small`，`SLOTS = 24`：17 条线同时打开要占 17 个槽，16 不够同时测
+  槽用光与线目录满）、线超过 `LINES`、连续多帧、`PATCH_DONE` 时边上没有任何接口片、
+  QUERY 打在本帧用过的边上 / 没用过的边上 / 上一帧用过的边上 / 空链上。期望输出就是
   `StitchDirModel` 逐条执行的结果。
 
 `events_from_prep(prep, table, order)`：按提交顺序走每个原始面片，先发它每个子片的
@@ -102,6 +106,7 @@ OUT_FIELDS = [
 EV_PIECE = 0
 EV_PATCH_DONE = 1
 EV_FRAME_START = 2
+EV_QUERY = 3
 
 KIND_EDGE = 0
 KIND_LINE = 1
@@ -155,6 +160,11 @@ def piece(ev_kind, key, orig, hi, count, n, num0, e, flip) -> Event:
                  e=int(e), flip=int(flip))
 
 
+def query(eid) -> Event:
+    """QUERY 事件：只看 key 的低 16 位（边号）。"""
+    return Event(EV_QUERY, key=int(eid) & 0xFFFF)
+
+
 def patch_done(orig, keys, counts) -> Event:
     keys = [int(x) for x in keys]
     counts = [int(x) for x in counts]
@@ -203,6 +213,12 @@ def _pair_rec(a_base, b_base, a, b, a_first=1) -> Rec:
                0, 0, 0, 0, 0, 0, 0)
 
 
+def _query_rec(a_base, a) -> Rec:
+    """QUERY 的查询记录：只有 a 侧字段，b 侧与 a_first 全 0。"""
+    return Rec(0, int(a_base), 0, a[0], 0, a[1], 0, a[2], 0, a[3], 0, 0, a[4], 0,
+               0, 0, 0, 0, 0, 0, 0)
+
+
 def _ack_rec(ev, stored, slot, npairs, nfree, err_full, err_lines) -> Rec:
     return Rec(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                int(ev), int(stored), int(slot), int(npairs), int(nfree),
@@ -222,6 +238,7 @@ class StitchDirModel:
     - 线目录是 `LINES` 项的固定表，安装时取最小的空闲下标；释放按登记顺序
       （也就是下标顺序）走。
     - 错误标志粘滞到下一个 `FRAME_START`。
+    - `QUERY` 只读边目录的链表，不分配、不挂链、不改任何状态。
     - `peak_slots` / `peak_lines` / `peak_chain` 分别是占用的槽数、相联表里有效的
       线数、单条边或线上同时挂的接口片数的最大值。
 
@@ -295,6 +312,10 @@ class StitchDirModel:
             self.err_full = False
             self.err_lines = False
             self.out.append(_ack_rec(EV_FRAME_START, 0, 0, 0, self.nfree, 0, 0))
+            return
+
+        if ev.ev == EV_QUERY:
+            self._query(ev)
             return
 
         if ev.ev == EV_PATCH_DONE:
@@ -430,6 +451,20 @@ class StitchDirModel:
         self.slot_rank[s] = rank
         self.n_pairs += npairs
         self.out.append(_ack_rec(EV_PIECE, 1, s, npairs, self.nfree,
+                                 self.err_full, self.err_lines))
+
+    # -- QUERY（只读，不改状态） ---------------------------------------------
+    def _query(self, ev: Event) -> None:
+        eid = int(ev.key) & 0xFFFF
+        ent = self.edge.get(eid)
+        n = 0
+        if ent is not None and int(ent[0]):
+            p = int(ent[1])
+            while p != -1:
+                self.out.append(_query_rec(p * 17, self.slot_info[p]))
+                n += 1
+                p = self.slot_next[p]
+        self.out.append(_ack_rec(EV_QUERY, 0, 0, n, self.nfree,
                                  self.err_full, self.err_lines))
 
     # -- PATCH_DONE ----------------------------------------------------------
@@ -824,25 +859,64 @@ def _random_events(n: int, seed: int, slots: int) -> list[Event]:
     return evs[:n]
 
 
+def _add_queries(evs: list[Event], rng) -> list[Event]:
+    """在随机事件流里掺入 QUERY（约 15% 的事件）。
+
+    每条事件后面以 18% 的概率插一条 QUERY（18% / 118% ≈ 15%）。边号取自：
+    本帧到目前为止用过且 count >= 2 的边（70%）、整个随机流里没用过的边（15%）、
+    任意 16 位边号（15%）。另外每帧开头以 40% 的概率查一条上一帧用过的边，
+    专门测帧戳（正确的目录必须把它当作空链）。
+    """
+    unused = [0xE000 + i for i in range(24)]
+    out: list[Event] = []
+    cur_used: set[int] = set()
+    prev_used: set[int] = set()
+    for ev in evs:
+        out.append(ev)
+        if ev.ev == EV_FRAME_START:
+            prev_used |= cur_used
+            cur_used = set()
+            if rng.integers(0, 100) < 40:
+                pool = sorted(prev_used) if prev_used else unused
+                out.append(query(pool[int(rng.integers(0, len(pool)))]))
+            continue
+        if ev.ev == EV_PIECE and ev.kind == KIND_EDGE and int(ev.count) >= 2:
+            cur_used.add(int(ev.key) & 0xFFFF)
+        if rng.integers(0, 100) < 18:
+            roll = int(rng.integers(0, 100))
+            if roll < 70 and cur_used:
+                pool = sorted(cur_used)
+                eid = pool[int(rng.integers(0, len(pool)))]
+            elif roll < 85:
+                eid = unused[int(rng.integers(0, len(unused)))]
+            else:
+                eid = int(rng.integers(0, 1 << 16))
+            out.append(query(eid))
+    return out
+
+
 def _random_export(params: dict):
     n = int(params["n"])
     seed = int(params["seed"])
     slots = SLOTS_SMALL
     lines = LINES_DEFAULT
     evs = _random_events(n, seed, slots)
+    evs = _add_queries(evs, np.random.default_rng(seed * 31 + 7))
     model = _model_factory(slots, lines)
     model.run(evs)
 
     n_piece = sum(1 for e in evs if e.ev == EV_PIECE)
     n_done = sum(1 for e in evs if e.ev == EV_PATCH_DONE)
     n_frame = sum(1 for e in evs if e.ev == EV_FRAME_START)
+    n_query = sum(1 for e in evs if e.ev == EV_QUERY)
     n_err_full = sum(1 for r in model.out if r.rec == 1 and r.err_full)
     n_err_lines = sum(1 for r in model.out if r.rec == 1 and r.err_lines)
-    print(f"stitch_dir_random 向量：事件 {n}（接口片 {n_piece}、PATCH_DONE {n_done}、"
-          f"FRAME_START {n_frame}，seed={seed}，SLOTS={slots}，LINES={lines}）；"
-          f"输出 {len(model.out)} 条（配对 {model.n_pairs}）；峰值 槽 "
-          f"{model.peak_slots}/{slots}、线 {model.peak_lines}/{lines}、单链 "
-          f"{model.peak_chain}；err_full 的应答 {n_err_full} 条、err_lines 的应答 "
+    n_qrec = sum(r.npairs for r in model.out if r.rec == 1 and r.ev == EV_QUERY)
+    print(f"stitch_dir_random 向量：事件 {len(evs)}（接口片 {n_piece}、PATCH_DONE "
+          f"{n_done}、FRAME_START {n_frame}、QUERY {n_query}，seed={seed}，SLOTS={slots}，"
+          f"LINES={lines}）；输出 {len(model.out)} 条（配对 {model.n_pairs}、查询记录 "
+          f"{n_qrec}）；峰值 槽 {model.peak_slots}/{slots}、线 {model.peak_lines}/{lines}、"
+          f"单链 {model.peak_chain}；err_full 的应答 {n_err_full} 条、err_lines 的应答 "
           f"{n_err_lines} 条；帧末空闲 {model.nfree}", flush=True)
     if model.peak_chain < 12:
         raise ValueError(f"随机用例没造出 12 片的链：峰值 {model.peak_chain}")
@@ -856,9 +930,11 @@ def _random_export(params: dict):
         raise ValueError("随机用例没造出 err_lines")
     if model.n_pairs == 0:
         raise ValueError("随机用例一对都没配")
+    if n_query == 0 or n_qrec == 0:
+        raise ValueError("随机用例没造出有查询记录的 QUERY")
 
     return ([_in_stream(evs, "tools.rtl.cases_stitch_dir._random_events"
-                             "（合成事件流，覆盖少见情况）")],
+                             "（合成事件流，覆盖少见情况 + 掺入 QUERY）")],
             [_out_stream(model.out, _SOURCE_OUT)])
 
 

@@ -30,13 +30,48 @@
 //   坐标存储器 coord_mem  SLOTS*17 × 80   位 {iy, ix, y, x}，给 sru_stitch_pair 的 vm_* 读口，
 //                                          读延迟 2 拍（发出、等 1 拍、取数，与它要求一致）
 //   属性存储器 attr_mem   SLOTS*17 × 221  位 整条顶点记录（与 sru_edge_capture 的 m_vtx 同排法），
-//                                          给输出级读三个顶点，读延迟 1 拍
+//                                          给输出级读三个顶点、也给查询口读一个顶点，读延迟 1 拍
 //   SLOTS = 2048 时：34816 项，80 + 221 = 301 位/项，合计 10 479 616 位（约 10.5 Mb）。
 //   注意 sru_stitch_dir 的配对记录里槽基地址只有 15 位（槽号 × 17），它能寻址的槽号
 //   上限是 1927（1927 × 17 = 32759）。所以顶点存储器按 SLOTS 个槽建，目录只接
 //   DIR_SLOTS = min(SLOTS, 1927) 个槽（默认 SLOTS = 2048 → DIR_SLOTS = 1927）：
 //   目录分配到 1927 号槽为止，不会截断地址；多出来的 121 个槽目录用不到（存储器仍
 //   按 SLOTS 建）。四个机位实测峰值 126 槽，离上限很远。
+//
+// 查询口（给位移后公共边的属主复制用；定义逐项照 `sru/core/owner_stream.py::edge_lookups`）：
+//   oq_* 送一个接口片的描述符（边号、E、num0、flip、n，与 PIECE 事件同含义）。收下后给
+//   目录发一条 QUERY 事件（s_ev = 3、s_key = 边号），把目录按到达顺序给出的这条边上的
+//   全部接口片（含同一个面片先到的子片，最多 12 片）收进本层的小表，然后对规范方向上
+//   的 t = 0..n 逐条给出应答：
+//     n0  = flip ? 2^E - (num0 + n) : num0，num = n0 + t
+//     num == 0 或 num == 2^E：笼顶点，hit = 0（归角点表，不查）
+//     否则按到达顺序扫小表里的 q（0 基下标 i = 0..k-1）：
+//       D = max(E, E_q)，off = (num << (D - E)) - (qn0 << (D - E_q))，sh = D - E_q
+//       0 <= off <= (n_q << sh) 且 off 的低 sh 位全 0 -> 命中，读属性存储器
+//       qbase + (off >> sh)，输出那条记录的 x / y / d / dvalid，hit = 1，不再看后面的 q。
+//   响应口 or_* 一条应答一拍（valid 拉高后保持到握手、数据不变；valid 不组合依赖 ready）。
+//   or_last 在 t = n 那条上为高。没有命中时 or_x / or_y / or_d / or_dvalid 全 0。
+//   oq_ready 只在没有待处理的接口片工作时为高：顶层状态机 IDLE、没有待处理的
+//   frame_start、目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有
+//   待出的东西（sru_edge_capture 的 quiet：两套边缓冲都空闲、工作队列空、记录 FIFO
+//   空、生成器空闲、m_valid = 0）。**不看**截取单元的 busy（它包含 cap_open 与面片
+//   信息 FIFO 非空，帧中间几乎不会落下，那样第二个子片就永远查不了）。
+//   收下查询后 busy 一直为高，直到最后一条应答被收走；查询期间不取截取单元的记录
+//   （cap_m_ready 压住），被剔除面片自己生成的 PATCH_DONE 会等到查询结束再送出。
+//   查询只用移位、加法、减法、按位与：没有除法器，也没有乘法器。
+//   一条边上最多同时挂 12 片，小表按 16 项建（QDEPTH，多出的部分是设计错误，断言会抓）。
+//
+// 拍数（无下游反压；k = 这条边上已缓冲的接口片数，s_t = 第 t 条扫过的片数）：
+//   收查询 1 + QUERY 事件握手 1 + 目录处理（4 + 2k，见 sru_stitch_dir.sv）
+//   + Σ_{t=0..n}（s_t + 1 + hit_t） + 最后一条应答的握手 1
+//   其中 s_t <= k，hit_t 是命中时多出的 1 拍存储器读。一次查询固定部分约 6 + 2k + (n+1) 拍。
+//   没有查询时本层的行为与拍数逐拍不变（新逻辑只在 t_state = T_QEV / T_QCOLL / T_QSCAN
+//   或 oq_valid = 1 时起作用）。
+// 实测（2026-11-21，Questa 2024.1，bp = 50，800x600，三个 `stitch_owner_*` 用例）：
+//   茶壶 219 条查询 / 2 185 条应答（1 961 次非笼顶点查询、1 007 次命中）、查询占 10 816 拍；
+//   圆环 4 608 / 17 332（8 116 / 3 890）、查询占 88 582 拍；
+//   近景茶壶 254 / 2 698（2 490 / 1 232）、查询占 14 564 拍（一条边上最多 11 片；
+//   同一面片第二个及以后子片的查询 188 条，被剔除面片 2 个夹在提交顺序中间）。
 //
 // 输出记录（与 sru_quad_front 的微四边形流同格式，角点 k 在 [k*W +: W]）：
 //   角点顺序 {apex, a, b, apex}；keep = 三个顶点的 dvalid 都为真；
@@ -110,6 +145,22 @@ module sru_stitch #(
     input  wire logic [47:0]     v_n,
     input  wire logic            flush,       // 单拍：这一帧不会再有顶点
     input  wire logic            frame_start, // 单拍：这一帧开始（给目录发 FRAME_START）
+    // 查询口：一个接口片（描述符同 PIECE 事件：边号、E、num0、flip、n）→ n + 1 条应答
+    input  wire logic            oq_valid,
+    output logic                 oq_ready,
+    input  wire logic [15:0]     oq_eid,
+    input  wire logic [4:0]      oq_e,
+    input  wire logic [12:0]     oq_num0,
+    input  wire logic            oq_flip,
+    input  wire logic [5:0]      oq_n,
+    output logic                 or_valid,
+    input  wire logic            or_ready,
+    output logic [4:0]           or_t,        // 规范方向上的序号 0..n
+    output logic                 or_hit,
+    output logic signed [19:0]   or_x, or_y,
+    output logic [27:0]          or_d,
+    output logic                 or_dvalid,
+    output logic                 or_last,     // t = n 那条为高
     output logic                 busy,
     // 输出流：每个缝合三角形一条（固定拓扑的退化四边形）
     output logic                 m_valid,
@@ -174,7 +225,8 @@ module sru_stitch #(
     localparam logic [1:0]
         EV_PIECE      = 2'd0,
         EV_PATCH_DONE = 2'd1,
-        EV_FRAME      = 2'd2;
+        EV_FRAME      = 2'd2,
+        EV_QUERY      = 2'd3;
 
     localparam logic [1:0]
         REC_PIECE  = 2'd0,      // sru_edge_capture 的 m_rec
@@ -184,11 +236,14 @@ module sru_stitch #(
     // ---------------------------------------------------------------- 顶层状态机 / 输出级的寄存器
 
     localparam logic [2:0]
-        T_IDLE = 3'd0,      // 等截取单元的下一条记录 / frame_start
+        T_IDLE = 3'd0,      // 等截取单元的下一条记录 / frame_start / 查询
         T_FRAME = 3'd1,     // 给目录发 FRAME_START，等应答
         T_EV   = 3'd2,      // 给目录发当前事件，收配对 + 应答
         T_VERT = 3'd3,      // 收 n + 1 条顶点记录（写或丢）
-        T_PAIR = 3'd4;      // 把配对 FIFO 里的配对逐个交给配对单元
+        T_PAIR = 3'd4,      // 把配对 FIFO 里的配对逐个交给配对单元
+        T_QEV  = 3'd5,      // 给目录发 QUERY 事件
+        T_QCOLL= 3'd6,      // 收 QUERY 的接口片列表 + 应答
+        T_QSCAN= 3'd7;      // 逐条算应答（扫表 + 命中时读属性存储器）
 
     logic [2:0]       t_state;
 
@@ -246,6 +301,38 @@ module sru_stitch #(
     logic [31:0]      st_pairs_r;
     logic [DIRW:0]    min_nfree_r;
 
+    // ---------------------------------------------------------------- 查询口
+    // 一条边上最多同时挂 12 片；小表按 16 项建。
+    localparam int QDEPTH = 16;
+    localparam int QW     = $clog2(QDEPTH);
+    localparam logic [1:0]
+        QS_SCAN = 2'd0,
+        QS_READ = 2'd1,
+        QS_OUT  = 2'd2;
+
+    logic [15:0]      q_eid_r;
+    logic [4:0]       q_e_r;
+    logic [12:0]      q_num0_r;
+    logic             q_flip_r;
+    logic [5:0]       q_n_r;
+    logic [14:0]      q_n0_r;       // 规范方向上的起点（同 _pair_stats 的 n0）
+    logic [5:0]       q_t_r;        // 当前应答的 t = 0..n
+    logic [5:0]       q_idx_r;      // 当前扫到小表的第几片
+    logic [5:0]       q_num_r;      // 目录给出的片数 k
+    logic [QW-1:0]    q_wp;         // 小表写指针
+    logic [1:0]       q_sub;        // QS_SCAN / QS_READ / QS_OUT
+
+    logic [14:0]      q_base_mem [0:QDEPTH-1];
+    logic [5:0]       q_n_mem    [0:QDEPTH-1];
+    logic [12:0]      q_num0_mem [0:QDEPTH-1];
+    logic [4:0]       q_e_mem    [0:QDEPTH-1];
+    logic             q_flip_mem [0:QDEPTH-1];
+
+    logic             or_valid_r, or_hit_r, or_dvalid_r, or_last_r;
+    logic [4:0]       or_t_r;
+    logic signed [19:0] or_x_r, or_y_r;
+    logic [27:0]      or_d_r;
+
     // ---------------------------------------------------------------- 截取单元
 
     logic             cap_m_valid;
@@ -255,6 +342,7 @@ module sru_stitch #(
     logic [4:0]       cap_m_t;
     logic [VW-1:0]    cap_m_vtx;
     logic             cap_busy;
+    logic             cap_quiet;
     logic             cap_err_pi;
 
     sru_edge_capture #(.PIQ(PIQ)) u_cap (
@@ -285,6 +373,7 @@ module sru_stitch #(
         .v_n      (v_n),
         .flush    (flush),
         .busy     (cap_busy),
+        .quiet    (cap_quiet),
         .m_valid  (cap_m_valid),
         .m_ready  (cap_m_ready),
         .m_rec    (cap_m_rec),
@@ -429,7 +518,12 @@ module sru_stitch #(
     assign pairq_full = (pairq_cnt == (PQW+1)'(PDEPTH));
 
     // 目录的输出只有当配对 FIFO 有位置时才收；应答（rec = 1）永远能收。
-    assign dir_m_ready = !pairq_full || dir_m_rec;
+    // 查询期间（T_QEV / T_QCOLL）目录的配对记录是查询列表，全部收进本层的小表。
+    wire logic dir_q_mode = (t_state == T_QEV) || (t_state == T_QCOLL);
+    // 查询从发事件到最后一条应答收走的整段时间：这段时间不取截取单元的记录。
+    wire logic q_active   = (t_state == T_QEV) || (t_state == T_QCOLL) ||
+                            (t_state == T_QSCAN);
+    assign dir_m_ready = dir_q_mode ? 1'b1 : (!pairq_full || dir_m_rec);
 
     wire logic dir_ack  = dir_m_valid && dir_m_ready &&  dir_m_rec;
     wire logic dir_pair = dir_m_valid && dir_m_ready && !dir_m_rec;
@@ -455,7 +549,7 @@ module sru_stitch #(
 
     assign pair_head = pairq_mem[pairq_rp];
 
-    wire logic pairq_err = dir_pair && pairq_full;
+    wire logic pairq_err = dir_pair && pairq_full && !dir_q_mode;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -478,7 +572,7 @@ module sru_stitch #(
         end
     end
 
-    assign pairq_push = dir_pair && !pairq_full;
+    assign pairq_push = dir_pair && !pairq_full && !dir_q_mode;
 
     // ---------------------------------------------------------------- 配对单元
 
@@ -567,11 +661,66 @@ module sru_stitch #(
 
     assign pair_vm_rdata = coord_d2;
 
+    // ---------------------------------------------------------------- 查询：扫描与命中
+    // 逐项照 owner_stream.edge_lookups：D = max(E, E_q)，off 归一化到 D，低 sh 位必须为 0。
+    wire logic [QW-1:0] q_pi = q_idx_r[QW-1:0];
+
+    wire logic [4:0]  q_p_e    = q_e_mem[q_pi];
+    wire logic [12:0] q_p_num0 = q_num0_mem[q_pi];
+    wire logic [5:0]  q_p_n    = q_n_mem[q_pi];
+    wire logic        q_p_flip = q_flip_mem[q_pi];
+    wire logic [14:0] q_p_base = q_base_mem[q_pi];
+
+    wire logic [14:0] q_p_two_e = 15'd1 << q_p_e;
+    wire logic [14:0] q_p_sum   = {2'b0, q_p_num0} + {9'b0, q_p_n};
+    wire logic [14:0] q_p_n0    = q_p_flip ? (q_p_two_e - q_p_sum)
+                                           : {2'b0, q_p_num0};
+    wire logic [14:0] q_two_e   = 15'd1 << q_e_r;
+    wire logic [14:0] q_num_w   = q_n0_r + {9'b0, q_t_r};
+    wire logic        q_cage_w  = (q_num_w == '0) || (q_num_w == q_two_e);
+
+    wire logic [4:0]  q_d_w    = (q_e_r > q_p_e) ? q_e_r : q_p_e;
+    wire logic [4:0]  q_sh_w   = q_d_w - q_p_e;
+    wire logic [4:0]  q_she_w  = q_d_w - q_e_r;
+    wire logic signed [19:0] q_off_w =
+        $signed({5'b0, q_num_w} << q_she_w) - $signed({5'b0, q_p_n0} << q_sh_w);
+    wire logic [19:0] q_offz_w = q_off_w;
+    wire logic [19:0] q_lim_w  = {14'b0, q_p_n} << q_sh_w;
+    wire logic [19:0] q_msk_w  = (20'd1 << q_sh_w) - 20'd1;
+
+    wire logic q_scan_en = (q_idx_r < q_num_r);
+    wire logic q_match_w = q_scan_en && !q_cage_w && !q_offz_w[19]
+                         && (q_offz_w <= q_lim_w)
+                         && ((q_offz_w & q_msk_w) == 0);
+    wire logic [5:0] q_hit_idx = q_offz_w >> q_sh_w;
+    wire logic [AW-1:0] q_ra_w = AW'(q_p_base) + AW'(q_hit_idx);
+
+    // 本拍发起属性存储器读（数据下一拍到 attr_q），只在扫描状态、命中时。
+    wire logic q_take_read = (t_state == T_QSCAN) && (q_sub == QS_SCAN) && q_match_w;
+
+    // 查询口只在没有待处理的接口片工作收：顶层 IDLE、没有待处理的 frame_start、
+    // 目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有待出的东西
+    // （quiet：两套边缓冲空闲、工作队列 / 记录 FIFO 空、生成器空闲、m_valid = 0）。
+    // 不看截取单元的 busy（它包含 cap_open 与面片信息 FIFO 非空，帧中间几乎不会落下）。
+    assign oq_ready = (t_state == T_IDLE) && !frame_req && !dir_busy
+                    && (pairq_cnt == '0) && !pair_active && (o_state == O_IDLE)
+                    && cap_quiet && !or_valid_r;
+
+    assign or_valid  = or_valid_r;
+    assign or_t      = or_t_r;
+    assign or_hit    = or_hit_r;
+    assign or_x      = or_x_r;
+    assign or_y      = or_y_r;
+    assign or_d      = or_d_r;
+    assign or_dvalid = or_dvalid_r;
+    assign or_last   = or_last_r;
+
     // ---------------------------------------------------------------- 截取单元握手 / 顶点写入
 
     // T_IDLE 只在不处理 frame_start 时收记录；T_VERT 一直在收顶点记录。
-    assign cap_m_ready = (t_state == T_VERT) ||
-                         ((t_state == T_IDLE) && !frame_req);
+    // 查询期间（T_QEV / T_QCOLL / T_QSCAN）不取截取单元的记录，两者不交错。
+    assign cap_m_ready = ((t_state == T_VERT) ||
+                          ((t_state == T_IDLE) && !frame_req)) && !q_active;
 
     wire logic cap_take = cap_m_valid && cap_m_ready;
 
@@ -600,6 +749,10 @@ module sru_stitch #(
             O_RD2: begin attr_re = 1'b1; attr_ra = tri_b_r;    end
             default: ;
         endcase
+        if (q_take_read) begin
+            attr_re = 1'b1;
+            attr_ra = q_ra_w;
+        end
     end
 
     // a 侧顶点的沿边参数换算（公式见模块头）。输入是它在 a 的槽里的下标 t。
@@ -767,9 +920,30 @@ module sru_stitch #(
             err_lines_r <= 1'b0;
             st_pairs_r  <= '0;
             min_nfree_r <= (DIRW+1)'(DIR_SLOTS);
+            q_eid_r     <= '0;
+            q_e_r       <= '0;
+            q_num0_r    <= '0;
+            q_flip_r    <= 1'b0;
+            q_n_r       <= '0;
+            q_n0_r      <= '0;
+            q_t_r       <= '0;
+            q_idx_r     <= '0;
+            q_num_r     <= '0;
+            q_wp        <= '0;
+            q_sub       <= QS_SCAN;
+            or_valid_r  <= 1'b0;
+            or_t_r      <= '0;
+            or_hit_r    <= 1'b0;
+            or_x_r      <= '0;
+            or_y_r      <= '0;
+            or_d_r      <= '0;
+            or_dvalid_r <= 1'b0;
+            or_last_r   <= 1'b0;
         end else begin
             // 事件只发一拍：握手后撤掉 valid
             if (dir_s_valid && dir_s_ready) dir_valid_r <= 1'b0;
+            // 应答握手后撤 valid；同一拍装入新应答时后面的赋值覆盖它
+            if (or_valid_r && or_ready) or_valid_r <= 1'b0;
             st_frame_r <= 1'b0;
             if (frame_start) frame_req <= 1'b1;
 
@@ -788,8 +962,8 @@ module sru_stitch #(
             // 一对的结束记录（m_last）收下后这一对才算完
             if (tri_take && pair_m_last) pair_active <= 1'b0;
 
-            // 目录应答：粘滞错误、配对计数、峰值槽数
-            if (dir_ack) begin
+            // 目录应答：粘滞错误、配对计数、峰值槽数（查询的应答不算配对）
+            if (dir_ack && !dir_q_mode) begin
                 if (dir_m_err_full)  err_full_r  <= 1'b1;
                 if (dir_m_err_lines) err_lines_r <= 1'b1;
                 st_pairs_r <= st_pairs_r + 32'(dir_m_npairs);
@@ -812,7 +986,109 @@ module sru_stitch #(
                         stored_r    <= 1'b0;
                         slot_r      <= '0;
                         t_state     <= T_EV;
+                    end else if (oq_valid && oq_ready) begin
+                        // 查询：描述符只用来算 n0 和应答；事件只带边号
+                        q_eid_r  <= oq_eid;
+                        q_e_r    <= oq_e;
+                        q_num0_r <= oq_num0;
+                        q_flip_r <= oq_flip;
+                        q_n_r    <= oq_n;
+                        q_n0_r   <= oq_flip
+                                  ? ((15'd1 << oq_e) - ({2'b0, oq_num0} + {9'b0, oq_n}))
+                                  : {2'b0, oq_num0};
+                        q_t_r    <= '0;
+                        q_idx_r  <= '0;
+                        q_num_r  <= '0;
+                        q_wp     <= '0;
+                        q_sub    <= QS_SCAN;
+                        dir_ev_r <= '0;
+                        dir_ev_r[EV_EV_LSB  +: 2]  <= EV_QUERY;
+                        dir_ev_r[EV_KEY_LSB +: 16] <= oq_eid;
+                        dir_valid_r <= 1'b1;
+                        t_state     <= T_QEV;
                     end
+                end
+
+                T_QEV: begin
+                    if (dir_s_valid && dir_s_ready) t_state <= T_QCOLL;
+                end
+
+                T_QCOLL: begin
+                    if (dir_m_valid && dir_m_ready) begin
+                        if (dir_m_rec) begin
+                            // 应答：列表收完，开始逐条算
+                            q_t_r   <= '0;
+                            q_idx_r <= '0;
+                            q_sub   <= QS_SCAN;
+                            t_state <= T_QSCAN;
+                        end else begin
+                            q_base_mem[q_wp] <= dir_m_a_base;
+                            q_n_mem[q_wp]    <= dir_m_a_n;
+                            q_num0_mem[q_wp] <= dir_m_a_num0;
+                            q_e_mem[q_wp]    <= dir_m_a_e[4:0];
+                            q_flip_mem[q_wp] <= dir_m_a_flip;
+                            q_wp    <= q_wp + QW'(1);
+                            q_num_r <= q_num_r + 6'd1;
+                        end
+                    end
+                end
+
+                T_QSCAN: begin
+                    case (q_sub)
+                        QS_SCAN: begin
+                            if (q_cage_w) begin
+                                // 笼顶点：不查，直接回 0
+                                or_t_r      <= q_t_r;
+                                or_hit_r    <= 1'b0;
+                                or_x_r      <= '0;
+                                or_y_r      <= '0;
+                                or_d_r      <= '0;
+                                or_dvalid_r <= 1'b0;
+                                or_last_r   <= (q_t_r == q_n_r);
+                                or_valid_r  <= 1'b1;
+                                q_sub       <= QS_OUT;
+                            end else if (!q_scan_en) begin
+                                // 扫完都不命中
+                                or_t_r      <= q_t_r;
+                                or_hit_r    <= 1'b0;
+                                or_x_r      <= '0;
+                                or_y_r      <= '0;
+                                or_d_r      <= '0;
+                                or_dvalid_r <= 1'b0;
+                                or_last_r   <= (q_t_r == q_n_r);
+                                or_valid_r  <= 1'b1;
+                                q_sub       <= QS_OUT;
+                            end else if (q_match_w) begin
+                                q_sub <= QS_READ;   // 本拍 attr_re 已发出
+                            end else begin
+                                q_idx_r <= q_idx_r + 6'd1;
+                            end
+                        end
+
+                        QS_READ: begin
+                            or_t_r      <= q_t_r;
+                            or_hit_r    <= 1'b1;
+                            or_x_r      <= attr_q[VX_X_LSB +: 20];
+                            or_y_r      <= attr_q[VX_Y_LSB +: 20];
+                            or_d_r      <= attr_q[VX_D_LSB +: 28];
+                            or_dvalid_r <= attr_q[VX_DVALID_LSB];
+                            or_last_r   <= (q_t_r == q_n_r);
+                            or_valid_r  <= 1'b1;
+                            q_sub       <= QS_OUT;
+                        end
+
+                        default: begin      // QS_OUT
+                            if (or_ready) begin
+                                if (q_t_r == q_n_r) begin
+                                    t_state <= T_IDLE;
+                                end else begin
+                                    q_t_r   <= q_t_r + 6'd1;
+                                    q_idx_r <= '0;
+                                    q_sub   <= QS_SCAN;
+                                end
+                            end
+                        end
+                    endcase
                 end
 
                 T_FRAME: begin
@@ -893,6 +1169,17 @@ module sru_stitch #(
             end
             if (dir_ack && dir_m_stored && (dir_m_ev == EV_PATCH_DONE)) begin
                 $display("STITCH_BAD_ACK stored_patch_done");
+                $fatal(2);
+            end
+            // 查询：目录给的片数不能超过小表；应答里的片数必须与收到的一致。
+            if ((t_state == T_QCOLL) && dir_m_valid && dir_m_ready && !dir_m_rec &&
+                (q_num_r >= 6'(QDEPTH))) begin
+                $display("STITCH_QUERY_OVERFLOW k=%0d", q_num_r);
+                $fatal(2);
+            end
+            if ((t_state == T_QCOLL) && dir_m_valid && dir_m_ready && dir_m_rec &&
+                (6'(dir_m_npairs) != q_num_r)) begin
+                $display("STITCH_QUERY_COUNT ack=%0d got=%0d", dir_m_npairs, q_num_r);
                 $fatal(2);
             end
         end
