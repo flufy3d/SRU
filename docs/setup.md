@@ -71,7 +71,7 @@ md5sum tmp/check.sru        # 应为 f399d243c28851d43e8111feb4805bf7
 | 2026-11-20 | FPGA 机（G-buffer 通路顶层合并后） | 593 passed、27 skipped（6 个 CUDA + 21 个只在 `SRU_RTL_SIM=all` 时跑的仿真），93 s——离 100 秒预算只剩 7 秒，下次加测试前要先找慢的（`--durations=10`） | 同上 |
 | 2026-11-20 | FPGA 机（Hi-Z 接入、缝合流式模型与配对单元合并后） | 614 passed、30 skipped，92 s——余量仍然只有 8 秒 | 没有重编资产 |
 
-全量 pytest 预算 100 秒（`AGENTS.md`）。
+全量 pytest 预算 180 秒（`AGENTS.md`；2026-11-21 由 100 秒放宽，当时 FPGA 机上 709 项约 97–99 秒）。
 
 注意 META 块记录的是 `--cage-dir` / `--fit-dir` 的字符串：用 `tmp/cage_grid/5000` 编出来的内容相同，
 但那两行不同，MD5 对不上（见 [asset-compiler.md](asset-compiler.md) 第 9 节）。
