@@ -308,7 +308,8 @@ module sru_stitch #(
     localparam logic [1:0]
         QS_SCAN = 2'd0,
         QS_READ = 2'd1,
-        QS_OUT  = 2'd2;
+        QS_OUT  = 2'd2,
+        QS_ADDR = 2'd3;     // 命中后单独一拍算属性存储器的读地址
 
     logic [15:0]      q_eid_r;
     logic [4:0]       q_e_r;
@@ -320,13 +321,30 @@ module sru_stitch #(
     logic [5:0]       q_idx_r;      // 当前扫到小表的第几片
     logic [5:0]       q_num_r;      // 目录给出的片数 k
     logic [QW-1:0]    q_wp;         // 小表写指针
-    logic [1:0]       q_sub;        // QS_SCAN / QS_READ / QS_OUT
+    logic [1:0]       q_sub;        // QS_SCAN / QS_ADDR / QS_READ / QS_OUT
 
+    // 小表：每片存的是收列表时就算好的量（q_e_r 在一次查询里不变），扫描那一拍只剩
+    // 「移位 - 减 - 比较」。D = max(E_q, E_片)，sh = D - E_片，she = D - E_q。
     logic [14:0]      q_base_mem [0:QDEPTH-1];
-    logic [5:0]       q_n_mem    [0:QDEPTH-1];
-    logic [12:0]      q_num0_mem [0:QDEPTH-1];
-    logic [4:0]       q_e_mem    [0:QDEPTH-1];
-    logic             q_flip_mem [0:QDEPTH-1];
+    logic [4:0]       q_sh_mem   [0:QDEPTH-1];
+    logic [4:0]       q_she_mem  [0:QDEPTH-1];
+    logic [19:0]      q_n0s_mem  [0:QDEPTH-1];      // n0_片 << sh
+    logic [19:0]      q_lim_mem  [0:QDEPTH-1];      // n_片 << sh
+
+    // 收列表的一拍延迟：握手那拍只锁原始字段，下一拍算好写进小表。应答（dir_m_rec = 1）
+    // 一定在最后一片之后另一次握手才来，所以开始扫描时最后一片已经写完。
+    logic             qw_v;
+    logic [QW-1:0]    qw_wp;
+    logic [14:0]      qw_base;
+    logic [5:0]       qw_n;
+    logic [12:0]      qw_num0;
+    logic [4:0]       qw_e;
+    logic             qw_flip;
+
+    // 命中那一拍锁下来、给 QS_ADDR 算读地址用
+    logic [19:0]      q_off_r;
+    logic [4:0]       q_sh_r;
+    logic [14:0]      q_base_r;
 
     logic             or_valid_r, or_hit_r, or_dvalid_r, or_last_r;
     logic [4:0]       or_t_r;
@@ -665,38 +683,49 @@ module sru_stitch #(
     // 逐项照 owner_stream.edge_lookups：D = max(E, E_q)，off 归一化到 D，低 sh 位必须为 0。
     wire logic [QW-1:0] q_pi = q_idx_r[QW-1:0];
 
-    wire logic [4:0]  q_p_e    = q_e_mem[q_pi];
-    wire logic [12:0] q_p_num0 = q_num0_mem[q_pi];
-    wire logic [5:0]  q_p_n    = q_n_mem[q_pi];
-    wire logic        q_p_flip = q_flip_mem[q_pi];
-    wire logic [14:0] q_p_base = q_base_mem[q_pi];
+    wire logic [4:0]  q_sh_w   = q_sh_mem[q_pi];
+    wire logic [4:0]  q_she_w  = q_she_mem[q_pi];
+    wire logic [19:0] q_n0s_w  = q_n0s_mem[q_pi];
+    wire logic [19:0] q_lim_w  = q_lim_mem[q_pi];
 
-    wire logic [14:0] q_p_two_e = 15'd1 << q_p_e;
-    wire logic [14:0] q_p_sum   = {2'b0, q_p_num0} + {9'b0, q_p_n};
-    wire logic [14:0] q_p_n0    = q_p_flip ? (q_p_two_e - q_p_sum)
-                                           : {2'b0, q_p_num0};
     wire logic [14:0] q_two_e   = 15'd1 << q_e_r;
     wire logic [14:0] q_num_w   = q_n0_r + {9'b0, q_t_r};
     wire logic        q_cage_w  = (q_num_w == '0) || (q_num_w == q_two_e);
 
-    wire logic [4:0]  q_d_w    = (q_e_r > q_p_e) ? q_e_r : q_p_e;
-    wire logic [4:0]  q_sh_w   = q_d_w - q_p_e;
-    wire logic [4:0]  q_she_w  = q_d_w - q_e_r;
     wire logic signed [19:0] q_off_w =
-        $signed({5'b0, q_num_w} << q_she_w) - $signed({5'b0, q_p_n0} << q_sh_w);
+        $signed({5'b0, q_num_w} << q_she_w) - $signed(q_n0s_w);
     wire logic [19:0] q_offz_w = q_off_w;
-    wire logic [19:0] q_lim_w  = {14'b0, q_p_n} << q_sh_w;
     wire logic [19:0] q_msk_w  = (20'd1 << q_sh_w) - 20'd1;
 
     wire logic q_scan_en = (q_idx_r < q_num_r);
     wire logic q_match_w = q_scan_en && !q_cage_w && !q_offz_w[19]
                          && (q_offz_w <= q_lim_w)
                          && ((q_offz_w & q_msk_w) == 0);
-    wire logic [5:0] q_hit_idx = q_offz_w >> q_sh_w;
-    wire logic [AW-1:0] q_ra_w = AW'(q_p_base) + AW'(q_hit_idx);
 
-    // 本拍发起属性存储器读（数据下一拍到 attr_q），只在扫描状态、命中时。
-    wire logic q_take_read = (t_state == T_QSCAN) && (q_sub == QS_SCAN) && q_match_w;
+    // 收列表时的预计算（qw_* 是上一拍锁下的原始字段）
+    wire logic [14:0] qw_two_e = 15'd1 << qw_e;
+    wire logic [14:0] qw_sum   = {2'b0, qw_num0} + {9'b0, qw_n};
+    wire logic [14:0] qw_n0    = qw_flip ? (qw_two_e - qw_sum) : {2'b0, qw_num0};
+    wire logic [4:0]  qw_d     = (q_e_r > qw_e) ? q_e_r : qw_e;
+    wire logic [4:0]  qw_sh    = qw_d - qw_e;
+    wire logic [4:0]  qw_she   = qw_d - q_e_r;
+
+    always_ff @(posedge clk) begin
+        if (qw_v) begin
+            q_base_mem[qw_wp] <= qw_base;
+            q_sh_mem[qw_wp]   <= qw_sh;
+            q_she_mem[qw_wp]  <= qw_she;
+            q_n0s_mem[qw_wp]  <= {5'b0, qw_n0} << qw_sh;
+            q_lim_mem[qw_wp]  <= {14'b0, qw_n} << qw_sh;
+        end
+    end
+
+    // QS_ADDR：命中的片内下标与读地址，全部来自寄存器
+    wire logic [5:0] q_hit_idx = q_off_r >> q_sh_r;
+    wire logic [AW-1:0] q_ra_w = AW'(q_base_r) + AW'(q_hit_idx);
+
+    // QS_ADDR 这一拍发起属性存储器读（数据下一拍到 attr_q）。
+    wire logic q_take_read = (t_state == T_QSCAN) && (q_sub == QS_ADDR);
 
     // 查询口只在没有待处理的接口片工作收：顶层 IDLE、没有待处理的 frame_start、
     // 目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有待出的东西
@@ -931,6 +960,7 @@ module sru_stitch #(
             q_num_r     <= '0;
             q_wp        <= '0;
             q_sub       <= QS_SCAN;
+            qw_v        <= 1'b0;
             or_valid_r  <= 1'b0;
             or_t_r      <= '0;
             or_hit_r    <= 1'b0;
@@ -942,6 +972,7 @@ module sru_stitch #(
         end else begin
             // 事件只发一拍：握手后撤掉 valid
             if (dir_s_valid && dir_s_ready) dir_valid_r <= 1'b0;
+            qw_v <= 1'b0;       // 小表的延迟写只持续一拍；收到新的一片时下面覆盖
             // 应答握手后撤 valid；同一拍装入新应答时后面的赋值覆盖它
             if (or_valid_r && or_ready) or_valid_r <= 1'b0;
             st_frame_r <= 1'b0;
@@ -1022,11 +1053,13 @@ module sru_stitch #(
                             q_sub   <= QS_SCAN;
                             t_state <= T_QSCAN;
                         end else begin
-                            q_base_mem[q_wp] <= dir_m_a_base;
-                            q_n_mem[q_wp]    <= dir_m_a_n;
-                            q_num0_mem[q_wp] <= dir_m_a_num0;
-                            q_e_mem[q_wp]    <= dir_m_a_e[4:0];
-                            q_flip_mem[q_wp] <= dir_m_a_flip;
+                            qw_v    <= 1'b1;
+                            qw_wp   <= q_wp;
+                            qw_base <= dir_m_a_base;
+                            qw_n    <= dir_m_a_n;
+                            qw_num0 <= dir_m_a_num0;
+                            qw_e    <= dir_m_a_e[4:0];
+                            qw_flip <= dir_m_a_flip;
                             q_wp    <= q_wp + QW'(1);
                             q_num_r <= q_num_r + 6'd1;
                         end
@@ -1059,10 +1092,17 @@ module sru_stitch #(
                                 or_valid_r  <= 1'b1;
                                 q_sub       <= QS_OUT;
                             end else if (q_match_w) begin
-                                q_sub <= QS_READ;   // 本拍 attr_re 已发出
+                                q_off_r  <= q_offz_w;
+                                q_sh_r   <= q_sh_w;
+                                q_base_r <= q_base_mem[q_pi];
+                                q_sub    <= QS_ADDR;
                             end else begin
                                 q_idx_r <= q_idx_r + 6'd1;
                             end
+                        end
+
+                        QS_ADDR: begin
+                            q_sub <= QS_READ;       // 本拍 attr_re 已发出
                         end
 
                         QS_READ: begin

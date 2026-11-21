@@ -41,8 +41,8 @@
 // （接受 ~2、丢弃 ~0、拆分 ~10）。实测（2026-11-20，Questa 2024.1）：
 // 茶壶 162 个工作项 7140 拍（约 44 拍/项），圆环 1152 个 45632 拍（约 40 拍/项）。
 //
-// origin / max_abs_rel 用 3 级寄存器算：48 个控制点 -> 每分量 min/max（一级）-> origin
-// （二级）-> 48 个 |pc - origin| 的最大值（三级）。两级比较树，不把 48 路比较堆在一级里。
+// origin / max_abs_rel 用 7 级寄存器算：每分量 min/max（两级）-> origin（一级）->
+// 48 个 |pc - origin|（一级）-> 最大值（三级，4 个一组的平衡比较树）。每级之间最多两层比较。
 // 本模块自己没有乘法器，也没有除法器（只有 >> 1 和 bw_thresh 的查表）。
 //
 // 栈：STACK_DEPTH 项，每项 = 控制点（48*CW 位）+ {su, sv, iu, iv}（24 位）。
@@ -227,33 +227,45 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
     logic [4:0] k_need_v;
 
     // ---------------------------------------------------------------- origin / max|pc-origin|
-    // 一级：每分量的 16 个控制点取 min / max。
-    logic signed [CW-1:0] mn_w [3];
-    logic signed [CW-1:0] mx_w [3];
-
-    always_comb begin
-        for (int c = 0; c < 3; c++) begin
-            mn_w[c] = cur_pc[0][0][c];
-            mx_w[c] = cur_pc[0][0][c];
-            for (int a = 0; a < 4; a++) begin
-                for (int b = 0; b < 4; b++) begin
-                    if (cur_pc[a][b][c] < mn_w[c]) mn_w[c] = cur_pc[a][b][c];
-                    if (cur_pc[a][b][c] > mx_w[c]) mx_w[c] = cur_pc[a][b][c];
-                end
-            end
-        end
-    end
+    // 全部是对 cur_ctrl 的自由运行流水线，每级寄存器之间最多两层「比较 + 二选一」：
+    //   1  每分量 16 个控制点按 4 个一组取 min / max        -> mn4_r / mx4_r
+    //   2  4 组再取一次                                      -> mn_r / mx_r
+    //   3  origin = (min + max) >>> 1                        -> org_r
+    //   4  48 个 |pc - origin|                               -> abs_r
+    //   5  48 -> 12（4 个一组取 max）                        -> am12_r
+    //   6  12 -> 3                                           -> am3_r
+    //   7  3 -> 1                                            -> max_abs_r
+    // cur_ctrl 变化后第 7 拍 max_abs_r 有效、第 3 拍 org_r 有效。使用它们的最早时刻是
+    // ST_EVAL：cur_ctrl 只在 ST_IDLE / ST_POPW / ST_SPL_*W 改，之后至少隔 ST_FEED 的 16 拍
+    // 才到 ST_EVAL，所以多出来的级数不改变任何一拍的行为。
+    function automatic logic signed [CW-1:0] min2s(input logic signed [CW-1:0] x,
+                                                   input logic signed [CW-1:0] y);
+        return (y < x) ? y : x;
+    endfunction
+    function automatic logic signed [CW-1:0] max2s(input logic signed [CW-1:0] x,
+                                                   input logic signed [CW-1:0] y);
+        return (y > x) ? y : x;
+    endfunction
+    function automatic logic [SUM_W-1:0] max2u(input logic [SUM_W-1:0] x,
+                                               input logic [SUM_W-1:0] y);
+        return (y > x) ? y : x;
+    endfunction
 
     function automatic logic signed [SUM_W-1:0] sext(input logic signed [CW-1:0] v);
         return {{(SUM_W-CW){v[CW-1]}}, v};
     endfunction
 
+    logic signed [CW-1:0] mn4_r [3][4];
+    logic signed [CW-1:0] mx4_r [3][4];
     logic signed [CW-1:0] mn_r [3];
     logic signed [CW-1:0] mx_r [3];
     logic signed [CW-1:0] org_r [3];        // origin[c] = (min + max) >>> 1（向下取整）
+    logic        [SUM_W-1:0] abs_r  [48];   // |pc - origin|，无符号
+    logic        [SUM_W-1:0] am12_r [12];
+    logic        [SUM_W-1:0] am3_r  [3];
     logic        [SUM_W-1:0] max_abs_r;     // max_48 |pc - origin|，无符号
 
-    // 二级：origin（min + max 会超 CW 位，先扩到 SUM_W 位再算术右移一位）。
+    // origin（min + max 会超 CW 位，先扩到 SUM_W 位再算术右移一位）。
     wire logic signed [SUM_W-1:0] org_w [3];
     generate
         for (ga = 0; ga < 3; ga++) begin : g_org
@@ -261,10 +273,7 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
         end
     endgenerate
 
-    // 三级：48 个 |pc - origin| 的最大值（比较树，最后一级 48 选 1）。
     wire logic [SUM_W-1:0] abs_w [48];
-    logic      [SUM_W-1:0] absmax_w;
-
     generate
         for (ga = 0; ga < 4; ga++) begin : g_abs_a
             for (gb = 0; gb < 4; gb++) begin : g_abs_b
@@ -277,21 +286,69 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
         end
     endgenerate
 
-    always_comb begin
-        absmax_w = abs_w[0];
-        for (int i = 1; i < 48; i++) begin
-            if (abs_w[i] > absmax_w) absmax_w = abs_w[i];
-        end
-    end
-
     always_ff @(posedge clk) begin
         for (int c = 0; c < 3; c++) begin
-            mn_r[c]  <= mn_w[c];
-            mx_r[c]  <= mx_w[c];
+            for (int a = 0; a < 4; a++) begin
+                mn4_r[c][a] <= min2s(min2s(cur_pc[a][0][c], cur_pc[a][1][c]),
+                                     min2s(cur_pc[a][2][c], cur_pc[a][3][c]));
+                mx4_r[c][a] <= max2s(max2s(cur_pc[a][0][c], cur_pc[a][1][c]),
+                                     max2s(cur_pc[a][2][c], cur_pc[a][3][c]));
+            end
+            mn_r[c]  <= min2s(min2s(mn4_r[c][0], mn4_r[c][1]), min2s(mn4_r[c][2], mn4_r[c][3]));
+            mx_r[c]  <= max2s(max2s(mx4_r[c][0], mx4_r[c][1]), max2s(mx4_r[c][2], mx4_r[c][3]));
             org_r[c] <= org_w[c][CW-1:0];
         end
-        max_abs_r <= absmax_w;
+        for (int i = 0; i < 48; i++) begin
+            abs_r[i] <= abs_w[i];
+        end
+        for (int i = 0; i < 12; i++) begin
+            am12_r[i] <= max2u(max2u(abs_r[i*4], abs_r[i*4 + 1]),
+                               max2u(abs_r[i*4 + 2], abs_r[i*4 + 3]));
+        end
+        for (int i = 0; i < 3; i++) begin
+            am3_r[i] <= max2u(max2u(am12_r[i*4], am12_r[i*4 + 1]),
+                              max2u(am12_r[i*4 + 2], am12_r[i*4 + 3]));
+        end
+        max_abs_r <= max2u(max2u(am3_r[0], am3_r[1]), am3_r[2]);
     end
+
+    // 仿真自检：ST_EVAL 那一拍，流水线给出的 origin / max_abs 必须等于对当前控制点直接
+    // 算出来的值（现有用例很少触发位宽判据，画面对拍查不出这里算错）。
+    // synthesis translate_off
+    always_ff @(posedge clk) begin
+        if (!rst && state == ST_EVAL) begin
+            automatic logic signed [CW-1:0]    ref_mn, ref_mx;
+            automatic logic signed [SUM_W-1:0] ref_org [3];
+            automatic logic signed [SUM_W-1:0] ref_d;
+            automatic logic        [SUM_W-1:0] ref_abs, ref_max;
+            ref_max = '0;
+            for (int c = 0; c < 3; c++) begin
+                ref_mn = cur_pc[0][0][c];
+                ref_mx = cur_pc[0][0][c];
+                for (int a = 0; a < 4; a++) begin
+                    for (int b = 0; b < 4; b++) begin
+                        if (cur_pc[a][b][c] < ref_mn) ref_mn = cur_pc[a][b][c];
+                        if (cur_pc[a][b][c] > ref_mx) ref_mx = cur_pc[a][b][c];
+                    end
+                end
+                ref_org[c] = (sext(ref_mn) + sext(ref_mx)) >>> 1;
+                if (org_r[c] !== ref_org[c][CW-1:0])
+                    $error("sru_patch_split: origin[%0d] 与直接计算不符", c);
+            end
+            for (int a = 0; a < 4; a++) begin
+                for (int b = 0; b < 4; b++) begin
+                    for (int c = 0; c < 3; c++) begin
+                        ref_d   = sext(cur_pc[a][b][c]) - ref_org[c];
+                        ref_abs = ref_d[SUM_W-1] ? (SUM_W'(0) - SUM_W'(ref_d)) : SUM_W'(ref_d);
+                        if (ref_abs > ref_max) ref_max = ref_abs;
+                    end
+                end
+            end
+            if (max_abs_r !== ref_max)
+                $error("sru_patch_split: max_abs 与直接计算不符");
+        end
+    end
+    // synthesis translate_on
 
     // ---------------------------------------------------------------- 判定
     // ku_sub / kv_sub = clamp(ku_need, 1, KC)
