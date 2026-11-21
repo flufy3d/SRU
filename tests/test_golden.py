@@ -177,11 +177,25 @@ def test_golden_deterministic_and_order_independent():
 
     rng = np.random.default_rng(123)
     perm = rng.permutation(idx.shape[0])
+    # 不缝合时整帧与提交顺序无关（深度相等时的裁决键是 G-buffer 字）
+    g1 = golden.render(ctrl_q, idx, basis, camq, fill_stitch=False)
+    g3 = golden.render(ctrl_q, idx, basis, camq, order=perm, fill_stitch=False)
+    assert g3.depth.tobytes() == g1.depth.tobytes()
+    assert g3.patch_id.tobytes() == g1.patch_id.tobytes()
+    assert g3.u.tobytes() == g1.u.tobytes()
+    assert g3.v.tobytes() == g1.v.tobytes()
+
+    # 缝合时几何（深度）仍与顺序无关；缝合三角形带的是「正在处理的面片」的面片号与
+    # 参数，哪一侧后到随提交顺序变，所以只有缝合三角形盖住的少数像素的面片号 / u / v 可以不同。
     f3 = golden.render(ctrl_q, idx, basis, camq, order=perm)
     assert f3.depth.tobytes() == f1.depth.tobytes()
-    assert f3.patch_id.tobytes() == f1.patch_id.tobytes()
-    assert f3.u.tobytes() == f1.u.tobytes()
-    assert f3.v.tobytes() == f1.v.tobytes()
+    covered = int((f1.depth != -1).sum())
+    differ = (f3.patch_id != f1.patch_id) | (f3.u != f1.u) | (f3.v != f1.v)
+    assert int(differ.sum()) * 100 < covered, (int(differ.sum()), covered)
+    # 这些像素不缝合时是空洞，或者缝合后内容变了（即它们确实由缝合三角形写入）
+    seam_px = (g1.depth != f1.depth) | (g1.patch_id != f1.patch_id) | (g1.u != f1.u) | (g1.v != f1.v)
+    seam_px3 = (g3.depth != f3.depth) | (g3.patch_id != f3.patch_id) | (g3.u != f3.u) | (g3.v != f3.v)
+    assert bool(np.all(~differ | seam_px | seam_px3))
 
 
 def _recip_relative_error(ds):

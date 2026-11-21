@@ -416,6 +416,12 @@ tests/test_zbuffer.py tests/test_golden.py` 62 passed / 2 skipped / 19.0 s；全
   算完后按（面片的处理位置, 路径键）排序。原来是广度优先。改动前后的画面逐位相同：茶壶 / 圆环四个机位（带缝合与不带缝合）的深度与 G-buffer、
   正式资产三个机位的深度、G-buffer、颜色都没有变化；变的只是顺序本身，它是下面「先到的一侧」这类规则的基础。
   测试：`tests/test_rtl_split.py::test_prepare_subpatch_order_is_hardware_depth_first`；RTL 侧 `patch_split_*` 三个用例按顺序比较。
+- **缝合三角形带哪个面片号（2026-11-21 改）。** 原来带细侧接口片的面片号，三个顶点的 u、v 各用各自面片的；跨面片的三角形因此把两个参数空间混在一起插值，
+  而且硬件填充时细侧面片的贴图块可能早已换出。现在带**正在处理的面片**（一对接口片里后到的一侧）的面片号与子片号，来自先到一侧的顶点换算到它的参数空间：
+  固定坐标是当前片那条边的 0 或 65536，沿边坐标 = 规范参数（按当前片的方向位取正或取补）左移到 Q16。实现在 `stitch.retarget_to_current`，
+  换算过的顶点作为副本追加在 `prep` 顶点数组末尾（`prep.n_vertices` 仍是切分出的顶点数，副本数在 `prep.n_seam_vertices`）。片内拆分线两侧同属一个面片，不换算。
+  深度不变；缝合像素的面片号 / u / v 变了，并且随提交顺序变。数字见 [rtl.md](rtl.md) 第 5 节。
+  测试：`tests/test_stitch_stream.py::test_seam_triangles_use_current_patch`、`::test_seam_vertex_uv_matches_own_edge_vertex`，`tests/test_golden.py::test_golden_deterministic_and_order_independent`。
 - **位移后公共边的属主（2026-11-21 改成先到的一侧）。** `fill._shared_edge_stitch_positions` 原来在每个公共点上取面片号最小的一侧算出的位置，
   现在取最先到达的顶点的：先比子片在 `prep.subs` 里的位置（面片按 `order`，片内深度优先），同一子片内比行优先的顶点序号。
   不传 `order` 时跨面片的属主仍是面片号最小的一侧，正式资产三个机位只有脸部变 6 个深度像素、1 个颜色像素；
