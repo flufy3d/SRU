@@ -2,8 +2,8 @@
 """自适应拆分控制器 `sru_patch_split` 的仿真用例。
 
 两个场景：茶壶（Bézier，拆得多）与圆环（B 样条）。输入是每个根面片一条记录：片号 + 48 个
-Bézier 控制点；期望输出是金模型 `fill.prepare` 最终接受的全部子片（按键排序后比较，
-RTL 用栈按深度优先处理，顺序与金模型的广度优先不同）。
+Bézier 控制点；期望输出是金模型 `fill.prepare` 最终接受的全部子片，按顺序比较
+（金模型的片内子片顺序就是 RTL 出栈的深度优先顺序）。
 
 跑法：
 
@@ -168,7 +168,7 @@ def _patch_split_export(params: dict, scene_name: str, eye=(0.0, 2.2, 4.0),
                 out_cols[f"r_{a}_{b}_{c}"] = rel[:, a, b, c]
     out_stream = Stream(arg="out", fields=list(PATCH_SPLIT_OUT_FIELDS),
                         columns=out_cols, source=_SOURCE_OUT,
-                        mode="sorted", key=["pid", "su", "sv", "iu", "iv"])
+                        mode="ordered")
     return [lut_stream, cam_stream, in_stream], [out_stream]
 
 

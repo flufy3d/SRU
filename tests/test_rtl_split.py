@@ -202,7 +202,7 @@ def test_sub_pc_shape_and_bitwidth(teapot_prep):
     assert worst <= golden.DICER_REG_BITS
 
 
-# 按金模型判定公式写的深度优先参考实现（与 `fill.prepare` 的广度优先集合相同）。
+# 按金模型判定公式写的深度优先参考实现，子片的先后照硬件 `sru_patch_split` 的栈顺序。
 
 def _judge(pc, su, sv, iu, iv, scale, cam_q, density):
     """一个工作项的判定结果；照抄 `fill.prepare` 拆分循环里的公式。"""
@@ -235,9 +235,15 @@ def _judge(pc, su, sv, iu, iv, scale, cam_q, density):
     }
 
 
-def _dfs_split(pc_roots, scale, cam_q, density):
-    """深度优先跑完整棵拆分树，返回接受的子片 (pid, su, sv, iu, iv, ku, kv, pc)。"""
+def _dfs_split(pc_roots, scale, cam_q, density, both_order=(0, 3, 2, 1)):
+    """深度优先跑完整棵拆分树，返回接受的子片 (pid, su, sv, iu, iv, ku, kv, pc)。
+
+    访问顺序与硬件相同：只拆一个方向时先低半后高半；两个方向都拆时硬件带着 (L,v0)
+    往下走，其余按 (L,v1) (R,v0) (R,v1) 压栈、后进先出，所以四个子片的访问序号是
+    (L,v0)=0、(L,v1)=3、(R,v0)=2、(R,v1)=1（`both_order`）。
+    """
     accepted = []
+    both_splits = 0
     for pid, root in enumerate(pc_roots):
         stack = [(np.asarray(root, dtype=np.int64).copy(), 0, 0, 0, 0)]
         while stack:
@@ -253,10 +259,12 @@ def _dfs_split(pc_roots, scale, cam_q, density):
                 left, right = patch.split_bezier_ctrl(pc, 0)
                 l0, l1 = patch.split_bezier_ctrl(left, 1)
                 r0, r1 = patch.split_bezier_ctrl(right, 1)
-                children = [(l0, su + 1, sv + 1, 2 * iu, 2 * iv),
-                            (l1, su + 1, sv + 1, 2 * iu, 2 * iv + 1),
-                            (r0, su + 1, sv + 1, 2 * iu + 1, 2 * iv),
-                            (r1, su + 1, sv + 1, 2 * iu + 1, 2 * iv + 1)]
+                four = [(l0, su + 1, sv + 1, 2 * iu, 2 * iv),
+                        (l1, su + 1, sv + 1, 2 * iu, 2 * iv + 1),
+                        (r0, su + 1, sv + 1, 2 * iu + 1, 2 * iv),
+                        (r1, su + 1, sv + 1, 2 * iu + 1, 2 * iv + 1)]
+                children = [four[both_order.index(k)] for k in range(4)]
+                both_splits += 1
             elif dec["split_u"]:
                 left, right = patch.split_bezier_ctrl(pc, 0)
                 children = [(left, su + 1, sv, 2 * iu, iv),
@@ -265,7 +273,8 @@ def _dfs_split(pc_roots, scale, cam_q, density):
                 left, right = patch.split_bezier_ctrl(pc, 1)
                 children = [(left, su, sv + 1, iu, 2 * iv),
                             (right, su, sv + 1, iu, 2 * iv + 1)]
-            stack.extend(children)
+            stack.extend(reversed(children))      # 出栈顺序 = children 的顺序
+    _dfs_split.both_splits = both_splits
     return accepted
 
 
@@ -274,9 +283,9 @@ def _key(row):
 
 
 def test_dfs_matches_prepare(teapot_prep):
-    """深度优先（RTL 的处理方式）与 prepare 的广度优先：子片集合与每条内容逐位相同。
+    """逐个面片深度优先（RTL 的处理方式）与 prepare 的按层整批：子片集合与每条内容逐位相同。
 
-    这一条同时确认判定公式抄对了、两种遍历顺序的接受集合相同。
+    这一条同时确认判定公式抄对了、两种算法的接受集合相同。
     """
     cam_q, pc_all, prep = teapot_prep
     scale = 1                      # 茶壶是 Bézier
@@ -340,3 +349,33 @@ def patch_split_run(rtl_sim_level):
 def test_patch_split_sim(patch_split_run):
     assert patch_split_run == 0
 
+
+
+def _close_prep():
+    """近景茶壶：有两个方向同时拆分的面片，子片顺序的四选一在这里才分得出来。"""
+    cam = Camera(width=800, height=600, view=look_at((0.0, 1.2, 2.0), (0.0, 0.0, 0.0)))
+    ctrl_q, index, basis = quantize.quantize_scene(teapot())
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    density = fill.density_from_g(G_Q4)
+    prep = fill.prepare(ctrl_q, np.asarray(index), basis, cam_q, density)
+    ctrl_view = golden.view_transform(ctrl_q, np.asarray(cam_q.view))
+    pc_all = np.ascontiguousarray(np.asarray(ctrl_view)[np.asarray(index)], dtype=np.int64)
+    return cam_q, pc_all, prep, density
+
+
+def test_prepare_subpatch_order_is_hardware_depth_first():
+    """`prep.subs` 的先后（不排序）就是硬件栈的深度优先顺序，`sub` 按这个顺序编号。"""
+    cam_q, pc_all, prep, density = _close_prep()
+    ref = _dfs_split(pc_all, 1, cam_q, density)
+    assert _dfs_split.both_splits > 0, "这个机位没有两个方向同时拆的面片，测不出顺序"
+    got = [(int(s["orig"]), int(s["su"]), int(s["sv"]), int(s["iu"]), int(s["iv"]))
+           for s in prep.subs]
+    assert got == [_key(r) for r in ref]
+    prev, n = -1, 0
+    for s in prep.subs:
+        n = n + 1 if s["orig"] == prev else 0
+        prev = s["orig"]
+        assert s["sub"] == n
+    # 自然顺序 (L,v0) (L,v1) (R,v0) (R,v1) 与硬件顺序不同：确认这条测试分得出来
+    nat = _dfs_split(pc_all, 1, cam_q, density, both_order=(0, 1, 2, 3))
+    assert got != [_key(r) for r in nat]

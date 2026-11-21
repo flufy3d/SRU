@@ -686,10 +686,16 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 一帧的估计次数降到「层数」量级。判定与拆分都是逐元素的整数运算，批量
     # 处理不改变任何一个结果。
     #
-    # ready 的顺序决定微四边形发射顺序（进而影响周期与调试字段的兜底选择）；
-    # 深度相等的裁决键是 G-buffer 字，与顺序无关。每个子片带上是「第几个被处理
-    # 的面片」（ppos）：同一面片内的 pending 本来就是 BFS 序，
-    # 整批算完后对接受的子片按 ppos 做稳定排序，就还原成逐面片推进时的顺序。
+    # ready 的顺序决定微四边形发射顺序（进而影响周期、调试字段的兜底选择，以及
+    # 「先到的一侧」这类规则）；深度相等的裁决键是 G-buffer 字，与顺序无关。
+    # **面片内的子片顺序是深度优先，与硬件前端 `sru_patch_split` 的栈顺序相同**：
+    # 只拆一个方向时先低半后高半；两个方向都拆时四个子片的先后是
+    # (L,v0) (R,v1) (R,v0) (L,v1)（硬件带着 (L,v0) 往下走，其余三个按
+    # (L,v1) (R,v0) (R,v1) 压栈、后进先出）。
+    # 整批按层算的时候给每个子片带上「第几个被处理的面片」（ppos）和拆分路径键
+    # （path：从根开始每层 2 位的访问序号，高位在前，共 16 层 32 位；被接受的子片
+    # 都是叶子，互不为前缀，所以左对齐补 0 后按整数比较就是深度优先的先后），
+    # 算完后对接受的子片按 (ppos, path) 排序。
     fk_u = fk_v = None
     if force_ks is not None:
         fk_u = np.full(N, -1, dtype=np.int64)
@@ -724,12 +730,18 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     sv = np.zeros(int(pid.size), dtype=np.int64)
     iu = np.zeros(int(pid.size), dtype=np.int64)
     iv = np.zeros(int(pid.size), dtype=np.int64)
+    path = np.zeros(int(pid.size), dtype=np.int64)   # 深度优先的路径键，见上
+    lvl = np.zeros(int(pid.size), dtype=np.int64)    # 已拆分的次数（每次 2 位）
+    if int(split_max_depth) > 8:
+        # 每次拆分至少加深一个方向，最多 2 * split_max_depth 层，每层 2 位
+        raise ValueError("split_max_depth 超过 8，路径键放不下")
 
     kc = int(k_cap)
     smd = int(split_max_depth)
     und_flag = np.zeros(N, dtype=bool)
     acc_pc, acc_pos, acc_pid = [], [], []
     acc_ku, acc_kv, acc_su, acc_sv, acc_iu, acc_iv = [], [], [], [], [], []
+    acc_path = []
 
     while int(pcs.shape[0]) > 0:
         B = int(pcs.shape[0])
@@ -745,6 +757,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             sel = np.nonzero(keep)[0]
             pcs = pcs[sel]; pid = pid[sel]; ppos = ppos[sel]
             su = su[sel]; sv = sv[sel]; iu = iu[sel]; iv = iv[sel]
+            path = path[sel]; lvl = lvl[sel]
             ku_need = ku_need[sel]; kv_need = kv_need[sel]
             B = int(pcs.shape[0])
             if B == 0:
@@ -803,6 +816,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             acc_ku.append(ku_sub[acc_i]); acc_kv.append(kv_sub[acc_i])
             acc_su.append(su[acc_i]); acc_sv.append(sv[acc_i])
             acc_iu.append(iu[acc_i]); acc_iv.append(iv[acc_i])
+            acc_path.append(path[acc_i])
 
         sel = np.nonzero(split_u | split_v)[0]
         if int(sel.size) == 0:
@@ -812,12 +826,15 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         ch_pc, ch_key = [], []
         ch_su, ch_sv, ch_iu, ch_iv = [], [], [], []
         ch_pid, ch_pos = [], []
+        ch_path, ch_lvl = [], []
 
-        def _emit(pc_c, key_c, su_c, sv_c, iu_c, iv_c, pid_c, pos_c):
+        def _emit(pc_c, key_c, su_c, sv_c, iu_c, iv_c, pid_c, pos_c, j_c, visit):
             ch_pc.append(pc_c); ch_key.append(key_c)
             ch_su.append(su_c); ch_sv.append(sv_c)
             ch_iu.append(iu_c); ch_iv.append(iv_c)
             ch_pid.append(pid_c); ch_pos.append(pos_c)
+            ch_path.append(path[j_c] | (visit << (30 - 2 * lvl[j_c])))
+            ch_lvl.append(lvl[j_c] + 1)
 
         # 子片顺序与原实现一致：先 u 后 v；两个方向都拆时是
         # (L,v0) (L,v1) (R,v0) (R,v1)。key = 层内元素序号 * 4 + 子序号，
@@ -826,14 +843,14 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         if bool(m_u.any()):
             j = sel[m_u]
             left, right = patch.split_bezier_ctrl(pcs[j], 0)
-            _emit(left, j * 4, su[j] + 1, sv[j], iu[j] * 2, iv[j], pid[j], ppos[j])
-            _emit(right, j * 4 + 1, su[j] + 1, sv[j], iu[j] * 2 + 1, iv[j], pid[j], ppos[j])
+            _emit(left, j * 4, su[j] + 1, sv[j], iu[j] * 2, iv[j], pid[j], ppos[j], j, 0)
+            _emit(right, j * 4 + 1, su[j] + 1, sv[j], iu[j] * 2 + 1, iv[j], pid[j], ppos[j], j, 1)
         m_v = sp_v & (~sp_u)
         if bool(m_v.any()):
             j = sel[m_v]
             left, right = patch.split_bezier_ctrl(pcs[j], 1)
-            _emit(left, j * 4, su[j], sv[j] + 1, iu[j], iv[j] * 2, pid[j], ppos[j])
-            _emit(right, j * 4 + 1, su[j], sv[j] + 1, iu[j], iv[j] * 2 + 1, pid[j], ppos[j])
+            _emit(left, j * 4, su[j], sv[j] + 1, iu[j], iv[j] * 2, pid[j], ppos[j], j, 0)
+            _emit(right, j * 4 + 1, su[j], sv[j] + 1, iu[j], iv[j] * 2 + 1, pid[j], ppos[j], j, 1)
         m_b = sp_u & sp_v
         if bool(m_b.any()):
             j = sel[m_b]
@@ -851,7 +868,9 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
                   su[jj] + 1, sv[jj] + 1,
                   iu[jj] * 2 + np.tile(np.array([0, 0, 1, 1], dtype=np.int64), m),
                   iv[jj] * 2 + np.tile(np.array([0, 1, 0, 1], dtype=np.int64), m),
-                  pid[jj], ppos[jj])
+                  pid[jj], ppos[jj], jj,
+                  # 访问序号：(L,v0)=0、(L,v1)=3、(R,v0)=2、(R,v1)=1（硬件的出栈顺序）
+                  np.tile(np.array([0, 3, 2, 1], dtype=np.int64), m))
 
         order = np.argsort(np.concatenate(ch_key), kind="stable")
         pcs = xp_pc.concatenate(ch_pc, axis=0)[xp_pc.asarray(order)]
@@ -861,12 +880,14 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         iv = np.concatenate(ch_iv)[order]
         pid = np.concatenate(ch_pid)[order]
         ppos = np.concatenate(ch_pos)[order]
+        path = np.concatenate(ch_path)[order]
+        lvl = np.concatenate(ch_lvl)[order]
 
     undersampled = int(np.count_nonzero(und_flag))
 
-    # 还原 ready 顺序：按处理位置稳定排序（面片内已是 BFS 序）
+    # ready 顺序：先按处理位置，面片内按路径键（深度优先）
     if acc_pc:
-        perm = np.argsort(np.concatenate(acc_pos), kind="stable")
+        perm = np.lexsort((np.concatenate(acc_path), np.concatenate(acc_pos)))
         r_pc = xp_pc.concatenate(acc_pc, axis=0)[xp_pc.asarray(perm)]
         r_pid = np.concatenate(acc_pid)[perm]
         r_ku = np.concatenate(acc_ku)[perm]
@@ -880,7 +901,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
         r_pid = r_ku = r_kv = r_su = r_sv = r_iu = r_iv = np.zeros(0, dtype=np.int64)
     n_ready = int(r_pc.shape[0])
 
-    # sub_id：同一面片内按接受顺序从 0 编号（还原后的顺序与逐面片推进相同）
+    # sub_id：同一面片内按上面的（深度优先）顺序从 0 编号
     r_sub = np.zeros(n_ready, dtype=np.int64)
     _prev, _sid = -1, 0
     for k in range(n_ready):

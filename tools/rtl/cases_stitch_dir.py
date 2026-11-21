@@ -481,7 +481,7 @@ def events_from_prep(prep, table, order):
     """按提交顺序把一帧的 `prep` + 邻接表变成事件流。
 
     `prep.subs` 的顺序：`fill.prepare` 按处理位置（`order` 里的位置）稳定排序，
-    同一原始面片的子片连续且保持拆分时的 BFS 序；所以从 `prep.subs` 里按 `orig`
+    同一原始面片的子片连续，片内是与硬件相同的深度优先顺序；所以从 `prep.subs` 里按 `orig`
     依次取就是提交顺序。被剔除的原始面片没有子片（`prep.accepted[orig] == False`），
     按提交顺序只发一条 `PATCH_DONE`。
 

@@ -12,7 +12,8 @@
     python -m tools.rtl_sim dice_front_teapot --n 6 --bp 80 --seed 3
 
 `n` 是根面片数上限（<= 0 为全部）。期望输出按 (pid, su, sv, iu, iv, jv, ju) 排序后比较：
-RTL 用栈按深度优先拆分，子片与采样点的先后顺序不是契约。
+子片的先后与金模型相同（见 `patch_split_*` 用例，那里按顺序比较）；这里仍排序后比较，
+因为一个子片内采样点的先后不是契约。
 """
 
 from __future__ import annotations

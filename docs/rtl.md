@@ -138,12 +138,12 @@ SRU_RTL_SIM=all python -m pytest -q            # pytest 里也跑全部仿真（
 | `sru_project` | 透视投影（64 位回绕语义与金模型相同），共 14 级，12 个乘法 | `golden.project` | `project`（119 835） |
 | `sru_k_select` | 投影 16 个控制点，求可见性、是否跨近平面、两个方向所需幂次；16 拍 / 子片 | `fill._estimate_lengths` + `_ks_from_lengths` | `k_select`（10 368） |
 | `sru_bezier_split` | de Casteljau 对半拆，半数远离零舍入 | `patch.split_bezier_ctrl` | `bezier_split`（20 000） |
-| `sru_patch_split` | 自适应拆分控制器：判定、位宽判据、深度优先的有界栈（64 项，上界 49） | `fill.prepare` 的拆分循环（`subs` + `sub_pc`） | `patch_split_teapot` / `_torus` / `_teapot_close`（120 / 1152 / 196） |
+| `sru_patch_split` | 自适应拆分控制器：判定、位宽判据、深度优先的有界栈（64 项，上界 49） | `fill.prepare` 的拆分循环（`subs` + `sub_pc`） | `patch_split_teapot` / `_torus` / `_teapot_close`（120 / 1152 / 196，按顺序比较） |
 | `sru_patch_setup` | Bézier 控制点 → 差分初值，4 级，只用移位加 | `patch.fd_init_state` | `patch_setup`（1184） |
 | `sru_fd_dicer` | 双层前向差分，每拍一个采样点（位置 + 两个切向量），45 个 48 位加法器 | `patch.dice_with_tangents` | `fd_dicer`、`dicer_chain`（各 59 928） |
 | `sru_dice_front` | 顶层：`bs2bz → patch_split → patch_setup → fd_dicer` | `fill.prepare` + `patch.dice_with_tangents` | 见下表 |
 
-整体对拍（`sru_dice_front`，800×600，g = 4 像素；输出按（片号, 拆分路径, 行, 列）排序后比较，因为硬件深度优先、金模型广度优先）：
+整体对拍（`sru_dice_front`，800×600，g = 4 像素；输出按（片号, 拆分路径, 行, 列）排序后比较；子片的先后两边相同，一个子片内采样点的先后不是契约）：
 
 | 用例 | 场景 / 相机眼点 | 根面片 | 子片 | 采样点 | 拆分深度 u / v | 丢弃的工作项 | 仿真拍数（反压 50%） | 结果 |
 |---|---|---:|---:|---:|---|---:|---:|---|
@@ -536,7 +536,8 @@ python -m tools.rtl_sim gbuf_lanes4_stitch_teapot     # 另有 lanes1 / lanes2 �
   三个机位的规模：公共点 6.4–14.1 万个 / 帧，其中两侧位置不同、被改写的 0.8–1.2 万个，最大偏差 579–2060 个 Q4 单位（36–129 像素，出现在法线差得多的折痕 / 奇异点附近）。
   去掉属主复制、只靠缝合：不出洞（新增空洞 0–1 个像素），但颜色不同的像素 1169–5100 个，最大差 243 / 255——不能直接去掉。
   属主改成「先到的一侧」：颜色不同的像素 125 / 329 / 2995 个（全身 / 胸像 / 脸），其中差值大于 32 的 6 / 19 / 132 个，新增空洞 0–2 个像素。
-  同一面片内部子片交界处的公共点也有同类问题：金模型取顶点号最小的（广度优先顺序），硬件前端是深度优先。
+  同一面片内部子片交界处的公共点也有同类问题：金模型取顶点号最小的。
+  **子片顺序已统一（2026-11-21）：** 金模型的片内子片顺序改成硬件 `sru_patch_split` 的出栈顺序（只拆一个方向时先低半后高半；两个方向都拆时 (L,v0) (R,v1) (R,v0) (L,v1)），`patch_split_*` 三个用例改成按顺序比较，全部一致。金模型的画面没有因此改变（茶壶 / 圆环四个机位带缝合与不带缝合、正式资产三个机位的深度、G-buffer、颜色逐位相同）。属主规则本身还没改。
   脚本在 `tmp/owner_copy/`（不进仓库）。
 - 器件速度等级未定（2 级或 3 级），影响 M5.5 主频结论。
 - **综合还跑不起来（2026-11-20）。** 综合脚本 `rtl/syn/syn.tcl`（单个模块建工程、端口全设虚拟引脚、`quartus_syn`，可选布局布线与时序）已写好，
