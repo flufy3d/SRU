@@ -80,6 +80,118 @@ def _tie_pixels(prep) -> int:
     return int((cnt >= 2).sum())
 
 
+def _frame_columns(label: str, frame,
+                   allow_empty: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """金模型帧 → 每像素的 (filled, depth, word)，顺带做范围与形状检查。
+
+    空像素的深度与字都是 0；被覆盖像素的字必须非零（参数模式下低 16 位是
+    (u8 << 8) | v8）。`allow_empty` 允许整帧没有覆盖像素（位移用例的
+    `--n` 截取可能落在机位外），这时 G-buffer 全是 0。
+    """
+    fdepth = np.asarray(frame.depth, dtype=np.int64).reshape(-1)
+    if fdepth.size != NPIX:
+        raise ValueError(f"{label}：帧大小 {fdepth.size} 与 {NPIX} 不符")
+    filled = fdepth != -1
+    fgbuf = frame.gbuffer
+    if fgbuf is None:
+        if filled.any() or not allow_empty:
+            raise ValueError(f"{label}：没有任何填充写入")
+        fgbuf = np.zeros(NPIX, dtype=np.uint64)
+    else:
+        fgbuf = np.asarray(fgbuf, dtype=np.uint64).reshape(-1)
+        if fgbuf.size != NPIX:
+            raise ValueError(f"{label}：G-buffer 大小 {fgbuf.size} 与 {NPIX} 不符")
+
+    depth = np.where(filled, fdepth, 0)
+    word = np.zeros(NPIX, dtype=np.uint64)
+    word[filled] = fgbuf[filled]
+    if depth.size and int(depth.max()) >= (1 << 28):
+        raise ValueError(f"{label}：深度 {int(depth.max())} 超出 28 位")
+    if int((word != 0).sum()) != int(filled.sum()):
+        raise ValueError(f"{label}：字非零的像素数与被覆盖像素数不符")
+    if int(filled.sum()) == 0 and not allow_empty:
+        raise ValueError(f"{label}：没有覆盖任何像素")
+    return filled, depth, word
+
+
+def _gbuf_streams(label: str, cam_q, basis: str, pids_in, pcs_in, in_extra: dict,
+                  in_fields, in_source: str, filled, depth, word,
+                  out_source: str):
+    """五路流：lut / rlut / cam / in / out（不缝合与位移用例共用）。
+
+    `pids_in` 是每条根面片记录里的片号，`pcs_in` 是对应的视图空间控制点
+    (N,4,4,3)，`in_extra` 是记录里 pid 与 p_{a}_{b}_{c} 之间的邻接表字段
+    （不缝合时为空）。
+    """
+    from sru.core import golden, normal
+
+    width, height = int(cam_q.width), int(cam_q.height)
+    focal = int(cam_q.focal)
+    scale = int(golden.BSPLINE_SCALE) if basis == "bspline" else 1
+    near16 = int(cam_q.near) * 16
+    near16_ctrl = int(cam_q.near) * scale * 16
+    if focal >= (1 << 16):
+        raise ValueError(f"{label}：focal = {focal} 超出 16 位")
+    if near16_ctrl >= (1 << 32) or near16 >= (1 << 32):
+        raise ValueError(f"{label}：near16 = {near16} / near16_ctrl = {near16_ctrl} 超出 32 位")
+
+    lut_stream = Stream(
+        arg="lut",
+        fields=list(RECIP_LUT_FIELDS),
+        columns={
+            "addr": np.arange(1 << golden.RECIP_LUT_INDEX_BITS, dtype=np.int64),
+            "data": np.asarray(golden.RECIP_LUT, dtype=np.int64),
+        },
+        source=RECIP_LUT_SOURCE,
+    )
+    rlut_stream = Stream(
+        arg="rlut",
+        fields=list(RSQRT_LUT_FIELDS),
+        columns={
+            "addr": np.arange(1 << 8, dtype=np.int64),
+            "data": np.asarray(normal._RSQRT_LUT, dtype=np.int64),
+        },
+        source=RSQRT_LUT_SOURCE,
+    )
+    cam_stream = Stream(
+        arg="cam",
+        fields=list(CAM_FIELDS),
+        columns={
+            "focal": np.array([focal], dtype=np.int64),
+            "near16_ctrl": np.array([near16_ctrl], dtype=np.int64),
+            "near16": np.array([near16], dtype=np.int64),
+            "width": np.array([width], dtype=np.int64),
+            "height": np.array([height], dtype=np.int64),
+            "g_q4": np.array([G_Q4], dtype=np.int64),
+            "bspline": np.array([1 if basis == "bspline" else 0], dtype=np.int64),
+        },
+        source=_SOURCE_CAM,
+    )
+
+    in_cols = {"pid": pids_in.copy()}
+    in_cols.update(in_extra)
+    for a in range(4):
+        for b in range(4):
+            for c in range(3):
+                in_cols[f"p_{a}_{b}_{c}"] = pcs_in[:, a, b, c]
+    in_stream = Stream(arg="in", fields=list(in_fields),
+                       columns=in_cols, source=in_source)
+
+    out_stream = Stream(
+        arg="out",
+        fields=list(OUT_FIELDS),
+        columns={
+            "addr": np.arange(NPIX, dtype=np.int64),
+            "filled": np.asarray(filled, dtype=np.int64),
+            "depth": depth,
+            "word": word,
+        },
+        source=out_source,
+        mode="ordered",
+    )
+    return [lut_stream, rlut_stream, cam_stream, in_stream], [out_stream]
+
+
 def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target,
                       stitch: bool = False):
     """一个机位的向量：in = 全部根面片，out = 每像素的 (filled, depth, word)。
@@ -88,7 +200,7 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target,
     （`fill.stitch_prepared`）再填充；邻接表字段（eid / flip / count）随面片一起导出。
     stitch = False 时按自然顺序提交，邻接表字段全 0。
     """
-    from sru.core import fill, golden, normal, quantize
+    from sru.core import fill, golden, quantize
     from sru.scene.raster import Camera, look_at
 
     n = int(params["n"])
@@ -142,36 +254,8 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target,
                             fill.density_from_g(G_Q4))
         frame = fill.render_prepared(prep, "exact_interp", "interp")
 
-    fdepth = np.asarray(frame.depth, dtype=np.int64).reshape(-1)
-    fgbuf = frame.gbuffer
-    if fdepth.size != NPIX:
-        raise ValueError(f"{scene_name}：帧大小 {fdepth.size} 与 {NPIX} 不符")
-    if fgbuf is None:
-        raise ValueError(f"{scene_name}：机位 {tuple(eye)} 没有任何填充写入")
-    fgbuf = np.asarray(fgbuf, dtype=np.uint64).reshape(-1)
-    if fgbuf.size != NPIX:
-        raise ValueError(f"{scene_name}：G-buffer 大小 {fgbuf.size} 与 {NPIX} 不符")
-
-    filled = fdepth != -1
-    depth = np.where(filled, fdepth, 0)
-    word = np.zeros(NPIX, dtype=np.uint64)
-    word[filled] = fgbuf[filled]
-    if depth.size and int(depth.max()) >= (1 << 28):
-        raise ValueError(f"{scene_name}：深度 {int(depth.max())} 超出 28 位")
-    if int((word != 0).sum()) != int(filled.sum()):
-        raise ValueError(f"{scene_name}：字非零的像素数与被覆盖像素数不符")
-    if int(filled.sum()) == 0:
-        raise ValueError(f"{scene_name}：机位 {tuple(eye)} 没有覆盖任何像素")
-
-    width, height = int(cam_q.width), int(cam_q.height)
-    focal = int(cam_q.focal)
-    scale = int(golden.BSPLINE_SCALE) if basis == "bspline" else 1
-    near16 = int(cam_q.near) * 16
-    near16_ctrl = int(cam_q.near) * scale * 16
-    if focal >= (1 << 16):
-        raise ValueError(f"focal = {focal} 超出 16 位")
-    if near16_ctrl >= (1 << 32) or near16 >= (1 << 32):
-        raise ValueError(f"near16 = {near16} / near16_ctrl = {near16_ctrl} 超出 32 位")
+    where = f"{scene_name} 机位 {tuple(eye)}"
+    filled, depth, word = _frame_columns(where, frame)
 
     n_tie = _tie_pixels(prep)
 
@@ -189,40 +273,7 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target,
               f"（覆盖 {int((np.asarray(frame0.depth) != -1).sum())} -> "
               f"{int(filled.sum())}）", flush=True)
 
-    lut_stream = Stream(
-        arg="lut",
-        fields=list(RECIP_LUT_FIELDS),
-        columns={
-            "addr": np.arange(1 << golden.RECIP_LUT_INDEX_BITS, dtype=np.int64),
-            "data": np.asarray(golden.RECIP_LUT, dtype=np.int64),
-        },
-        source=RECIP_LUT_SOURCE,
-    )
-    rlut_stream = Stream(
-        arg="rlut",
-        fields=list(RSQRT_LUT_FIELDS),
-        columns={
-            "addr": np.arange(1 << 8, dtype=np.int64),
-            "data": np.asarray(normal._RSQRT_LUT, dtype=np.int64),
-        },
-        source=RSQRT_LUT_SOURCE,
-    )
-    cam_stream = Stream(
-        arg="cam",
-        fields=list(CAM_FIELDS),
-        columns={
-            "focal": np.array([focal], dtype=np.int64),
-            "near16_ctrl": np.array([near16_ctrl], dtype=np.int64),
-            "near16": np.array([near16], dtype=np.int64),
-            "width": np.array([width], dtype=np.int64),
-            "height": np.array([height], dtype=np.int64),
-            "g_q4": np.array([G_Q4], dtype=np.int64),
-            "bspline": np.array([1 if basis == "bspline" else 0], dtype=np.int64),
-        },
-        source=_SOURCE_CAM,
-    )
-
-    in_cols = {"pid": pids_in.copy()}
+    in_extra = {}
     if stitch:
         from sru.core import stitch_stream
 
@@ -232,35 +283,19 @@ def _gbuf_pipe_export(params: dict, label: str, scene_name: str, eye, target,
         eflip = np.asarray(table["edge_flip"], dtype=bool)
         for s in range(4):
             e = eids[pids_in, s]
-            in_cols[f"eid{s}"] = e
-            in_cols[f"count{s}"] = np.minimum(ecnt[e], 7)
-        in_cols["flip"] = np.sum(eflip[pids_in].astype(np.int64)
-                                 << np.arange(4, dtype=np.int64), axis=1)
+            in_extra[f"eid{s}"] = e
+            in_extra[f"count{s}"] = np.minimum(ecnt[e], 7)
+        in_extra["flip"] = np.sum(eflip[pids_in].astype(np.int64)
+                                  << np.arange(4, dtype=np.int64), axis=1)
         in_source = _SOURCE_IN_STITCH
         in_fields = GBUF_IN_FIELDS_STITCH
     else:
         in_source = _SOURCE_IN
         in_fields = GBUF_IN_FIELDS
-    for a in range(4):
-        for b in range(4):
-            for c in range(3):
-                in_cols[f"p_{a}_{b}_{c}"] = pcs_in[:, a, b, c]
-    in_stream = Stream(arg="in", fields=list(in_fields),
-                       columns=in_cols, source=in_source)
 
-    out_stream = Stream(
-        arg="out",
-        fields=list(OUT_FIELDS),
-        columns={
-            "addr": np.arange(NPIX, dtype=np.int64),
-            "filled": np.asarray(filled, dtype=np.int64),
-            "depth": depth,
-            "word": word,
-        },
-        source=_SOURCE_OUT_STITCH if stitch else _SOURCE_OUT,
-        mode="ordered",
-    )
-    return [lut_stream, rlut_stream, cam_stream, in_stream], [out_stream]
+    return _gbuf_streams(where, cam_q, basis, pids_in, pcs_in, in_extra,
+                         in_fields, in_source, filled, depth, word,
+                         _SOURCE_OUT_STITCH if stitch else _SOURCE_OUT)
 
 
 _SOURCES = [
