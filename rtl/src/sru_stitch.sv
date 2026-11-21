@@ -40,8 +40,19 @@
 //
 // 输出记录（与 sru_quad_front 的微四边形流同格式，角点 k 在 [k*W +: W]）：
 //   角点顺序 {apex, a, b, apex}；keep = 三个顶点的 dvalid 都为真；
-//   pid = 细侧接口片的原始面片号（fine_is_a ? a_orig : b_orig，随配对带过来）；
-//   E 相等时：边目录（kind 0）按先到（a_first=1），线目录（kind 1）按 a 的 hi 为真。
+//   pid = **正在处理的面片**的原始面片号：配对里 b 是新到的接口片，所以恒取 b_orig。
+//   跨面片的配对（a_orig != b_orig，只出现在面片边界上）里，来自 a（先到一侧）的顶点
+//   落在公共边上，它的 u、v 不用存储器里的值，换算到 b 的参数空间
+//   （与 `sru.core.stitch.retarget_to_current` 逐位相同）：
+//     t     = 顶点地址 - a 的槽基地址（0..16，a 的顶点按规范方向存）
+//     canon = a_flip ? 65536 - ((a_num0 + a_n - t) << (16 - a_e))
+//                    : (a_num0 + t) << (16 - a_e)            规范方向上的沿边参数，Q16
+//     own   = b_flip ? 65536 - canon : canon                  b 自己方向上的沿边参数
+//     b 是 u 边：(u, v) = (b 的固定坐标, own)；v 边：(u, v) = (own, b 的固定坐标)
+//   b 是哪种边、固定坐标是多少，从 b 自己的头两个顶点看：u 相同就是 u 边，固定坐标就是
+//   这个 u（0 或 65536）；否则是 v 边，固定坐标是 v。片内拆分线的配对两侧同属一个面片，不换算。
+//   E 相等时哪一侧算细侧（只影响三角形怎么连，不影响 pid）：边目录（kind 0）按先到
+//   （a_first=1），线目录（kind 1）按 a 的 hi 为真。
 //   local = 配对的 local；corner / pad 单独给端口（pad 恒 1）。
 //
 // frame_start（单拍）：给目录发 FRAME_START 事件并等它完成；期间不收别的。
@@ -110,7 +121,7 @@ module sru_stitch #(
     output logic [4*32-1:0]      m_u,         // 同顶点记录
     output logic [4*32-1:0]      m_v,
     output logic [4*48-1:0]      m_ext,       // 法线 {nz, ny, nx}，各 16 位有符号 Q1.14
-    output logic [13:0]          m_pid,       // 细侧接口片的原始面片号
+    output logic [13:0]          m_pid,       // 正在处理的面片（配对里新到的一侧）的原始面片号
     output logic [7:0]           m_local,     // 配对的 local
     output logic                 m_corner,    // 末端角落三角形
     output logic                 m_pad,       // 恒 1（同金模型的 qpad）
@@ -191,6 +202,15 @@ module sru_stitch #(
     logic [DIRW-1:0]  slot_r;
     logic             pair_active;      // 已取出一对，结束记录还没收到
     logic [13:0]      cur_a_orig, cur_b_orig;
+    // 当前这一对里 a（先到一侧）的描述符与 b 的方向位：换算 a 侧顶点的 u、v 用
+    logic [14:0]      cur_a_base;
+    logic [NW-1:0]    cur_a_n;
+    logic [NUMW-1:0]  cur_a_num0;
+    logic [4:0]       cur_a_e;
+    logic             cur_a_flip, cur_b_flip;
+    // 正在处理的接口片（b）是哪种边、固定坐标：从它的头两个顶点得到
+    logic [31:0]      piece_u0, piece_v0;
+    logic             piece_is_u;
 
     // 输出级
     localparam logic [2:0]
@@ -204,8 +224,12 @@ module sru_stitch #(
     logic [2:0]       o_state;
     logic [AW-1:0]    tri_apex_r, tri_a_r, tri_b_r;
     logic [7:0]       tri_local_r;
-    logic             tri_corner_r, tri_fine_r;
+    logic             tri_corner_r;
     logic [VW-1:0]    v_apex_r, v_a_r;
+    // 三个顶点（apex / a / b）各自：是不是 a 侧的、在 a 的槽里的下标、换算出的沿边参数
+    logic [2:0]       tri_on_a_r;
+    logic [4:0]       tri_t_r [3];
+    logic [16:0]      tri_own_r [3];
 
     logic             o_valid;
     logic             o_keep;
@@ -578,6 +602,36 @@ module sru_stitch #(
         endcase
     end
 
+    // a 侧顶点的沿边参数换算（公式见模块头）。输入是它在 a 的槽里的下标 t。
+    function automatic logic [16:0] own_q16(input logic [4:0] t);
+        logic [4:0]  sh;
+        logic [16:0] fwd, rev, canon;
+        begin
+            sh    = 5'd16 - cur_a_e;
+            fwd   = 17'(17'(cur_a_num0) + 17'(t)) << sh;
+            rev   = 17'(17'(cur_a_num0) + 17'(cur_a_n) - 17'(t)) << sh;
+            canon = cur_a_flip ? (17'd65536 - rev) : fwd;
+            own_q16 = cur_b_flip ? (17'd65536 - canon) : canon;
+        end
+    endfunction
+
+    // 地址落在 a 的槽里（槽基地址 = 槽号 × 17，每槽 17 项）且这一对跨面片
+    wire logic        pair_cross = (cur_a_orig != cur_b_orig);
+    wire logic [AW:0] off_apex = {1'b0, tri_apex_r} - {1'b0, AW'(cur_a_base)};
+    wire logic [AW:0] off_a    = {1'b0, tri_a_r}    - {1'b0, AW'(cur_a_base)};
+    wire logic [AW:0] off_b    = {1'b0, tri_b_r}    - {1'b0, AW'(cur_a_base)};
+
+    // 换算后的 u、v（32 位字段，高位补 0）
+    wire logic [31:0] fix_w = piece_is_u ? piece_u0 : piece_v0;
+    function automatic logic [31:0] pick_u(input logic on_a, input logic [16:0] own,
+                                           input logic [31:0] old);
+        pick_u = !on_a ? old : (piece_is_u ? fix_w : {15'd0, own});
+    endfunction
+    function automatic logic [31:0] pick_v(input logic on_a, input logic [16:0] own,
+                                           input logic [31:0] old);
+        pick_v = !on_a ? old : (piece_is_u ? {15'd0, own} : fix_w);
+    endfunction
+
     // 角点顺序 {apex, a, b, apex}：corner 3 = apex，2 = b，1 = a，0 = apex。
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -598,7 +652,7 @@ module sru_stitch #(
             tri_b_r     <= '0;
             tri_local_r <= '0;
             tri_corner_r<= 1'b0;
-            tri_fine_r  <= 1'b0;
+            tri_on_a_r  <= '0;
             v_apex_r    <= '0;
             v_a_r       <= '0;
         end else begin
@@ -610,14 +664,25 @@ module sru_stitch #(
                         tri_b_r      <= pair_m_b;
                         tri_local_r  <= 8'(pair_m_local);
                         tri_corner_r <= pair_m_corner;
-                        tri_fine_r   <= pair_m_fine_is_a;
                         o_state      <= O_RD0;
                     end
                 end
-                O_RD0: o_state <= O_RD1;
+                O_RD0: begin
+                    // 三个顶点各自是不是 a 侧的、在槽里的下标
+                    tri_on_a_r[0] <= pair_cross && (off_apex < (AW+1)'(17));
+                    tri_on_a_r[1] <= pair_cross && (off_a    < (AW+1)'(17));
+                    tri_on_a_r[2] <= pair_cross && (off_b    < (AW+1)'(17));
+                    tri_t_r[0]    <= off_apex[4:0];
+                    tri_t_r[1]    <= off_a[4:0];
+                    tri_t_r[2]    <= off_b[4:0];
+                    o_state       <= O_RD1;
+                end
                 O_RD1: begin
-                    v_apex_r <= attr_q;
-                    o_state  <= O_RD2;
+                    v_apex_r     <= attr_q;
+                    tri_own_r[0] <= own_q16(tri_t_r[0]);
+                    tri_own_r[1] <= own_q16(tri_t_r[1]);
+                    tri_own_r[2] <= own_q16(tri_t_r[2]);
+                    o_state      <= O_RD2;
                 end
                 O_RD2: begin
                     v_a_r   <= attr_q;
@@ -633,13 +698,17 @@ module sru_stitch #(
                                  v_a_r[VX_Y_LSB +: 20], v_apex_r[VX_Y_LSB +: 20]};
                     o_d      <= {v_apex_r[VX_D_LSB +: 28], attr_q[VX_D_LSB +: 28],
                                  v_a_r[VX_D_LSB +: 28], v_apex_r[VX_D_LSB +: 28]};
-                    o_u      <= {v_apex_r[VX_U_LSB +: 32], attr_q[VX_U_LSB +: 32],
-                                 v_a_r[VX_U_LSB +: 32], v_apex_r[VX_U_LSB +: 32]};
-                    o_v      <= {v_apex_r[VX_V_LSB +: 32], attr_q[VX_V_LSB +: 32],
-                                 v_a_r[VX_V_LSB +: 32], v_apex_r[VX_V_LSB +: 32]};
+                    o_u      <= {pick_u(tri_on_a_r[0], tri_own_r[0], v_apex_r[VX_U_LSB +: 32]),
+                                 pick_u(tri_on_a_r[2], tri_own_r[2], attr_q[VX_U_LSB +: 32]),
+                                 pick_u(tri_on_a_r[1], tri_own_r[1], v_a_r[VX_U_LSB +: 32]),
+                                 pick_u(tri_on_a_r[0], tri_own_r[0], v_apex_r[VX_U_LSB +: 32])};
+                    o_v      <= {pick_v(tri_on_a_r[0], tri_own_r[0], v_apex_r[VX_V_LSB +: 32]),
+                                 pick_v(tri_on_a_r[2], tri_own_r[2], attr_q[VX_V_LSB +: 32]),
+                                 pick_v(tri_on_a_r[1], tri_own_r[1], v_a_r[VX_V_LSB +: 32]),
+                                 pick_v(tri_on_a_r[0], tri_own_r[0], v_apex_r[VX_V_LSB +: 32])};
                     o_n      <= {v_apex_r[VX_N_LSB +: 48], attr_q[VX_N_LSB +: 48],
                                  v_a_r[VX_N_LSB +: 48], v_apex_r[VX_N_LSB +: 48]};
-                    o_pid    <= tri_fine_r ? cur_a_orig : cur_b_orig;
+                    o_pid    <= cur_b_orig;
                     o_local  <= tri_local_r;
                     o_corner <= tri_corner_r;
                     o_valid  <= 1'b1;
@@ -685,6 +754,15 @@ module sru_stitch #(
             pair_active <= 1'b0;
             cur_a_orig  <= '0;
             cur_b_orig  <= '0;
+            cur_a_base  <= '0;
+            cur_a_n     <= '0;
+            cur_a_num0  <= '0;
+            cur_a_e     <= '0;
+            cur_a_flip  <= 1'b0;
+            cur_b_flip  <= 1'b0;
+            piece_u0    <= '0;
+            piece_v0    <= '0;
+            piece_is_u  <= 1'b0;
             err_full_r  <= 1'b0;
             err_lines_r <= 1'b0;
             st_pairs_r  <= '0;
@@ -695,11 +773,17 @@ module sru_stitch #(
             st_frame_r <= 1'b0;
             if (frame_start) frame_req <= 1'b1;
 
-            // 配对 FIFO 弹出：记下这一对的两侧原始面片号（输出级的 pid 要用）
+            // 配对 FIFO 弹出：记下这一对的两侧原始面片号（输出级的 pid 要用）和 a 的描述符
             if (pairq_pop) begin
                 pair_active <= 1'b1;
                 cur_a_orig  <= pair_head.a_orig;
                 cur_b_orig  <= pair_head.b_orig;
+                cur_a_base  <= pair_head.a_base;
+                cur_a_n     <= pair_head.a_n;
+                cur_a_num0  <= pair_head.a_num0;
+                cur_a_e     <= pair_head.a_e[4:0];
+                cur_a_flip  <= pair_head.a_flip;
+                cur_b_flip  <= pair_head.b_flip;
             end
             // 一对的结束记录（m_last）收下后这一对才算完
             if (tri_take && pair_m_last) pair_active <= 1'b0;
@@ -754,6 +838,14 @@ module sru_stitch #(
 
                 T_VERT: begin
                     if (cap_take) begin
+                        // 正在处理的接口片的头两个顶点：u 相同 -> u 边，固定坐标是 u；否则是 v
+                        if (vert_cnt == 7'd0) begin
+                            piece_u0 <= cap_m_vtx[VX_U_LSB +: 32];
+                            piece_v0 <= cap_m_vtx[VX_V_LSB +: 32];
+                        end
+                        if (vert_cnt == 7'd1) begin
+                            piece_is_u <= (cap_m_vtx[VX_U_LSB +: 32] == piece_u0);
+                        end
                         vert_cnt <= vert_cnt + 7'd1;
                         if (vert_cnt + 7'd1 == vert_need) t_state <= T_PAIR;
                     end

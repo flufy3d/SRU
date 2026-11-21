@@ -17,7 +17,8 @@
   每一对，再按 `build_stream` 的追加顺序展开；展开结果与 `prep` 追加的数组逐位对账。
 - 顶点数据取 `prep.vx / vy / vd / vu / vv / vnx / vny / vnz`，`dvalid` 照
   `tools.rtl.cases_edge_capture` 的 vertex 级判据（`dnear < d_q < 2^28`）。
-- `pid` = 细侧接口片的原始面片号、`local` = `qlocal`、`pad` = 1。
+- `pid` = 正在处理的面片（配对里后到的一侧）的原始面片号，跨面片的顶点的 u、v 已换算到它的
+  参数空间；`local` = `qlocal`、`pad` = 1。
 
 三角形的提交顺序与整帧算法不同（流式模型按接口片到达顺序出），所以期望流用
 `mode="sorted"`：整条记录排序后比较。
@@ -117,44 +118,26 @@ def _golden(prep, table):
     finally:
         stitch_stream._pair_stats = orig
 
-    rows: list = []
-    for pa, pb, res in pairs:
-        ap, aa, ab, loc, st = res
+    # 角落标志按发射顺序展开（每个配对的最后 corner_triangles 条是角落三角形）
+    corner: list = []
+    for _pa, _pb, res in pairs:
+        ap, _aa, _ab, _loc, st = res
         if ap is None or int(np.asarray(ap).size) == 0:
             continue
-        ap = np.asarray(ap, dtype=np.int64)
-        aa = np.asarray(aa, dtype=np.int64)
-        ab = np.asarray(ab, dtype=np.int64)
-        loc = np.asarray(loc, dtype=np.int64)
+        n = int(np.asarray(ap).size)
         n_corner = int(st.get("corner_triangles", 0))
-        fine_is_a = ((int(pa["E"]) > int(pb["E"])) or
-                     ((int(pa["E"]) == int(pb["E"])) and
-                      int(pa["rank"]) < int(pb["rank"])))
-        fine = pa if fine_is_a else pb
-        n = int(ap.size)
-        for i in range(n):
-            rows.append((int(ap[i]), int(aa[i]), int(ab[i]), int(fine["orig"]),
-                         int(loc[i]), 1 if i >= n - n_corner else 0))
+        corner += [0] * (n - n_corner) + [1] * n_corner
 
+    # 顶点号、面片号取 build_stream 追加到 prep 的（已经改挂到正在处理的面片上：
+    # 跨面片的顶点是换算过 u、v 的副本，见 `stitch.retarget_to_current`）
     n_tri = int(gstats["triangles"])
+    if len(corner) != n_tri:
+        raise AssertionError(f"截获 {len(corner)} 个三角形，build_stream 说 {n_tri} 个")
+    rows: list = []
     if n_tri:
-        want = {
-            "q0": prep.q0[-n_tri:], "q1": prep.q1[-n_tri:],
-            "q2": prep.q2[-n_tri:], "qlocal": prep.qlocal[-n_tri:],
-            "qpatch": prep.qpatch[-n_tri:],
-        }
-        got = {
-            "q0": np.array([r[0] for r in rows], dtype=np.int64),
-            "q1": np.array([r[1] for r in rows], dtype=np.int64),
-            "q2": np.array([r[2] for r in rows], dtype=np.int64),
-            "qlocal": np.array([r[4] for r in rows], dtype=np.int64),
-            "qpatch": np.array([r[3] for r in rows], dtype=np.int64),
-        }
-        for key in want:
-            if not np.array_equal(want[key], got[key]):
-                raise AssertionError(f"截获的三角形与 build_stream 追加的 {key} 不一致")
-    elif rows:
-        raise AssertionError("build_stream 没出三角形，但截到了记录")
+        rows = list(zip(prep.q0[-n_tri:].tolist(), prep.q1[-n_tri:].tolist(),
+                        prep.q2[-n_tri:].tolist(), prep.qpatch[-n_tri:].tolist(),
+                        prep.qlocal[-n_tri:].tolist(), corner))
     return rows, gstats, len(pairs)
 
 
@@ -227,7 +210,7 @@ def build_streams(scene_name: str, eye, target, width: int = WIDTH,
     p2 = copy.copy(prep)
     p2.subs = prep.subs[:n_subs]
     rows, gstats, n_pairs = _golden(p2, table)
-    cols = _rows_to_columns(rows, prep)
+    cols = _rows_to_columns(rows, p2)      # p2 的顶点数组末尾带缝合追加的副本
 
     n_tri = int(gstats["triangles"])
     if len(rows) != n_tri:

@@ -203,7 +203,7 @@ class Prepared:
                  "patch_index", "subs", "sub_pc", "qseam", "qpad", "stitch", "pc_all", "seam_pairs",
                  "qcull", "qbucket", "_dev_cache",
                  "cull_backface_count", "cull_backface_samples", "alpha_test",
-                 "color_map")
+                 "color_map", "n_seam_vertices")
 
 
 # M4.4：8×8 有序抖动（Bayer）阈值，Q8（2..254）。屏幕空间固定图案，不随帧变化。
@@ -1153,6 +1153,7 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
     # 只读输出：与 prep.subs 同序，第 k 个被接受子片的 Bézier 控制点（未减局部原点）。
     # RTL 的 patch_split 对拍用它，切分器后面本来只用减过原点的 rel。
     prep.sub_pc = np.asarray(_xp.asnumpy(r_pc), dtype=np.int64)
+    prep.n_seam_vertices = 0      # 缝合时追加的顶点副本数（见 stitch.retarget_to_current）
     prep.qseam = np.zeros(prep.n_quads, dtype=bool)
     prep.qpad = np.zeros(prep.n_quads, dtype=np.int64)
     prep.stitch = {}

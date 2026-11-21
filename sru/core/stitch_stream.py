@@ -410,6 +410,8 @@ def build_stream(prep, table, capacity_vertices=None):
         "peak_open_lines": 0, "peak_line_vertices": 0,
     }
     prep.seam_pairs = None
+    if not hasattr(prep, "n_seam_vertices"):
+        prep.n_seam_vertices = 0
 
     if nS == 0:
         prep.stitch = stats
@@ -463,7 +465,18 @@ def build_stream(prep, table, capacity_vertices=None):
     buffered_vertices = 0
     line_vertices = 0
 
-    out_apex, out_a, out_b, out_local, out_patch, out_sub = [], [], [], [], [], []
+    out_apex, out_a, out_b, out_local = [], [], [], []
+    out_c, out_f, out_D, out_kind = [], [], [], []
+    _SIDE_KEYS = ("rank", "orig", "Vs", "Vstep", "N0", "Nstep", "flip", "is_u", "hi")
+
+    def side_params(p, D):
+        step = 1 << (D - int(p["E"]))
+        if p["flip"]:
+            n0 = (1 << D) - (int(p["num0"]) + int(p["n"])) * step
+        else:
+            n0 = int(p["num0"]) * step
+        return (int(p["rank"]), int(p["orig"]), int(p["Vs"]), int(p["Vstep"]), n0, step,
+                int(bool(p["flip"])), int(bool(p["is_u"])), int(bool(p["hi"])))
 
     def release_edge(eid):
         nonlocal buffered_vertices
@@ -492,6 +505,7 @@ def build_stream(prep, table, capacity_vertices=None):
                      ((int(pa["E"]) == int(pb["E"])) and
                       _tie(pa) < _tie(pb)))
         fine = pa if fine_is_a else pb
+        coarse = pb if fine_is_a else pa
         ap, aa, ab, loc, st = _pair_stats(pa, pb, vx, vy)
         for key, val in st.items():
             stats[key] += int(val)
@@ -500,8 +514,13 @@ def build_stream(prep, table, capacity_vertices=None):
             out_a.append(aa)
             out_b.append(ab)
             out_local.append(loc)
-            out_patch.append(np.full(ap.size, int(fine["orig"]), dtype=np.int64))
-            out_sub.append(np.full(ap.size, int(fine["rank"]), dtype=np.int64))
+            D = max(int(pa["E"]), int(pb["E"]))
+            out_c.append(np.tile(np.asarray(side_params(coarse, D), dtype=np.int64),
+                                 (int(ap.size), 1)))
+            out_f.append(np.tile(np.asarray(side_params(fine, D), dtype=np.int64),
+                                 (int(ap.size), 1)))
+            out_D.append(np.full(ap.size, D, dtype=np.int64))
+            out_kind.append(np.full(ap.size, int(fine["kind"]), dtype=np.int64))
 
     touched_lines = set()
     cur_orig = int(subs[0]["orig"])
@@ -571,8 +590,15 @@ def build_stream(prep, table, capacity_vertices=None):
         tri_a = np.concatenate(out_a)
         tri_b = np.concatenate(out_b)
         tri_local = np.concatenate(out_local)
-        tri_patch = np.concatenate(out_patch)
-        tri_sub = np.concatenate(out_sub)
+        cc = np.concatenate(out_c)
+        ff = np.concatenate(out_f)
+        from .stitch import retarget_to_current
+        # 三角形带正在处理的面片（后到的一侧）的面片号，u、v 换算到它的参数空间
+        tri_apex, tri_a, tri_b, tri_patch, tri_sub = retarget_to_current(
+            prep, tri_apex, tri_a, tri_b,
+            {k: cc[:, i] for i, k in enumerate(_SIDE_KEYS)},
+            {k: ff[:, i] for i, k in enumerate(_SIDE_KEYS)},
+            np.concatenate(out_D), np.concatenate(out_kind))
         n_tri = int(tri_apex.size)
         prep.q0 = np.concatenate([prep.q0, tri_apex])
         prep.q1 = np.concatenate([prep.q1, tri_a])

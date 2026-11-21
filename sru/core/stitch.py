@@ -218,6 +218,114 @@ def _collect_pieces(prep):
     }
 
 
+def retarget_to_current(prep, apex, a, b, c, f, D, kind):
+    """缝合三角形改挂到**正在处理的面片**上：返回 (apex, a, b, patch, sub)。
+
+    一对接口片里后到的那一片（`rank` 大）就是配对发生时正在处理的面片，三角形带它的
+    面片号与子片号。跨面片的配对（`kind == 0`）里，来自先到一侧的顶点落在公共边上，
+    它在当前面片参数空间里的 (u, v) 可以直接算：
+
+        N    = N0_other + t * Nstep_other          公共边上的规范参数，单位 2^-D
+        own  = flip_cur ? 2^D - N : N              当前面片自己方向上的沿边参数
+        沿边坐标 = own << (16 - D)                 Q16，0..65536（D <= 16）
+        固定坐标 = 当前片在低侧边界（hi 为真）? 0 : 65536
+        u 边（is_u）：(u, v) = (固定, 沿边)；v 边：(u, v) = (沿边, 固定)
+
+    这样的顶点复制一份（位置、深度、法线、裁剪标量原样，`vu / vv / vpatch / vsub`
+    换成当前面片的），追加在 `prep` 顶点数组的末尾，三角形改指向副本；`prep.n_vertices`
+    仍是切分出的顶点数，副本数记在 `prep.n_seam_vertices`。片内拆分线（`kind == 1`）
+    两侧同属一个面片，不需要换算。
+
+    c / f：粗侧、细侧接口片的逐三角形参数（字典，键 rank orig Vs Vstep N0 Nstep flip
+    is_u hi；N0 / Nstep 已放到分辨率 D）。2026-11-21 之前三角形带细侧的面片号，
+    三个顶点的 u、v 各用各的面片的：硬件填充时细侧面片的贴图块可能早已换出。
+    """
+    apex = np.asarray(apex, dtype=np.int64)
+    a = np.asarray(a, dtype=np.int64)
+    b = np.asarray(b, dtype=np.int64)
+    n_tri = int(apex.size)
+    if not hasattr(prep, "n_seam_vertices"):
+        prep.n_seam_vertices = 0
+    if n_tri == 0:
+        z = np.zeros(0, dtype=np.int64)
+        return apex, a, b, z, z
+    D = np.asarray(D, dtype=np.int64)
+    kind = np.asarray(kind, dtype=np.int64)
+    if int(D.max()) > 16:
+        raise ValueError("公共边的参数分辨率超过 16 位，Q16 的 u、v 表示不了")
+    cur_is_f = np.asarray(f["rank"]) > np.asarray(c["rank"])
+
+    def pick(key, cur):
+        return np.where(cur_is_f == cur, np.asarray(f[key]), np.asarray(c[key]))
+
+    cur_rank = pick("rank", True)
+    cur_orig = pick("orig", True)
+    cur_flip = pick("flip", True).astype(bool)
+    cur_is_u = pick("is_u", True).astype(bool)
+    cur_hi = pick("hi", True).astype(bool)
+    oth_rank = pick("rank", False)
+    oth_Vs = pick("Vs", False)
+    oth_Vstep = pick("Vstep", False)
+    oth_N0 = pick("N0", False)
+    oth_Nstep = pick("Nstep", False)
+
+    vsub = np.asarray(prep.vsub)
+    cross = kind == 0
+    top = np.left_shift(np.int64(1), D)
+    fixed = np.where(cur_hi, 0, 65536).astype(np.int64)
+    new_v, new_rank, new_orig, new_u, new_v_, where = [], [], [], [], [], []
+    for role, V in enumerate((apex, a, b)):
+        conv = cross & (vsub[V] == oth_rank)
+        sel = np.nonzero(conv)[0]
+        if int(sel.size) == 0:
+            continue
+        num = V[sel] - oth_Vs[sel]
+        t = num // oth_Vstep[sel]
+        if bool(np.any(t * oth_Vstep[sel] != num)):
+            raise ValueError("缝合顶点不在它所属接口片的顶点序列上")
+        Nc = oth_N0[sel] + t * oth_Nstep[sel]
+        own = np.where(cur_flip[sel], top[sel] - Nc, Nc)
+        if bool(np.any((own < 0) | (own > top[sel]))):
+            raise ValueError("缝合顶点的沿边参数超出 [0, 1]")
+        along = np.left_shift(own, 16 - D[sel])
+        new_v.append(V[sel]); new_rank.append(cur_rank[sel]); new_orig.append(cur_orig[sel])
+        new_u.append(np.where(cur_is_u[sel], fixed[sel], along))
+        new_v_.append(np.where(cur_is_u[sel], along, fixed[sel]))
+        where.append((role, sel))
+
+    out = [apex.copy(), a.copy(), b.copy()]
+    if new_v:
+        src = np.concatenate(new_v)
+        rk = np.concatenate(new_rank)
+        og = np.concatenate(new_orig)
+        uu = np.concatenate(new_u)
+        vv = np.concatenate(new_v_)
+        nV = int(np.asarray(prep.vx).shape[0])
+        key = rk * np.int64(nV) + src
+        uniq, first, inv = np.unique(key, return_index=True, return_inverse=True)
+        inv = np.asarray(inv).reshape(-1)
+        if bool(np.any(uu[first][inv] != uu)) or bool(np.any(vv[first][inv] != vv)):
+            raise ValueError("同一个顶点换算到同一个子片得到了不同的 (u, v)")
+        s0 = src[first]
+        for name in ("vx", "vy", "vd", "vnx", "vny", "vnz", "vvalid", "va",
+                     "vulocal", "vvlocal"):
+            arr = getattr(prep, name, None)
+            if arr is None:
+                continue
+            arr = np.asarray(arr)
+            setattr(prep, name, np.concatenate([arr, arr[s0]]))
+        prep.vu = np.concatenate([np.asarray(prep.vu), uu[first]])
+        prep.vv = np.concatenate([np.asarray(prep.vv), vv[first]])
+        prep.vpatch = np.concatenate([np.asarray(prep.vpatch), og[first]])
+        prep.vsub = np.concatenate([vsub, rk[first]])
+        prep.n_seam_vertices = int(prep.n_seam_vertices) + int(uniq.size)
+        pos = 0
+        for role, sel in where:
+            out[role][sel] = nV + inv[pos:pos + int(sel.size)]
+            pos += int(sel.size)
+    return out[0], out[1], out[2], cur_orig, cur_rank
+
+
 def _sign(a):
     return (a > 0).astype(np.int64) - (a < 0).astype(np.int64)
 
@@ -461,6 +569,7 @@ def build(prep):
                 ent_kind = np.concatenate((np.zeros(tot_f, dtype=np.int64),
                                            np.ones(int(vpk.size), dtype=np.int64)))
                 ent_sub = np.concatenate((fi[pk_f], fi[vpk]))
+                ent_c = np.concatenate((ci[pk_f], ci[vpk]))
                 seq = np.lexsort((ent_local, ent_kind, ent_pos))
                 seq = seq[ent_keep[seq]]
                 tri_apex = ent_apex[seq]
@@ -468,9 +577,20 @@ def build(prep):
                 tri_b = ent_b[seq]
                 tri_local = ent_local[seq]
                 tri_piece = ent_sub[seq]
-                tri_patch = porig[tri_piece]
-                tri_sub = prank[tri_piece]
+                tri_cpiece = ent_c[seq]
 
+                def _side(ix):
+                    return {"rank": prank[ix], "orig": porig[ix], "Vs": pVs[ix],
+                            "Vstep": pVstep[ix], "N0": N0[ix], "Nstep": Nstep[ix],
+                            "flip": pflip[ix], "is_u": pis_u[ix], "hi": phi[ix]}
+
+                # 三角形带正在处理的面片（后到的一侧）的面片号，u、v 换算到它的参数空间
+                tri_apex, tri_a, tri_b, tri_patch, tri_sub = retarget_to_current(
+                    prep, tri_apex, tri_a, tri_b, _side(tri_cpiece), _side(tri_piece),
+                    Dp[tri_piece], pkind[tri_piece])
+
+    if not hasattr(prep, "n_seam_vertices"):
+        prep.n_seam_vertices = 0
     n_tri = 0 if tri_apex is None else int(tri_apex.size)
     if n_tri:
         prep.q0 = np.concatenate([prep.q0, tri_apex])

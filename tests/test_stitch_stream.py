@@ -88,6 +88,20 @@ def _vertex_arrays(prep):
             prep.vnx, prep.vny, prep.vnz, prep.vpatch, prep.vsub)
 
 
+def _triangle_contents(prep, start):
+    """缝合三角形的内容集合：三个顶点的 (x, y, 深度, u, v, 法线, 面片号) + 三角形的面片号。
+
+    不含顶点号与子片号：缝合时追加的顶点副本的编号、子片的先后都可以随提交顺序变。
+    """
+    cols = (prep.vx, prep.vy, prep.vd, prep.vu, prep.vv,
+            prep.vnx, prep.vny, prep.vnz, prep.vpatch)
+    rows = []
+    for q in (prep.q0[start:], prep.q1[start:], prep.q2[start:]):
+        rows.append(np.stack([np.asarray(c)[q] for c in cols], axis=1))
+    rec = np.concatenate(rows + [np.asarray(prep.qpatch[start:])[:, None]], axis=1)
+    return sorted(map(tuple, rec.tolist()))
+
+
 def test_stream_model_has_no_float():
     """整数模型里不出现浮点常量、真除法或 float()。"""
     tree = ast.parse(STREAM_PATH.read_text(encoding="utf-8"))
@@ -131,8 +145,10 @@ def test_prepare_repeatable(frames):
     ctrl_q, index, basis = quantize.quantize_scene(teapot())
     cam_q = quantize.quantize_camera(cam, rate=1.0)
     p = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64))
+    n = int(p.n_vertices)          # 缝合在后面追加了顶点副本，只比切分出的顶点
+    assert int(case["prep_ref"].n_vertices) == n
     for x, y in zip(_vertex_arrays(case["prep_ref"]), _vertex_arrays(p)):
-        assert np.array_equal(x, y)
+        assert np.array_equal(np.asarray(x)[:n], y)
     assert p.subs == case["prep_ref"].subs
 
 
@@ -273,7 +289,8 @@ def test_subpatch_order_does_not_change_triangles():
     """片内子片顺序改变时，缝合三角形集合保持一致（新规则：E 相等时 hi 为真的一侧算细侧）。
 
     用近景茶壶机位（并列的配对足够多），把 prep.subs 在每个面片内倒序后 build_stream，
-    三角形集合（q0/q1/q2 新增部分）与原顺序相同；且流式与整帧 stitch.build 相同。
+    三角形集合（按顶点内容比较，见 `_triangle_contents`）与原顺序相同；且流式与整帧
+    stitch.build 相同。
     """
     from sru.core import fill, golden, quantize, stitch, stitch_stream
 
@@ -287,8 +304,7 @@ def test_subpatch_order_does_not_change_triangles():
         table = stitch_stream.edge_table(prep.pc_all)
         n0 = int(prep.q0.size)
         stitch_stream.build_stream(prep, table)
-        n1 = int(prep.q0.size)
-        return set(map(tuple, np.stack([prep.q0[n0:], prep.q1[n0:], prep.q2[n0:]], axis=1).tolist()))
+        return _triangle_contents(prep, n0)
 
     # 原顺序
     prep0 = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64), order=order)
@@ -305,16 +321,22 @@ def test_subpatch_order_does_not_change_triangles():
             j += 1
         rev += subs[i:j][::-1]
         i = j
+    # 子片换了位置，顶点与四边形记的子片下标跟着换
+    new_rank = np.zeros(len(subs), dtype=np.int64)
+    for k, sub in enumerate(rev):
+        new_rank[int(sub["rank"])] = k
     prep_rev.subs = rev
+    prep_rev.vsub = new_rank[prep_rev.vsub]
+    prep_rev.qsub = new_rank[prep_rev.qsub]
     tri_rev = _stream_triangles(prep_rev)
-    assert tri_rev == tri0, f"片内倒序改变了三角形集合：{len(tri0 ^ tri_rev)} 条"
+    assert len(tri0) > 0
+    assert tri_rev == tri0, "片内倒序改变了三角形集合"
 
     # 流式与整帧 stitch.build 相同
     p_whole = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64), order=order)
     n0w = int(p_whole.q0.size)
     stitch.build(p_whole)
-    tri_whole = set(map(tuple, np.stack([p_whole.q0[n0w:], p_whole.q1[n0w:], p_whole.q2[n0w:]], axis=1).tolist()))
-    assert tri_whole == tri0, f"流式与整帧不一致：{len(tri0 ^ tri_whole)} 条"
+    assert _triangle_contents(p_whole, n0w) == tri0, "流式与整帧不一致"
 
 
 def test_pair_resolution_equals_group_dmax(frames):
@@ -347,3 +369,76 @@ def test_pair_resolution_equals_group_dmax(frames):
     for x, y in zip(group[:5], pair[:5]):
         assert np.array_equal(x, y)
     assert group[0].size > 0
+
+
+def test_seam_triangles_use_current_patch(frames):
+    """缝合三角形带后到一侧的面片号，三个顶点都在这个面片的参数空间里。"""
+    checked = 0
+    crossed = 0
+    for case in frames:
+        prep = case["prep_str"]
+        nq = int(prep.q0.size) - int(prep.qseam.sum())
+        nv = int(prep.n_vertices)
+        assert int(np.asarray(prep.vx).size) == nv + int(prep.n_seam_vertices)
+        tri = np.stack([prep.q0[nq:], prep.q1[nq:], prep.q2[nq:]], axis=1)
+        if tri.size == 0:
+            continue
+        qp = np.asarray(prep.qpatch[nq:])
+        qs = np.asarray(prep.qsub[nq:])
+        # 三个顶点的面片号都等于三角形的面片号
+        assert np.array_equal(prep.vpatch[tri], np.repeat(qp[:, None], 3, axis=1))
+        # 三角形的子片是三个顶点里最后到的那个
+        assert np.array_equal(prep.vsub[tri].max(axis=1), qs)
+        # 追加的顶点：位置、深度、法线与某个原顶点相同，且落在当前面片的边界上
+        extra = np.arange(nv, nv + int(prep.n_seam_vertices))
+        if extra.size:
+            crossed += int(extra.size)
+            u = prep.vu[extra]
+            v = prep.vv[extra]
+            assert bool(np.all((u == 0) | (u == 65536) | (v == 0) | (v == 65536)))
+            assert bool(np.all((u >= 0) & (u <= 65536) & (v >= 0) & (v <= 65536)))
+            key = {}
+            for i in range(nv):
+                key.setdefault((int(prep.vx[i]), int(prep.vy[i]), int(prep.vd[i]),
+                                int(prep.vnx[i]), int(prep.vny[i]), int(prep.vnz[i])), []).append(i)
+            for e in extra.tolist():
+                k = (int(prep.vx[e]), int(prep.vy[e]), int(prep.vd[e]),
+                     int(prep.vnx[e]), int(prep.vny[e]), int(prep.vnz[e]))
+                src = key.get(k)
+                assert src, "追加的顶点找不到来源"
+                assert any(int(prep.vpatch[i]) != int(prep.vpatch[e]) for i in src)
+        checked += int(tri.shape[0])
+    assert checked > 0 and crossed > 0
+
+
+def test_seam_vertex_uv_matches_own_edge_vertex():
+    """换算出的 (u, v) 就是当前面片自己在公共边同一点上的参数。
+
+    两片共一条边、幂次不同：粗侧顶点一定与细侧某个顶点落在同一个参数点上。先到的是细侧时，
+    粗侧（当前面片）自己的边界顶点带着它的 (u, v)；把提交顺序反过来，当前面片换成细侧，
+    先到的粗侧顶点换算过去的 (u, v) 必须等于细侧自己在那一点的顶点的 (u, v)。
+    """
+    cam = Camera(width=WIDTH, height=HEIGHT, view=look_at((0.0, 2.2, 4.0), (0.0, 0.0, 0.0)))
+    ctrl_q, index, basis = quantize.quantize_scene(teapot())
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    n_checked = 0
+    for order in (None, np.arange(len(index))[::-1].copy()):
+        prep = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64), order=order)
+        nv = int(prep.n_vertices)
+        table = stitch_stream.edge_table(prep.pc_all)
+        stitch_stream.build_stream(prep, table)
+        own = {}
+        for i in range(nv):
+            u, v = int(prep.vu[i]), int(prep.vv[i])
+            if u in (0, 65536) or v in (0, 65536):
+                own[(int(prep.vpatch[i]), u, v)] = i
+        for e in range(nv, nv + int(prep.n_seam_vertices)):
+            k = (int(prep.vpatch[e]), int(prep.vu[e]), int(prep.vv[e]))
+            i = own.get(k)
+            if i is None:
+                continue        # 当前面片在这个参数点上没有自己的顶点（它是粗侧）
+            # 同一个几何点：两侧各自求值，位置最多差几个 Q4 单位
+            assert abs(int(prep.vx[e]) - int(prep.vx[i])) <= 8
+            assert abs(int(prep.vy[e]) - int(prep.vy[i])) <= 8
+            n_checked += 1
+    assert n_checked > 20
