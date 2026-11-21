@@ -26,7 +26,7 @@
   都会至少动一个分量）。
 
 整批 numpy 运算，没有逐顶点循环；只做整数乘、加、减与常数除法，与 RTL
-逐位一致（RTL 见 `rtl/src/sru_displace.sv`）。
+逐位一致（RTL 见 `rtl/src/tex/sru_displace.sv`）。
 """
 
 from __future__ import annotations

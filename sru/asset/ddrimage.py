@@ -5,7 +5,7 @@ DDR 一字 64 字节、字地址 25 位（`docs/spec/shell-core-interface-v0.md`
 （`build_image` / `read_tile`），按「一片一块、整块顺序读」的策略把一帧折算成
 DDR 读命令（`frame_read_trace`），以及给出映像大小与片上缓冲需求的报表
 （`image_report`）。另外给出硬件贴图装载单元的位精确定义（`LoaderModel`）：
-一次请求读出目录、步长并给出信息记录与装载记录，RTL `rtl/src/sru_tex_loader.sv`
+一次请求读出目录、步长并给出信息记录与装载记录，RTL `rtl/src/tex/sru_tex_loader.sv`
 以它为准。
 
 映像布局（字偏移相对 `base`，`base` 是贴图区第一个字的地址）：
