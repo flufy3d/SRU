@@ -4,7 +4,9 @@ DDR 一字 64 字节、字地址 25 位（`docs/spec/shell-core-interface-v0.md`
 本模块做三件事：把 `asset.bake_*` 里**按等级存储的贴图块**摆成一块连续映像
 （`build_image` / `read_tile`），按「一片一块、整块顺序读」的策略把一帧折算成
 DDR 读命令（`frame_read_trace`），以及给出映像大小与片上缓冲需求的报表
-（`image_report`）。
+（`image_report`）。另外给出硬件贴图装载单元的位精确定义（`LoaderModel`）：
+一次请求读出目录、步长并给出信息记录与装载记录，RTL `rtl/src/sru_tex_loader.sv`
+以它为准。
 
 映像布局（字偏移相对 `base`，`base` 是贴图区第一个字的地址）：
 
@@ -495,3 +497,169 @@ def frame_read_trace(meta: dict, patches, samples: Optional[dict] = None, *,
             "ratio": (low_words / whole) if whole else 0.0,
         }
     return out
+
+
+# ------------------------------------------------------------------ 装载单元模型
+
+def _signed32(v: int) -> int:
+    """32 位二进制补码 → Python 有符号整数。"""
+    v = int(v) & 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+class LoaderModel:
+    """贴图装载单元的位精确定义（RTL `sru_tex_loader` 照它实现）。
+
+    一次 `load` 对应硬件处理一个面片请求：先从 DDR 读面片目录字（4 条记录一字，
+    字地址 `base + (patch >> 2)`），需要位移时再读步长字（16 条一字，字地址
+    `base + dir_words + (patch >> 4)`），然后输出一条面片贴图信息记录，最后按
+    [位移][颜色][alpha] 的顺序输出被请求的贴图块。目录字与步长字各缓存一个字：
+    下一次请求的字地址与缓存相同就不发读命令；`reset_frame()` 让两个缓存失效
+    （硬件上是 `frame_start`）。
+
+    目录记录按模块头的字节布局从 512 位字里切出来（字节 0 是 [7:0]，小端），
+    不走 `read_tile`。信息记录里的等级是**有效等级**：常数块的等级记 0，非常数
+    块照目录里的等级。`disp_lvl` 供位移块、`color_lvl` 供颜色块、`alpha_lvl`
+    供 alpha 块；颜色与 alpha 共用目录里的颜色等级字段，但两个常数标志独立。
+    步长只在请求位移时读，否则信息里的步长是 0。
+
+    贴图块：非常数块从目录里的字偏移开始读
+    `ceil(L*L*每纹素字节数 / 64)` 个字，一条命令最多 64 字（等级 6 的颜色块是
+    128 字，分两条），每个字输出一条装载记录。常数块不读 DDR，合成一条
+    `word = 0`、`last = 1` 的记录，最低一个纹素是常数值（位移取位移偏移字段的低
+    8 位、颜色取颜色偏移字段的低 16 位、alpha 恒 255），其余位 0。
+
+    返回的字典：
+
+    - `cmds`：发出的读命令 `[(字地址, 字数 - 1), ...]`，按发出顺序；
+    - `info`：信息记录（`patch`、`disp_lvl`、`color_lvl`、`alpha_lvl`、`flags`、
+      `step_q16`、`done`）；
+    - `loads`：装载记录（`kind`、`word`、`data`、`last`、`done`），`kind` 与
+      `sru_tex_sample` 的 `KIND` 相同：0 位移、1 alpha、2 颜色；
+    - `done`：本次请求结束的标记（随最后一条装载记录或信息记录带出）。
+    """
+
+    def __init__(self, image: bytes, meta: dict):
+        self.image = bytes(image)
+        self.meta = meta
+        self.base = int(meta["base"])
+        self.dir_words = int(meta["dir_words"])
+        self.word_bytes = int(meta.get("word_bytes", WORD_BYTES))
+        self.words = int(meta["words"])
+        self.patches = int(meta["patches"])
+        if self.word_bytes != WORD_BYTES:
+            raise ValueError(f"字宽 {self.word_bytes} != {WORD_BYTES}")
+        if len(self.image) != self.words * WORD_BYTES:
+            raise ValueError(f"映像 {len(self.image)} 字节与 {self.words} 字不符")
+        self.reset_frame()
+
+    def reset_frame(self) -> None:
+        """帧开始：两个字缓存置无效。"""
+        self._dir_addr = -1
+        self._dir_word = 0
+        self._step_addr = -1
+        self._step_word = 0
+
+    def _read_word(self, addr: int) -> int:
+        off = (int(addr) - self.base) * WORD_BYTES
+        if off < 0 or off + WORD_BYTES > len(self.image):
+            raise IndexError(f"字地址 {addr} 在映像外（base={self.base}，"
+                             f"{self.words} 字）")
+        return int.from_bytes(self.image[off:off + WORD_BYTES], "little")
+
+    def load(self, patch: int, want_disp: bool = False, want_color: bool = False,
+             want_alpha: bool = False) -> dict:
+        """一个请求：返回这次应当发出的命令、信息记录与装载记录。"""
+        p = int(patch)
+        if not 0 <= p < self.patches:
+            raise IndexError(f"面片号越界 {p} / {self.patches}")
+        cmds: list = []
+
+        # 1) 目录字（每拍 4 条记录）。
+        dir_addr = self.base + (p >> 2)
+        if dir_addr != self._dir_addr:
+            self._dir_word = self._read_word(dir_addr)
+            self._dir_addr = dir_addr
+            cmds.append((dir_addr, 0))
+        rec = self._dir_word
+        sh = (p & 3) * 128
+        disp_field = (rec >> sh) & 0xFFFFFFFF
+        color_field = (rec >> (sh + 32)) & 0xFFFFFFFF
+        alpha_field = (rec >> (sh + 64)) & 0xFFFFFFFF
+        lvb = (rec >> (sh + 96)) & 0xFF
+        flags = (rec >> (sh + 104)) & 0x7
+        disp_lvl_raw = lvb & 0xF
+        color_lvl_raw = (lvb >> 4) & 0xF
+
+        # 2) 步长字（每拍 16 条记录），只有要位移时才读。
+        if want_disp:
+            step_addr = self.base + self.dir_words + (p >> 4)
+            if step_addr != self._step_addr:
+                self._step_word = self._read_word(step_addr)
+                self._step_addr = step_addr
+                cmds.append((step_addr, 0))
+            step_q16 = _signed32((self._step_word >> ((p & 15) * 32)) & 0xFFFFFFFF)
+        else:
+            step_q16 = 0
+
+        disp_const = bool(flags & FLAG_DISP_CONST)
+        color_const = bool(flags & FLAG_COLOR_CONST)
+        alpha_const = bool(flags & FLAG_ALPHA_CONST)
+        disp_lvl = 0 if disp_const else (disp_lvl_raw & 0x7)
+        color_lvl = 0 if color_const else (color_lvl_raw & 0x7)
+        alpha_lvl = 0 if alpha_const else (color_lvl_raw & 0x7)
+
+        # 3) 面片贴图信息。
+        info = {
+            "patch": p,
+            "disp_lvl": int(disp_lvl),
+            "color_lvl": int(color_lvl),
+            "alpha_lvl": int(alpha_lvl),
+            "flags": int(flags),
+            "step_q16": int(step_q16),
+            "done": False,
+        }
+
+        # 4) 贴图块：位移、颜色、alpha 里被要的那些。
+        order = []
+        if want_disp:
+            order.append(0)
+        if want_color:
+            order.append(1)
+        if want_alpha:
+            order.append(2)
+        loads: list = []
+        last_bidx = order[-1] if order else -1
+        if not order:
+            info["done"] = True
+        for bidx in order:
+            if bidx == 0:
+                is_const, field, lvl = disp_const, disp_field, disp_lvl_raw & 0x7
+                kind, bpp, cval = 0, 1, disp_field & 0xFF
+            elif bidx == 1:
+                is_const, field, lvl = color_const, color_field, color_lvl_raw & 0x7
+                kind, bpp, cval = 2, 2, color_field & 0xFFFF
+            else:
+                is_const, field, lvl = alpha_const, alpha_field, alpha_lvl
+                kind, bpp, cval = 1, 1, 0xFF
+            blk_done = (bidx == last_bidx)
+            if is_const:
+                loads.append({"kind": kind, "word": 0, "data": int(cval),
+                              "last": 1, "done": int(blk_done)})
+                continue
+            nbytes = (1 << (2 * lvl)) * bpp
+            nwords = (nbytes + 63) // 64
+            addr0 = self.base + int(field)
+            for s in range(0, nwords, CMD_MAX_WORDS):
+                n = min(CMD_MAX_WORDS, nwords - s)
+                cmds.append((addr0 + s, n - 1))
+            for w in range(nwords):
+                loads.append({
+                    "kind": kind, "word": w,
+                    "data": self._read_word(addr0 + w),
+                    "last": int(w == nwords - 1),
+                    "done": int(w == nwords - 1 and blk_done),
+                })
+
+        done = bool(info["done"] or (loads and loads[-1]["done"]))
+        return {"cmds": cmds, "info": info, "loads": loads, "done": done}
