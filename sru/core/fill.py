@@ -437,9 +437,15 @@ def _reduce_frac(N, D):
 def _shared_edge_stitch_positions(prep, de):
     """M2.44 可选模式：公共边上两侧顶点位置逐位一致（属主规则）。
 
-    每条笼边 / 每个笼顶点取「面片号最小」的那一侧算出的位移后顶点，其余侧在这一
-    参数点上直接复用它的 (screen x, screen y, depth)。参数点是精确二进制有理数，
-    两侧的切分参数只有幂次不同，所以公共点集合是同一批。
+    每条笼边上的每个参数点、每个笼顶点，取**最先到达**的那个顶点算出的位移后位置，
+    后到的顶点在这一点上直接复用它的 (screen x, screen y, depth)。参数点是精确
+    二进制有理数，两侧的切分参数只有幂次不同，所以公共点集合是同一批。
+
+    「先到」按硬件的流式顺序定义：先比子片在 `prep.subs` 里的位置（面片按提交顺序
+    `order`，面片内是深度优先的子片顺序），同一个子片内比顶点的行优先序号。
+    不传 `order`（按面片号提交）时，跨面片的属主就是面片号最小的一侧。
+    2026-11-21 之前的规则是「面片号最小的一侧」，与提交顺序无关；流式硬件按深度
+    排序后的顺序处理面片时拿不到后到一侧的值，所以改成现在这样。
 
     返回统计（供测试与报告）：被改写的顶点数、改写前的位置差（Q16 像素单位）。
     """
@@ -468,7 +474,7 @@ def _shared_edge_stitch_positions(prep, de):
         for _a, _b in ((0, 1), (1, 2), (2, 3), (3, 0)):
             pdeg |= pc[:, _a] == pc[:, _b]
 
-    idx_l, key_l, orig_l = [], [], []
+    idx_l, key_l = [], []
     # 4 条边：每条线上的两个端点是角点，交给顶点键
     for side in range(4):
         if side in (0, 1):
@@ -525,9 +531,8 @@ def _shared_edge_stitch_positions(prep, de):
         Nc = np.where(fl, np.left_shift(np.ones_like(N), Dmax) - N, N)
         Nr, Dr = _reduce_frac(Nc, D)
         keys = (eid[:, None] * np.int64(1 << 24)) + (Dr * (1 << 12) + Nr)
-        pidx = np.broadcast_to(pid[sel][:, None], N.shape)
         vm = valid
-        idx_l.append(vidx[vm]); key_l.append(keys[vm]); orig_l.append(pidx[vm])
+        idx_l.append(vidx[vm]); key_l.append(keys[vm])
 
     # 角点：按笼顶点编号
     vu = prep.vu; vv = prep.vv
@@ -543,14 +548,12 @@ def _shared_edge_stitch_positions(prep, de):
         vid = pcorner[sp, ci]
         idx_l.append(corner_v)
         key_l.append((np.int64(1) << 60) + vid)
-        orig_l.append(prep.vpatch[corner_v])
 
     if not idx_l:
         return {}
     vidx = np.concatenate(idx_l)
     keys = np.concatenate(key_l)
-    orig = np.concatenate(orig_l)
-    order = np.lexsort((vidx, orig, keys))
+    order = np.lexsort((vidx, prep.vsub[vidx], keys))
     sk = keys[order]
     first = np.ones(order.size, dtype=bool)
     first[1:] = sk[1:] != sk[:-1]

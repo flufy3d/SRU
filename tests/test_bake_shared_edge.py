@@ -268,3 +268,60 @@ def test_all_pinned_matches_default_bitwise():
     assert np.array_equal(p0.vx, p1.vx)
     assert np.array_equal(p0.vy, p1.vy)
     assert np.array_equal(p0.vd, p1.vd)
+
+
+def test_owner_is_first_arrived_patch(monkeypatch):
+    """公共点的位置取最先到达的一侧算出的值：提交顺序反过来，属主跟着换。"""
+    n = 4
+    # 弯曲的网格：相邻面片在公共边上的法线不同，两侧各自算出的位置才会不一样
+    v = np.array([[float(i), float(j), 0.35 * np.sin(1.3 * i + 0.4) * np.cos(0.9 * j)]
+                  for j in range(n) for i in range(n)])
+    _, q = grid_case(n)
+    cam = camera()
+    st, ctrl_q, C, P = stencil_asset(v, q, cam)
+    tab = build_edge_table(q, C.reshape(P, 4, 4, 3), n_vertices=len(v))
+    de = make_payload(tab, ramp_mm=60.0, vertex_mm={5: 25.0, 6: -25.0})
+    ctrl = C.reshape(P * 16, 3)
+    index = np.arange(P * 16, dtype=np.int64).reshape(P, 4, 4)
+
+    def run(order, owner=True):
+        if not owner:
+            monkeypatch.setattr(fill, "_shared_edge_stitch_positions", lambda prep, de: {})
+        p = fill.prepare(ctrl, index, "bezier", cam, fill.density_from_g(4 * 16, 0),
+                         disp_map=np.full((P, 64, 64), 128, np.int64),
+                         disp_step_q16=np.ones(P, np.int64), disp_edge=de, order=order)
+        monkeypatch.undo()
+        return p
+
+    fwd = np.arange(P, dtype=np.int64)
+    rev = fwd[::-1].copy()
+    differ = 0
+    for order in (fwd, rev):
+        raw = run(order, owner=False)
+        p = run(order)
+        a, b, dev, ddev = seam_arrays(p)
+        assert a.size > 0 and dev.max() == 0 and ddev.max() == 0
+        assert np.array_equal(raw.vpatch, p.vpatch) and np.array_equal(raw.vsub, p.vsub)
+        # 每一对公共点：取子片先到（`vsub` 小）的那个顶点自己算出的位置
+        first = np.where(p.vsub[a] <= p.vsub[b], a, b)
+        both = np.concatenate([a, b])
+        own = np.concatenate([first, first])
+        # 角点可能被第三个更早的面片占有，只核对边上的点
+        edge_only = ~(((p.vu[both] <= 0) | (p.vu[both] >= 65535))
+                      & ((p.vv[both] <= 0) | (p.vv[both] >= 65535)))
+        both, own = both[edge_only], own[edge_only]
+        assert both.size > 0
+        assert np.array_equal(p.vx[both], raw.vx[own])
+        assert np.array_equal(p.vy[both], raw.vy[own])
+        assert np.array_equal(p.vd[both], raw.vd[own])
+        differ += int(np.count_nonzero((raw.vx[a] != raw.vx[b]) | (raw.vy[a] != raw.vy[b])
+                                       | (raw.vd[a] != raw.vd[b])))
+    assert differ > 0, "两侧各自算出的位置全都相同，这条测试分不出属主"
+    # 两种提交顺序下，同一条边的属主确实换了：最终位置不全相同
+    pf, pr = run(fwd), run(rev)
+    key_f = {(int(pf.vpatch[i]), int(pf.vu[i]), int(pf.vv[i])): (int(pf.vx[i]), int(pf.vy[i]), int(pf.vd[i]))
+             for i in range(pf.n_vertices)}
+    key_r = {(int(pr.vpatch[i]), int(pr.vu[i]), int(pr.vv[i])): (int(pr.vx[i]), int(pr.vy[i]), int(pr.vd[i]))
+             for i in range(pr.n_vertices)}
+    assert key_f.keys() == key_r.keys()
+    assert any(key_f[k] != key_r[k] for k in key_f)

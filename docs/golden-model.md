@@ -416,6 +416,11 @@ tests/test_zbuffer.py tests/test_golden.py` 62 passed / 2 skipped / 19.0 s；全
   算完后按（面片的处理位置, 路径键）排序。原来是广度优先。改动前后的画面逐位相同：茶壶 / 圆环四个机位（带缝合与不带缝合）的深度与 G-buffer、
   正式资产三个机位的深度、G-buffer、颜色都没有变化；变的只是顺序本身，它是下面「先到的一侧」这类规则的基础。
   测试：`tests/test_rtl_split.py::test_prepare_subpatch_order_is_hardware_depth_first`；RTL 侧 `patch_split_*` 三个用例按顺序比较。
+- **位移后公共边的属主（2026-11-21 改成先到的一侧）。** `fill._shared_edge_stitch_positions` 原来在每个公共点上取面片号最小的一侧算出的位置，
+  现在取最先到达的顶点的：先比子片在 `prep.subs` 里的位置（面片按 `order`，片内深度优先），同一子片内比行优先的顶点序号。
+  不传 `order` 时跨面片的属主仍是面片号最小的一侧，正式资产三个机位只有脸部变 6 个深度像素、1 个颜色像素；
+  传 `golden.depth_bucket_order` 时与默认画面差 231–402 个颜色像素（差值大于 32 的 10–17 个）。数字与原因见 [rtl.md](rtl.md) 第 5 节。
+  测试：`tests/test_bake_shared_edge.py::test_owner_is_first_arrived_patch`（把属主改回面片号最小会失败）。
 - 被剔除的原始面片：模型在开始前就把它们对边的引用扣掉（用了整帧的 `prep.accepted`）。硬件要到处理那个面片时才知道它被剔除。
   这只影响边的释放时刻和缓冲峰值，不影响补出的三角形；RTL 的释放时刻会晚一些，峰值要在 RTL 里重新统计。
 - 邻接表是按这一帧的控制点数值分的组。带动画时控制点每帧在变，邻接表要按拓扑离线定一次；
