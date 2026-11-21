@@ -7,9 +7,10 @@
 //
 // 端口（valid/ready 流，单时钟，同步高有效复位）：
 //   输入事件 s_*（一条处理完才收下一条；s_ready 只在 IDLE 且输出无积压时为高）：
-//     s_ev    2   0 = PIECE，1 = PATCH_DONE，2 = FRAME_START
+//     s_ev    2   0 = PIECE，1 = PATCH_DONE，2 = FRAME_START，3 = QUERY
 //     s_kind  1   PIECE：0 = 面片边界，1 = 片内拆分线
 //     s_key   21  PIECE：kind 0 是边号（低 16 位有效）；kind 1 是线键
+//                 QUERY：只用低 16 位（边号），其余位不管
 //     s_orig  14  原始面片号
 //     s_hi    1   只对 kind 1 有意义
 //     s_count 3   只对 kind 0：这条边被几个不同的原始面片用到（来自离线邻接表）
@@ -25,6 +26,9 @@
 //     应答：m_ev（原事件类型）、m_stored、m_slot、m_npairs、m_nfree、m_err_full、
 //           m_err_lines
 //     配对记录里应答字段全 0，应答记录里配对字段全 0。
+//     QUERY 的查询记录也是 m_rec = 0，但只有 a 侧字段：m_a_base / m_a_n / m_a_num0 /
+//     m_a_e / m_a_flip / m_a_orig 是这个接口片的，b 侧与 m_a_first 全 0；
+//     应答里 m_ev = 3、m_stored = 0、m_slot = 0、m_npairs = 查询记录条数。
 //   busy：非 IDLE 时为高（含启动清空与 FRAME_START 的重建空闲表）。
 //
 // 行为（与 `tools/rtl/cases_stitch_dir.StitchDirModel` 逐条相同）：
@@ -42,6 +46,10 @@
 //     线内按链表顺序，相联表清空。最后输出应答。
 //   FRAME_START：全部槽按 0..SLOTS-1 放回空闲表（表头是 0），清线目录与两个错误
 //     标志，输出应答（nfree = SLOTS）。
+//   QUERY：只看 s_key 的低 16 位（边号）。**不改任何状态**：不分配、不挂链、不动计数、
+//     不动错误标志。这条边在本帧有链表时按到达先后（链表顺序）对链上每一个接口片
+//     （不管 orig）各输出一条 a 侧查询记录；然后输出应答。边不在本帧或链表为空时只
+//     输出应答（npairs = 0）。查询不区分 kind，永远只看边目录。
 //   err_full / err_lines 粘滞到下一个 FRAME_START。
 //
 // 边目录（按边号直接寻址，2^EIDW 项，每项 {stamp, done, used, tail, head}）：
@@ -69,11 +77,14 @@
 //   PATCH_DONE：分发 1 + 每条非跳过边 (2 + 释放链长 × 1) + 线表检查 LINES 拍
 //                + 线链长 × 1 + 应答 1
 //   FRAME_START：SLOTS + 1 拍（重建空闲表）+ 应答 1；帧戳回绕时再加 2^EIDW 拍
+//   QUERY：分发 1 + 边读 2 + 链长 k × 2（每条查询记录一次同步读 + 一次输出）
+//                + 应答 1 = 4 + 2k 拍
 //   启动清空：SLOTS + 2^EIDW + 1 拍
-// 实测（2026-11-20，Questa 2024.1，无下游反压）：
-//   `stitch_dir_scenes` 的 4 个 800x600 机位共 9 360 个事件、4 帧：217 910 拍
+// 实测（2026-11-21，Questa 2024.1，bp = 50）：
+//   `stitch_dir_scenes` 的 4 个 800x600 机位共 9 360 个事件、4 帧：217 596 拍
 //   （含启动 65 536 拍 + 4 次重建空闲表 4 096 拍），约 15.8 拍/事件（不含启动）；
-//   `stitch_dir_random` 的 20 000 个事件、7 帧：379 001 拍，约 15.3 拍/事件。
+//   `stitch_dir_random` 的 23 653 个事件（其中 3 653 个 QUERY）、7 帧：404 435 拍，
+//   约 14.0 拍/事件（不含启动）。QUERY 不改任何状态，每条约 4 + 2k 拍。
 //
 // 槽号乘 17 用移位加（x*17 = (x<<4) + x），没有乘法器、没有除法器。
 
@@ -169,7 +180,8 @@ module sru_stitch_dir #(
     localparam logic [1:0]
         EV_PIECE      = 2'd0,
         EV_PATCH_DONE = 2'd1,
-        EV_FRAME      = 2'd2;
+        EV_FRAME      = 2'd2,
+        EV_QUERY      = 2'd3;
 
     // ---------------------------------------------------------------- 状态
     localparam logic [4:0]
@@ -191,7 +203,11 @@ module sru_stitch_dir #(
         ST_PD_LINE_CHK= 5'd15,
         ST_PD_LINE_RD = 5'd16,
         ST_PD_LINE_GET= 5'd17,
-        ST_ACK        = 5'd18;
+        ST_ACK        = 5'd18,
+        ST_Q_RD       = 5'd19,
+        ST_Q_GET      = 5'd20,
+        ST_Q_WALK_RD  = 5'd21,
+        ST_Q_WALK_GET = 5'd22;
 
     logic [4:0] state;
 
@@ -331,7 +347,8 @@ module sru_stitch_dir #(
     // ---------------------------------------------------------------- 地址
     always_comb begin
         sl_ra = '0;
-        if (state == ST_WALK_RD || state == ST_WALK_GET) begin
+        if (state == ST_WALK_RD || state == ST_WALK_GET ||
+            state == ST_Q_WALK_RD || state == ST_Q_WALK_GET) begin
             sl_ra = walk_s;
         end else if (state == ST_PD_REL_RD || state == ST_PD_REL_GET ||
                      state == ST_PD_LINE_RD || state == ST_PD_LINE_GET) begin
@@ -345,6 +362,8 @@ module sru_stitch_dir #(
             ed_ra = key_r[EIDW-1:0];
         end else if (state == ST_PD_CHK) begin
             ed_ra = pd_key_w;
+        end else if (state == ST_Q_RD) begin
+            ed_ra = key_r[EIDW-1:0];
         end
     end
 
@@ -615,6 +634,9 @@ module sru_stitch_dir #(
                         EV_PATCH_DONE: begin
                             pd_i  <= '0;
                             state <= ST_PD_CHK;
+                        end
+                        EV_QUERY: begin
+                            state <= ST_Q_RD;
                         end
                         EV_PIECE: begin
                             if (kind_r == 1'b0) begin
@@ -889,6 +911,58 @@ module sru_stitch_dir #(
                     end else begin
                         li    <= li + LIW'(1);
                         state <= ST_PD_LINE_CHK;
+                    end
+                end
+
+                // ---------------------------------------------------- QUERY：只读，不登记
+                ST_Q_RD: begin
+                    state <= ST_Q_GET;
+                end
+
+                ST_Q_GET: begin
+                    if (ed_seen_w && ed_used_w) begin
+                        walk_s <= ed_head_w;
+                        state  <= ST_Q_WALK_RD;
+                    end else begin
+                        state <= ST_ACK;       // 边不在本帧或链表为空：只应答
+                    end
+                end
+
+                ST_Q_WALK_RD: begin
+                    state <= ST_Q_WALK_GET;
+                end
+
+                ST_Q_WALK_GET: begin
+                    if (o_load) begin
+                        o_valid     <= 1'b1;
+                        o_rec       <= 1'b0;      // 查询记录：只有 a 侧
+                        o_a_base    <= base_of(walk_s);
+                        o_b_base    <= '0;
+                        o_a_n       <= si_n_w;
+                        o_b_n       <= '0;
+                        o_a_num0    <= si_num0_w;
+                        o_b_num0    <= '0;
+                        o_a_e       <= si_e_w;
+                        o_b_e       <= '0;
+                        o_a_flip    <= si_flip_w;
+                        o_b_flip    <= 1'b0;
+                        o_a_first   <= 1'b0;
+                        o_a_orig    <= si_orig_w;
+                        o_b_orig    <= '0;
+                        o_ev        <= '0;
+                        o_stored    <= 1'b0;
+                        o_slot      <= '0;
+                        o_npairs    <= '0;
+                        o_nfree     <= '0;
+                        o_err_full  <= 1'b0;
+                        o_err_lines <= 1'b0;
+                        npairs_r    <= npairs_r + NPW'(1);
+                        if (sn_more_w) begin
+                            walk_s <= sn_next_w;
+                            state  <= ST_Q_WALK_RD;
+                        end else begin
+                            state  <= ST_ACK;
+                        end
                     end
                 end
 
