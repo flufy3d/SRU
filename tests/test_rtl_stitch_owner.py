@@ -5,9 +5,10 @@
 1. 用例登记：三个用例的顶层、默认条数、源文件都在；字段表与测试平台一致。
 2. 纯 Python（200x150 的近景茶壶，不到 1 秒）：导出的查询与应答自洽——应答条数
    等于 Σ(n + 1)、每个查询的 t 从 0 到 n 且只有最后一条 last、非笼顶点查询数与命中
-   数大于 0；`owner_stream.edge_lookups` 的命中与期望列一致。
+   数大于 0；同一个面片第二个及以后子片的查询、夹在提交顺序中间的被剔除面片都存在；
+   `owner_stream.edge_lookups` 的命中与期望列一致。
 3. 需要 Questa 的仿真（`SRU_RTL_SIM` 不是 `all`、没有仿真器或仿真器正忙就跳过）：
-   `stitch_owner_teapot` 跑一个小规模前缀，退出码 0。
+   `stitch_owner_split` 跑一个包含被剔除面片与第二个子片查询的小规模前缀，退出码 0。
 """
 
 from __future__ import annotations
@@ -72,6 +73,12 @@ def test_export_has_queries_and_hits(small):
     assert stats["max_pieces"] >= 2
     assert stats["triangles"] > 0
     assert stats["responses"] > stats["queries"]
+    # 同一个面片拆成多个子片、第二个及以后的子片也有查询（否则测不到空闲判定的死锁）
+    assert stats["second_sub_queries"] > 0
+    assert stats["second_sub_patches"] > 0
+    # 面片信息流里有被剔除的面片，而且夹在提交顺序中间
+    assert stats["culled"] > 0
+    assert stats["culled_mid"] > 0
 
 
 def test_export_response_stream_self_consistent(small):
@@ -114,14 +121,28 @@ def test_export_triangle_stream_matches_stitch_top(small):
     assert outs[0].arg == "out"
     assert outs[0].mode == "sorted"
     assert len(outs[0].columns["keep"]) == stats["triangles"]
-    # 顶点流 / 面片信息流与 stitch_top 的导出走同一个函数：字段表相同、条数相同
+    # 顶点流 / 面片信息流与 stitch_top 的导出走同一个函数：字段表相同、条数相同。
+    # pi 流末尾多一位 culled（被剔除的面片 = 1）。
     ref_ins, _ref_outs, ref_stats = _st.build_streams(
         "teapot_close", (0.0, 1.2, 2.0), (0.0, 0.0, 0.0), WIDTH, HEIGHT, 0, "ref")
     assert [s.arg for s in ins[:2]] == [s.arg for s in ref_ins]
-    for s_ref, s_got in zip(ref_ins, ins[:2]):
-        assert [f.name for f in s_ref.fields] == [f.name for f in s_got.fields]
-        for name in s_ref.columns:
-            assert np.array_equal(s_ref.columns[name], s_got.columns[name])
+    ref_pi, ref_in = ref_ins
+    got_pi, got_in = ins[0], ins[1]
+
+    ref_names = [f.name for f in ref_pi.fields]
+    got_names = [f.name for f in got_pi.fields]
+    assert got_names[:len(ref_names)] == ref_names
+    assert got_names[len(ref_names):] == ["culled"]
+    for name in ref_pi.columns:
+        assert np.array_equal(np.asarray(ref_pi.columns[name]),
+                              np.asarray(got_pi.columns[name]))
+    assert set(np.unique(np.asarray(got_pi.columns["culled"])).tolist()) <= {0, 1}
+    assert int(np.sum(got_pi.columns["culled"])) == stats["culled"]
+
+    assert [f.name for f in ref_in.fields] == [f.name for f in got_in.fields]
+    for name in ref_in.columns:
+        assert np.array_equal(np.asarray(ref_in.columns[name]),
+                              np.asarray(got_in.columns[name]))
     assert ref_stats["triangles"] == stats["triangles"]
     for name, col in outs[0].columns.items():
         # stitch_top 的期望流与这里逐位相同（查询不改变三角形）
@@ -142,7 +163,7 @@ def stitch_owner_run():
             pass
     except Q.QuestaBusy:
         pytest.skip("Questa 正忙")
-    return rtl_sim.run_case("stitch_owner_teapot", n=8, seed=1, bp=50, wait_s=0)
+    return rtl_sim.run_case("stitch_owner_split", n=40, seed=1, bp=50, wait_s=0)
 
 
 def test_stitch_owner_sim(stitch_owner_run):

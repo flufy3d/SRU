@@ -13,8 +13,9 @@
   x / y / d / dvalid 全 0。
 
 输入：
-- `pi` / `in` 两路与 `stitch_top_*` 完全相同（直接复用 `cases_stitch_top.build_streams`
-  的导出，顶点位置不改）。
+- `pi` / `in` 两路与 `stitch_top_*` 相同（直接复用 `cases_stitch_top.build_streams`
+  的导出，顶点位置不改）。`pi` 末尾多一位 `culled`（`prep.accepted` 取反），测试平台
+  把它接到 DUT 的 `pi_culled`，覆盖「面片信息流里夹着被剔除的面片」。
 - `q` 一路：每条查询一条记录。
     before 32  在第几条 `in` 记录**之前**发这条查询（= 这个子片第一个顶点的下标）
     eid    16  边号（15 位地址的上限见 sru_stitch_dir）
@@ -25,13 +26,14 @@
 - 期望输出 `or` 一路（逐条按顺序比较）：
     t 5、hit 1、x 20 有符号、y 20 有符号、d 28、dvalid 1、last 1
 
-测试平台 `tb_stitch_owner` 在每个子片的第一个顶点之前停住顶点流，等 DUT 的 busy
-连续 4 拍为低，把这个子片的查询一条接一条发出去（上一条的 or_last 收到后再发下一条），
-全部应答收完再放这个子片的顶点。面片信息流按「刚好在这个面片的顶点之前」推，
-这样查询时面片信息 FIFO 是空的（DUT 的 busy 包含它）。
+测试平台 `tb_stitch_owner` 在每个子片的第一个顶点之前停住顶点流，等 DUT 的
+`oq_ready` 连续 3 拍为高（此时这个子片的第一个顶点还没发出去），把这个子片的查询
+一条接一条发出去（上一条的 or_last 收到后再发下一条），全部应答收完再放这个子片的
+顶点。`oq_ready` 不看截取单元的 busy，所以同一个面片的第二个及以后的子片也能查询；
+`stitch_owner_split` 里这样的查询有 188 条（见运行时的打印）。
 
 三个用例：茶壶、圆环、近景茶壶（`teapot_close`，同一面片拆成多个子片、一条边上
-同时挂到 11 片的那个机位）。
+同时挂到 11 片、还有两个被剔除的面片夹在提交顺序中间的那个机位）。
 
 跑法：
 
@@ -56,6 +58,9 @@ WIDTH, HEIGHT = 800, 600
 _SOURCE_Q = ("sru.core.owner_stream.edge_lookups 的查询列表（每个子片、每条面片边界边一条）")
 _SOURCE_OR = ("sru.core.owner_stream.edge_lookups 的 hit：命中取 prep 里那个顶点的 "
               "x / y / d / dvalid")
+
+# pi 流：与 cases_edge_capture 相同，末尾多一位 culled（被剔除的面片置 1）。
+PI_FIELDS = list(_ec.PI_FIELDS) + [Field("culled", 1, False)]
 
 # 查询记录
 Q_FIELDS = [
@@ -111,8 +116,12 @@ def _query_tables(prep, table):
 
     subs = prep.subs
     before = []
+    first_rank = {}
     acc = 0
-    for s in subs:
+    for r, s in enumerate(subs):
+        o = int(s["orig"])
+        if o not in first_rank:
+            first_rank[o] = r
         before.append(acc)
         acc += _vert_count(s)
 
@@ -130,8 +139,15 @@ def _query_tables(prep, table):
     or_cols = {f.name: [] for f in OR_FIELDS}
     n_lookups = 0
     n_hits = 0
+    n_second = 0
+    n_second_patch = set()
     for rank, qs in enumerate(lookups):
         b = before[rank]
+        o = int(subs[rank]["orig"])
+        if rank != first_rank[o]:
+            n_second += len(qs)
+            if qs:
+                n_second_patch.add(o)
         for q in qs:
             e = int(q["E"])
             n = int(q["n"])
@@ -180,6 +196,8 @@ def _query_tables(prep, table):
         "hits": n_hits,
         "max_pieces": int(q_stats.get("max_pieces_on_edge", 0)),
         "pieces_scanned": int(q_stats.get("pieces_scanned", 0)),
+        "second_sub_queries": n_second,
+        "second_sub_patches": len(n_second_patch),
     }
     return q_cols, or_cols, stats
 
@@ -200,10 +218,25 @@ def build_streams(scene_name: str, eye, target, width: int = WIDTH,
 
     # 查询的期望值：同一份 prep + 边表；prep.subs 截到同样的前缀
     prep, order, table = _ec._scene_prep(scene_fn, eye, target, width, height)
-    _chosen, n_subs = _ec._chosen_patches(prep, order, limit)
+    chosen, n_subs = _ec._chosen_patches(prep, order, limit)
     p2 = copy.copy(prep)
     p2.subs = prep.subs[:n_subs]
     q_cols, or_cols, q_stats = _query_tables(p2, table)
+
+    # pi 流末尾加 culled（被剔除的面片置 1），测试平台接到 DUT 的 pi_culled
+    acc = np.asarray(prep.accepted, dtype=bool)
+    chosen = [int(o) for o in chosen]
+    pi_in = in_streams[0]
+    pi_cols = {k: np.asarray(v) for k, v in pi_in.columns.items()}
+    if pi_cols["pid"].tolist() != chosen:
+        raise AssertionError("pi 流的 pid 与 _chosen_patches 不一致")
+    pi_cols["culled"] = np.asarray([0 if acc[o] else 1 for o in chosen],
+                                   dtype=np.int64)
+    in_streams = [Stream(arg="pi", fields=list(PI_FIELDS), columns=pi_cols,
+                         source=pi_in.source)] + list(in_streams[1:])
+    n_culled = int(sum(1 for o in chosen if not acc[o]))
+    culled_mid = int(sum(1 for k, o in enumerate(chosen)
+                         if not acc[o] and k + 1 < len(chosen)))
 
     n_in = int(in_streams[1].columns["pid"].size)
     if q_stats["verts"] != n_in:
@@ -215,7 +248,9 @@ def build_streams(scene_name: str, eye, target, width: int = WIDTH,
     print(f"{tag} 查询向量：子片 {n_subs}，查询 {q_stats['queries']}，"
           f"应答 {q_stats['responses']}（非笼顶点 {q_stats['lookups']}，命中 "
           f"{q_stats['hits']}），扫过接口片 {q_stats['pieces_scanned']}，"
-          f"一条边上最多 {q_stats['max_pieces']} 片；"
+          f"一条边上最多 {q_stats['max_pieces']} 片；同一面片第二个及以后子片的查询 "
+          f"{q_stats['second_sub_queries']} 条（{q_stats['second_sub_patches']} 个面片）；"
+          f"被剔除面片 {n_culled}（夹在中间 {culled_mid}）；"
           f"缝合三角形 {stats['triangles']}，输入顶点 {n_in}", flush=True)
 
     q_stream = Stream(arg="q", fields=list(Q_FIELDS), columns=q_cols,
@@ -226,6 +261,8 @@ def build_streams(scene_name: str, eye, target, width: int = WIDTH,
     out_stats = dict(stats)
     out_stats.update(q_stats)
     out_stats["subs"] = n_subs
+    out_stats["culled"] = n_culled
+    out_stats["culled_mid"] = culled_mid
     return in_streams + [q_stream], out_streams + [or_stream], out_stats
 
 
@@ -234,8 +271,14 @@ def _export_for(scene_name: str, eye, target, label: str):
         n = int(params["n"])
         if n < 0:
             raise ValueError(f"n 不能为负：{n}")
-        ins, outs, _stats = build_streams(scene_name, eye, target,
-                                          WIDTH, HEIGHT, n, label)
+        ins, outs, stats = build_streams(scene_name, eye, target,
+                                         WIDTH, HEIGHT, n, label)
+        if scene_name == "teapot_close" and n == 0:
+            # 这个机位必须覆盖两种死锁/时序情况，否则用例失去意义
+            if stats["second_sub_queries"] == 0:
+                raise ValueError("近景茶壶用例里没有第二个及以后子片的查询")
+            if stats["culled_mid"] == 0:
+                raise ValueError("近景茶壶用例里没有被剔除面片夹在提交顺序中间")
         return ins, outs
     return _run
 

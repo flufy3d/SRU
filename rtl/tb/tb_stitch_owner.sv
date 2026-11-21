@@ -9,11 +9,13 @@
 //   out（缝合三角形，与 tb_stitch_top 相同）、
 //   or （查询应答：n + 1 条，逐条按顺序比较）。
 //
-// 查询时机：每个子片的第一个顶点之前停住顶点流，等 DUT 的 busy 连续 4 拍为低，
-// 把这个子片的查询一条接一条发出去（上一条的 or_last 收到后再发下一条），全部应答
-// 收完再放这个子片的顶点。DUT 的 busy 包含截取单元的面片信息 FIFO，所以这里的面片
-// 信息流**不预灌**：只在某个面片的第一个顶点要放出去之前，把它（以及夹在中间的被
-// 剔除面片）的 pi 记录推给截取单元。这样查询发生时 pi FIFO 是空的。
+// 查询时机：每个子片的第一个顶点之前停住顶点流，等 DUT 的 `oq_ready` 连续 3 拍为高
+// （以及这个子片的第一个顶点还没发出去），把这个子片的查询一条接一条发出去
+// （上一条的 or_last 收到后再发下一条），全部应答收完再放这个子片的顶点。
+// `oq_ready` 只看“没有待处理的接口片工作”，不看截取单元的 busy（它包含 cap_open
+// 与面片信息 FIFO 非空），所以同一个面片的第二个及以后的子片也能查询。
+//
+// 面片信息流与 tb_stitch_top 一样预灌（多带一位 culled：被剔除的面片置 1）。
 //
 // 结束时打印 queries / lookups / hits / query_cycles 与三角形统计。lookups 只数
 // 非笼顶点（num = 0 或 2^E 的应答不查，与 owner_stream 的 edge_lookups 统计相同）。
@@ -122,7 +124,7 @@ module tb_stitch_owner_core #(
     // ---------------------------------------------------------------- 输入流
 
     logic              pi_valid;
-    logic              pi_src_ready;
+    logic              pi_ready;
     logic [PI_RW-1:0]  pi_data;
     logic              pi_done;
 
@@ -130,7 +132,7 @@ module tb_stitch_owner_core #(
         .clk   (clk),
         .rst   (rst),
         .valid (pi_valid),
-        .ready (pi_src_ready),
+        .ready (pi_ready),
         .data  (pi_data),
         .done  (pi_done)
     );
@@ -167,8 +169,6 @@ module tb_stitch_owner_core #(
 
     logic              v_ready;
     logic              v_enable;
-    logic              pi_dut_ready;
-    logic              pi_dut_valid;
     logic              busy;
     logic              m_valid;
     logic              m_ready;
@@ -209,8 +209,8 @@ module tb_stitch_owner_core #(
     sru_stitch #(.SLOTS(SLOTS)) dut (
         .clk        (clk),
         .rst        (rst),
-        .pi_valid   (pi_dut_valid),
-        .pi_ready   (pi_dut_ready),
+        .pi_valid   (pi_valid),
+        .pi_ready   (pi_ready),
         .pi_pid     (pi_data[PI_PID_LSB    +: PI_PID_W]),
         .pi_eid     ({pi_data[PI_EID3_LSB  +: PI_EID3_W],
                       pi_data[PI_EID2_LSB  +: PI_EID2_W],
@@ -221,7 +221,7 @@ module tb_stitch_owner_core #(
                       pi_data[PI_COUNT2_LSB +: PI_COUNT2_W],
                       pi_data[PI_COUNT1_LSB +: PI_COUNT1_W],
                       pi_data[PI_COUNT0_LSB +: PI_COUNT0_W]}),
-        .pi_culled  (1'b0),
+        .pi_culled  (pi_data[PI_CULLED_LSB +: PI_CULLED_W]),
         .v_valid    (src_valid && v_enable),
         .v_ready    (v_ready),
         .v_pid      (src_data[IN_PID_LSB  +: IN_PID_W]),
@@ -279,25 +279,19 @@ module tb_stitch_owner_core #(
         .st_frame   (st_frame)
     );
 
-    // ---------------------------------------------------------------- 顶点流 / 面片信息流 / 查询的闸门
+    // ---------------------------------------------------------------- 顶点流 / 查询的闸门
 
     localparam logic [2:0]
-        W_INIT   = 3'd0,     // 等 frame_start 的应答
-        W_RUN    = 3'd1,     // 顶点流 / 面片信息流正常走
-        W_LOADPI = 3'd2,     // 推这个面片的 pi 记录
-        W_WAIT   = 3'd3,     // 等 busy 连续 4 拍为低
-        W_ISSUE  = 3'd4,     // 发 oq_valid
-        W_RESP   = 3'd5;     // 收应答，直到 or_last
+        W_INIT  = 3'd0,     // 等 frame_start 的应答
+        W_RUN   = 3'd1,     // 顶点流正常走
+        W_WAIT  = 3'd2,     // 等 oq_ready 连续 3 拍为高
+        W_ISSUE = 3'd3,     // 发 oq_valid
+        W_RESP  = 3'd4;     // 收应答，直到 or_last
 
     logic [2:0]      w_state;
     logic            started;
     logic [31:0]     v_sent;         // in 流已经交给 DUT 的顶点数
-    logic            v_any;
-    logic [13:0]     cur_pid;        // 上一个发出去的顶点的面片号
-    logic [13:0]     pi_loaded_pid;  // 已经推给截取单元的那个面片号
-    logic            pi_any_loaded;
-    logic [13:0]     pi_target;
-    logic [3:0]      busy_lo;
+    logic [1:0]      ready_cnt;      // oq_ready 连续为高的拍数
 
     // 查询
     logic [15:0]     qi_eid;
@@ -309,28 +303,14 @@ module tb_stitch_owner_core #(
     logic            q_outstanding;
     logic [31:0]     n_queries, n_responses, n_lookups, n_hits, query_cycles;
 
-    wire logic [13:0] src_pid    = src_data[IN_PID_LSB +: IN_PID_W];
     wire logic [31:0] q_before_w = q_data[Q_BEFORE_LSB +: Q_BEFORE_W];
-    wire logic [13:0] pi_head_pid = pi_data[PI_PID_LSB +: PI_PID_W];
-
-    // 下一个顶点是新面片的第一个：等它的 pi 记录推完再放。
-    wire logic patch_start = src_valid && (!v_any || (src_pid != cur_pid))
-                           && (!pi_any_loaded || (src_pid != pi_loaded_pid));
 
     // 查询流必须已经知道下一条（或已经到底），否则不放到边界的顶点。
     wire logic q_known = q_valid || q_done;
     wire logic q_gate  = q_valid && (q_before_w <= v_sent);
 
-    assign v_enable  = started && (w_state == W_RUN) && q_known && !q_gate && !patch_start;
+    assign v_enable  = started && (w_state == W_RUN) && q_known && !q_gate;
     assign src_ready = v_ready && v_enable;
-
-    // pi 源：装载面片时按提交顺序一直推，直到推的这条就是目标面片；顶点发完后把
-    // 其余的（尾部被剔除的面片）推完。面片号不按数值大小排（提交顺序是 depth_bucket_order），
-    // 所以这里只能按流的顺序比对相等，不能比大小。
-    wire logic pi_enable = (w_state == W_LOADPI) ? 1'b1 : (src_done && !pi_done);
-    wire logic pi_load   = pi_valid && pi_enable && pi_dut_ready;
-    assign pi_dut_valid  = pi_valid && pi_enable;
-    assign pi_src_ready  = pi_dut_ready && pi_enable;
 
     // 查询源：一条查询的应答收完（or_last 握手）才收下一条。
     assign q_ready = (w_state == W_RESP) && or_valid && or_ready && or_last;
@@ -361,16 +341,11 @@ module tb_stitch_owner_core #(
         if (rst) begin
             w_state      <= W_INIT;
             v_sent       <= '0;
-            v_any        <= 1'b0;
-            cur_pid      <= '0;
-            pi_loaded_pid<= '0;
-            pi_any_loaded<= 1'b0;
-            pi_target    <= '0;
-            busy_lo      <= '0;
+            ready_cnt    <= '0;
             qi_eid       <= '0;
             qi_e         <= '0;
             qi_num0      <= '0;
-            qi_flip      <= 1'b0;
+            qi_flip      <= '0;
             qi_n         <= '0;
             qi_n0        <= '0;
             q_outstanding<= 1'b0;
@@ -381,11 +356,7 @@ module tb_stitch_owner_core #(
             query_cycles <= '0;
         end else begin
             // ---- 顶点流计数 ----
-            if (src_valid && src_ready) begin
-                v_sent <= v_sent + 32'd1;
-                v_any  <= 1'b1;
-                cur_pid <= src_pid;
-            end
+            if (src_valid && src_ready) v_sent <= v_sent + 32'd1;
 
             // ---- 统计 ----
             if (q_outstanding) query_cycles <= query_cycles + 32'd1;
@@ -402,32 +373,23 @@ module tb_stitch_owner_core #(
                 end
 
                 W_RUN: begin
-                    if (q_gate) begin
-                        busy_lo <= '0;
-                        w_state <= W_WAIT;
-                    end else if (patch_start) begin
-                        pi_target <= src_pid;
-                        w_state   <= W_LOADPI;
-                    end
-                end
-
-                W_LOADPI: begin
-                    if (pi_done && !(pi_valid && (pi_head_pid == pi_target))) begin
-                        $display("TB_OWNER_PI_MISSING target=%0d", pi_target);
+                    if (q_valid && (q_before_w < v_sent)) begin
+                        // 这个子片的第一个顶点已经发出去了，查询来不及了
+                        $display("TB_OWNER_Q_LATE before=%0d sent=%0d",
+                                 q_before_w, v_sent);
                         $fatal(1);
                     end
-                    if (pi_load && (pi_head_pid == pi_target)) begin
-                        pi_loaded_pid <= pi_target;
-                        pi_any_loaded <= 1'b1;
-                        w_state       <= W_RUN;
+                    if (q_gate) begin
+                        ready_cnt <= '0;
+                        w_state   <= W_WAIT;
                     end
                 end
 
                 W_WAIT: begin
-                    if (busy) begin
-                        busy_lo <= '0;
-                    end else if (busy_lo == 4'd3) begin
-                        // 第 4 拍也是低：锁存这条查询
+                    if (!oq_ready) begin
+                        ready_cnt <= '0;
+                    end else if (ready_cnt == 2'd2) begin
+                        // oq_ready 连续 3 拍为高：锁存这条查询
                         qi_eid  <= oq_eid_next;
                         qi_e    <= oq_e_next;
                         qi_num0 <= oq_num0_next;
@@ -436,7 +398,7 @@ module tb_stitch_owner_core #(
                         qi_n0   <= oq_n0_next;
                         w_state <= W_ISSUE;
                     end else begin
-                        busy_lo <= busy_lo + 4'd1;
+                        ready_cnt <= ready_cnt + 2'd1;
                     end
                 end
 

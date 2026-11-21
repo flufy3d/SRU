@@ -51,9 +51,13 @@
 //       qbase + (off >> sh)，输出那条记录的 x / y / d / dvalid，hit = 1，不再看后面的 q。
 //   响应口 or_* 一条应答一拍（valid 拉高后保持到握手、数据不变；valid 不组合依赖 ready）。
 //   or_last 在 t = n 那条上为高。没有命中时 or_x / or_y / or_d / or_dvalid 全 0。
-//   oq_ready 只在单元完全空闲时为高：顶层状态机 IDLE、截取单元与目录都不忙、配对 FIFO
-//   空、没有一对在出、输出级空、没有待处理的 frame_start。收下查询后 busy 一直为高，
-//   直到最后一条应答被收走。调用方只在空闲时查询，所以查询不会和接口片事件交错。
+//   oq_ready 只在没有待处理的接口片工作时为高：顶层状态机 IDLE、没有待处理的
+//   frame_start、目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有
+//   待出的东西（sru_edge_capture 的 quiet：两套边缓冲都空闲、工作队列空、记录 FIFO
+//   空、生成器空闲、m_valid = 0）。**不看**截取单元的 busy（它包含 cap_open 与面片
+//   信息 FIFO 非空，帧中间几乎不会落下，那样第二个子片就永远查不了）。
+//   收下查询后 busy 一直为高，直到最后一条应答被收走；查询期间不取截取单元的记录
+//   （cap_m_ready 压住），被剔除面片自己生成的 PATCH_DONE 会等到查询结束再送出。
 //   查询只用移位、加法、减法、按位与：没有除法器，也没有乘法器。
 //   一条边上最多同时挂 12 片，小表按 16 项建（QDEPTH，多出的部分是设计错误，断言会抓）。
 //
@@ -64,9 +68,10 @@
 //   没有查询时本层的行为与拍数逐拍不变（新逻辑只在 t_state = T_QEV / T_QCOLL / T_QSCAN
 //   或 oq_valid = 1 时起作用）。
 // 实测（2026-11-21，Questa 2024.1，bp = 50，800x600，三个 `stitch_owner_*` 用例）：
-//   茶壶 219 条查询 / 2 185 条应答（1 961 次非笼顶点查询、1 007 次命中）、查询占 10 691 拍；
-//   圆环 4 608 / 17 332（8 116 / 3 890）、查询占 88 550 拍；
-//   近景茶壶 254 / 2 698（2 490 / 1 232）、查询占 14 714 拍（一条边上最多 11 片）。
+//   茶壶 219 条查询 / 2 185 条应答（1 961 次非笼顶点查询、1 007 次命中）、查询占 10 816 拍；
+//   圆环 4 608 / 17 332（8 116 / 3 890）、查询占 88 582 拍；
+//   近景茶壶 254 / 2 698（2 490 / 1 232）、查询占 14 564 拍（一条边上最多 11 片；
+//   同一面片第二个及以后子片的查询 188 条，被剔除面片 2 个夹在提交顺序中间）。
 //
 // 输出记录（与 sru_quad_front 的微四边形流同格式，角点 k 在 [k*W +: W]）：
 //   角点顺序 {apex, a, b, apex}；keep = 三个顶点的 dvalid 都为真；
@@ -337,6 +342,7 @@ module sru_stitch #(
     logic [4:0]       cap_m_t;
     logic [VW-1:0]    cap_m_vtx;
     logic             cap_busy;
+    logic             cap_quiet;
     logic             cap_err_pi;
 
     sru_edge_capture #(.PIQ(PIQ)) u_cap (
@@ -367,6 +373,7 @@ module sru_stitch #(
         .v_n      (v_n),
         .flush    (flush),
         .busy     (cap_busy),
+        .quiet    (cap_quiet),
         .m_valid  (cap_m_valid),
         .m_ready  (cap_m_ready),
         .m_rec    (cap_m_rec),
@@ -513,6 +520,9 @@ module sru_stitch #(
     // 目录的输出只有当配对 FIFO 有位置时才收；应答（rec = 1）永远能收。
     // 查询期间（T_QEV / T_QCOLL）目录的配对记录是查询列表，全部收进本层的小表。
     wire logic dir_q_mode = (t_state == T_QEV) || (t_state == T_QCOLL);
+    // 查询从发事件到最后一条应答收走的整段时间：这段时间不取截取单元的记录。
+    wire logic q_active   = (t_state == T_QEV) || (t_state == T_QCOLL) ||
+                            (t_state == T_QSCAN);
     assign dir_m_ready = dir_q_mode ? 1'b1 : (!pairq_full || dir_m_rec);
 
     wire logic dir_ack  = dir_m_valid && dir_m_ready &&  dir_m_rec;
@@ -688,10 +698,13 @@ module sru_stitch #(
     // 本拍发起属性存储器读（数据下一拍到 attr_q），只在扫描状态、命中时。
     wire logic q_take_read = (t_state == T_QSCAN) && (q_sub == QS_SCAN) && q_match_w;
 
-    // 查询口只在整层完全空闲时收：没有任何在途的接口片 / 配对 / 输出 / frame_start。
-    assign oq_ready = (t_state == T_IDLE) && !frame_req && !cap_busy && !dir_busy
+    // 查询口只在没有待处理的接口片工作收：顶层 IDLE、没有待处理的 frame_start、
+    // 目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有待出的东西
+    // （quiet：两套边缓冲空闲、工作队列 / 记录 FIFO 空、生成器空闲、m_valid = 0）。
+    // 不看截取单元的 busy（它包含 cap_open 与面片信息 FIFO 非空，帧中间几乎不会落下）。
+    assign oq_ready = (t_state == T_IDLE) && !frame_req && !dir_busy
                     && (pairq_cnt == '0) && !pair_active && (o_state == O_IDLE)
-                    && !or_valid_r;
+                    && cap_quiet && !or_valid_r;
 
     assign or_valid  = or_valid_r;
     assign or_t      = or_t_r;
@@ -705,8 +718,9 @@ module sru_stitch #(
     // ---------------------------------------------------------------- 截取单元握手 / 顶点写入
 
     // T_IDLE 只在不处理 frame_start 时收记录；T_VERT 一直在收顶点记录。
-    assign cap_m_ready = (t_state == T_VERT) ||
-                         ((t_state == T_IDLE) && !frame_req);
+    // 查询期间（T_QEV / T_QCOLL / T_QSCAN）不取截取单元的记录，两者不交错。
+    assign cap_m_ready = ((t_state == T_VERT) ||
+                          ((t_state == T_IDLE) && !frame_req)) && !q_active;
 
     wire logic cap_take = cap_m_valid && cap_m_ready;
 

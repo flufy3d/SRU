@@ -71,6 +71,14 @@
 //
 // 同步高有效复位；valid 不组合依赖同一通道的 ready；没有除法器；没有 DSP 乘法器
 // （u/v 的乘 2^k 用移位；槽位乘 16 / 3 是常数移位加；其余只有 PIQ / WQ / RFQ 的比较）。
+//
+// busy 与 quiet 的区别（2026-11-21）：busy 是「有在途的东西」，包含 cap_open（一个
+// 面片的第一个顶点到达后一直为高，直到下一个面片的顶点到达或 flush）与面片信息 FIFO
+// 非空；quiet 只表示「没有待出的东西」：两套边缓冲都是 BS_FREE（没有子片正在收、
+// 也没有子片等着出）、工作队列空、记录 FIFO 空、生成器空闲、m_valid = 0。
+// 缝合单元的查询口用 quiet（不看 cap_open / pi_cnt），因为面片信息总是先于顶点到达，
+// 帧中间 busy 几乎不会落下。quiet = 1 时被剔除的面片（pi_culled）也不会自己出
+// PATCH_DONE（那种情况生成器 / 工作队列会动），所以查询期间把 m_ready 压住就不会交错。
 
 module sru_edge_capture #(
     parameter int PIQ = 64,          // 面片信息 FIFO 深度
@@ -100,7 +108,8 @@ module sru_edge_capture #(
     input  wire logic            v_dvalid,
     input  wire logic [47:0]     v_n,
     input  wire logic            flush,       // 单拍：这一帧不会再有顶点
-    output logic                 busy,
+    output logic                 busy,        // 有在途的东西（含 cap_open / 面片信息 FIFO 非空）
+    output logic                 quiet,       // 没有待出的东西（给缝合单元的查询口用，见模块头）
     // 输出流
     output logic                 m_valid,
     input  wire logic            m_ready,
@@ -763,6 +772,11 @@ module sru_edge_capture #(
     assign busy = cap_open | (pi_cnt != '0) | (wq_cnt != '0) | (rf_cnt != '0)
                 | (g_state != G_IDLE) | (bank_state[0] != BS_FREE)
                 | (bank_state[1] != BS_FREE) | err_pi_r;
+    // 没有待出的东西：两套边缓冲都空闲、工作队列 / 记录 FIFO 空、生成器空闲、
+    // m_valid = 0。不看 cap_open 与 pi_cnt（面片信息可以提前躺着）。
+    assign quiet = (bank_state[0] == BS_FREE) && (bank_state[1] == BS_FREE)
+                 && (wq_cnt == '0) && (rf_cnt == '0) && (g_state == G_IDLE)
+                 && !m_valid;
     assign err_pi = err_pi_r;
 
     // synthesis translate_off
