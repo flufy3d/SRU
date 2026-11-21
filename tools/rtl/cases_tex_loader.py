@@ -1,27 +1,30 @@
 #!/usr/bin/env python
 """贴图装载单元 `sru_tex_loader` 的仿真用例。
 
-两个用例：
+三个用例：
 
-- `tex_loader_synth`：手工构造的小假资产（`_SynthAsset`，64 片）：位移与颜色
-  等级 0..6 都出现，三种常数标志的 8 种组合都出现，`base` 取非零值。默认 400 个
-  请求：面片号随机，并固定插入连续相同的、同一目录字里相邻的、跨目录字的请求；
-  三路 `want` 随机（含全 0），中间插几次 `frame_start`。等级 6 的颜色块（128 字、
-  两条命令）与等级 6 的位移块（64 字）都有专门的请求。
-- `tex_loader_asset`：正式资产 `tmp/m41_shade.sru`，映像 `build_image(asset, base=0)`。
-  默认 300 个请求：一段连续的面片号（模拟按片顺序）加一些随机的；
-  `want_disp = want_color = 1`、`want_alpha = 0`。资产不在时导出报清楚的错。
+- `tex_loader_synth`：手工构造的小假资产（`_SynthAsset`，64 片）**带共享边数据**：
+  位移与颜色等级 0..6 都出现，三种常数标志的 8 种组合都出现，`base` 取非零值。
+  默认 400 个请求：面片号随机，并固定插入连续相同的、同一目录字里相邻的、跨目录字
+  的请求；三路 `want` 随机（含全 0），中间插几次 `frame_start`。等级 6 的颜色块
+  （128 字、两条命令）与等级 6 的位移块（64 字）都有专门的请求。
+- `tex_loader_synth_noedge`：同一个假资产但不带共享边数据：每片的边界记录是
+  「四条边全无效、角点码值 128、步长全 1」，验证这条缺省路径。
+- `tex_loader_asset`：正式资产 `tmp/m41_shade.sru`，映像 `build_image(asset, base=0)`，
+  边界记录用它的共享边数据。默认 300 个请求：一段连续的面片号（模拟按片顺序）
+  加一些随机的；`want_disp = want_color = 1`、`want_alpha = 0`。资产不在时导出报清楚的错。
 
 期望值全部来自 `sru.asset.ddrimage.LoaderModel`（硬件照它实现）：读命令序列、
 信息记录、装载记录。映像按 512 位字写成 `img` 流，测试平台把它读进 512 位宽的
-存储器；`cfg` 流给 `base` 与 `dir_words`；`in` 流里 `start = 1` 的记录是
-`frame_start`（单拍清缓存）。
+存储器；`cfg` 流给 `base`、`dir_words` 与边界记录表第一个字的绝对地址
+`bnd_base`；`in` 流里 `start = 1` 的记录是 `frame_start`（单拍清缓存）。
 
 跑法：
 
     python -m tools.rtl_sim tex_loader_synth
     python -m tools.rtl_sim tex_loader_synth --seed 7 --bp 70
     python -m tools.rtl_sim tex_loader_synth --bp 0
+    python -m tools.rtl_sim tex_loader_synth_noedge
     python -m tools.rtl_sim tex_loader_asset
 """
 
@@ -44,6 +47,7 @@ SYNTH_SEED = 20261121
 CFG_FIELDS = [
     Field("base", 25, False),
     Field("dir_words", 25, False),
+    Field("bnd_base", 25, False),      # 边界记录表第一个字的绝对地址
 ]
 
 IMG_FIELDS = [
@@ -74,7 +78,7 @@ INFO_FIELDS = [
 ]
 
 LD_FIELDS = [
-    Field("kind", 2, False),       # 0 位移、1 alpha、2 颜色
+    Field("kind", 2, False),       # 0 位移、1 alpha、2 颜色、3 边界记录
     Field("word", 7, False),
     Field("data", 512, False),
     Field("last", 1, False),
@@ -89,7 +93,8 @@ _SOURCES = [
     "rtl/tb/tb_tex_loader.sv",
 ]
 
-_SRC_CFG = "sru.asset.ddrimage.build_image(..., base=...)[1] 的 base / dir_words"
+_SRC_CFG = ("sru.asset.ddrimage.build_image(..., base=...)[1] 的 base / dir_words / "
+            "base + bnd_word0")
 _SRC_IMG = "sru.asset.ddrimage.build_image 的映像按 512 位字拆开"
 _SRC_IN = "tools.rtl.cases_tex_loader（合成请求 / 正式资产按片顺序 + 随机）"
 _SRC_CMD = "sru.asset.ddrimage.LoaderModel.load 的 cmds"
@@ -99,15 +104,44 @@ _SRC_LD = "sru.asset.ddrimage.LoaderModel.load 的 loads"
 
 # --------------------------------------------------------------------------- 假资产
 
+def _synth_disp_edge(seed: int = SYNTH_SEED):
+    """假资产的共享边块（字段同 `sru/core/dispedge.py`，值随机）。
+
+    边列长度 1/2/4/8/16 都出现；边号有负数（无共享边）和被钉住的边（无效），
+    所以每片的四条边里有有效的、也有走「128 / 步长 1」的。
+    """
+    rng = np.random.default_rng(int(seed) ^ 0x5BD1E995)
+    P = SYNTH_PATCHES
+    n_edges = 3 * P
+    edge_len = np.array([1, 2, 4, 8, 16], dtype=np.int64)[
+        rng.integers(0, 5, n_edges)]
+    eid = rng.integers(0, n_edges, (P, 4), dtype=np.int64)
+    eid[rng.integers(0, 2, (P, 4)) == 0] = -1          # 约一半的边没有共享边
+    pinned = rng.integers(0, 16, (P, 4)) == 0          # 少量钉住的边
+    vid = np.arange(4 * P, dtype=np.int64).reshape(P, 4)
+    return {
+        "patch_edge_id": eid,
+        "patch_edge_flip": rng.integers(0, 2, (P, 4)) == 1,
+        "patch_edge_pinned": pinned,
+        "patch_corner_vid": vid,
+        "edge_cols": rng.integers(0, 256, (n_edges, 16), dtype=np.uint8),
+        "edge_len": edge_len,
+        "edge_step_q16": rng.integers(1, 5, n_edges, dtype=np.int64),
+        "vert_disp": rng.integers(0, 256, 4 * P, dtype=np.uint8),
+        "vert_step_q16": rng.integers(1, 3, 4 * P, dtype=np.int64),
+    }
+
+
 class _SynthAsset:
     """64 片的小假资产：等级 0..6、8 种常数标志组合都有。
 
     `flags = p % 8`，位移等级 `p % 7`，颜色等级 `(p // 3) % 7`。常数块按
     `tests/test_texfetch.py::FakeAsset` 的办法填成常数值（位移取低 8 位、颜色取
     低 16 位、alpha 恒 255），`build_image` 把值放进目录字段。
+    `shared_edge=False` 时没有 `disp_edge`（边界记录走缺省的全无效记录）。
     """
 
-    def __init__(self, seed: int = SYNTH_SEED):
+    def __init__(self, seed: int = SYNTH_SEED, shared_edge: bool = True):
         rng = np.random.default_rng(seed)
         p = np.arange(SYNTH_PATCHES, dtype=np.int64)
         self.num_patches = SYNTH_PATCHES
@@ -137,16 +171,18 @@ class _SynthAsset:
                 (np.full(Lc * Lc, 255, np.uint8) if (f & 4) else
                  rng.integers(0, 256, Lc * Lc, dtype=np.uint8)).reshape(Lc, Lc))
         self.bake_color_mode = 1
+        if shared_edge:
+            self.disp_edge = _synth_disp_edge(seed)
 
     def level_log2_tables(self):
         return self.bake_level_log2, self.bake_disp_level_log2
 
 
-def synth_image(base: int = SYNTH_BASE):
+def synth_image(base: int = SYNTH_BASE, shared_edge: bool = True):
     """假资产的映像与 meta（同一个资产可在多个用例里复用）。"""
     from sru.asset.ddrimage import build_image
 
-    asset = _SynthAsset()
+    asset = _SynthAsset(shared_edge=shared_edge)
     image, meta = build_image(asset, base=int(base))
     return asset, image, meta
 
@@ -258,12 +294,14 @@ def _pack_events(events, model):
     return cmd_cols, info_cols, ld_cols, stats
 
 
-def _streams(base: int, dir_words: int, image: bytes, events, model, label: str):
+def _streams(base: int, dir_words: int, bnd_base: int, image: bytes, events,
+             model, label: str):
     cmd_cols, info_cols, ld_cols, st = _pack_events(events, model)
     ins = [
         Stream(arg="cfg", fields=list(CFG_FIELDS),
                columns={"base": np.array([base], dtype=np.int64),
-                        "dir_words": np.array([dir_words], dtype=np.int64)},
+                        "dir_words": np.array([dir_words], dtype=np.int64),
+                        "bnd_base": np.array([bnd_base], dtype=np.int64)},
                source=_SRC_CFG),
         Stream(arg="img", fields=list(IMG_FIELDS),
                columns={"data": _image_words(image)}, source=_SRC_IMG),
@@ -287,19 +325,26 @@ def _streams(base: int, dir_words: int, image: bytes, events, model, label: str)
     ]
     print(f"{label} 向量：{st['requests']} 个请求、{st['starts']} 次 frame_start、"
           f"读命令 {st['cmds']} 条（{st['words']} 字）、装载记录 {st['loads']} 条；"
-          f"base={base} dir_words={dir_words} 映像 {len(image) // 64} 字", flush=True)
+          f"base={base} dir_words={dir_words} bnd_base={bnd_base} "
+          f"映像 {len(image) // 64} 字", flush=True)
     return ins, exps
 
 
-def _synth_export(params: dict):
+def _synth_export(params: dict, shared_edge: bool = True):
     from sru.asset.ddrimage import LoaderModel
 
-    _asset, image, meta = synth_image()
+    _asset, image, meta = synth_image(shared_edge=shared_edge)
     n = int(params["n"])
     events = synth_events(n, int(params["seed"]))
     model = LoaderModel(image, meta)
-    return _streams(int(meta["base"]), int(meta["dir_words"]), image,
-                    events, model, "tex_loader_synth")
+    label = "tex_loader_synth" if shared_edge else "tex_loader_synth_noedge"
+    return _streams(int(meta["base"]), int(meta["dir_words"]),
+                    int(meta["base"]) + int(meta["bnd_word0"]), image,
+                    events, model, label)
+
+
+def _synth_noedge_export(params: dict):
+    return _synth_export(params, shared_edge=False)
 
 
 def _dir_pair(meta):
@@ -367,7 +412,9 @@ def _asset_export(params: dict):
         if pos < len(events):
             events.insert(pos, (1, 0, 0, 0, 0))
     model = LoaderModel(image, meta)
-    return _streams(0, int(meta["dir_words"]), image, events, model, "tex_loader_asset")
+    return _streams(0, int(meta["dir_words"]),
+                    int(meta["base"]) + int(meta["bnd_word0"]), image,
+                    events, model, "tex_loader_asset")
 
 
 # --------------------------------------------------------------------------- 登记
@@ -377,6 +424,14 @@ CASES["tex_loader_synth"] = Case(
     top="tb_tex_loader",
     sources=list(_SOURCES),
     export=_synth_export,
+    default_n=400,
+)
+
+CASES["tex_loader_synth_noedge"] = Case(
+    name="tex_loader_synth_noedge",
+    top="tb_tex_loader",
+    sources=list(_SOURCES),
+    export=_synth_noedge_export,
     default_n=400,
 )
 

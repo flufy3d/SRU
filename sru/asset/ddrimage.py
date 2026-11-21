@@ -14,7 +14,14 @@ DDR 读命令（`frame_read_trace`），以及给出映像大小与片上缓冲�
 |---:|---|
 | 0 | 面片目录：每片 16 字节、4 条一字，按面片号顺序 |
 | `ceil(16P/64)` | 位移步长表：每片 4 字节 `<i4`（`asset.bake_disp_step_q16`），16 条一字 |
-| 之后 | 贴图数据：按面片号顺序，每片依次 [位移块][颜色块][alpha 块] |
+| `bnd_word0 = dir_words + step_words` | 边界记录表：每片 128 字节（2 个字），按面片号顺序 |
+| `data_word0 = bnd_word0 + 2P` | 贴图数据：按面片号顺序，每片依次 [位移块][颜色块][alpha 块] |
+
+边界记录的内容与 `sru/core/dispedge.py` 的 `boundary_record` 相同：4 条边的边列
+样本、每条边的长度 / 方向位 / 有效位 / 步长、4 个角点的码值与步长。资产带共享边
+块（`textures.disp_edge_of(asset)` 不是 `None`）时直接用它打包；不带时每片写一条
+「四条边全部无效、四个角点码值 128、步长全 1」的记录，即金模型在没有共享边数据
+时「边界位移恒为 0」的行为。`read_boundary` 读回一条记录。
 
 - 三种块**各自**从字边界开始，不足补 0；规格是「一片一块」，块内行优先。
 - 位移块 `Ld×Ld` 个 1 字节码值；颜色块 `Lc×Lc` 个 RGB565，每个 2 字节小端；
@@ -47,14 +54,15 @@ from typing import Optional
 
 import numpy as np
 
-from ..core import texfetch
-from .textures import bake_bytes, level_tables
+from ..core import dispedge, texfetch
+from .textures import bake_bytes, disp_edge_of, level_tables
 
 WORD_BYTES = 64          # DDR 一字
 ADDR_BITS = 25           # 字地址位宽（每路 2 GiB）
 CMD_MAX_WORDS = 64       # 一条读命令 1..64 字
 REC_BYTES = 16           # 目录记录
 STEP_BYTES = 4           # 每片位移步长
+BND_BYTES = dispedge.NBYTES   # 每片边界记录
 
 FLAG_DISP_CONST = 1
 FLAG_COLOR_CONST = 2
@@ -83,6 +91,30 @@ def _patch_flags(asset, P: int) -> np.ndarray:
     return f
 
 
+def _default_boundary_records(P: int) -> np.ndarray:
+    """没有共享边数据时每片的边界记录：四条边全无效、角点码值 128、步长全 1。
+
+    字节布局照 `sru/core/dispedge.py` 模块头：边列 0..63、边标志 64..67、
+    边步长 68..71、角点码值 72..75、角点步长 76..79，其余 0。
+    """
+    rec = np.zeros((P, BND_BYTES), dtype=np.uint8)
+    rec[:, 68:72] = 1              # 边步长：无效边给 1
+    rec[:, 72:76] = dispedge.ZERO  # 角点码值 128
+    rec[:, 76:80] = 1              # 角点步长 1
+    return rec
+
+
+def _boundary_table(asset, P: int) -> np.ndarray:
+    """整张边界记录表 `(P, 128)` uint8，按面片号顺序。"""
+    de = disp_edge_of(asset)
+    if de is None:
+        return _default_boundary_records(P)
+    rec = np.asarray(dispedge.boundary_records(de), dtype=np.uint8)
+    if rec.shape != (P, BND_BYTES):
+        raise ValueError(f"边界记录形状 {rec.shape} 与面片数 {P} 不符")
+    return rec
+
+
 # ------------------------------------------------------------------ 建映像
 
 def build_image(asset, base: int = 0):
@@ -98,7 +130,8 @@ def build_image(asset, base: int = 0):
     if P == 0:
         return b"", {
             "base": int(base), "word_bytes": WORD_BYTES, "record_bytes": REC_BYTES,
-            "patches": 0, "dir_words": 0, "step_words": 0, "data_word0": 0,
+            "patches": 0, "dir_words": 0, "step_words": 0, "bnd_word0": 0,
+            "bnd_words": 0, "data_word0": 0,
             "words": 0, "bytes": 0,
             "disp_word": np.zeros(0, np.int64), "color_word": np.zeros(0, np.int64),
             "alpha_word": np.zeros(0, np.int64),
@@ -107,7 +140,8 @@ def build_image(asset, base: int = 0):
             "disp_level_log2": np.zeros(0, np.int64),
             "color_level_log2": np.zeros(0, np.int64),
             "flags": np.zeros(0, np.int64), "disp_step_q16": np.zeros(0, np.int64),
-            "sizes": {"dir_words": 0, "step_words": 0, "disp_words": 0,
+            "sizes": {"dir_words": 0, "step_words": 0, "bnd_words": 0,
+                      "disp_words": 0,
                       "color_words": 0, "alpha_words": 0, "total_words": 0,
                       "total_bytes": 0},
             "stats": {},
@@ -127,12 +161,17 @@ def build_image(asset, base: int = 0):
     step_bytes = _align(P * STEP_BYTES)
     dir_words = dir_bytes // WORD_BYTES
     step_words = step_bytes // WORD_BYTES
-    data_word0 = dir_words + step_words
+    bnd = _boundary_table(asset, P)
+    bnd_words = 2 * P                       # 每片 128 字节 = 2 个字，天然对齐
+    if bnd.nbytes != bnd_words * WORD_BYTES:
+        raise AssertionError("边界记录表的字数与逐片统计不一致")
+    bnd_word0 = dir_words + step_words
+    data_word0 = bnd_word0 + bnd_words
 
     # 第一遍：逐片按 [位移][颜色][alpha] 排字节偏移，每块起点对齐到字。
     off = np.full((P, 3), -1, dtype=np.int64)   # 字节偏移，-1 = 常数块
     blen = np.zeros((P, 3), dtype=np.int64)     # 块字节数（不含对齐）
-    cur = dir_bytes + step_bytes
+    cur = data_word0 * WORD_BYTES
     for p in range(P):
         f = int(flags[p])
         if not (f & FLAG_DISP_CONST):
@@ -188,6 +227,7 @@ def build_image(asset, base: int = 0):
             image[int(off[p, 2]):int(off[p, 2]) + a.size] = a.tobytes()
 
     image[step_off:step_off + 4 * P] = np.asarray(step, dtype="<i4").tobytes()
+    image[bnd_word0 * WORD_BYTES:bnd_word0 * WORD_BYTES + bnd.nbytes] = bnd.tobytes()
 
     # ---- 统计 ----
     block_words = np.where(off >= 0, (blen + WORD_BYTES - 1) // WORD_BYTES, 0)
@@ -211,6 +251,8 @@ def build_image(asset, base: int = 0):
         "patches": P,
         "dir_words": dir_words,
         "step_words": step_words,
+        "bnd_word0": bnd_word0,
+        "bnd_words": bnd_words,
         "data_word0": data_word0,
         "words": total_words,
         "bytes": total,
@@ -231,6 +273,7 @@ def build_image(asset, base: int = 0):
         "disp_step_q16": step.astype(np.int64),
         "sizes": {
             "dir_words": dir_words, "step_words": step_words,
+            "bnd_words": bnd_words,
             "disp_words": disp_words, "color_words": color_words,
             "alpha_words": alpha_words, "data_words": data_words,
             "total_words": total_words, "total_bytes": total,
@@ -242,6 +285,7 @@ def build_image(asset, base: int = 0):
             "bc1_expand_bytes": bc1_extra,
             "dir_bytes": dir_bytes,
             "step_bytes": step_bytes,
+            "bnd_bytes": bnd.nbytes,
             "total_bytes": total,
             "total_mb": total / 1e6,
         },
@@ -258,6 +302,7 @@ def image_report(meta: dict) -> dict:
         "patches": meta["patches"],
         "dir_words": s["dir_words"], "dir_bytes": s["dir_words"] * wb,
         "step_words": s["step_words"], "step_bytes": s["step_words"] * wb,
+        "bnd_words": s["bnd_words"], "bnd_bytes": s["bnd_words"] * wb,
         "disp_words": s["disp_words"], "disp_bytes": s["disp_words"] * wb,
         "color_words": s["color_words"], "color_bytes": s["color_words"] * wb,
         "alpha_words": s["alpha_words"], "alpha_bytes": s["alpha_words"] * wb,
@@ -313,6 +358,16 @@ def read_step_q16(image: bytes, meta: dict, patch: int) -> int:
     p = int(patch)
     off = int(meta["dir_words"]) * int(meta["word_bytes"]) + 4 * p
     return int(np.frombuffer(image, dtype="<i4", count=1, offset=off)[0])
+
+
+def read_boundary(image: bytes, meta: dict, patch: int) -> bytes:
+    """读回一片的 128 字节边界记录（布局见 `sru/core/dispedge.py` 模块头）。"""
+    p = int(patch)
+    P = int(meta["patches"])
+    if not 0 <= p < P:
+        raise IndexError(f"面片号越界 {p} / {P}")
+    off = int(meta["bnd_word0"]) * int(meta["word_bytes"]) + BND_BYTES * p
+    return bytes(image[off:off + BND_BYTES])
 
 
 # ------------------------------------------------------------------ 突发读模型
@@ -398,6 +453,8 @@ def frame_read_trace(meta: dict, patches, samples: Optional[dict] = None, *,
     策略（最简单、可直接实现）：
     - 目录：按面片顺序读被处理面片所在的那个 64 字节字（4 条记录一字），同一个
       字只读一次，相邻字合并成连续突发；步长表同理（16 条一字）。
+    - 边界记录：要位移的面片各读一条两字的命令（每片 2 个字，不做合并）；排在该片
+      的贴图块之前。
     - 位移：每个被处理的面片在**面片设置**时整块读一次（切分时边到边用，
       顶点采样顺序行优先，与块内行优先一致）。
     - 颜色 / alpha：每个被处理的面片在片段访问前整块读一次，进片上缓冲后随机采样。
@@ -418,9 +475,10 @@ def frame_read_trace(meta: dict, patches, samples: Optional[dict] = None, *,
                  _merge_runs(patches >> 2, base)]
         cmds += [(a, n, "step", -1) for a, n in
                  _merge_runs(int(meta["dir_words"]) + (patches >> 4), base)]
-    # 每片的三个块
+    # 每片的边界记录（要位移的面片各一条两字命令）与三个块
     for p in patches:
         p = int(p)
+        cmds.append((base + int(meta["bnd_word0"]) + 2 * p, 1, "bnd", p))
         f = int(meta["flags"][p])
         for kind, bit in (("disp", FLAG_DISP_CONST), ("color", FLAG_COLOR_CONST),
                           ("alpha", FLAG_ALPHA_CONST)):
@@ -432,12 +490,12 @@ def frame_read_trace(meta: dict, patches, samples: Optional[dict] = None, *,
             cmds += [(base + a, n, kind, p) for a, n in
                      _block_cmds(word, _words(nbytes))]
 
+    names = ("disp", "color", "alpha", "dir", "step", "bnd")
+    kind_of = {name: i for i, name in enumerate(names)}
     addr = np.array([c[0] for c in cmds], dtype=np.int64)
     length = np.array([c[1] for c in cmds], dtype=np.int64)
-    kind = np.array([KINDS.index(c[2]) if c[2] in KINDS else
-                     (3 if c[2] == "dir" else 4) for c in cmds], dtype=np.int8)
+    kind = np.array([kind_of[c[2]] for c in cmds], dtype=np.int8)
     pids = np.array([c[3] for c in cmds], dtype=np.int64)
-    names = ("disp", "color", "alpha", "dir", "step")
 
     per_kind = {}
     for k, name in enumerate(names):
@@ -512,16 +570,21 @@ class LoaderModel:
 
     一次 `load` 对应硬件处理一个面片请求：先从 DDR 读面片目录字（4 条记录一字，
     字地址 `base + (patch >> 2)`），需要位移时再读步长字（16 条一字，字地址
-    `base + dir_words + (patch >> 4)`），然后输出一条面片贴图信息记录，最后按
-    [位移][颜色][alpha] 的顺序输出被请求的贴图块。目录字与步长字各缓存一个字：
-    下一次请求的字地址与缓存相同就不发读命令；`reset_frame()` 让两个缓存失效
-    （硬件上是 `frame_start`）。
+    `base + dir_words + (patch >> 4)`）和这一片的边界记录（两个字，字地址
+    `base + bnd_word0 + 2*patch`），然后输出一条面片贴图信息记录，最后按
+    [边界记录][位移][颜色][alpha] 的顺序输出被请求的块。目录字与步长字各缓存
+    一个字：下一次请求的字地址与缓存相同就不发读命令；`reset_frame()` 让两个缓存
+    失效（硬件上是 `frame_start`）。边界记录不缓存，每片都读。
 
     目录记录按模块头的字节布局从 512 位字里切出来（字节 0 是 [7:0]，小端），
     不走 `read_tile`。信息记录里的等级是**有效等级**：常数块的等级记 0，非常数
     块照目录里的等级。`disp_lvl` 供位移块、`color_lvl` 供颜色块、`alpha_lvl`
     供 alpha 块；颜色与 alpha 共用目录里的颜色等级字段，但两个常数标志独立。
     步长只在请求位移时读，否则信息里的步长是 0。
+
+    边界记录：请求位移时读 `(base + bnd_word0 + 2*patch, 1)`（两个字的命令），
+    两个字各输出一条装载记录 `kind = 3`、`word = 0 / 1`、`last` 在第二条为 1；
+    `done` 仍随这次请求的最后一条贴图块记录或信息记录带出。
 
     贴图块：非常数块从目录里的字偏移开始读
     `ceil(L*L*每纹素字节数 / 64)` 个字，一条命令最多 64 字（等级 6 的颜色块是
@@ -535,7 +598,7 @@ class LoaderModel:
     - `info`：信息记录（`patch`、`disp_lvl`、`color_lvl`、`alpha_lvl`、`flags`、
       `step_q16`、`done`）；
     - `loads`：装载记录（`kind`、`word`、`data`、`last`、`done`），`kind` 与
-      `sru_tex_sample` 的 `KIND` 相同：0 位移、1 alpha、2 颜色；
+      `sru_tex_sample` 的 `KIND` 相同：0 位移、1 alpha、2 颜色、3 边界记录；
     - `done`：本次请求结束的标记（随最后一条装载记录或信息记录带出）。
     """
 
@@ -544,6 +607,7 @@ class LoaderModel:
         self.meta = meta
         self.base = int(meta["base"])
         self.dir_words = int(meta["dir_words"])
+        self.bnd_word0 = int(meta["bnd_word0"])
         self.word_bytes = int(meta.get("word_bytes", WORD_BYTES))
         self.words = int(meta["words"])
         self.patches = int(meta["patches"])
@@ -620,7 +684,17 @@ class LoaderModel:
             "done": False,
         }
 
-        # 4) 贴图块：位移、颜色、alpha 里被要的那些。
+        # 4) 边界记录：要位移时每片都读两个字（不缓存），kind = 3。
+        loads: list = []
+        if want_disp:
+            bnd_addr = self.base + self.bnd_word0 + 2 * p
+            cmds.append((bnd_addr, 1))
+            for w in range(2):
+                loads.append({"kind": 3, "word": w,
+                              "data": self._read_word(bnd_addr + w),
+                              "last": int(w == 1), "done": 0})
+
+        # 5) 贴图块：位移、颜色、alpha 里被要的那些。
         order = []
         if want_disp:
             order.append(0)
@@ -628,7 +702,6 @@ class LoaderModel:
             order.append(1)
         if want_alpha:
             order.append(2)
-        loads: list = []
         last_bidx = order[-1] if order else -1
         if not order:
             info["done"] = True

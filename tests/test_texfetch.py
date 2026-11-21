@@ -260,8 +260,11 @@ def test_build_image_roundtrip():
     rep = ddrimage.image_report(meta)
     assert rep["total_words"] == meta["words"]
     assert rep["total_bytes"] == len(image)
-    assert (rep["dir_words"] + rep["step_words"] + rep["disp_words"]
-            + rep["color_words"] + rep["alpha_words"]) == rep["total_words"]
+    assert rep["bnd_words"] == 2 * P
+    assert rep["bnd_bytes"] == 128 * P
+    assert (rep["dir_words"] + rep["step_words"] + rep["bnd_words"]
+            + rep["disp_words"] + rep["color_words"] + rep["alpha_words"]
+            ) == rep["total_words"]
     assert rep["align_pad_bytes"] >= 0
 
 
