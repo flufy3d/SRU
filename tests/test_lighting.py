@@ -80,7 +80,7 @@ def test_render_lit_defaults():
     assert sig.parameters["bind_color"].default is True
 
 
-def test_render_lit_bind_color_vs_parameter_mode():
+def test_render_lit_bind_color_vs_parameter_mode(asset_m41):
     """颜色模式 vs 参数模式：脸部机位、200×150、关闭阴影（已定事项第 40 条）。
 
     实测 2026-11-20：800×600 三个机位里只有脸部机位 1 个像素不同（upper / full 是 0）。
@@ -90,12 +90,9 @@ def test_render_lit_bind_color_vs_parameter_mode():
     """
     from tools.evaluate_bake import make_camera
 
-    from sru.asset.format import read_sru
     from sru.asset.textures import dense_maps
 
-    if not ASSET_M41.exists():
-        pytest.skip(f"缺少 {ASSET_M41}")
-    asset = read_sru(ASSET_M41)
+    asset = asset_m41
     table = shade.table_from_asset(asset)
     dm, cm, am = dense_maps(asset)
     cam = make_camera("face", 200, 150)

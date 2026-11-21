@@ -29,6 +29,19 @@ def rtl_sim_level() -> str:
 
 
 @pytest.fixture(scope="session")
+def asset_m41():
+    """正式资产 `tmp/m41_shade.sru`，整个测试会话只读一次（读一次约 2 秒）；文件不在就跳过。"""
+    from pathlib import Path
+
+    from sru.asset.format import read_sru
+
+    path = Path(__file__).resolve().parents[1] / "tmp" / "m41_shade.sru"
+    if not path.exists():
+        pytest.skip(f"缺少 {path}")
+    return read_sru(path)
+
+
+@pytest.fixture(scope="session")
 def point_frame_teapot_800():
     scene = teapot()
     cam = _cam()

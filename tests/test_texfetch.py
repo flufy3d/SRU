@@ -331,11 +331,8 @@ def test_frame_read_trace_consistency():
 
 # ------------------------------------------------------------------ 真资产
 
-@pytest.mark.skipif(not ASSET_M41.exists(), reason="tmp/m41_shade.sru 不在")
-def test_asset_image_roundtrip():
-    from sru.asset.format import read_sru
-
-    asset = read_sru(ASSET_M41)
+def test_asset_image_roundtrip(asset_m41):
+    asset = asset_m41
     image, meta = ddrimage.build_image(asset)
     P = min(200, int(asset.num_patches))
     for p in range(P):
