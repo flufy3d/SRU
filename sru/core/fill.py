@@ -989,9 +989,10 @@ def prepare(ctrl_table, patch_index, basis, camera, density: dict,
             # 的更新取负号（Δ深度 = −d·n_z）。M2.46：两种边界模式共用这一套方向约定。
             # M2.45 之前默认分支写成 `+=`，与烘焙侧 `cross(du,dv)` 的 180° 相互抵消：
             # 正对相机的面片恰好对、掠射面片横向位移反号（M2.45 第 11.4 条）。
-            x_q = x_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[0::3], 1 << 14))
-            y_q = y_q.reshape(-1) + _xp.asnumpy(golden.round_div(dq * nx[1::3], 1 << 14))
-            d_q = d_q.reshape(-1) - _xp.asnumpy(golden.round_div(dq * nx[2::3], 1 << 14))
+            from .displace import displace_q16
+            x_q, y_q, d_q = displace_q16(
+                x_q.reshape(-1), y_q.reshape(-1), d_q.reshape(-1),
+                nx[0::3], nx[1::3], nx[2::3], a, step, zero=int(disp_zero))
             d_q = d_q.reshape(M, nv1, nu1)
             xx = x_q.reshape(M, nv1, nu1)
             yy = y_q.reshape(M, nv1, nu1)
