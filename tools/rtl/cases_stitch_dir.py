@@ -87,7 +87,7 @@ OUT_FIELDS = [
     Field("b_e", 14, False),
     Field("a_flip", 1, False),
     Field("b_flip", 1, False),
-    Field("a_first", 1, False),     # 恒 1（a 是先到的一侧）
+    Field("a_first", 1, False),     # 边目录恒 1（先到）；线目录取 a 的 hi
     Field("a_orig", 14, False),
     Field("b_orig", 14, False),
     Field("ev", 2, False),          # 应答：原事件类型
@@ -197,9 +197,9 @@ class Rec(NamedTuple):
     err_lines: int
 
 
-def _pair_rec(a_base, b_base, a, b) -> Rec:
+def _pair_rec(a_base, b_base, a, b, a_first=1) -> Rec:
     return Rec(0, int(a_base), int(b_base),
-               a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], 1, a[4], b[4],
+               a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], int(a_first), a[4], b[4],
                0, 0, 0, 0, 0, 0, 0)
 
 
@@ -341,7 +341,7 @@ class StitchDirModel:
                 n_buf += 1
                 if self.slot_info[p][4] != int(ev.orig):
                     pa = self.slot_info[p]
-                    self.out.append(_pair_rec(p * 17, s * 17, pa, a))
+                    self.out.append(_pair_rec(p * 17, s * 17, pa, a, 1))
                     self.pairs.append((self.slot_rank[p], rank))
                     npairs += 1
                 p = self.slot_next[p]
@@ -411,7 +411,7 @@ class StitchDirModel:
                 n_buf += 1
                 if self.slot_hi[p] != int(ev.hi):
                     pa = self.slot_info[p]
-                    self.out.append(_pair_rec(p * 17, s * 17, pa, a))
+                    self.out.append(_pair_rec(p * 17, s * 17, pa, a, self.slot_hi[p]))
                     self.pairs.append((self.slot_rank[p], rank))
                     npairs += 1
                 p = self.slot_next[p]

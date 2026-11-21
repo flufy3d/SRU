@@ -41,6 +41,7 @@
 // 输出记录（与 sru_quad_front 的微四边形流同格式，角点 k 在 [k*W +: W]）：
 //   角点顺序 {apex, a, b, apex}；keep = 三个顶点的 dvalid 都为真；
 //   pid = 细侧接口片的原始面片号（fine_is_a ? a_orig : b_orig，随配对带过来）；
+//   E 相等时：边目录（kind 0）按先到（a_first=1），线目录（kind 1）按 a 的 hi 为真。
 //   local = 配对的 local；corner / pad 单独给端口（pad 恒 1）。
 //
 // frame_start（单拍）：给目录发 FRAME_START 事件并等它完成；期间不收别的。

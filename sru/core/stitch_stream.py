@@ -203,6 +203,14 @@ def _sub_edge_piece(sub, rank, side, table):
     }
 
 
+def _tie(piece):
+    """并列键（越小越算细侧）：片内拆分线（kind == 1）上 hi 为真的一侧；
+    面片边界（kind == 0）上按先到的顺序（rank 小）。"""
+    if int(piece["kind"]) == 1:
+        return 0 if bool(piece["hi"]) else 1
+    return int(piece["rank"])
+
+
 def _pair_stats(pa, pb, vx, vy):
     """两片配对后追加的扇形与角落三角形，返回 (apex, a, b, local, 计数)。
 
@@ -230,8 +238,9 @@ def _pair_stats(pa, pb, vx, vy):
     if lo_n >= hi_n:
         return None, None, None, None, {"pairs_skipped": 1}
 
-    # 细侧 = E 大；相等时 rank 小的（先到的）一侧。
-    fine_b = (Eb > Ea) or ((Eb == Ea) and (int(pb["rank"]) < int(pa["rank"])))
+    # 细侧 = E 大；相等时：片内拆分线（kind == 1）上 hi 为真的一侧算细侧，
+    # 面片边界（kind == 0）上仍按先到的一侧（rank 小）。
+    fine_b = (Eb > Ea) or ((Eb == Ea) and (_tie(pb) < _tie(pa)))
     coarse = pa if fine_b else pb
     fine = pb if fine_b else pa
 
@@ -481,7 +490,7 @@ def build_stream(prep, table, capacity_vertices=None):
     def emit_pair(pa, pb):
         fine_is_a = ((int(pa["E"]) > int(pb["E"])) or
                      ((int(pa["E"]) == int(pb["E"])) and
-                      int(pa["rank"]) < int(pb["rank"])))
+                      _tie(pa) < _tie(pb)))
         fine = pa if fine_is_a else pb
         ap, aa, ab, loc, st = _pair_stats(pa, pb, vx, vy)
         for key, val in st.items():

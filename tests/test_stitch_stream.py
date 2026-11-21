@@ -269,6 +269,54 @@ def _segments(p, gid, Dmax, nGE, per_pair):
             int(n_diff_e))
 
 
+def test_subpatch_order_does_not_change_triangles():
+    """片内子片顺序改变时，缝合三角形集合保持一致（新规则：E 相等时 hi 为真的一侧算细侧）。
+
+    用近景茶壶机位（并列的配对足够多），把 prep.subs 在每个面片内倒序后 build_stream，
+    三角形集合（q0/q1/q2 新增部分）与原顺序相同；且流式与整帧 stitch.build 相同。
+    """
+    from sru.core import fill, golden, quantize, stitch, stitch_stream
+
+    WIDTH, HEIGHT = 144, 108
+    cam = Camera(width=WIDTH, height=HEIGHT, view=look_at((0.0, 1.2, 2.0), (0.0, 0.0, 0.0)))
+    ctrl_q, index, basis = quantize.quantize_scene(teapot())
+    cam_q = quantize.quantize_camera(cam, rate=1.0)
+    order = golden.depth_bucket_order(ctrl_q, index, cam_q)
+
+    def _stream_triangles(prep):
+        table = stitch_stream.edge_table(prep.pc_all)
+        n0 = int(prep.q0.size)
+        stitch_stream.build_stream(prep, table)
+        n1 = int(prep.q0.size)
+        return set(map(tuple, np.stack([prep.q0[n0:], prep.q1[n0:], prep.q2[n0:]], axis=1).tolist()))
+
+    # 原顺序
+    prep0 = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64), order=order)
+    tri0 = _stream_triangles(prep0)
+
+    # 片内倒序
+    prep_rev = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64), order=order)
+    subs = list(prep_rev.subs)
+    rev = []
+    i = 0
+    while i < len(subs):
+        j = i
+        while j < len(subs) and int(subs[j]["orig"]) == int(subs[i]["orig"]):
+            j += 1
+        rev += subs[i:j][::-1]
+        i = j
+    prep_rev.subs = rev
+    tri_rev = _stream_triangles(prep_rev)
+    assert tri_rev == tri0, f"片内倒序改变了三角形集合：{len(tri0 ^ tri_rev)} 条"
+
+    # 流式与整帧 stitch.build 相同
+    p_whole = fill.prepare(ctrl_q, index, basis, cam_q, fill.density_from_g(64), order=order)
+    n0w = int(p_whole.q0.size)
+    stitch.build(p_whole)
+    tri_whole = set(map(tuple, np.stack([p_whole.q0[n0w:], p_whole.q1[n0w:], p_whole.q2[n0w:]], axis=1).tolist()))
+    assert tri_whole == tri0, f"流式与整帧不一致：{len(tri0 ^ tri_whole)} 条"
+
+
 def test_pair_resolution_equals_group_dmax(frames):
     """`D = max(Ea, Eb)` 与整组 `Dmax` 得到相同的 q0/q1/j0/j1/jlast。"""
     prep = frames[4]["prep_ref"]          # teapot 近景：有幂次不同的边

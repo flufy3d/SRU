@@ -10,7 +10,7 @@
 //            方向位折进 n0（规范方向上的起点，0..2^D）
 //     lo_n = max(n0a, n0b)，hi_n = min(n0a + na*stepa, n0b + nb*stepb)
 //     lo_n >= hi_n  -> 两片不重叠，没有三角形
-//     细侧 = E 大的一侧；E 相等时 rank 小（先到）的一侧，即 s_a_first 为 1 时是 a
+//     细侧 = E 大的一侧；E 相等时 a 算细侧（边目录 a 先到、线目录 a 的 hi 为真），即 s_a_first 为 1 时是 a
 //     粗侧 = 另一侧。粗侧参数 q 从 q0 到 q1-1：
 //         q0 = ceil((lo_n - n0c) / nsc)，q1 = ceil((hi_n - n0c) / nsc)
 //     粗侧每一段 q：
@@ -80,7 +80,7 @@ module sru_stitch_pair #(
     input  wire logic [NUMW-1:0]   s_a_num0,  s_b_num0,
     input  wire logic [EW-1:0]     s_a_e,     s_b_e,      // 幂次 E
     input  wire logic              s_a_flip,  s_b_flip,
-    input  wire logic              s_a_first,             // a 的 rank 比 b 小（a 先到）
+    input  wire logic              s_a_first,             // E 相等时 a 算细侧（边目录：a 先到；线目录：a 的 hi 为真）
     // 顶点存储器读口：vm_re 那拍给地址，数据在 2 拍后出现在 vm_rdata
     output logic                   vm_re,
     output logic [AW-1:0]          vm_addr,

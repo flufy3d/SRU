@@ -40,6 +40,12 @@ import numpy as np
 from tools.rtl.cases import CASES, Case, Stream
 from tools.rtl.vec import Field
 
+
+def _tie(piece) -> int:
+    """细侧的并列键，直接取金模型的（`stitch_stream._tie`）：E 相等时键小的一侧算细侧。"""
+    from sru.core import stitch_stream
+    return stitch_stream._tie(piece)
+
 # --------------------------------------------------------------------------- 字段
 
 STITCH_OP_FIELDS = [
@@ -188,10 +194,10 @@ def _pair_expected(pa, pb, res, tag: int) -> list:
     nrec = int(ap.size)
     n_corner = int(st.get("corner_triangles", 0))
 
-    # 细侧是 a：E 大的一侧；E 相等时 rank 小（先到）的一侧——同 emit_pair 的算法。
+    # 细侧是 a：E 大的一侧；E 相等时并列键小的一侧——同 emit_pair 的算法。
     fine_is_a = int(int(pa["E"]) > int(pb["E"]) or
                     (int(pa["E"]) == int(pb["E"]) and
-                     int(pa["rank"]) < int(pb["rank"])))
+                     _tie(pa) < _tie(pb)))
     if fine_is_a:
         coarse, fine = pb, pa
     else:
@@ -317,7 +323,7 @@ def _scenes_export(params: dict):
             pb = dict(pb)
             pa["base"] = base_a
             pb["base"] = base_b
-            a_first = int(int(pa["rank"]) < int(pb["rank"]))
+            a_first = int(_tie(pa) < _tie(pb))
             for (addr, x, y, ix, iy) in _piece_writes(pa, base_a, vx, vy):
                 ops.append((KIND_WRITE, tag, addr, x, y, ix, iy, 0, 0,
                             0, 0, 0, 0, 0, 0, 0, 0, 0))

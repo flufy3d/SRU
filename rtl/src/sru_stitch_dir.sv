@@ -19,7 +19,8 @@
 //   输出记录 m_*（一条记录一拍，valid/ready 握手；valid 不组合依赖 ready）：
 //     m_rec   1   0 = 配对，1 = 应答
 //     配对：m_a_base / m_b_base（15 位 = 槽号 × 17）、m_a_n / m_b_n、m_a_num0 /
-//           m_b_num0、m_a_e / m_b_e、m_a_flip / m_b_flip、m_a_first（恒 1）、
+//           m_b_num0、m_a_e / m_b_e、m_a_flip / m_b_flip、m_a_first（并列时 a 算细侧：
+//             kind 0 恒 1、kind 1 取 a 的 hi）、
 //           m_a_orig / m_b_orig
 //     应答：m_ev（原事件类型）、m_stored、m_slot、m_npairs、m_nfree、m_err_full、
 //           m_err_lines
@@ -731,7 +732,7 @@ module sru_stitch_dir #(
                             o_b_e      <= e_r;
                             o_a_flip   <= si_flip_w;
                             o_b_flip   <= flip_r;
-                            o_a_first  <= 1'b1;
+                            o_a_first  <= (kind_r == 1'b0) ? 1'b1 : si_hi_w;
                             o_a_orig   <= si_orig_w;
                             o_b_orig   <= orig_r;
                             o_ev       <= '0;
