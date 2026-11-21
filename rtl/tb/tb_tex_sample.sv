@@ -119,7 +119,7 @@ module tb_tex_sample #(parameter int KIND = 0) ();
 
     sru_tex_sample #(.KIND(KIND), .UW(UW)) dut (
         .clk      (clk),
-        .rst_n    (~rst),
+        .rst      (rst),
         .ld_valid (ld_valid),
         .ld_lvl   (ld_lvl),
         .ld_idx   (ld_idx),

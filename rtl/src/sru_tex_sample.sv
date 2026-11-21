@@ -65,7 +65,7 @@
 //   各级寄存器共用使能 pipe_adv。valid 拉高后保持到握手、数据不变；
 //   valid 不组合依赖 m_ready（m_valid 是寄存器）。
 //
-//   复位：同步、低有效（端口名按接口定义写成 rst_n）。只有 valid 在复位时清零，
+//   复位：同步、高有效（与仓库其余模块一致）。只有 valid 在复位时清零，
 //   数据寄存器不复位（docs/rtl.md 第 3 节第 2 条）。
 module sru_tex_sample #(
     parameter int KIND = 0,                       // 0 位移、1 alpha、2 颜色
@@ -74,7 +74,7 @@ module sru_tex_sample #(
     localparam int FW  = (KIND == 0) ? 16 : 8     // 权重位宽（Q16 / Q8）
 ) (
     input  wire logic            clk,
-    input  wire logic            rst_n,           // 同步、低有效
+    input  wire logic            rst,             // 同步、高有效
     // 装载口：按行优先写一片贴图块，一拍一个纹素，无反压
     input  wire logic            ld_valid,
     input  wire logic [2:0]      ld_lvl,          // 等级 log2(L)，0..6
@@ -257,7 +257,7 @@ module sru_tex_sample #(
     logic v_a, v_b, v_c;
 
     always_ff @(posedge clk) begin
-        if (!rst_n) begin
+        if (rst) begin
             v_a     <= 1'b0;
             v_b     <= 1'b0;
             v_c     <= 1'b0;
