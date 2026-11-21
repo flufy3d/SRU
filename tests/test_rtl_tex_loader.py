@@ -76,6 +76,8 @@ def test_loader_info_matches_asset(synth):
                                     else int(asset.bake_disp_level_log2[p]))
         assert info["color_lvl"] == (0 if flags & ddrimage.FLAG_COLOR_CONST
                                      else int(asset.bake_level_log2[p]))
+        assert info["alpha_lvl"] == (0 if flags & ddrimage.FLAG_ALPHA_CONST
+                                     else int(asset.bake_level_log2[p]))
         step = ddrimage.read_step_q16(image, meta, p)
         assert step == int(asset.bake_disp_step_q16[p])
         assert info["step_q16"] == step
@@ -96,16 +98,62 @@ def _tile_from_loads(loads, kind: int, L: int) -> np.ndarray:
 
 
 def test_loader_tiles_match_read_tile(synth):
-    """每一片、三种块：装载字拼回的块与 read_tile 逐位相同。"""
+    """每一片、三种块：装载字按各自的有效等级拼回，与 read_tile 逐位相同。"""
     asset, image, meta = synth
     model = ddrimage.LoaderModel(image, meta)
     for p in range(asset.num_patches):
         out = model.load(p, True, True, True)
+        info = out["info"]
         for name, kind in KIND_OF.items():
-            ref, L = ddrimage.read_tile(image, meta, p, name)
+            lvl = {"disp": info["disp_lvl"], "alpha": info["alpha_lvl"],
+                   "color": info["color_lvl"]}[name]
+            L = 1 << lvl
             tile = _tile_from_loads(out["loads"], kind, L)
-            assert tile.shape == ref.shape == (L, L), (p, name)
+            ref, ref_L = ddrimage.read_tile(image, meta, p, name)
+            assert tile.shape == ref.shape == (L, L) == (ref_L, ref_L), (p, name)
             assert np.array_equal(tile, ref), (p, name)
+
+
+def test_alpha_lvl_is_independent_of_color_lvl(synth):
+    """颜色常数 / alpha 非常数与反过来的片：color_lvl、alpha_lvl 各自正确。"""
+    _asset, image, meta = synth
+    model = ddrimage.LoaderModel(image, meta)
+
+    # p = 12：flags = 4，颜色非常数（等级 4）、alpha 常数。
+    out = model.load(12, False, True, True)
+    assert out["info"]["flags"] == 4
+    assert out["info"]["color_lvl"] == 4
+    assert out["info"]["alpha_lvl"] == 0
+    assert any(r["kind"] == 2 for r in out["loads"])       # 颜色块真读了
+    assert ([r for r in out["loads"] if r["kind"] == 1][0]["data"] & 0xFF) == 255
+
+    # p = 11：flags = 3，颜色常数、alpha 非常数（等级 3）。
+    model.reset_frame()
+    out = model.load(11, False, True, True)
+    assert out["info"]["flags"] == 3
+    assert out["info"]["color_lvl"] == 0
+    assert out["info"]["alpha_lvl"] == 3
+    alpha = [r for r in out["loads"] if r["kind"] == 1]
+    ref, ref_L = ddrimage.read_tile(image, meta, 11, "alpha")
+    tile = _tile_from_loads(out["loads"], 1, 1 << out["info"]["alpha_lvl"])
+    assert ref_L == 1 << out["info"]["alpha_lvl"]
+    assert np.array_equal(tile, ref)
+    assert len(alpha) == (ref_L * ref_L + 63) // 64       # 每字 64 个 8 位纹素
+
+
+def test_synth_requests_cover_both_color_alpha_const_combos(synth):
+    """合成请求里两种片都被要了颜色 + alpha：颜色常数 / alpha 非常数，反之亦然。"""
+    asset, _image, _meta = synth
+    seen = set()
+    for start, p, _wd, wc, wa in synth_events(24, 7):
+        if start or not (wc and wa):
+            continue
+        f = int(asset.bake_flags[p])
+        if (f & 2) and not (f & 4):
+            seen.add("color_const_alpha_textured")
+        if not (f & 2) and (f & 4):
+            seen.add("color_textured_alpha_const")
+    assert seen == {"color_const_alpha_textured", "color_textured_alpha_const"}
 
 
 def test_loader_cache_hits_send_no_command(synth):

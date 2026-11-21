@@ -26,12 +26,11 @@
 //
 // 三、面片贴图信息（一条记录，先于这一片的任何装载记录被收下）
 //
-//   disp_lvl / color_lvl 是**有效等级**：常数块记 0，非常数块照目录里的等级；
-//   color_lvl 同时供颜色与 alpha 块用。注意目录的记录格式（sru/asset/ddrimage.py）
-//   允许「颜色常数、alpha 非常数」，这时一个 color_lvl 没法同时给两个块用；
-//   正式资产里没有这种片，本单元的 alpha 块字数按**目录里的颜色等级**算（数据
-//   本身是按那个等级排的），信息里的 color_lvl 按颜色块是否常数给。下游要支持
-//   这种组合的话需要另一个字段，属于接口变更。
+//   disp_lvl / color_lvl / alpha_lvl 是**有效等级**：各自的块是常数时记 0，
+//   非常数块照目录里的等级。颜色与 alpha 共用目录里的颜色等级字段，但两个
+//   常数标志独立，所以「颜色常数、alpha 非常数」和「颜色非常数、alpha 常数」
+//   两种片里 color_lvl 与 alpha_lvl 不同。alpha 块的字数按 alpha_lvl 算
+//   （数据按目录里的颜色等级排）。
 //   step_q16 是 32 位有符号的原值；不请求位移时是 0。
 //
 // 四、贴图块与装载记录
@@ -95,6 +94,7 @@ module sru_tex_loader (
     output logic [13:0]       i_patch,
     output logic [2:0]        i_disp_lvl,
     output logic [2:0]        i_color_lvl,
+    output logic [2:0]        i_alpha_lvl,
     output logic [2:0]        i_flags,
     output logic signed [31:0] i_step_q16,
     output logic              i_done,
@@ -146,6 +146,7 @@ module sru_tex_loader (
     logic [13:0] i_patch_q;
     logic [2:0]  i_disp_lvl_q;
     logic [2:0]  i_color_lvl_q;
+    logic [2:0]  i_alpha_lvl_q;
     logic [2:0]  i_flags_q;
     logic [31:0] i_step_q16_q;
     logic        i_done_q;
@@ -287,6 +288,7 @@ module sru_tex_loader (
     assign i_patch      = i_patch_q;
     assign i_disp_lvl   = i_disp_lvl_q;
     assign i_color_lvl  = i_color_lvl_q;
+    assign i_alpha_lvl  = i_alpha_lvl_q;
     assign i_flags      = i_flags_q;
     assign i_step_q16   = $signed(i_step_q16_q);
     assign i_done       = i_done_q;
@@ -388,6 +390,7 @@ module sru_tex_loader (
                     i_patch_q     <= patch_q;
                     i_disp_lvl_q  <= f_flags[0] ? 3'd0 : f_disp_lvl[2:0];
                     i_color_lvl_q <= f_flags[1] ? 3'd0 : f_color_lvl[2:0];
+                    i_alpha_lvl_q <= f_flags[2] ? 3'd0 : f_color_lvl[2:0];
                     i_flags_q     <= f_flags;
                     i_step_q16_q  <= want_disp_q ? step_field : 32'd0;
                     blk_sel_q     <= first_blk(want_disp_q, want_color_q, want_alpha_q);

@@ -184,7 +184,7 @@ module tb_tex_loader ();
     logic         rd_dat_last;
     logic         i_valid, i_ready;
     logic [13:0]  i_patch;
-    logic [2:0]   i_disp_lvl, i_color_lvl, i_flags;
+    logic [2:0]   i_disp_lvl, i_color_lvl, i_alpha_lvl, i_flags;
     logic signed [31:0] i_step_q16;
     logic         i_done;
     logic         ld_valid, ld_ready;
@@ -229,6 +229,7 @@ module tb_tex_loader ();
         .i_patch      (i_patch),
         .i_disp_lvl   (i_disp_lvl),
         .i_color_lvl  (i_color_lvl),
+        .i_alpha_lvl  (i_alpha_lvl),
         .i_flags      (i_flags),
         .i_step_q16   (i_step_q16),
         .i_done       (i_done),
@@ -408,6 +409,7 @@ module tb_tex_loader ();
         info_data[INFO_PATCH_LSB     +: INFO_PATCH_W]     = i_patch;
         info_data[INFO_DISP_LVL_LSB  +: INFO_DISP_LVL_W]  = i_disp_lvl;
         info_data[INFO_COLOR_LVL_LSB +: INFO_COLOR_LVL_W] = i_color_lvl;
+        info_data[INFO_ALPHA_LVL_LSB +: INFO_ALPHA_LVL_W] = i_alpha_lvl;
         info_data[INFO_FLAGS_LSB     +: INFO_FLAGS_W]     = i_flags;
         info_data[INFO_STEP_Q16_LSB  +: INFO_STEP_Q16_W]  = i_step_q16;
         info_data[INFO_DONE_LSB      +: INFO_DONE_W]      = i_done;

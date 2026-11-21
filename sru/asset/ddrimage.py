@@ -519,8 +519,9 @@ class LoaderModel:
 
     目录记录按模块头的字节布局从 512 位字里切出来（字节 0 是 [7:0]，小端），
     不走 `read_tile`。信息记录里的等级是**有效等级**：常数块的等级记 0，非常数
-    块照目录里的等级；`color_lvl` 同时供颜色与 alpha 块用。步长只在请求位移时读，
-    否则信息里的步长是 0。
+    块照目录里的等级。`disp_lvl` 供位移块、`color_lvl` 供颜色块、`alpha_lvl`
+    供 alpha 块；颜色与 alpha 共用目录里的颜色等级字段，但两个常数标志独立。
+    步长只在请求位移时读，否则信息里的步长是 0。
 
     贴图块：非常数块从目录里的字偏移开始读
     `ceil(L*L*每纹素字节数 / 64)` 个字，一条命令最多 64 字（等级 6 的颜色块是
@@ -531,8 +532,8 @@ class LoaderModel:
     返回的字典：
 
     - `cmds`：发出的读命令 `[(字地址, 字数 - 1), ...]`，按发出顺序；
-    - `info`：信息记录（`patch`、`disp_lvl`、`color_lvl`、`flags`、`step_q16`、
-      `done`）；
+    - `info`：信息记录（`patch`、`disp_lvl`、`color_lvl`、`alpha_lvl`、`flags`、
+      `step_q16`、`done`）；
     - `loads`：装载记录（`kind`、`word`、`data`、`last`、`done`），`kind` 与
       `sru_tex_sample` 的 `KIND` 相同：0 位移、1 alpha、2 颜色；
     - `done`：本次请求结束的标记（随最后一条装载记录或信息记录带出）。
@@ -606,12 +607,14 @@ class LoaderModel:
         alpha_const = bool(flags & FLAG_ALPHA_CONST)
         disp_lvl = 0 if disp_const else (disp_lvl_raw & 0x7)
         color_lvl = 0 if color_const else (color_lvl_raw & 0x7)
+        alpha_lvl = 0 if alpha_const else (color_lvl_raw & 0x7)
 
         # 3) 面片贴图信息。
         info = {
             "patch": p,
             "disp_lvl": int(disp_lvl),
             "color_lvl": int(color_lvl),
+            "alpha_lvl": int(alpha_lvl),
             "flags": int(flags),
             "step_q16": int(step_q16),
             "done": False,
@@ -637,7 +640,7 @@ class LoaderModel:
                 is_const, field, lvl = color_const, color_field, color_lvl_raw & 0x7
                 kind, bpp, cval = 2, 2, color_field & 0xFFFF
             else:
-                is_const, field, lvl = alpha_const, alpha_field, color_lvl_raw & 0x7
+                is_const, field, lvl = alpha_const, alpha_field, alpha_lvl
                 kind, bpp, cval = 1, 1, 0xFF
             blk_done = (bidx == last_bidx)
             if is_const:

@@ -67,6 +67,7 @@ INFO_FIELDS = [
     Field("patch", 14, False),
     Field("disp_lvl", 3, False),
     Field("color_lvl", 3, False),
+    Field("alpha_lvl", 3, False),
     Field("flags", 3, False),
     Field("step_q16", 32, True),
     Field("done", 1, False),
@@ -160,20 +161,22 @@ def synth_events(n: int, seed: int):
     P = SYNTH_PATCHES
 
     # 固定前缀：三个 want 的 8 种组合各至少一次、连续相同、同一目录字、跨目录字、
-    # 等级 6 的颜色 / 位移块。
+    # 等级 6 的颜色 / 位移块，以及「颜色常数、alpha 非常数」和「颜色非常数、
+    # alpha 常数」两种片（两者的 color_lvl / alpha_lvl 不一样）。
     forced = [
         (0, 0, 0, 0, 0),          # want 全 0，只读目录
         (0, 0, 1, 1, 1),
         (0, 0, 1, 1, 1),          # 连续相同面片（目录 / 步长都命中）
         (0, 5, 1, 0, 0),          # 只要位移
-        (0, 6, 0, 1, 0),          # 5..7 在同一个目录字
+        (0, 6, 0, 1, 0),          # 5..7 同一目录字；只要颜色
         (0, 7, 1, 1, 0),
         (0, 8, 0, 0, 1),          # 跨到下一个目录字
         (0, 40, 1, 0, 1),
-        (0, 2, 0, 1, 1),          # 颜色 + alpha
+        (0, 11, 0, 1, 1),         # 颜色常数、alpha 非常数（color_lvl 0 / alpha_lvl 3）
         (0, 40, 1, 1, 1),         # 等级 6 颜色块：128 字，两条命令
         (0, 48, 1, 1, 0),         # 等级 6 位移块：64 字
         (0, 3, 1, 0, 0),
+        (0, 12, 0, 1, 1),         # 颜色非常数、alpha 常数（color_lvl 4 / alpha_lvl 0）
     ]
     reqs = list(forced[:n])
     prev = forced[min(len(forced), n) - 1][1] if n else 0
@@ -217,8 +220,8 @@ def _pack_events(events, model):
     """按事件顺序跑模型，返回三路期望列与统计。"""
     cmd_addr = []
     cmd_len = []
-    info = {k: [] for k in ("patch", "disp_lvl", "color_lvl", "flags",
-                            "step_q16", "done")}
+    info = {k: [] for k in ("patch", "disp_lvl", "color_lvl", "alpha_lvl",
+                            "flags", "step_q16", "done")}
     ld = {k: [] for k in ("kind", "word", "data", "last", "done")}
     n_requests = 0
     n_starts = 0
@@ -314,7 +317,8 @@ def _dir_pair(meta):
     def sig(p):
         f = int(flags[p])
         return (f & 7, 0 if f & 1 else int(disp[p]),
-                0 if f & 2 else int(color[p]))
+                0 if f & 2 else int(color[p]),
+                0 if f & 4 else int(color[p]))
 
     for p0 in range(0, P - 1024, 4):
         p1 = p0 + 1024
