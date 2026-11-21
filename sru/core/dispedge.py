@@ -18,7 +18,12 @@
 72..75  4 个角点的码值（`vert_disp[patch_corner_vid]`，角点下标 0..3
         按 `_CORNER_LUT`：0=(u0,v0)、1=(u0,v1)、2=(u1,v1)、3=(u1,v0)）
 76..79  4 个角点的步长（`vert_step_q16`）
-80..127 补 0
+80..87  4 个角点的笼顶点号（`patch_corner_vid`），各 16 位小端；
+        属主复制的角点表按它寻址（`sru.core.owner_stream`）
+88      `[0]` = 退化面片（`patch_degenerate`：相邻角点是同一个笼顶点，
+        它的角点不参加属主复制），`[1]` = 笼顶点号有效（恒 1；
+        没有共享边数据的资产写全 0 的记录时为 0），其余 0
+89..127 补 0
 ======  ==========================================================
 
 各量的位宽：
@@ -163,6 +168,17 @@ def boundary_records(de, patches=None) -> np.ndarray:
     _check_step("角点步长", cstep)
     rec[:, 72:76] = ccode
     rec[:, 76:80] = cstep.astype(np.uint8)
+    if vid.size and int(vid.max()) >= (1 << 16):
+        raise ValueError(f"笼顶点号 {int(vid.max())} 超出 16 位")
+    rec[:, 80:88:2] = (vid & 0xFF).astype(np.uint8)
+    rec[:, 81:88:2] = (vid >> 8).astype(np.uint8)
+    if "patch_degenerate" in de:
+        deg = np.asarray(de["patch_degenerate"], dtype=bool).reshape(-1)[idx]
+    else:
+        deg = np.zeros(n, dtype=bool)
+        for a, b in ((0, 1), (1, 2), (2, 3), (3, 0)):
+            deg |= vid[:, a] == vid[:, b]
+    rec[:, 88] = deg.astype(np.uint8) | 2
     return rec
 
 

@@ -184,7 +184,18 @@ def test_boundary_record_layout_and_errors():
     # 角点：patch 0 的 vid 0..3
     assert raw[72:76].tolist() == [10, 20, 30, 40]
     assert raw[76:80].tolist() == [1, 2, 1, 2]
-    assert np.all(raw[80:] == 0)
+    # 笼顶点号（16 位小端）与标志：不退化、顶点号有效
+    assert raw[80:88].tolist() == [0, 0, 1, 0, 2, 0, 3, 0]
+    assert raw[88] == 2
+    assert np.all(raw[89:] == 0)
+    # 顶点号超过 8 位、退化面片（两个相邻角点同号）
+    de2 = _small_de()
+    de2["patch_corner_vid"] = np.array([[0, 1, 2, 3], [4, 4, 6, 7], [8, 9, 10, 11]], dtype=np.int32)
+    raw2 = np.frombuffer(dispedge.boundary_record(de2, 1), dtype=np.uint8)
+    assert raw2[80:88].tolist() == [4, 0, 4, 0, 6, 0, 7, 0] and raw2[88] == 3
+    de2["patch_degenerate"] = np.array([0, 0, 1], dtype=np.uint8)
+    assert np.frombuffer(dispedge.boundary_record(de2, 1), dtype=np.uint8)[88] == 2
+    assert np.frombuffer(dispedge.boundary_record(de2, 2), dtype=np.uint8)[88] == 3
 
     # patch 1 槽位 2 钉住：样本照抄 edge 5，但有效位 0、步长写 1。
     raw1 = np.frombuffer(dispedge.boundary_record(de, 1), dtype=np.uint8)
