@@ -14,8 +14,8 @@
     fill.stitch_prepared(prep)
     frame = fill.render_prepared(prep, "exact_interp", "interp")
 
-的 `depth + gbuffer`。属主复制（公共边上后到的一侧沿用先到的位移后位置）RTL 还没做，
-所以这里必须关掉；临时替换只在本文件的导出函数里做，用完换回。
+的 `depth + gbuffer`。`gbuf_owner_*` 三个用例打开属主复制（cfg 流的 owner_en = 1），期望就是金模型的正式帧，
+不替换任何函数；`gbuf_disp_*` 保留「关掉属主复制」的对照，临时替换只在导出函数里做，用完换回。
 
 `n` 是面片数上限（取面片号 0 .. n-1，<= 0 为全部 16 128 片），默认 0。金模型与向量
 用同一批面片；映像始终是整份资产的。三个机位：
@@ -54,6 +54,7 @@ CFG_FIELDS = [
     Field("tex_base", 25, False),
     Field("dir_words", 25, False),
     Field("bnd_base", 25, False),
+    Field("owner_en", 1, False),
 ]
 
 IMG_FIELDS = [
@@ -63,7 +64,8 @@ IMG_FIELDS = [
 # 配置记录的布局写死在 rtl/tb/tb_gbuf_pipe.sv 里（测试平台不 include 这两个生成的头，
 # 别的 gbuf 用例没有它们）；tests/test_rtl_gbuf_disp.py 核对这里的 LSB 常数。
 CFG_RECORD_BYTES = 16
-CFG_LSB = {"disp_en": 120, "tex_base": 88, "dir_words": 56, "bnd_base": 24}
+CFG_LSB = {"disp_en": 120, "tex_base": 88, "dir_words": 56, "bnd_base": 24,
+           "owner_en": 16}
 
 _SOURCE_CFG = ("sru.asset.ddrimage.build_image(...)[1] 的 base / dir_words / "
                "base + bnd_word0")
@@ -75,7 +77,7 @@ _SOURCE_OUT = ("sru.core.fill.prepare（关掉属主复制）+ stitch_prepared +
                "render_prepared（位移后的 depth + gbuffer）")
 
 
-def _gbuf_disp_export(params: dict, label: str, camera_name: str):
+def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = False):
     """一个机位的向量：in = 前 n 片的根面片，out = 每像素的 (filled, depth, word)。"""
     from sru.asset.ddrimage import build_image
     from sru.asset.format import read_sru
@@ -130,7 +132,8 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str):
     dm = dense_disp(asset)
     kw = render_kwargs(asset, disp_map=dm)
     orig_owner = fill._shared_edge_stitch_positions
-    fill._shared_edge_stitch_positions = lambda prep, de: {}
+    if not owner:
+        fill._shared_edge_stitch_positions = lambda prep, de: {}
     try:
         prep = fill.prepare(ctrl, patch_index, "bezier", cam_q,
                             fill.density_from_g(G_Q4), order=order, **kw)
@@ -180,6 +183,7 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str):
             "dir_words": np.array([int(meta["dir_words"])], dtype=np.int64),
             "bnd_base": np.array([int(meta["base"]) + int(meta["bnd_word0"])],
                                  dtype=np.int64),
+            "owner_en": np.array([1 if owner else 0], dtype=np.int64),
         },
         source=_SOURCE_CFG,
     )
@@ -204,9 +208,9 @@ _CAMERAS = [
 ]
 
 
-def _export_for(label: str, camera_name: str):
+def _export_for(label: str, camera_name: str, owner: bool = False):
     def _run(params: dict):
-        return _gbuf_disp_export(params, label, camera_name)
+        return _gbuf_disp_export(params, label, camera_name, owner)
     return _run
 
 
@@ -216,5 +220,14 @@ for _name, _camera in _CAMERAS:
         top="tb_gbuf_pipe_disp",
         sources=list(_SOURCES),
         export=_export_for(_name, _camera),
+        default_n=0,
+    )
+    # 属主复制打开：期望就是金模型的正式帧（不替换任何函数）
+    _oname = _name.replace("gbuf_disp_", "gbuf_owner_")
+    CASES[_oname] = Case(
+        name=_oname,
+        top="tb_gbuf_pipe_disp",
+        sources=list(_SOURCES),
+        export=_export_for(_oname, _camera, True),
         default_n=0,
     )

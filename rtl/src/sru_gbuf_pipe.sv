@@ -105,6 +105,14 @@ module sru_gbuf_pipe
     input  wire logic [511:0]       rd_dat_data,
     input  wire logic               rd_dat_last,
     output logic                    err_disp,        // 位移级的越界 / 步长超宽（粘滞）
+    // 位移后公共边的属主复制（sru_quad_front 里的 sru_owner_buf 向 sru_stitch 查边）；
+    // 只在 cfg_stitch_en = 1 且 cfg_disp_en = 1 时有意义，cfg_owner_en = 0 时旁路
+    input  wire logic               cfg_owner_en,
+    output logic                    err_owner,
+    output logic [31:0]             st_owner_queries,
+    output logic [31:0]             st_owner_edge,
+    output logic [31:0]             st_owner_corner,
+    output logic [31:0]             st_owner_wait,
     // 帧控制（单拍脉冲）
     input  wire logic               start_clear,     // 清空 z-buffer 与 Hi-Z 块表（同时给缝合单元 frame_start）
     input  wire logic               start_dump,      // 读出深度图与 G-buffer（调用方先等 idle）
@@ -194,6 +202,20 @@ module sru_gbuf_pipe
     logic                    tap_dvalid;
     logic [47:0]             tap_n;
 
+    // 属主复制的查询口：前端（sru_owner_buf）→ 缝合单元
+    logic               oq_valid, oq_ready;
+    logic [15:0]        oq_eid;
+    logic [4:0]         oq_e;
+    logic [12:0]        oq_num0;
+    logic               oq_flip;
+    logic [5:0]         oq_n;
+    logic               or_valid, or_ready;
+    logic [4:0]         or_t;
+    logic               or_hit;
+    logic signed [19:0] or_x, or_y;
+    logic [27:0]        or_d;
+    logic               or_dvalid, or_last;
+
     sru_quad_front u_front (
         .clk             (clk),
         .rst             (rst),
@@ -224,6 +246,31 @@ module sru_gbuf_pipe
         .rd_dat_data     (rd_dat_data),
         .rd_dat_last     (rd_dat_last),
         .err_disp        (err_disp),
+        .cfg_owner_en    (cfg_owner_en),
+        .s_eid           (s_eid),
+        .s_flip          (s_flip),
+        .s_count         (s_count),
+        .oq_valid        (oq_valid),
+        .oq_ready        (oq_ready),
+        .oq_eid          (oq_eid),
+        .oq_e            (oq_e),
+        .oq_num0         (oq_num0),
+        .oq_flip         (oq_flip),
+        .oq_n            (oq_n),
+        .or_valid        (or_valid),
+        .or_ready        (or_ready),
+        .or_t            (or_t),
+        .or_hit          (or_hit),
+        .or_x            (or_x),
+        .or_y            (or_y),
+        .or_d            (or_d),
+        .or_dvalid       (or_dvalid),
+        .or_last         (or_last),
+        .err_owner       (err_owner),
+        .st_owner_queries(st_owner_queries),
+        .st_owner_edge   (st_owner_edge),
+        .st_owner_corner (st_owner_corner),
+        .st_owner_wait   (st_owner_wait),
         .s_valid         (s_valid && (!cfg_stitch_en || !rq_full)),
         .s_ready         (front_s_ready),
         .s_pid           (s_pid),
@@ -357,23 +404,23 @@ module sru_gbuf_pipe
         .v_n         (tap_n),
         .flush       (st_flush),
         .frame_start (st_frame_start),
-        // 查询口暂不使用：oq_valid = 0、or_ready = 1
-        .oq_valid    (1'b0),
-        .oq_ready    (),
-        .oq_eid      (16'd0),
-        .oq_e        (5'd0),
-        .oq_num0     (13'd0),
-        .oq_flip     (1'b0),
-        .oq_n        (6'd0),
-        .or_valid    (),
-        .or_ready    (1'b1),
-        .or_t        (),
-        .or_hit      (),
-        .or_x        (),
-        .or_y        (),
-        .or_d        (),
-        .or_dvalid   (),
-        .or_last     (),
+        // 查询口：来自前端的 sru_owner_buf
+        .oq_valid    (oq_valid),
+        .oq_ready    (oq_ready),
+        .oq_eid      (oq_eid),
+        .oq_e        (oq_e),
+        .oq_num0     (oq_num0),
+        .oq_flip     (oq_flip),
+        .oq_n        (oq_n),
+        .or_valid    (or_valid),
+        .or_ready    (or_ready),
+        .or_t        (or_t),
+        .or_hit      (or_hit),
+        .or_x        (or_x),
+        .or_y        (or_y),
+        .or_d        (or_d),
+        .or_dvalid   (or_dvalid),
+        .or_last     (or_last),
         .busy        (st_busy),
         .m_valid     (st_m_valid),
         .m_ready     (st_m_ready),

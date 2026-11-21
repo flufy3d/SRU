@@ -75,6 +75,10 @@ module sru_vertex_disp #(
     output logic signed [39:0] m_y,
     output logic signed [39:0] m_d,
     output logic [UW-1:0]     m_user,
+    // 属主复制用：这个顶点是不是笼顶点（面片的角点；面片不是退化面片、记录里顶点号有效），
+    // 以及它的笼顶点号。来自边界记录的字节 80–88；旁路时恒 0。
+    output logic              m_cvalid,
+    output logic [15:0]       m_cvid,
     // DDR 读口（核心侧，直通 sru_tex_loader）
     output logic              rd_cmd_valid,
     input  wire logic         rd_cmd_ready,
@@ -366,6 +370,24 @@ module sru_vertex_disp #(
 
     assign s_ready = cfg_disp_en ? norm_s_ready : (!rst && (!bp_valid || m_ready));
 
+    // 边界记录高半个字里的笼顶点号（字节 80–87）与标志（字节 88：bit0 退化、bit1 顶点号有效）。
+    // 一个面片的顶点全部排空之后才装下一片的记录，所以输出口上的顶点看到的总是自己面片的。
+    logic [63:0] bnd_vid_q;
+    logic [7:0]  bnd_flags_q;
+    always_ff @(posedge clk) begin
+        if (sel_rec_we && sel_rec_half) begin
+            bnd_vid_q   <= sel_rec_data[8 * (80 - 64) +: 64];
+            bnd_flags_q <= sel_rec_data[8 * (88 - 64) +: 8];
+        end
+    end
+    // 角点：两个参数都正好在 0 或 1 端（网格参数是精确的 Q16）。下标照 `_CORNER_LUT`：
+    // 0 = (u0, v0)、1 = (u0, v1)、2 = (u1, v1)、3 = (u1, v0)。
+    wire logic cv_u1 = dsp_pay.u[16];
+    wire logic cv_v1 = dsp_pay.v[16];
+    wire logic cv_corner = ((dsp_pay.u == 17'd0) || (dsp_pay.u == 17'd65536))
+                        && ((dsp_pay.v == 17'd0) || (dsp_pay.v == 17'd65536));
+    wire logic [1:0] cv_idx = cv_v1 ? (cv_u1 ? 2'd2 : 2'd1) : (cv_u1 ? 2'd3 : 2'd0);
+
     always_comb begin
         if (cfg_disp_en) begin
             m_valid = dsp_m_valid;
@@ -373,7 +395,11 @@ module sru_vertex_disp #(
             m_y     = dsp_m_y;
             m_d     = dsp_m_d;
             m_user  = dsp_pay.user;
+            m_cvalid = cv_corner && bnd_flags_q[1] && !bnd_flags_q[0];
+            m_cvid   = bnd_vid_q[cv_idx * 16 +: 16];
         end else begin
+            m_cvalid = 1'b0;
+            m_cvid   = 16'd0;
             m_valid = bp_valid;
             m_x     = bp_x;
             m_y     = bp_y;

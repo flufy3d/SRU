@@ -31,7 +31,7 @@
 // `tb_gbuf_pipe_disp` 用 STITCH_EN = 1、DISP_EN = 1。
 //
 // 配置流（+cfg=，只在 DISP_EN = 1 时读）：一条记录 16 字节（大端，末尾补 3 字节 0），
-// 字段依次是 disp_en 1 位、tex_base 25 位、dir_words 25 位、bnd_base 25 位。测试平台
+// 字段依次是 disp_en 1 位、tex_base 25 位、dir_words 25 位、bnd_base 25 位、owner_en 1 位（属主复制开关）。测试平台
 // 不 include 生成的 cfg_vec.svh / img_vec.svh（别的 gbuf 用例没有这两个文件），所以
 // LSB 常数写在这里；`tools/rtl/cases_gbuf_disp.py` 的 CFG_FIELDS 与它们一致，测试里核对。
 // 映像 +img= 是 512 位字按字地址顺序排列的二进制文件（`build_image` 的输出按 64 字节
@@ -286,6 +286,7 @@ module tb_gbuf_pipe #(
     localparam int CFG_TEX_BASE_LSB  = 88;
     localparam int CFG_DIR_WORDS_LSB = 56;
     localparam int CFG_BND_BASE_LSB  = 24;
+    localparam int CFG_OWNER_EN_LSB  = 16;     // 属主复制开关（1 位）
 
     logic              clk;
     logic              rst;
@@ -390,7 +391,10 @@ module tb_gbuf_pipe #(
     logic [24:0]       cfg_dir_words;
     logic [24:0]       cfg_bnd_base;
     logic              cfg_disp_en;
+    logic              cfg_owner_en;
     logic              cfg_ok;
+    logic              err_owner;
+    logic [31:0]       st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait;
     logic              rd_cmd_valid;
     logic              rd_cmd_ready;
     logic [24:0]       rd_cmd_addr;
@@ -505,6 +509,7 @@ module tb_gbuf_pipe #(
         cfg_dir_words = 25'd0;
         cfg_bnd_base  = 25'd0;
         cfg_disp_en   = 1'b0;
+        cfg_owner_en  = 1'b0;
         cfg_ok        = 1'b0;
         if (CFG_DISP_EN) begin
             path = "";
@@ -528,6 +533,7 @@ module tb_gbuf_pipe #(
             cfg_tex_base  = 25'(rec[CFG_TEX_BASE_LSB  +: 25]);
             cfg_dir_words = 25'(rec[CFG_DIR_WORDS_LSB +: 25]);
             cfg_bnd_base  = 25'(rec[CFG_BND_BASE_LSB  +: 25]);
+            cfg_owner_en  = 1'(rec[CFG_OWNER_EN_LSB  +: 1]);
         end
         cfg_ok = 1'b1;
     end
@@ -636,6 +642,12 @@ module tb_gbuf_pipe #(
         .rd_dat_data     (rd_dat_data),
         .rd_dat_last     (rd_dat_last),
         .err_disp        (err_disp),
+        .cfg_owner_en    (cfg_owner_en),
+        .err_owner       (err_owner),
+        .st_owner_queries(st_owner_queries),
+        .st_owner_edge   (st_owner_edge),
+        .st_owner_corner (st_owner_corner),
+        .st_owner_wait   (st_owner_wait),
         .start_clear     (start_clear),
         .start_dump      (start_dump),
         .frame_flush     (frame_flush),
@@ -765,9 +777,9 @@ module tb_gbuf_pipe #(
 
         repeat (200) @(posedge clk);
         sink.close();
-        if (err_overflow || err_range || err_stitch || (CFG_DISP_EN && err_disp)) begin
-            $display("TB_PIPE_ERROR overflow=%0b range=%0b stitch=%0b disp=%0b",
-                     err_overflow, err_range, err_stitch, err_disp);
+        if (err_overflow || err_range || err_stitch || (CFG_DISP_EN && (err_disp || err_owner))) begin
+            $display("TB_PIPE_ERROR overflow=%0b range=%0b stitch=%0b disp=%0b owner=%0b",
+                     err_overflow, err_range, err_stitch, err_disp, err_owner);
             $fatal(1);
         end
         $display("TB_STAT render_cycles=%0d", render_cycles);
@@ -775,6 +787,9 @@ module tb_gbuf_pipe #(
         $display("TB_STAT seam_quads=%0d", stat_seam_quads);
         if (CFG_DISP_EN)
             $display("TB_STAT ddr_cmds=%0d ddr_words=%0d", ddr_cmds, ddr_words);
+        if (CFG_DISP_EN && cfg_owner_en)
+            $display("TB_STAT owner_queries=%0d owner_edge_hits=%0d owner_corner_changed=%0d owner_wait_cycles=%0d",
+                     st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end

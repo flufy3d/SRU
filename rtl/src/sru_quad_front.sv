@@ -77,6 +77,32 @@ module sru_quad_front (
     input  wire logic [511:0]       rd_dat_data,
     input  wire logic               rd_dat_last,
     output logic                    err_disp,        // 位移级的越界 / 步长超宽（粘滞）
+    // 位移后公共边的属主复制（sru_owner_buf）：cfg_owner_en = 0 时旁路，下面几个口都不起作用
+    input  wire logic               cfg_owner_en,
+    input  wire logic [4*16-1:0]    s_eid,           // 根面片的邻接表字段（与 s_valid 同拍）
+    input  wire logic [3:0]         s_flip,
+    input  wire logic [4*3-1:0]     s_count,
+    output logic                    oq_valid,        // 向缝合单元查边（见 sru_stitch 的 oq_* / or_*）
+    input  wire logic               oq_ready,
+    output logic [15:0]             oq_eid,
+    output logic [4:0]              oq_e,
+    output logic [12:0]             oq_num0,
+    output logic                    oq_flip,
+    output logic [5:0]              oq_n,
+    input  wire logic               or_valid,
+    output logic                    or_ready,
+    input  wire logic [4:0]         or_t,
+    input  wire logic               or_hit,
+    input  wire logic signed [19:0] or_x,
+    input  wire logic signed [19:0] or_y,
+    input  wire logic [27:0]        or_d,
+    input  wire logic               or_dvalid,
+    input  wire logic               or_last,
+    output logic                    err_owner,       // 属主复制的错误（粘滞）
+    output logic [31:0]             st_owner_queries,
+    output logic [31:0]             st_owner_edge,
+    output logic [31:0]             st_owner_corner,
+    output logic [31:0]             st_owner_wait,
     // 上游：每个根面片一条
     input  wire logic               s_valid,
     output logic                    s_ready,
@@ -137,7 +163,7 @@ module sru_quad_front (
 
     // 第 3 级（sru_project）的标签：{法线(48), tag2, d_q(40)}，深度与法线随采样点一起走，组装时要用。
     localparam int DQW      = 40;
-    localparam int TAG3_W   = 48 + TAG2_W + DQW;    // 142：{法线, tag2, d_q}
+    localparam int TAG3_W   = 17 + 48 + TAG2_W + DQW;   // 159：{笼顶点标志 + 顶点号, 法线, tag2, d_q}
 
     // ---------------------------------------------------------------- 第 1 级：切分前端
 
@@ -287,6 +313,8 @@ module sru_quad_front (
     logic                    vd_valid, vd_ready;
     logic signed [39:0]      vd_x, vd_y, vd_d;
     logic [TAG2_W+48-1:0]    vd_user;               // {tag2, 法线}
+    logic                    vd_cvalid;
+    logic [15:0]             vd_cvid;
 
     wire logic [TAG2_W-1:0]  pj_s_tag2 = vd_user[48 +: TAG2_W];
     wire logic [47:0]        pj_s_n    = vd_user[47:0];
@@ -312,7 +340,7 @@ module sru_quad_front (
         .cam_height (cam_height),
         .s_valid    (vd_valid),
         .s_ready    (vd_ready),
-        .s_tag      ({pj_s_n, pj_s_tag2, pj_s_d}),
+        .s_tag      ({vd_cvalid, vd_cvid, pj_s_n, pj_s_tag2, pj_s_d}),
         .s_x        ({{24{pj_s_x[39]}}, pj_s_x}),   // 符号扩展到 64 位
         .s_y        ({{24{pj_s_y[39]}}, pj_s_y}),
         .s_d        ({{24{pj_s_d[39]}}, pj_s_d}),
@@ -325,7 +353,7 @@ module sru_quad_front (
         .m_dvalid   (pj_dvalid)
     );
 
-    localparam int R3_W = TAG3_W + 2 * 64 + 1;      // 271
+    localparam int R3_W = TAG3_W + 2 * 64 + 1;      // 288
     logic               r3_valid, r3_ready;
     logic [R3_W-1:0]    r3_data;
 
@@ -507,6 +535,8 @@ module sru_quad_front (
         .m_y          (vd_y),
         .m_d          (vd_d),
         .m_user       (vd_user),
+        .m_cvalid     (vd_cvalid),
+        .m_cvid       (vd_cvid),
         .rd_cmd_valid (rd_cmd_valid),
         .rd_cmd_ready (rd_cmd_ready),
         .rd_cmd_addr  (rd_cmd_addr),
@@ -541,46 +571,125 @@ module sru_quad_front (
     logic [4*48-1:0]         as_ext;
     logic                    as_slast;
 
-    wire logic asm_valid = r3_valid;
-    assign r3_ready = as_s_ready && tap_ready;
+    // 属主复制：打开时投影后的顶点先进 sru_owner_buf（子片缓冲、角点表、向缝合单元查边），
+    // 改写完再按原顺序放给组装单元与旁听口；关掉时原样直通（逐拍与没有它时相同）。
+    wire logic               ja_cv  = ja_r3[DQW + TAG2_W + 48 + 16];
+    wire logic [15:0]        ja_cid = ja_r3[DQW + TAG2_W + 48 +: 16];
+
+    logic                    ob_s_ready;
+    logic                    ob_valid;
+    logic signed [63:0]      ob_x, ob_y;
+    logic signed [39:0]      ob_d;
+    logic                    ob_dvalid;
+    logic [48+TAG2_W-1:0]    ob_user;
+    logic                    ob_busy;
+
+    sru_owner_buf #(.UW(48 + TAG2_W)) u_owner (
+        .clk             (clk),
+        .rst             (rst),
+        .frame_start     (frame_start),
+        .pw_valid        (s_valid && s_ready),
+        .pw_pid          (s_pid),
+        .pw_eid          (s_eid),
+        .pw_flip         (s_flip),
+        .pw_count        (s_count),
+        .s_valid         (r3_valid && cfg_owner_en),
+        .s_ready         (ob_s_ready),
+        .s_pid           (ja_t2[T2_PID_LSB +: 14]),
+        .s_ku            (ja_t2[T2_KU_LSB +: 3]),
+        .s_kv            (ja_t2[T2_KV_LSB +: 3]),
+        .s_su            (ja_t2[T2_SU_LSB +: 4]),
+        .s_sv            (ja_t2[T2_SV_LSB +: 4]),
+        .s_iu            (ja_t2[T2_IU_LSB +: 8]),
+        .s_iv            (ja_t2[T2_IV_LSB +: 8]),
+        .s_ju            (ja_t2[T2_JU_LSB +: 5]),
+        .s_jv            (ja_t2[T2_JV_LSB +: 5]),
+        .s_x             (ja_px),
+        .s_y             (ja_py),
+        .s_d             ($signed(ja_r3[DQW-1:0])),
+        .s_dvalid        (ja_dv),
+        .s_cvalid        (ja_cv),
+        .s_cvid          (ja_cid),
+        .s_user          ({ja_n, ja_t2}),
+        .m_valid         (ob_valid),
+        .m_ready         (as_s_ready && tap_ready),
+        .m_x             (ob_x),
+        .m_y             (ob_y),
+        .m_d             (ob_d),
+        .m_dvalid        (ob_dvalid),
+        .m_user          (ob_user),
+        .oq_valid        (oq_valid),
+        .oq_ready        (oq_ready),
+        .oq_eid          (oq_eid),
+        .oq_e            (oq_e),
+        .oq_num0         (oq_num0),
+        .oq_flip         (oq_flip),
+        .oq_n            (oq_n),
+        .or_valid        (or_valid),
+        .or_ready        (or_ready),
+        .or_t            (or_t),
+        .or_hit          (or_hit),
+        .or_x            (or_x),
+        .or_y            (or_y),
+        .or_d            (or_d),
+        .or_dvalid       (or_dvalid),
+        .or_last         (or_last),
+        .busy            (ob_busy),
+        .err_owner       (err_owner),
+        .st_queries      (st_owner_queries),
+        .st_edge_fixed   (st_owner_edge),
+        .st_corner_fixed (st_owner_corner),
+        .st_wait_cycles  (st_owner_wait)
+    );
+
+    wire logic               src_valid = cfg_owner_en ? ob_valid : r3_valid;
+    wire logic [TAG2_W-1:0]  src_t2 = cfg_owner_en ? ob_user[TAG2_W-1:0] : ja_t2;
+    wire logic [47:0]        src_n  = cfg_owner_en ? ob_user[TAG2_W +: 48] : ja_n;
+    wire logic signed [63:0] src_px = cfg_owner_en ? ob_x : ja_px;
+    wire logic signed [63:0] src_py = cfg_owner_en ? ob_y : ja_py;
+    wire logic signed [39:0] src_dq = cfg_owner_en ? ob_d : $signed(ja_r3[DQW-1:0]);
+    wire logic               src_dv = cfg_owner_en ? ob_dvalid : ja_dv;
+
+    wire logic asm_valid = src_valid;
+    assign r3_ready = cfg_owner_en ? ob_s_ready : (as_s_ready && tap_ready);
 
     // 旁听口的握手（照分叉那一段）：组装单元收下时本口也能收，本口收下时组装单元
     // 也能收，两边同时成立才前进。tap_valid / tap_* 不组合依赖 tap_ready。
     assign tap_valid  = asm_valid && as_s_ready;
-    assign tap_pid    = ja_t2[T2_PID_LSB +: 14];
-    assign tap_ku     = ja_t2[T2_KU_LSB  +: 3];
-    assign tap_kv     = ja_t2[T2_KV_LSB  +: 3];
-    assign tap_su     = ja_t2[T2_SU_LSB  +: 4];
-    assign tap_sv     = ja_t2[T2_SV_LSB  +: 4];
-    assign tap_iu     = ja_t2[T2_IU_LSB  +: 8];
-    assign tap_iv     = ja_t2[T2_IV_LSB  +: 8];
-    assign tap_ju     = ja_t2[T2_JU_LSB  +: 5];
-    assign tap_jv     = ja_t2[T2_JV_LSB  +: 5];
-    assign tap_x      = ja_px[19:0];        // 与 sru_quad_assemble 的 s_px_sub[XW-1:0] 相同
-    assign tap_y      = ja_py[19:0];
-    assign tap_d      = ja_r3[27:0];        // 与 sru_quad_assemble 的 s_d_q[31:0] 同源
-    assign tap_dvalid = ja_dv;
-    assign tap_n      = ja_n;
+    assign tap_pid    = src_t2[T2_PID_LSB +: 14];
+    assign tap_ku     = src_t2[T2_KU_LSB  +: 3];
+    assign tap_kv     = src_t2[T2_KV_LSB  +: 3];
+    assign tap_su     = src_t2[T2_SU_LSB  +: 4];
+    assign tap_sv     = src_t2[T2_SV_LSB  +: 4];
+    assign tap_iu     = src_t2[T2_IU_LSB  +: 8];
+    assign tap_iv     = src_t2[T2_IV_LSB  +: 8];
+    assign tap_ju     = src_t2[T2_JU_LSB  +: 5];
+    assign tap_jv     = src_t2[T2_JV_LSB  +: 5];
+    assign tap_x      = src_px[19:0];        // 与 sru_quad_assemble 的 s_px_sub[XW-1:0] 相同
+    assign tap_y      = src_py[19:0];
+    assign tap_d      = src_dq[27:0];        // 与 sru_quad_assemble 的 s_d_q[31:0] 同源
+    assign tap_dvalid = src_dv;
+    assign tap_n      = src_n;
 
     sru_quad_assemble #(.TW(14), .XW(20), .EXTW(48)) u_assemble (
         .clk       (clk),
         .rst       (rst),
         .s_valid   (asm_valid && tap_ready),
         .s_ready   (as_s_ready),
-        .s_tag     (ja_t2[T2_PID_LSB +: 14]),
-        .s_ku      (ja_t2[T2_KU_LSB +: 3]),
-        .s_kv      (ja_t2[T2_KV_LSB +: 3]),
-        .s_su      (ja_t2[T2_SU_LSB +: 4]),
-        .s_sv      (ja_t2[T2_SV_LSB +: 4]),
-        .s_iu      (ja_t2[T2_IU_LSB +: 8]),
-        .s_iv      (ja_t2[T2_IV_LSB +: 8]),
-        .s_ju      (ja_t2[T2_JU_LSB +: 5]),
-        .s_jv      (ja_t2[T2_JV_LSB +: 5]),
-        .s_px_sub  (ja_px),
-        .s_py_sub  (ja_py),
-        .s_d_q     ($signed(ja_r3[DQW-1:0])),
-        .s_dvalid  (ja_dv),
-        .s_ext     (ja_n),
+        .s_tag     (src_t2[T2_PID_LSB +: 14]),
+        .s_ku      (src_t2[T2_KU_LSB +: 3]),
+        .s_kv      (src_t2[T2_KV_LSB +: 3]),
+        .s_su      (src_t2[T2_SU_LSB +: 4]),
+        .s_sv      (src_t2[T2_SV_LSB +: 4]),
+        .s_iu      (src_t2[T2_IU_LSB +: 8]),
+        .s_iv      (src_t2[T2_IV_LSB +: 8]),
+        .s_ju      (src_t2[T2_JU_LSB +: 5]),
+        .s_jv      (src_t2[T2_JV_LSB +: 5]),
+        .s_px_sub  (src_px),
+        .s_py_sub  (src_py),
+        .s_d_q     (src_dq),
+        .s_dvalid  (src_dv),
+        .s_ext     (src_n),
         .m_valid   (as_valid),
         .m_ready   (as_m_ready),
         .m_tag     (as_pid),
@@ -616,6 +725,7 @@ module sru_quad_front (
                 | r1p_valid | r1t_valid | vx_valid | nt_valid
                 | r2_valid | pj_valid | r3_valid
                 | (fa_cnt != '0) | (fb_cnt != '0) | vd_valid | vd_busy
+                | (cfg_owner_en & ob_busy)
                 | as_valid;
 
     // synthesis translate_off

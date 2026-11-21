@@ -88,3 +88,13 @@ def gbuf_disp_run():
 
 def test_gbuf_disp_sim(gbuf_disp_run):
     assert gbuf_disp_run == 0
+
+
+def test_gbuf_owner_cases_registered():
+    """属主复制打开的三个整帧用例已登记，源文件表里有 sru_owner_buf。"""
+    for cam in ("upper", "face", "full"):
+        case = CASES[f"gbuf_owner_{cam}"]
+        assert case.top == "tb_gbuf_pipe_disp"
+        assert "rtl/src/sru_owner_buf.sv" in case.sources
+    names = [f.name for f in CFG_FIELDS]
+    assert names[-1] == "owner_en"
