@@ -4,9 +4,11 @@
 // 整帧结果与 `sru_gbuf_pipe` 逐位一致；多路只改变「哪个四边形送给哪几路」与拍数。
 //
 // 结构：
-//   sru_quad_front   根面片 → 微四边形（切分、分叉 / 汇合 FIFO、顶点法线、组装）；
+//   sru_quad_front   根面片 → 微四边形（切分、分叉 / 汇合 FIFO、顶点法线、位移、属主复制、组装）；
 //                    同一路顶点另外从旁听口 tap_* 送给 sru_stitch
-//   sru_stitch       面片信息 pi_* + 顶点流 → 缝合三角形（与微四边形同格式，pad = 1）
+//   sru_stitch       面片信息 pi_* + 顶点流 → 缝合三角形（与微四边形同格式，pad = 1）；
+//                    位移后的属主复制经查询口 oq_* / or_* 向它查边
+//   sru_rd_arb       位移级（主端口 0）与各路颜色级（主端口 1..LANES）共用一个 DDR 读口
 //   ── 合并（本文件）──
 //   普通微四边形与缝合三角形轮流进 Hi-Z（与 `sru_gbuf_pipe` 相同）
 //   sru_hiz          四边形级 Hi-Z 查询（7 拍），cfg_hiz_en = 1 且 m_cull = 1 的丢掉
@@ -125,6 +127,33 @@ module sru_gbuf_lanes
     input  wire logic               cfg_bspline,
     input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效
     input  wire logic               cfg_stitch_en,   // 一帧内保持不变：1 = 缝合三角形也进填充
+    // 顶点位移（直通 sru_quad_front 里的 sru_vertex_disp）；cfg_disp_en = 0 时旁路，DDR 读口不动
+    input  wire logic               cfg_disp_en,
+    input  wire logic [24:0]        cfg_tex_base,
+    input  wire logic [24:0]        cfg_dir_words,
+    input  wire logic [24:0]        cfg_bnd_base,
+    output logic                    rd_cmd_valid,
+    input  wire logic               rd_cmd_ready,
+    output logic [24:0]             rd_cmd_addr,
+    output logic [6:0]              rd_cmd_len,
+    input  wire logic               rd_dat_valid,
+    output logic                    rd_dat_ready,
+    input  wire logic [511:0]       rd_dat_data,
+    input  wire logic               rd_dat_last,
+    output logic                    err_disp,        // 位移级的越界 / 步长超宽（粘滞）
+    // 位移后公共边的属主复制（sru_quad_front 里的 sru_owner_buf 向 sru_stitch 查边）；
+    // 只在 cfg_stitch_en = 1 且 cfg_disp_en = 1 时有意义，cfg_owner_en = 0 时旁路
+    input  wire logic               cfg_owner_en,
+    // 片段颜色（各路填充路里的 sru_frag_color）：1 = G-buffer 字的低 16 位是 RGB565。
+    // 与顶点位移共用 cfg_tex_base / cfg_dir_words / cfg_bnd_base 和 DDR 读口（sru_rd_arb 仲裁）。
+    input  wire logic               cfg_color_en,
+    output logic [31:0]             st_color_loads,  // 各路颜色块装载次数之和
+    output logic [31:0]             st_color_wait,   // 各路因装载挡住片段的拍数之和
+    output logic                    err_owner,
+    output logic [31:0]             st_owner_queries,
+    output logic [31:0]             st_owner_edge,
+    output logic [31:0]             st_owner_corner,
+    output logic [31:0]             st_owner_wait,
     // 帧控制（单拍脉冲）
     input  wire logic               start_clear,     // 清空所有路的 z-buffer、Hi-Z 块表与 FIFO
     input  wire logic               start_dump,      // 读出整帧（调用方先等 idle）
@@ -219,6 +248,33 @@ module sru_gbuf_lanes
     logic             st_flush, st_frame_start;
     logic             front_s_ready;
 
+    // 属主复制的查询口：前端（sru_owner_buf）→ 缝合单元
+    logic               oq_valid, oq_ready;
+    logic [15:0]        oq_eid;
+    logic [4:0]         oq_e;
+    logic [12:0]        oq_num0;
+    logic               oq_flip;
+    logic [5:0]         oq_n;
+    logic               or_valid, or_ready;
+    logic [4:0]         or_t;
+    logic               or_hit;
+    logic signed [19:0] or_x, or_y;
+    logic [27:0]        or_d;
+    logic               or_dvalid, or_last;
+
+    // DDR 读口：前端位移级（主端口 0）与各路颜色级（主端口 1..LANES）经 sru_rd_arb 共用
+    logic               fr_rd_cmd_valid, fr_rd_cmd_ready, fr_rd_dat_valid, fr_rd_dat_ready;
+    logic [24:0]        fr_rd_cmd_addr;
+    logic [6:0]         fr_rd_cmd_len;
+    logic [LANES-1:0]   lane_rd_cmd_valid, lane_rd_cmd_ready;
+    logic [LANES*25-1:0] lane_rd_cmd_addr;
+    logic [LANES*7-1:0] lane_rd_cmd_len;
+    logic [LANES-1:0]   lane_rd_dat_valid, lane_rd_dat_ready;
+    logic [511:0]       ar_dat_data;
+    logic               ar_dat_last;
+    logic [15:0]        lane_color_loads [LANES];
+    logic [31:0]        lane_color_wait  [LANES];
+
     // 旁听口（送进 sru_stitch 的顶点流）
     logic             tap_valid, tap_ready;
     logic [13:0]      tap_pid;
@@ -288,6 +344,31 @@ module sru_gbuf_lanes
     wire logic [9:0]         upd_y;
     wire logic [9:0]         upd_x;
 
+    // ---------------------------------------------------------------- DDR 读口仲裁
+    // 主端口 0 = 前端的位移级，1..LANES = 各路的颜色级；顺序 FIFO 保证数据按命令顺序回到
+    // 对应的主端口（见 sru_rd_arb）。
+
+    sru_rd_arb #(.N(LANES + 1)) u_rd_arb (
+        .clk         (clk),
+        .rst         (rst),
+        .s_cmd_valid ({lane_rd_cmd_valid, fr_rd_cmd_valid}),
+        .s_cmd_ready ({lane_rd_cmd_ready, fr_rd_cmd_ready}),
+        .s_cmd_addr  ({lane_rd_cmd_addr, fr_rd_cmd_addr}),
+        .s_cmd_len   ({lane_rd_cmd_len, fr_rd_cmd_len}),
+        .s_dat_valid ({lane_rd_dat_valid, fr_rd_dat_valid}),
+        .s_dat_ready ({lane_rd_dat_ready, fr_rd_dat_ready}),
+        .s_dat_data  (ar_dat_data),
+        .s_dat_last  (ar_dat_last),
+        .m_cmd_valid (rd_cmd_valid),
+        .m_cmd_ready (rd_cmd_ready),
+        .m_cmd_addr  (rd_cmd_addr),
+        .m_cmd_len   (rd_cmd_len),
+        .m_dat_valid (rd_dat_valid),
+        .m_dat_ready (rd_dat_ready),
+        .m_dat_data  (rd_dat_data),
+        .m_dat_last  (rd_dat_last)
+    );
+
     // ---------------------------------------------------------------- 前端：根面片 → 微四边形
 
     sru_quad_front u_front (
@@ -306,45 +387,45 @@ module sru_gbuf_lanes
         .cam_height      (cam_height),
         .cfg_g_q4        (cfg_g_q4),
         .cfg_bspline     (cfg_bspline),
-        .cfg_disp_en     (1'b0),          // 这个顶层不带顶点位移
-        .cfg_tex_base    (25'd0),
-        .cfg_dir_words   (25'd0),
-        .cfg_bnd_base    (25'd0),
-        .frame_start     (1'b0),
-        .rd_cmd_valid    (),
-        .rd_cmd_ready    (1'b0),
-        .rd_cmd_addr     (),
-        .rd_cmd_len      (),
-        .rd_dat_valid    (1'b0),
-        .rd_dat_ready    (),
-        .rd_dat_data     (512'd0),
-        .rd_dat_last     (1'b0),
-        .err_disp        (),
-        .cfg_owner_en    (1'b0),          // 属主复制关（没有位移）
-        .s_eid           (64'd0),
-        .s_flip          (4'd0),
-        .s_count         (12'd0),
-        .oq_valid        (),
-        .oq_ready        (1'b0),
-        .oq_eid          (),
-        .oq_e            (),
-        .oq_num0         (),
-        .oq_flip         (),
-        .oq_n            (),
-        .or_valid        (1'b0),
-        .or_ready        (),
-        .or_t            (5'd0),
-        .or_hit          (1'b0),
-        .or_x            (20'sd0),
-        .or_y            (20'sd0),
-        .or_d            (28'd0),
-        .or_dvalid       (1'b0),
-        .or_last         (1'b0),
-        .err_owner       (),
-        .st_owner_queries(),
-        .st_owner_edge   (),
-        .st_owner_corner (),
-        .st_owner_wait   (),
+        .cfg_disp_en     (cfg_disp_en),
+        .cfg_tex_base    (cfg_tex_base),
+        .cfg_dir_words   (cfg_dir_words),
+        .cfg_bnd_base    (cfg_bnd_base),
+        .frame_start     (start_clear),
+        .rd_cmd_valid    (fr_rd_cmd_valid),
+        .rd_cmd_ready    (fr_rd_cmd_ready),
+        .rd_cmd_addr     (fr_rd_cmd_addr),
+        .rd_cmd_len      (fr_rd_cmd_len),
+        .rd_dat_valid    (fr_rd_dat_valid),
+        .rd_dat_ready    (fr_rd_dat_ready),
+        .rd_dat_data     (ar_dat_data),
+        .rd_dat_last     (ar_dat_last),
+        .err_disp        (err_disp),
+        .cfg_owner_en    (cfg_owner_en),
+        .s_eid           (s_eid),
+        .s_flip          (s_flip),
+        .s_count         (s_count),
+        .oq_valid        (oq_valid),
+        .oq_ready        (oq_ready),
+        .oq_eid          (oq_eid),
+        .oq_e            (oq_e),
+        .oq_num0         (oq_num0),
+        .oq_flip         (oq_flip),
+        .oq_n            (oq_n),
+        .or_valid        (or_valid),
+        .or_ready        (or_ready),
+        .or_t            (or_t),
+        .or_hit          (or_hit),
+        .or_x            (or_x),
+        .or_y            (or_y),
+        .or_d            (or_d),
+        .or_dvalid       (or_dvalid),
+        .or_last         (or_last),
+        .err_owner       (err_owner),
+        .st_owner_queries(st_owner_queries),
+        .st_owner_edge   (st_owner_edge),
+        .st_owner_corner (st_owner_corner),
+        .st_owner_wait   (st_owner_wait),
         .s_valid         (s_valid && (!cfg_stitch_en || !rq_full)),
         .s_ready         (front_s_ready),
         .s_pid           (s_pid),
@@ -478,23 +559,23 @@ module sru_gbuf_lanes
         .v_n         (tap_n),
         .flush       (st_flush),
         .frame_start (st_frame_start),
-        // 查询口暂不使用：oq_valid = 0、or_ready = 1
-        .oq_valid    (1'b0),
-        .oq_ready    (),
-        .oq_eid      (16'd0),
-        .oq_e        (5'd0),
-        .oq_num0     (13'd0),
-        .oq_flip     (1'b0),
-        .oq_n        (6'd0),
-        .or_valid    (),
-        .or_ready    (1'b1),
-        .or_t        (),
-        .or_hit      (),
-        .or_x        (),
-        .or_y        (),
-        .or_d        (),
-        .or_dvalid   (),
-        .or_last     (),
+        // 查询口：来自前端的 sru_owner_buf
+        .oq_valid    (oq_valid),
+        .oq_ready    (oq_ready),
+        .oq_eid      (oq_eid),
+        .oq_e        (oq_e),
+        .oq_num0     (oq_num0),
+        .oq_flip     (oq_flip),
+        .oq_n        (oq_n),
+        .or_valid    (or_valid),
+        .or_ready    (or_ready),
+        .or_t        (or_t),
+        .or_hit      (or_hit),
+        .or_x        (or_x),
+        .or_y        (or_y),
+        .or_d        (or_d),
+        .or_dvalid   (or_dvalid),
+        .or_last     (or_last),
         .busy        (st_busy),
         .m_valid     (st_m_valid),
         .m_ready     (st_m_ready),
@@ -831,20 +912,20 @@ module sru_gbuf_lanes
                 .rlut_wdata  (rlut_wdata),
                 .cam_width   (cam_width),
                 .cam_height  (cam_height),
-                .cfg_color_en (1'b0),            // 这里不带片段颜色
-                .cfg_tex_base (25'd0),
-                .cfg_dir_words(25'd0),
-                .cfg_bnd_base (25'd0),
-                .rd_cmd_valid (),
-                .rd_cmd_ready (1'b0),
-                .rd_cmd_addr  (),
-                .rd_cmd_len   (),
-                .rd_dat_valid (1'b0),
-                .rd_dat_ready (),
-                .rd_dat_data  (512'd0),
-                .rd_dat_last  (1'b0),
-                .st_color_loads(),
-                .st_color_wait (),
+                .cfg_color_en (cfg_color_en),
+                .cfg_tex_base (cfg_tex_base),
+                .cfg_dir_words(cfg_dir_words),
+                .cfg_bnd_base (cfg_bnd_base),
+                .rd_cmd_valid (lane_rd_cmd_valid[gi]),
+                .rd_cmd_ready (lane_rd_cmd_ready[gi]),
+                .rd_cmd_addr  (lane_rd_cmd_addr[gi*25 +: 25]),
+                .rd_cmd_len   (lane_rd_cmd_len[gi*7 +: 7]),
+                .rd_dat_valid (lane_rd_dat_valid[gi]),
+                .rd_dat_ready (lane_rd_dat_ready[gi]),
+                .rd_dat_data  (ar_dat_data),
+                .rd_dat_last  (ar_dat_last),
+                .st_color_loads(lane_color_loads[gi]),
+                .st_color_wait (lane_color_wait[gi]),
                 .s_valid     (lq_valid[gi]),
                 .s_ready     (lane_s_ready[gi]),
                 .s_keep      (lq_dout[gi][HZ_KEEP_LSB]),
@@ -884,6 +965,16 @@ module sru_gbuf_lanes
             );
         end
     endgenerate
+
+    // 每一路的颜色级统计（装载次数 16 位、等待拍数 32 位）在顶层按路求和。
+    always_comb begin
+        st_color_loads = 32'd0;
+        st_color_wait  = 32'd0;
+        for (int i = 0; i < LANES; i++) begin
+            st_color_loads = st_color_loads + 32'(lane_color_loads[i]);
+            st_color_wait  = st_color_wait + lane_color_wait[i];
+        end
+    end
 
     // ---------------------------------------------------------------- Hi-Z 更新合并
     // 每一路一个事件 FIFO（移位寄存器，头部就是输出）。轮询指针 rr 从上一轮选中的

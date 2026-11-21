@@ -79,7 +79,7 @@ _SOURCE_OUT = ("sru.core.fill.prepare（关掉属主复制）+ stitch_prepared +
 
 
 def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = False,
-                      color: bool = False):
+                      color: bool = False, lanes: int = 0):
     """一个机位的向量：in = 前 n 片的根面片，out = 每像素的 (filled, depth, word)。"""
     from sru.asset.ddrimage import build_image
     from sru.asset.format import read_sru
@@ -155,12 +155,14 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = 
     cycles = golden.frame_cycles({"samples": prep.n_vertices,
                                   "quads": prep.n_quads,
                                   "seam_quads": int(st["triangles"]),
-                                  "writes": writes})
+                                  "writes": writes,
+                                  "lanes": int(lanes)})
+    lane_note = f"，{lanes} 路（周期模型与路数无关）" if lanes else ""
     print(f"{label} 向量：{camera_name} 机位 {WIDTH}x{HEIGHT}，"
           f"根面片 {count} / {total_roots}，被接受 {int(prep.accepted.sum())}，"
           f"子片 {len(prep.subs)}，顶点 {prep.n_vertices}，四边形 {prep.n_quads}，"
           f"缝合三角形 {int(st['triangles'])}，覆盖像素 {int(filled.sum())} / {NPIX}，"
-          f"写入 {writes}，金模型周期 {cycles}（seed={seed}）", flush=True)
+          f"写入 {writes}，金模型周期 {cycles}{lane_note}（seed={seed}）", flush=True)
     if int(filled.sum()) == 0:
         print(f"  注意：前 {count} 片面片号 0..{count - 1} 在 {camera_name} 机位"
               f"全部被剔除，期望帧是空的", flush=True)
