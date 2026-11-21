@@ -4,7 +4,11 @@
 // 整帧结果与 `sru_gbuf_pipe` 逐位一致；多路只改变「哪个四边形送给哪几路」与拍数。
 //
 // 结构：
-//   sru_quad_front   根面片 → 微四边形（切分、分叉 / 汇合 FIFO、顶点法线、组装）
+//   sru_quad_front   根面片 → 微四边形（切分、分叉 / 汇合 FIFO、顶点法线、组装）；
+//                    同一路顶点另外从旁听口 tap_* 送给 sru_stitch
+//   sru_stitch       面片信息 pi_* + 顶点流 → 缝合三角形（与微四边形同格式，pad = 1）
+//   ── 合并（本文件）──
+//   普通微四边形与缝合三角形轮流进 Hi-Z（与 `sru_gbuf_pipe` 相同）
 //   sru_hiz          四边形级 Hi-Z 查询（7 拍），cfg_hiz_en = 1 且 m_cull = 1 的丢掉
 //   ── 分发（本文件）──
 //   每一路前面一个同步 FIFO（深 QDEPTH 条四边形）；一个四边形的掩码里所有路的 FIFO
@@ -34,10 +38,27 @@
 //      z-buffer 只存自己的块，整帧读出与单路逐位相同。Hi-Z 在分发之前、按四边形
 //      剔除，与单路时完全相同（开关 Hi-Z 输出不变）。
 //
-// keep = 0 的四边形：sru_quad_raster 对 !keep 直接丢整个四边形（不产生片段），
-//   sru_quad_assemble 已经把它的坐标 / 属性写成 0。所以分发时直接吃掉，不占任何路的
-//   FIFO；`slast` 在填充路里没有消费者（sru_fill_lane 的 s_slast 端口注明「本单元
-//   不用」），不会丢下游要用的标记。keep = 0 仍计入 stat_quads（与 sru_gbuf_pipe 同）。
+// 缝合（cfg_stitch_en = 1 时）：根面片流多带邻接表的三个字段 s_eid / s_flip / s_count，
+//   与根面片进 sru_quad_front 的同一拍送进 sru_stitch 的面片信息队列（两边都 ready
+//   才握手）。顶点从旁听口来，缝合单元忙时前端一起停，所以顶点不会丢。一帧的根面片
+//   送完由 frame_flush 通知；等前端 busy 落下、根面片信息小队列排空再给 sru_stitch
+//   一个单拍 flush。面片信息等前端报出这个根面片的事件（出了第一个子片 / 处理完一个
+//   子片都没出）才送，被剔除的带 culled 位，详见下面「根面片信息的小队列」一段。
+//   cfg_stitch_en = 0 时 tap_ready 恒 1、v_valid 恒 0、pi_valid 恒 0，端口行为与没有
+//   缝合单元时逐拍相同（现有 gbuf_lanes* 用例的拍数不变）。
+//
+// 缝合三角形的 pad = 1 对分发掩码没有影响：sru_quad_raster 在 pad > 0 时把候选像素
+//   左右各多扩 1 像素（padpx = (pad+8)/16 + 1 = 1），即
+//     pxlo = ceil((minx-8)/16) - 1 >= floor(minx/16) - 1
+//     pxhi = floor((maxx-8)/16) + 1 <= floor(maxx/16) + 1
+//   本文件下面的掩码按 floor(min/16) 再外扩 2 像素，两边各多出至少 1 像素，所以普通
+//   四边形与缝合三角形共用同一套包围盒计算，不需要按 pad 再外扩。
+//
+// keep = 0 的四边形：sru_quad_raster 对 !keep 直接丢整个四边形（不产生片段）。
+//   所以分发时直接吃掉，不占任何路的 FIFO（普通四边形的坐标 / 属性已被组装单元写成 0，
+//   缝合三角形保留原值但也不会被光栅化）；`slast` 在填充路里没有消费者（sru_fill_lane
+//   的 s_slast 端口注明「本单元不用」），不会丢下游要用的标记。keep = 0 仍计入
+//   stat_quads（与 sru_gbuf_pipe 同）。
 //
 // Hi-Z 更新合并（为什么 FIFO 满时丢掉事件不会让剔除变得不保守）：
 //   块表的项是 (cnt, mx)：cnt 是记录到的 `first = 1` 事件数，mx 是记录到的写入深度
@@ -65,8 +86,9 @@
 //
 // idle：前端 busy、每一路的 busy、每路四边形 FIFO 非空、每路更新 FIFO 非空、
 //   Hi-Z 的在途输出 / 清空 / 更新落盘、读出状态机一起取反，再用 6 位计数器确认连续
-//   64 拍都为真。zbuf_busy：所有路的 z-buffer、Hi-Z、读出状态机（语义同
-//   `sru_gbuf_pipe`：清空 / 读出 / 流水线未空）。
+//   64 拍都为真。cfg_stitch_en = 1 时还要算上缝合单元的 busy，并且要求已经收到
+//   frame_flush、flush 也已经发给缝合单元。zbuf_busy：所有路的 z-buffer、Hi-Z、
+//   读出状态机（语义同 `sru_gbuf_pipe`：清空 / 读出 / 流水线未空）。
 //
 // 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；不用除法器。
 // QDEPTH / UDEPTH / OUTDEPTH 必须是 2 的幂（环形指针用低位截断回绕）。
@@ -82,7 +104,9 @@ module sru_gbuf_lanes
     parameter int TLOG     = 4,         // 块边长 = 2^TLOG 像素（与 sru_lane_map 一致）
     parameter int QDEPTH   = 8,         // 每一路的四边形 FIFO 深度（条）
     parameter int UDEPTH   = 16,        // 每一路的 Hi-Z 更新事件 FIFO 深度（条）
-    parameter int OUTDEPTH = 16         // 读出 FIFO 深度（条）
+    parameter int OUTDEPTH = 16,        // 读出 FIFO 深度（条）
+    parameter int SLOTS    = 2048,      // sru_stitch 的顶点存储器槽数
+    parameter int PIQ      = 64         // sru_stitch 的面片信息 FIFO 深度
 ) (
     input  wire logic               clk,
     input  wire logic               rst,
@@ -100,20 +124,26 @@ module sru_gbuf_lanes
     input  wire logic [7:0]         cfg_g_q4,
     input  wire logic               cfg_bspline,
     input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效
+    input  wire logic               cfg_stitch_en,   // 一帧内保持不变：1 = 缝合三角形也进填充
     // 帧控制（单拍脉冲）
     input  wire logic               start_clear,     // 清空所有路的 z-buffer、Hi-Z 块表与 FIFO
     input  wire logic               start_dump,      // 读出整帧（调用方先等 idle）
+    input  wire logic               frame_flush,     // 单拍：这一帧的根面片已经全部送完
     output logic                    zbuf_busy,       // 某一路 z-buffer / Hi-Z / 读出在忙
     output logic                    idle,            // 整条通路里没有数据，且已连续保持 64 拍
     output logic [31:0]             stat_quads,      // 进到 Hi-Z 这一级的四边形数（keep = 1）
     output logic [31:0]             stat_hiz_culled, // 被 Hi-Z 剔掉的四边形数（cfg_hiz_en = 1 时）
+    output logic [31:0]             stat_seam_quads, // 送进填充的缝合三角形数
     output logic [31:0]             stat_lane_quads [LANES],   // 每一路收到的四边形数
     output logic [31:0]             stat_lane_frags [LANES],   // 每一路送进 z-buffer 的片段数
     output logic [31:0]             stat_upd_dropped,          // 更新 FIFO 满时丢掉的事件数
-    // 上游：每个根面片一条
+    // 上游：每个根面片一条（s_eid / s_flip / s_count 是邻接表，随面片一起送）
     input  wire logic               s_valid,
     output logic                    s_ready,
     input  wire logic [13:0]        s_pid,
+    input  wire logic [4*16-1:0]    s_eid,           // 槽位 0 = u0，1 = u1，2 = v0，3 = v1
+    input  wire logic [3:0]         s_flip,
+    input  wire logic [4*3-1:0]     s_count,         // 各边被几个面片用到（饱和到 7）
     input  wire logic [48*32-1:0]   s_p,
     // 读出流：每个像素一条（m_addr = py * W + px）
     output logic                    m_valid,
@@ -125,7 +155,8 @@ module sru_gbuf_lanes
     output logic                    m_last,
     // 错误标志（粘滞）
     output logic                    err_overflow,    // sru_patch_split 的栈溢出
-    output logic                    err_range        // sru_quad_assemble 的坐标越界
+    output logic                    err_range,       // sru_quad_assemble 的坐标越界
+    output logic                    err_stitch       // sru_stitch 的四个错误标志汇总
 );
 
     localparam int DW    = 28;                       // z-buffer 深度位宽
@@ -140,7 +171,7 @@ module sru_gbuf_lanes
 
     // 四边形 tag 的字段排法（与 sru_gbuf_pipe 逐位相同）：
     //   x / y（四个角点各 20 位）、d / u / v（各 4x32）、ext（4x48，法线）、
-    //   pid(14)、local(8)、keep(1)、slast(1)。
+    //   pid(14)、local(8)、keep(1)、slast(1)、pad(4，普通四边形 0、缝合三角形 1)。
     localparam int HZ_X_LSB     = 0;
     localparam int HZ_Y_LSB     = HZ_X_LSB + 4*20;      // 80
     localparam int HZ_D_LSB     = HZ_Y_LSB + 4*20;      // 160
@@ -151,10 +182,54 @@ module sru_gbuf_lanes
     localparam int HZ_LOCAL_LSB = HZ_PID_LSB + 14;      // 750
     localparam int HZ_KEEP_LSB  = HZ_LOCAL_LSB + 8;     // 758
     localparam int HZ_SLAST_LSB = HZ_KEEP_LSB + 1;      // 759
-    localparam int HZ_TAG_W     = HZ_SLAST_LSB + 1;     // 760
+    localparam int HZ_PAD_LSB   = HZ_SLAST_LSB + 1;     // 760
+    localparam int HZ_TAG_W     = HZ_PAD_LSB + 4;       // 764
 
     // ---------------------------------------------------------------- 跨段信号
     // 这些信号被后面两段以上使用，先声明，避免依赖工具对「先用后声明」的宽容。
+
+    // 缝合单元的控制信号（前端实例要用到 st_pi_ready / tap_ready，所以先声明）。
+    logic             st_pi_valid, st_pi_ready;
+    logic             root_first, root_cull;          // 前端的根面片事件
+    localparam int    RQ = 4;                         // 根面片信息小队列（见下面的说明）
+    logic [13:0]      rq_pid   [RQ];
+    logic [4*16-1:0]  rq_eid   [RQ];
+    logic [3:0]       rq_flip  [RQ];
+    logic [4*3-1:0]   rq_count [RQ];
+    logic [RQ-1:0]    rq_done, rq_culled;
+    logic [1:0]       rq_wp, rq_ep, rq_rp;
+    logic [2:0]       rq_cnt;
+    wire logic        rq_full  = (rq_cnt == 3'(RQ));
+    wire logic        rq_push  = cfg_stitch_en && s_valid && s_ready;
+    wire logic        rq_event = cfg_stitch_en && (root_first || root_cull);
+    wire logic        rq_pop   = st_pi_valid && st_pi_ready;
+    assign st_pi_valid = cfg_stitch_en && (rq_cnt != 3'd0) && rq_done[rq_rp];
+    logic             st_v_valid, st_v_ready;
+    logic             st_m_valid, st_m_ready;
+    logic             st_m_keep;
+    logic [4*20-1:0]  st_m_x, st_m_y;
+    logic [4*28-1:0]  st_m_d;
+    logic [4*32-1:0]  st_m_u, st_m_v;
+    logic [4*48-1:0]  st_m_ext;
+    logic [13:0]      st_m_pid;
+    logic [7:0]       st_m_local;
+    logic             st_m_corner, st_m_pad;
+    logic             st_busy;
+    logic             st_err_full, st_err_lines, st_err_pi, st_err_pairq;
+    logic             st_flush, st_frame_start;
+    logic             front_s_ready;
+
+    // 旁听口（送进 sru_stitch 的顶点流）
+    logic             tap_valid, tap_ready;
+    logic [13:0]      tap_pid;
+    logic [2:0]       tap_ku, tap_kv;
+    logic [3:0]       tap_su, tap_sv;
+    logic [7:0]       tap_iu, tap_iv;
+    logic [4:0]       tap_ju, tap_jv;
+    logic signed [19:0] tap_x, tap_y;
+    logic [27:0]      tap_d;
+    logic             tap_dvalid;
+    logic [47:0]      tap_n;
 
     logic                    q_valid, q_ready;
     logic                    q_keep;
@@ -231,8 +306,8 @@ module sru_gbuf_lanes
         .cam_height      (cam_height),
         .cfg_g_q4        (cfg_g_q4),
         .cfg_bspline     (cfg_bspline),
-        .s_valid         (s_valid),
-        .s_ready         (s_ready),
+        .s_valid         (s_valid && (!cfg_stitch_en || !rq_full)),
+        .s_ready         (front_s_ready),
         .s_pid           (s_pid),
         .s_p             (s_p),
         .m_valid         (q_valid),
@@ -247,26 +322,211 @@ module sru_gbuf_lanes
         .m_pid           (q_pid),
         .m_local         (q_local),
         .m_slast         (q_slast),
-        .tap_ready       (1'b1),
+        .tap_valid       (tap_valid),
+        .tap_ready       (tap_ready),
+        .tap_pid         (tap_pid),
+        .tap_ku          (tap_ku),
+        .tap_kv          (tap_kv),
+        .tap_su          (tap_su),
+        .tap_sv          (tap_sv),
+        .tap_iu          (tap_iu),
+        .tap_iv          (tap_iv),
+        .tap_ju          (tap_ju),
+        .tap_jv          (tap_jv),
+        .tap_x           (tap_x),
+        .tap_y           (tap_y),
+        .tap_d           (tap_d),
+        .tap_dvalid      (tap_dvalid),
+        .tap_n           (tap_n),
         .busy            (front_busy),
+        .root_first      (root_first),
+        .root_cull       (root_cull),
         .err_overflow    (err_overflow),
         .err_range       (err_range)
     );
 
-    // ---------------------------------------------------------------- 四边形级 Hi-Z
-    // 四边形全部字段压进 sru_hiz 的 tag（TW = 760），随查询流水线一起走 7 拍。
+    // ---------------------------------------------------------------- 缝合单元
+    // 面片信息流：与根面片进前端同一拍送；cfg_stitch_en = 0 时不送。
+    // 顶点流：旁听口；cfg_stitch_en = 0 时 tap_ready 恒 1（前端逐拍行为不变）、v_valid 恒 0。
 
-    wire logic [HZ_TAG_W-1:0] hz_s_tag;
-    assign hz_s_tag[HZ_X_LSB     +: 4*20] = q_x;
-    assign hz_s_tag[HZ_Y_LSB     +: 4*20] = q_y;
-    assign hz_s_tag[HZ_D_LSB     +: 4*32] = q_d;
-    assign hz_s_tag[HZ_U_LSB     +: 4*32] = q_u;
-    assign hz_s_tag[HZ_V_LSB     +: 4*32] = q_v;
-    assign hz_s_tag[HZ_EXT_LSB   +: 4*48] = q_ext;
-    assign hz_s_tag[HZ_PID_LSB   +: 14]   = q_pid;
-    assign hz_s_tag[HZ_LOCAL_LSB +: 8]    = q_local;
-    assign hz_s_tag[HZ_KEEP_LSB]          = q_keep;
-    assign hz_s_tag[HZ_SLAST_LSB]         = q_slast;
+    assign tap_ready = cfg_stitch_en ? st_v_ready : 1'b1;
+
+    assign st_v_valid  = cfg_stitch_en && tap_valid;
+    assign s_ready     = cfg_stitch_en ? (front_s_ready && !rq_full)
+                                       : front_s_ready;
+
+    // 根面片信息的小队列（RQ 项）：根面片进前端时入队；前端报出这个根面片的事件
+    // （root_first = 出了第一个子片，root_cull = 处理完一个子片都没出）时给队里最老的
+    // 「还没有事件」的那一项记上结果；队头有了结果就送给缝合单元（带 culled 位）。
+    // 前端的拆分单元一次只处理一个根面片、每个根面片恰好一个事件、事件按提交顺序来，
+    // 所以事件与队列项一一对应。被接受的面片在第一个子片离开拆分单元时就送出，比它的
+    // 第一个顶点到达缝合单元早得多（中间隔着面片设置、切分、投影）；被剔除的面片带
+    // culled = 1，缝合单元不等顶点就处理它，所以连续被剔除的面片再多也不会把队列堵死。
+    // 队列里最多是「前端入口寄存器里的 1 个 + 拆分单元里的 1 个 + 等缝合单元收的」，4 项够。
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            rq_wp   <= '0;
+            rq_ep   <= '0;
+            rq_rp   <= '0;
+            rq_cnt  <= '0;
+            rq_done <= '0;
+        end else begin
+            if (rq_push) begin
+                rq_pid[rq_wp]   <= s_pid;
+                rq_eid[rq_wp]   <= s_eid;
+                rq_flip[rq_wp]  <= s_flip;
+                rq_count[rq_wp] <= s_count;
+                rq_done[rq_wp]  <= 1'b0;
+                rq_wp           <= rq_wp + 2'd1;
+            end
+            if (rq_event) begin
+                rq_done[rq_ep]   <= 1'b1;
+                rq_culled[rq_ep] <= root_cull;
+                rq_ep            <= rq_ep + 2'd1;
+            end
+            if (rq_pop) rq_rp <= rq_rp + 2'd1;
+            rq_cnt <= rq_cnt + (rq_push ? 3'd1 : 3'd0) - (rq_pop ? 3'd1 : 3'd0);
+        end
+    end
+
+    // flush：收到 frame_flush 后等前端 busy 落下、根面片信息队列排空，再给缝合单元
+    // 一个单拍脉冲。旁听口没有 FIFO，前端空了就说明这一帧的顶点都已经交给缝合单元了。
+    logic flush_recv, flush_sent, flush_pulse;
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            flush_recv  <= 1'b0;
+            flush_sent  <= 1'b0;
+            flush_pulse <= 1'b0;
+        end else begin
+            flush_pulse <= 1'b0;
+            if (frame_flush) flush_recv <= 1'b1;
+            if (flush_recv && !flush_sent && !front_busy && (rq_cnt == 3'd0)) begin
+                flush_pulse <= 1'b1;
+                flush_sent  <= 1'b1;
+            end
+        end
+    end
+
+    assign st_flush       = cfg_stitch_en && flush_pulse;
+    assign st_frame_start = cfg_stitch_en && start_clear;
+
+    sru_stitch #(.SLOTS(SLOTS), .PIQ(PIQ)) u_stitch (
+        .clk         (clk),
+        .rst         (rst),
+        .pi_valid    (st_pi_valid),
+        .pi_ready    (st_pi_ready),
+        .pi_pid      (rq_pid[rq_rp]),
+        .pi_eid      (rq_eid[rq_rp]),
+        .pi_flip     (rq_flip[rq_rp]),
+        .pi_count    (rq_count[rq_rp]),
+        .pi_culled   (rq_culled[rq_rp]),
+        .v_valid     (st_v_valid),
+        .v_ready     (st_v_ready),
+        .v_pid       (tap_pid),
+        .v_ku        (tap_ku),
+        .v_kv        (tap_kv),
+        .v_su        (tap_su),
+        .v_sv        (tap_sv),
+        .v_iu        (tap_iu),
+        .v_iv        (tap_iv),
+        .v_ju        (tap_ju),
+        .v_jv        (tap_jv),
+        .v_x         (tap_x),
+        .v_y         (tap_y),
+        .v_d         (tap_d),
+        .v_dvalid    (tap_dvalid),
+        .v_n         (tap_n),
+        .flush       (st_flush),
+        .frame_start (st_frame_start),
+        .busy        (st_busy),
+        .m_valid     (st_m_valid),
+        .m_ready     (st_m_ready),
+        .m_keep      (st_m_keep),
+        .m_x         (st_m_x),
+        .m_y         (st_m_y),
+        .m_d         (st_m_d),
+        .m_u         (st_m_u),
+        .m_v         (st_m_v),
+        .m_ext       (st_m_ext),
+        .m_pid       (st_m_pid),
+        .m_local     (st_m_local),
+        .m_corner    (st_m_corner),
+        .m_pad       (st_m_pad),
+        .err_full    (st_err_full),
+        .err_lines   (st_err_lines),
+        .err_pi      (st_err_pi),
+        .err_pairq   (st_err_pairq),
+        .st_pairs    (),
+        .st_slots    (),
+        .st_frame    ()
+    );
+
+    assign err_stitch = st_err_full | st_err_lines | st_err_pi | st_err_pairq;
+
+    // ---------------------------------------------------------------- 第 4.5 级：两路合并 + 四边形级 Hi-Z
+    // 四边形全部字段压进 sru_hiz 的 tag（TW = 764），随查询流水线一起走 7 拍。
+    // 最后一组 4 位是 pad（普通四边形 0、缝合三角形 1），带到填充路的 s_pad。
+    // 角点坐标是 20 位有符号 Q4；包围盒按算术右移 4 位换成像素坐标（负数也是向下取整）。
+    // dmin 取四个角点深度的最小值，再按 z-buffer 的 28 位截短（keep = 1 时角点深度都在
+    // [0, 2^28)，见下面的断言；缝合三角形的角点深度本来就只有 28 位）。
+
+    // 普通微四边形（前端输出）
+    wire logic [HZ_TAG_W-1:0] hz_q_tag;
+    assign hz_q_tag[HZ_X_LSB     +: 4*20] = q_x;
+    assign hz_q_tag[HZ_Y_LSB     +: 4*20] = q_y;
+    assign hz_q_tag[HZ_D_LSB     +: 4*32] = q_d;
+    assign hz_q_tag[HZ_U_LSB     +: 4*32] = q_u;
+    assign hz_q_tag[HZ_V_LSB     +: 4*32] = q_v;
+    assign hz_q_tag[HZ_EXT_LSB   +: 4*48] = q_ext;
+    assign hz_q_tag[HZ_PID_LSB   +: 14]   = q_pid;
+    assign hz_q_tag[HZ_LOCAL_LSB +: 8]    = q_local;
+    assign hz_q_tag[HZ_KEEP_LSB]          = q_keep;
+    assign hz_q_tag[HZ_SLAST_LSB]         = q_slast;
+    assign hz_q_tag[HZ_PAD_LSB   +: 4]    = 4'd0;
+
+    // 缝合三角形（缝合单元输出）：深度 28 位零扩展到 32 位（keep = 1 的顶点深度 < 2^28，
+    // keep = 0 的三角形在光栅化里整片丢掉，扩展方式不影响画面）。
+    wire logic [4*32-1:0] st_m_d32;
+    assign st_m_d32 = {4'd0, st_m_d[3*28 +: 28], 4'd0, st_m_d[2*28 +: 28],
+                       4'd0, st_m_d[1*28 +: 28], 4'd0, st_m_d[0*28 +: 28]};
+
+    wire logic [HZ_TAG_W-1:0] hz_st_tag;
+    assign hz_st_tag[HZ_X_LSB     +: 4*20] = st_m_x;
+    assign hz_st_tag[HZ_Y_LSB     +: 4*20] = st_m_y;
+    assign hz_st_tag[HZ_D_LSB     +: 4*32] = st_m_d32;
+    assign hz_st_tag[HZ_U_LSB     +: 4*32] = st_m_u;
+    assign hz_st_tag[HZ_V_LSB     +: 4*32] = st_m_v;
+    assign hz_st_tag[HZ_EXT_LSB   +: 4*48] = st_m_ext;
+    assign hz_st_tag[HZ_PID_LSB   +: 14]   = st_m_pid;
+    assign hz_st_tag[HZ_LOCAL_LSB +: 8]    = st_m_local;
+    assign hz_st_tag[HZ_KEEP_LSB]          = st_m_keep;
+    assign hz_st_tag[HZ_SLAST_LSB]         = 1'b0;    // 填充路不用（与前端输出同格式占位）
+    assign hz_st_tag[HZ_PAD_LSB   +: 4]    = 4'(st_m_pad);
+
+    // 两路轮流：上一拍谁进了 Hi-Z，这一拍就优先另一路；只有一路有效时直接放行。
+    logic hz_sel_stitch, last_stitch;
+
+    wire logic pick_stitch = st_m_valid && (!q_valid || !last_stitch);
+    wire logic pick_quad   = q_valid && (!st_m_valid || last_stitch);
+    wire logic hz_s_valid  = pick_stitch || pick_quad;
+
+    assign hz_sel_stitch = pick_stitch;
+    assign q_ready       = hz_s_ready && pick_quad;
+    assign st_m_ready    = hz_s_ready && pick_stitch;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            last_stitch <= 1'b0;
+        end else if (hz_s_valid && hz_s_ready) begin
+            last_stitch <= hz_sel_stitch;
+        end
+    end
+
+    wire logic [HZ_TAG_W-1:0] hz_s_tag = hz_sel_stitch ? hz_st_tag : hz_q_tag;
+    wire logic [4*20-1:0]     hz_cur_x = hz_sel_stitch ? st_m_x : q_x;
+    wire logic [4*20-1:0]     hz_cur_y = hz_sel_stitch ? st_m_y : q_y;
+    wire logic [4*32-1:0]     hz_cur_d = hz_sel_stitch ? st_m_d32 : q_d;
 
     function automatic logic signed [19:0] min4_20(input logic signed [19:0] a,
                                                      input logic signed [19:0] b,
@@ -304,14 +564,14 @@ module sru_gbuf_lanes
         return m;
     endfunction
 
-    wire logic signed [19:0] hz_x0 = $signed(q_x[0*20 +: 20]);
-    wire logic signed [19:0] hz_x1 = $signed(q_x[1*20 +: 20]);
-    wire logic signed [19:0] hz_x2 = $signed(q_x[2*20 +: 20]);
-    wire logic signed [19:0] hz_x3 = $signed(q_x[3*20 +: 20]);
-    wire logic signed [19:0] hz_y0 = $signed(q_y[0*20 +: 20]);
-    wire logic signed [19:0] hz_y1 = $signed(q_y[1*20 +: 20]);
-    wire logic signed [19:0] hz_y2 = $signed(q_y[2*20 +: 20]);
-    wire logic signed [19:0] hz_y3 = $signed(q_y[3*20 +: 20]);
+    wire logic signed [19:0] hz_x0 = $signed(hz_cur_x[0*20 +: 20]);
+    wire logic signed [19:0] hz_x1 = $signed(hz_cur_x[1*20 +: 20]);
+    wire logic signed [19:0] hz_x2 = $signed(hz_cur_x[2*20 +: 20]);
+    wire logic signed [19:0] hz_x3 = $signed(hz_cur_x[3*20 +: 20]);
+    wire logic signed [19:0] hz_y0 = $signed(hz_cur_y[0*20 +: 20]);
+    wire logic signed [19:0] hz_y1 = $signed(hz_cur_y[1*20 +: 20]);
+    wire logic signed [19:0] hz_y2 = $signed(hz_cur_y[2*20 +: 20]);
+    wire logic signed [19:0] hz_y3 = $signed(hz_cur_y[3*20 +: 20]);
 
     // 算术右移 4 位 = 金模型的 `// 16`（Q4 → 像素，负数向下取整）
     wire logic signed [19:0] hz_xmin = min4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
@@ -319,10 +579,10 @@ module sru_gbuf_lanes
     wire logic signed [19:0] hz_ymin = min4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
     wire logic signed [19:0] hz_ymax = max4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
 
-    wire logic signed [31:0] hz_d0 = $signed(q_d[0*32 +: 32]);
-    wire logic signed [31:0] hz_d1 = $signed(q_d[1*32 +: 32]);
-    wire logic signed [31:0] hz_d2 = $signed(q_d[2*32 +: 32]);
-    wire logic signed [31:0] hz_d3 = $signed(q_d[3*32 +: 32]);
+    wire logic signed [31:0] hz_d0 = $signed(hz_cur_d[0*32 +: 32]);
+    wire logic signed [31:0] hz_d1 = $signed(hz_cur_d[1*32 +: 32]);
+    wire logic signed [31:0] hz_d2 = $signed(hz_cur_d[2*32 +: 32]);
+    wire logic signed [31:0] hz_d3 = $signed(hz_cur_d[3*32 +: 32]);
     wire logic [DW-1:0]      hz_dmin = DW'(min4_32(hz_d0, hz_d1, hz_d2, hz_d3));
 
     sru_hiz #(.W(W), .H(H), .DW(DW), .TW(HZ_TAG_W)) u_hiz (
@@ -336,7 +596,7 @@ module sru_gbuf_lanes
         .upd_y       (upd_y),
         .upd_depth   (upd_depth),
         .upd_first   (upd_first),
-        .s_valid     (q_valid),
+        .s_valid     (hz_s_valid),
         .s_ready     (hz_s_ready),
         .s_tag       (hz_s_tag),
         .s_xmin      (hz_xmin),
@@ -350,8 +610,6 @@ module sru_gbuf_lanes
         .m_cull      (hz_m_cull)
     );
 
-    assign q_ready = hz_s_ready;
-
     wire logic hz_keep = hz_m_tag[HZ_KEEP_LSB];
     // 被剔掉：只看 keep = 1 的四边形（keep = 0 的本来就不进光栅化）。
     wire logic hz_drop = hz_m_valid && hz_m_cull && cfg_hiz_en && hz_keep;
@@ -359,6 +617,8 @@ module sru_gbuf_lanes
     // ---------------------------------------------------------------- 分发掩码
     // 像素包围盒：四角 Q4 坐标的最小 / 最大 >> 4，四边外扩 2 像素（盖住光栅化的
     // ceil((minx-8)/16) / floor((maxx-8)/16)，宁大勿小），夹到画面内，再换成块坐标。
+    // 缝合三角形 pad = 1 时光栅化左右各多扩 1 像素，仍然落在「>> 4 再外扩 2」里
+    // （推导见文件头），所以这里不需要看 pad。
     // 块范围不超过 4x4 时掩码 = 范围内每个块的 lane 的并集；超过时取全部路。
 
     function automatic logic [9:0] clip_pix(input logic signed [21:0] v, input int hi);
@@ -518,7 +778,7 @@ module sru_gbuf_lanes
                 .s_valid     (lq_valid[gi]),
                 .s_ready     (lane_s_ready[gi]),
                 .s_keep      (lq_dout[gi][HZ_KEEP_LSB]),
-                .s_pad       ('0),
+                .s_pad       (lq_dout[gi][HZ_PAD_LSB +: 4]),
                 .s_x         (lq_dout[gi][HZ_X_LSB   +: 4*20]),
                 .s_y         (lq_dout[gi][HZ_Y_LSB   +: 4*20]),
                 .s_d         (lq_dout[gi][HZ_D_LSB   +: 4*32]),
@@ -827,19 +1087,26 @@ module sru_gbuf_lanes
     end
 
     // ---------------------------------------------------------------- 统计
+    // 帧开始时（start_clear）归零。stat_quads 数 hiz 输入握手且 keep = 1 的普通四边形；
+    // stat_seam_quads 数进到 Hi-Z 这一级的缝合三角形（keep = 0 的也算，金模型的
+    // qseam 统计同样含它们）。
 
     always_ff @(posedge clk) begin
         if (rst || start_clear) begin
             stat_quads       <= 32'd0;
             stat_hiz_culled  <= 32'd0;
+            stat_seam_quads  <= 32'd0;
             stat_upd_dropped <= 32'd0;
             for (int i = 0; i < LANES; i++) begin
                 stat_lane_quads[i] <= 32'd0;
                 stat_lane_frags[i] <= 32'd0;
             end
         end else begin
-            if (q_valid && hz_s_ready && q_keep) begin
+            if (q_valid && q_ready && q_keep) begin
                 stat_quads <= stat_quads + 32'd1;
+            end
+            if (st_m_valid && st_m_ready) begin
+                stat_seam_quads <= stat_seam_quads + 32'd1;
             end
             if (hz_drop) begin
                 stat_hiz_culled <= stat_hiz_culled + 32'd1;
@@ -859,16 +1126,17 @@ module sru_gbuf_lanes
     // 角点深度必须能装进 28 位，否则 Hi-Z 的 dmin 截短后比较不再保守。
     // 另外检查 LANES = 1 时读出地址与 sru_fill_lane 用的 py * cam_width + px 一致。
     always_ff @(posedge clk) begin
-        if (!rst && q_valid && hz_s_ready) begin
+        if (!rst && hz_s_valid && hz_s_ready) begin
             if ((int'(cam_width) != W) || (int'(cam_height) != H)) begin
                 $display("GBUF_LANES_HIZ_SIZE cam=%0dx%0d table=%0dx%0d",
                          cam_width, cam_height, W, H);
                 $fatal(1);
             end
-            if (q_keep && ((hz_d0 < 0) || (hz_d0 >= (1 << 28)) ||
-                           (hz_d1 < 0) || (hz_d1 >= (1 << 28)) ||
-                           (hz_d2 < 0) || (hz_d2 >= (1 << 28)) ||
-                           (hz_d3 < 0) || (hz_d3 >= (1 << 28)))) begin
+            if (hz_s_tag[HZ_KEEP_LSB] &&
+                ((hz_d0 < 0) || (hz_d0 >= (1 << 28)) ||
+                 (hz_d1 < 0) || (hz_d1 >= (1 << 28)) ||
+                 (hz_d2 < 0) || (hz_d2 >= (1 << 28)) ||
+                 (hz_d3 < 0) || (hz_d3 >= (1 << 28)))) begin
                 $display("GBUF_LANES_HIZ_DEPTH d=%0d,%0d,%0d,%0d",
                          hz_d0, hz_d1, hz_d2, hz_d3);
                 $fatal(1);
@@ -907,10 +1175,12 @@ module sru_gbuf_lanes
 
     assign zbuf_busy = zbuf_busy_any || hz_busy || (dstate != DS_IDLE);
 
+    // 缝合打开时还算上缝合单元的 busy，并要求 frame_flush 已收到、flush 已发出。
+    wire logic stitch_wait = cfg_stitch_en && (!flush_recv || !flush_sent || st_busy);
     wire logic pipe_busy = front_busy | lane_busy_any
                          | q_pending | u_pending
                          | hz_m_valid | !hz_s_ready
-                         | hz_busy | !hz_upd_idle
+                         | hz_busy | !hz_upd_idle | stitch_wait
                          | (dstate != DS_IDLE);
 
     logic [5:0] idle_cnt;

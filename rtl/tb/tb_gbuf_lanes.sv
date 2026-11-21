@@ -1,24 +1,26 @@
 `default_nettype none
 // 多路填充顶层 `sru_gbuf_lanes` 的测试平台：根面片 → LANES 路填充 → 800x600 的
-// 深度 + 64 位 G-buffer（不缝合）。
+// 深度 + 64 位 G-buffer。STITCH_EN = 1 时输入记录多带邻接表字段，并打开缝合。
 //
 // 输入流与 `tb_gbuf_pipe` 相同：
 //   lut ：256 项倒数查找表（投影与 G-buffer 打包）；
 //   rlut：256 项 rsqrt 查找表（顶点法线与片段法线归一化）；
 //   cam ：1 条相机参数；
-//   in  ：每个根面片一条（pid + 16 个视图空间控制点）。
+//   in  ：每个根面片一条（pid + 16 个视图空间控制点；STITCH_EN = 1 时 pid 后面还有
+//         eid0..3 / flip / count0..3）。
 // 输出流 out 与 `tb_gbuf_pipe` 相同：每个像素一条（addr 32 无符号、filled 1、
 // depth 28、word 64），共 NPIX 条。读出走 DUT 自己的 start_dump / m_* 状态机
 // （它按行扫描顺序从各路的随机读口读），不再由测试平台逐像素发随机读。
 //
 // 流程：复位 → 装两组查找表、锁存相机 → start_clear → 等 zbuf_busy 落下 → 放行 in →
-// in 送完 → 等 idle（连续 64 拍没有数据）→ start_dump → 收完 NPIX 条 → 检查错误标志 →
-// TB_DONE。打印 TB_STAT render_cycles=<放行输入到 idle 的拍数>、quads / hiz_culled、
+// in 送完 → （缝合时给一拍 frame_flush）→ 等 idle（连续 64 拍没有数据）→ start_dump →
+// 收完 NPIX 条 → 检查错误标志（含 err_stitch）→ TB_DONE。打印
+// TB_STAT render_cycles=<放行输入到 idle 的拍数>、quads / hiz_culled / seam_quads、
 // 每一路的 lane_quads / lane_frags 与 upd_dropped（更新 FIFO 满时丢掉的事件数）。
 //
-// 参数 LANES（1 / 2 / 4）与 HIZ_EN（0 / 1）由下面的 6 个顶层固定（用例名里带路数与
-// Hi-Z 开关）。时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；清空 4 路 z-buffer、渲染、
-// 再按行读出 480000 个像素，看门狗放宽到 30,000,000 拍。
+// 参数 LANES（1 / 2 / 4）、HIZ_EN（0 / 1）与 STITCH_EN（0 / 1）由下面的顶层固定
+// （用例名里带路数、Hi-Z 与缝合开关）。时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；
+// 清空 4 路 z-buffer、渲染、再按行读出 480000 个像素，看门狗放宽到 30,000,000 拍。
 // 记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。
 
 `include "lut_vec.svh"
@@ -33,11 +35,12 @@
         src_data[IN_P_``a``_``b``_``c``_LSB +: 32];
 
 module tb_gbuf_lanes #(
-    parameter int W      = 800,
-    parameter int H      = 600,
-    parameter int TLOG   = 4,
-    parameter int LANES  = 4,
-    parameter int HIZ_EN = 0            // 1 = 打开四边形级 Hi-Z
+    parameter int W         = 800,
+    parameter int H         = 600,
+    parameter int TLOG      = 4,
+    parameter int LANES     = 4,
+    parameter int HIZ_EN    = 0,        // 1 = 打开四边形级 Hi-Z
+    parameter int STITCH_EN = 0         // 1 = 打开缝合（普通微四边形 + 缝合三角形一起进填充）
 ) ();
 
     localparam int AW         = 19;
@@ -99,19 +102,38 @@ module tb_gbuf_lanes #(
 
     logic              start_clear;
     logic              start_dump;
+    logic              frame_flush;
     logic              zbuf_busy;
     logic              idle;
     logic [31:0]       stat_quads;
     logic [31:0]       stat_hiz_culled;
+    logic [31:0]       stat_seam_quads;
     logic [31:0]       stat_lane_quads [LANES];
     logic [31:0]       stat_lane_frags [LANES];
     logic [31:0]       stat_upd_dropped;
 
-    localparam logic   CFG_HIZ_EN = (HIZ_EN != 0);
+    localparam logic   CFG_HIZ_EN    = (HIZ_EN != 0);
+    localparam logic   CFG_STITCH_EN = (STITCH_EN != 0);
+
+    // 缝合用例的根面片记录在 pid 后面多 9 个字段（eid0..3、flip、count0..3）。
+    // 偏移由 `in_vec.svh` 的 IN_PID_LSB 推出来；不缝合的用例没有这些字段，偏移落在
+    // 控制点字段上，但 CFG_STITCH_EN = 0 时不会用到。
+    localparam int     IN_EID0_LSB   = IN_PID_LSB - 16;
+    localparam int     IN_EID1_LSB   = IN_PID_LSB - 32;
+    localparam int     IN_EID2_LSB   = IN_PID_LSB - 48;
+    localparam int     IN_EID3_LSB   = IN_PID_LSB - 64;
+    localparam int     IN_FLIP_LSB   = IN_PID_LSB - 72;
+    localparam int     IN_COUNT0_LSB = IN_PID_LSB - 80;
+    localparam int     IN_COUNT1_LSB = IN_PID_LSB - 88;
+    localparam int     IN_COUNT2_LSB = IN_PID_LSB - 96;
+    localparam int     IN_COUNT3_LSB = IN_PID_LSB - 104;
 
     logic              s_valid;
     logic              s_ready;
     logic [13:0]       s_pid;
+    logic [4*16-1:0]   s_eid;
+    logic [3:0]        s_flip;
+    logic [4*3-1:0]    s_count;
     logic [48*32-1:0]  s_p;
 
     logic              m_valid;
@@ -124,6 +146,7 @@ module tb_gbuf_lanes #(
 
     logic              err_overflow;
     logic              err_range;
+    logic              err_stitch;
 
     logic              run;           // 两组查找表、相机参数与清空都就绪后才放行 in 流
     longint unsigned   render_start;
@@ -228,6 +251,15 @@ module tb_gbuf_lanes #(
     assign s_valid   = src_valid && run;
     assign src_ready = s_ready && run;
     assign s_pid     = src_data[IN_PID_LSB +: 14];
+    assign s_eid     = CFG_STITCH_EN
+                     ? {src_data[IN_EID3_LSB +: 16], src_data[IN_EID2_LSB +: 16],
+                        src_data[IN_EID1_LSB +: 16], src_data[IN_EID0_LSB +: 16]}
+                     : '0;
+    assign s_flip    = CFG_STITCH_EN ? src_data[IN_FLIP_LSB +: 4] : 4'd0;
+    assign s_count   = CFG_STITCH_EN
+                     ? {src_data[IN_COUNT3_LSB +: 3], src_data[IN_COUNT2_LSB +: 3],
+                        src_data[IN_COUNT1_LSB +: 3], src_data[IN_COUNT0_LSB +: 3]}
+                     : '0;
 
     `GP_CTRL(0, 0, 0)
     `GP_CTRL(0, 0, 1)
@@ -297,18 +329,24 @@ module tb_gbuf_lanes #(
         .cfg_g_q4        (cfg_g_q4),
         .cfg_bspline     (cfg_bspline),
         .cfg_hiz_en      (CFG_HIZ_EN),
+        .cfg_stitch_en   (CFG_STITCH_EN),
         .start_clear     (start_clear),
         .start_dump      (start_dump),
+        .frame_flush     (frame_flush),
         .zbuf_busy       (zbuf_busy),
         .idle            (idle),
         .stat_quads      (stat_quads),
         .stat_hiz_culled (stat_hiz_culled),
+        .stat_seam_quads (stat_seam_quads),
         .stat_lane_quads (stat_lane_quads),
         .stat_lane_frags (stat_lane_frags),
         .stat_upd_dropped(stat_upd_dropped),
         .s_valid         (s_valid),
         .s_ready         (s_ready),
         .s_pid           (s_pid),
+        .s_eid           (s_eid),
+        .s_flip          (s_flip),
+        .s_count         (s_count),
         .s_p             (s_p),
         .m_valid         (m_valid),
         .m_ready         (m_ready),
@@ -318,7 +356,8 @@ module tb_gbuf_lanes #(
         .m_word          (m_word),
         .m_last          (m_last),
         .err_overflow    (err_overflow),
-        .err_range       (err_range)
+        .err_range       (err_range),
+        .err_stitch      (err_stitch)
     );
 
     // ---- 输出记录：addr(32 无符号) filled(1) depth(28) word(64) ----
@@ -357,6 +396,7 @@ module tb_gbuf_lanes #(
         run           = 1'b0;
         start_clear   = 1'b0;
         start_dump    = 1'b0;
+        frame_flush   = 1'b0;
         render_start  = 0;
         render_cycles = 0;
 
@@ -375,8 +415,16 @@ module tb_gbuf_lanes #(
         render_start = cycle;
         run = 1'b1;
 
-        // 3) in 送完，再等整条通路排空（idle 连续 64 拍）
+        // 3) in 送完：缝合时给一拍 frame_flush（这一帧的根面片都送完了），
+        //    再等整条通路排空（idle 连续 64 拍）。不缝合时 DUT 不看 frame_flush，
+        //    不发脉冲，保持原有用例的拍数。
         wait (src_done);
+        if (STITCH_EN != 0) begin
+            @(posedge clk);
+            frame_flush = 1'b1;
+            @(posedge clk);
+            frame_flush = 1'b0;
+        end
         wait (idle);
         render_cycles = cycle - render_start;
 
@@ -388,12 +436,14 @@ module tb_gbuf_lanes #(
 
         repeat (200) @(posedge clk);
         sink.close();
-        if (err_overflow || err_range) begin
-            $display("TB_PIPE_ERROR overflow=%0b range=%0b", err_overflow, err_range);
+        if (err_overflow || err_range || err_stitch) begin
+            $display("TB_PIPE_ERROR overflow=%0b range=%0b stitch=%0b",
+                     err_overflow, err_range, err_stitch);
             $fatal(1);
         end
         $display("TB_STAT render_cycles=%0d", render_cycles);
         $display("TB_STAT quads=%0d hiz_culled=%0d", stat_quads, stat_hiz_culled);
+        $display("TB_STAT seam_quads=%0d", stat_seam_quads);
         begin : print_stats
             longint unsigned quad_sum;
             quad_sum = 0;
@@ -434,6 +484,24 @@ endmodule
 
 module tb_gbuf_lanes_4_hiz ();
     tb_gbuf_lanes #(.LANES(4), .HIZ_EN(1)) u_tb ();
+endmodule
+
+// 缝合打开（Hi-Z 关）：用例 `gbuf_lanes{1,2,4}_stitch_teapot` 等。
+module tb_gbuf_lanes_1_stitch ();
+    tb_gbuf_lanes #(.LANES(1), .HIZ_EN(0), .STITCH_EN(1)) u_tb ();
+endmodule
+
+module tb_gbuf_lanes_2_stitch ();
+    tb_gbuf_lanes #(.LANES(2), .HIZ_EN(0), .STITCH_EN(1)) u_tb ();
+endmodule
+
+module tb_gbuf_lanes_4_stitch ();
+    tb_gbuf_lanes #(.LANES(4), .HIZ_EN(0), .STITCH_EN(1)) u_tb ();
+endmodule
+
+// 缝合和 Hi-Z 都开：用例 `gbuf_lanes4_stitch_teapot_hiz` 用它。
+module tb_gbuf_lanes_4_stitch_hiz ();
+    tb_gbuf_lanes #(.LANES(4), .HIZ_EN(1), .STITCH_EN(1)) u_tb ();
 endmodule
 
 `undef GP_CTRL
