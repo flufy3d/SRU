@@ -92,6 +92,8 @@ module sru_quad_front (
     output logic [47:0]             tap_n,          // {nz, ny, nx} 各 16 位有符号 Q1.14
     // 状态与错误（粘滞）
     output logic                    busy,            // 这一段里还有数据
+    output logic                    root_first,      // 根面片事件，见 sru_dice_front（单拍）
+    output logic                    root_cull,
     output logic                    err_overflow,    // sru_patch_split 的栈溢出
     output logic                    err_range        // sru_quad_assemble 的坐标越界
 );
@@ -162,7 +164,9 @@ module sru_quad_front (
         .m_du         (f_du),
         .m_dv         (f_dv),
         .err_overflow (err_overflow),
-        .busy         (f_busy)
+        .busy         (f_busy),
+        .root_first   (root_first),
+        .root_cull    (root_cull)
     );
 
     wire logic [TAG2_W-1:0]  f_tag;

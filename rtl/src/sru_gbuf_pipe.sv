@@ -31,8 +31,9 @@
 //   sru_quad_front 的旁听口来，与组装单元同时消费同一条顶点；缝合单元忙时前端一起停，
 //   所以顶点不会丢。一帧的根面片送完由 frame_flush 通知；等前端 busy 落下（旁听口没有
 //   FIFO，前端空了就说明顶点都送到缝合单元了）再给 sru_stitch 一个单拍 flush。
-//   面片信息 FIFO 设成 4096 项：被剔除的面片没有顶点，pi 记录要靠下一个被接受面片的
-//   第一个顶点触发才出队，详见实例化处的注释。
+//   面片信息不在根面片进前端时送，而是等前端报出这个根面片的事件（出了第一个子片 /
+//   处理完一个子片都没出）再送，被剔除的带 culled 位，缝合单元不等顶点就处理它；
+//   详见「根面片信息的小队列」一段。
 //   cfg_stitch_en = 0 时 tap_ready 恒 1、v_valid 恒 0、pi_valid 恒 0，端口行为与没有
 //   缝合单元时逐拍相同（现有整帧用例的拍数不变）。
 //
@@ -71,7 +72,7 @@ module sru_gbuf_pipe
     parameter int W     = 800,       // 画面宽（Hi-Z 块表尺寸，编译期常数）
     parameter int H     = 600,       // 画面高
     parameter int SLOTS = 2048,      // sru_stitch 的顶点存储器槽数
-    parameter int PIQ   = 4096       // sru_stitch 的面片信息 FIFO 深度（见下面的说明）
+    parameter int PIQ   = 64         // sru_stitch 的面片信息 FIFO 深度
 ) (
     input  wire logic               clk,
     input  wire logic               rst,
@@ -127,6 +128,20 @@ module sru_gbuf_pipe
     // （前端实例要用到 st_pi_ready / tap_ready，所以声明放在最前面。）
 
     logic             st_pi_valid, st_pi_ready;
+    logic             root_first, root_cull;          // 前端的根面片事件
+    localparam int    RQ = 4;                         // 根面片信息小队列（见下面的说明）
+    logic [13:0]      rq_pid   [RQ];
+    logic [4*16-1:0]  rq_eid   [RQ];
+    logic [3:0]       rq_flip  [RQ];
+    logic [4*3-1:0]   rq_count [RQ];
+    logic [RQ-1:0]    rq_done, rq_culled;
+    logic [1:0]       rq_wp, rq_ep, rq_rp;
+    logic [2:0]       rq_cnt;
+    wire logic        rq_full  = (rq_cnt == 3'(RQ));
+    wire logic        rq_push  = cfg_stitch_en && s_valid && s_ready;
+    wire logic        rq_event = cfg_stitch_en && (root_first || root_cull);
+    wire logic        rq_pop   = st_pi_valid && st_pi_ready;
+    assign st_pi_valid = cfg_stitch_en && (rq_cnt != 3'd0) && rq_done[rq_rp];
     logic             st_v_valid, st_v_ready;
     logic             st_m_valid, st_m_ready;
     logic             st_m_keep;
@@ -181,7 +196,7 @@ module sru_gbuf_pipe
         .cam_height      (cam_height),
         .cfg_g_q4        (cfg_g_q4),
         .cfg_bspline     (cfg_bspline),
-        .s_valid         (s_valid && (!cfg_stitch_en || st_pi_ready)),
+        .s_valid         (s_valid && (!cfg_stitch_en || !rq_full)),
         .s_ready         (front_s_ready),
         .s_pid           (s_pid),
         .s_p             (s_p),
@@ -214,6 +229,8 @@ module sru_gbuf_pipe
         .tap_dvalid      (tap_dvalid),
         .tap_n           (tap_n),
         .busy            (front_busy),
+        .root_first      (root_first),
+        .root_cull       (root_cull),
         .err_overflow    (err_overflow),
         .err_range       (err_range)
     );
@@ -224,10 +241,43 @@ module sru_gbuf_pipe
 
     assign tap_ready = cfg_stitch_en ? st_v_ready : 1'b1;
 
-    assign st_pi_valid = cfg_stitch_en && s_valid && front_s_ready;
     assign st_v_valid  = cfg_stitch_en && tap_valid;
-    assign s_ready     = cfg_stitch_en ? (front_s_ready && st_pi_ready)
+    assign s_ready     = cfg_stitch_en ? (front_s_ready && !rq_full)
                                        : front_s_ready;
+
+    // 根面片信息的小队列（RQ 项）：根面片进前端时入队；前端报出这个根面片的事件
+    // （root_first = 出了第一个子片，root_cull = 处理完一个子片都没出）时给队里最老的
+    // 「还没有事件」的那一项记上结果；队头有了结果就送给缝合单元（带 culled 位）。
+    // 前端的拆分单元一次只处理一个根面片、每个根面片恰好一个事件、事件按提交顺序来，
+    // 所以事件与队列项一一对应。被接受的面片在第一个子片离开拆分单元时就送出，比它的
+    // 第一个顶点到达缝合单元早得多（中间隔着面片设置、切分、投影）；被剔除的面片带
+    // culled = 1，缝合单元不等顶点就处理它，所以连续被剔除的面片再多也不会把队列堵死。
+    // 队列里最多是「前端入口寄存器里的 1 个 + 拆分单元里的 1 个 + 等缝合单元收的」，4 项够。
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            rq_wp   <= '0;
+            rq_ep   <= '0;
+            rq_rp   <= '0;
+            rq_cnt  <= '0;
+            rq_done <= '0;
+        end else begin
+            if (rq_push) begin
+                rq_pid[rq_wp]   <= s_pid;
+                rq_eid[rq_wp]   <= s_eid;
+                rq_flip[rq_wp]  <= s_flip;
+                rq_count[rq_wp] <= s_count;
+                rq_done[rq_wp]  <= 1'b0;
+                rq_wp           <= rq_wp + 2'd1;
+            end
+            if (rq_event) begin
+                rq_done[rq_ep]   <= 1'b1;
+                rq_culled[rq_ep] <= root_cull;
+                rq_ep            <= rq_ep + 2'd1;
+            end
+            if (rq_pop) rq_rp <= rq_rp + 2'd1;
+            rq_cnt <= rq_cnt + (rq_push ? 3'd1 : 3'd0) - (rq_pop ? 3'd1 : 3'd0);
+        end
+    end
 
     // flush：收到 frame_flush 后等前端 busy 落下，再给缝合单元一个单拍脉冲。
     // 旁听口没有 FIFO，前端空了就说明这一帧的顶点都已经交给缝合单元了。
@@ -241,7 +291,7 @@ module sru_gbuf_pipe
         end else begin
             flush_pulse <= 1'b0;
             if (frame_flush) flush_recv <= 1'b1;
-            if (flush_recv && !flush_sent && !front_busy) begin
+            if (flush_recv && !flush_sent && !front_busy && (rq_cnt == 3'd0)) begin
                 flush_pulse <= 1'b1;
                 flush_sent  <= 1'b1;
             end
@@ -251,21 +301,16 @@ module sru_gbuf_pipe
     assign st_flush       = cfg_stitch_en && flush_pulse;
     assign st_frame_start = cfg_stitch_en && start_clear;
 
-    // 面片信息 FIFO 用 PIQ = 4096（默认）：被剔除的面片不产生顶点，它们的 pi 记录要等
-    // 下一个被接受面片的第一个顶点到达时才由 sru_edge_capture 按 pid 匹配弹掉。如果
-    // 根面片的接受在 pi 满时停住，而这一段又全是会被剔除的面片，就再没有顶点来触发
-    // 出队——死锁（实测圆环内部机位按 depth_bucket_order 有连续 386 个被剔除的面片）。
-    // 四个机位最多 1152 个根面片，4096 能把一帧的 pi 全部先收下；正式资产（16 128 片）
-    // 需要按最长连续剔除段重新定容，列入 G5。
     sru_stitch #(.SLOTS(SLOTS), .PIQ(PIQ)) u_stitch (
         .clk         (clk),
         .rst         (rst),
         .pi_valid    (st_pi_valid),
         .pi_ready    (st_pi_ready),
-        .pi_pid      (s_pid),
-        .pi_eid      (s_eid),
-        .pi_flip     (s_flip),
-        .pi_count    (s_count),
+        .pi_pid      (rq_pid[rq_rp]),
+        .pi_eid      (rq_eid[rq_rp]),
+        .pi_flip     (rq_flip[rq_rp]),
+        .pi_count    (rq_count[rq_rp]),
+        .pi_culled   (rq_culled[rq_rp]),
         .v_valid     (st_v_valid),
         .v_ready     (st_v_ready),
         .v_pid       (tap_pid),
