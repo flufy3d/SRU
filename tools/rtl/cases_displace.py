@@ -65,11 +65,11 @@ ASSET_SOURCE_IN = ("tools.rtl.cases_displace._asset_records（正式资产脸部
 ASSET_SOURCE_OUT = "sru.core.displace.displace_q16（截获的输出）"
 
 _SOURCES = [
-    "rtl/src/sru_displace.sv",
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_displace.sv",
+    "rtl/src/tex/sru_displace.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/tex/tb_displace.sv",
 ]
 
 HALF_ROWS = 6 * 63       # 六个符号×三个分量的「恰好一半」段，每段 63 条

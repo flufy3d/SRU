@@ -51,10 +51,10 @@ def test_gbuf_lanes_case_registration():
                 case = CASES[name]
                 assert case.top == TOP[(n, mode)]
                 assert case.default_n == 0
-                assert "rtl/src/sru_gbuf_lanes.sv" in case.sources
-                assert "rtl/tb/tb_gbuf_lanes.sv" in case.sources
-                assert "rtl/src/sru_gbuf_pipe.sv" not in case.sources
-                assert "rtl/tb/tb_gbuf_pipe.sv" not in case.sources
+                assert "rtl/src/top/sru_gbuf_lanes.sv" in case.sources
+                assert "rtl/tb/top/tb_gbuf_lanes.sv" in case.sources
+                assert "rtl/src/top/sru_gbuf_pipe.sv" not in case.sources
+                assert "rtl/tb/top/tb_gbuf_pipe.sv" not in case.sources
                 for src in case.sources:
                     assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
 

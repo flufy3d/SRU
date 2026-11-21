@@ -42,7 +42,7 @@ NPM = 16384                    # 面片号 -> 材质号表项数（G-buffer 的 
 ASSET_BG = 235
 SHOTS = ("upper", "face", "full")
 
-# 材质表行布局（与 rtl/src/sru_shade.sv 的 MAT_*_LSB 一致）：(名字, LSB, 位宽)
+# 材质表行布局（与 rtl/src/shade/sru_shade.sv 的 MAT_*_LSB 一致）：(名字, LSB, 位宽)
 MAT_LAYOUT = (
     ("flags", 0, 6),
     ("class_id", 6, 3),
@@ -409,13 +409,13 @@ for _shot in SHOTS:
         name=f"shade_asset_{_shot}",
         top="tb_shade",
         sources=[
-            "rtl/tb/tb_clkrst.sv",
-            "rtl/tb/vec_source.sv",
-            "rtl/tb/vec_sink.sv",
-            "rtl/src/sru_normalize_core.sv",
-            "rtl/src/sru_rsqrt.sv",
-            "rtl/src/sru_shade.sv",
-            "rtl/tb/tb_shade.sv",
+            "rtl/tb/common/tb_clkrst.sv",
+            "rtl/tb/common/vec_source.sv",
+            "rtl/tb/common/vec_sink.sv",
+            "rtl/src/common/sru_normalize_core.sv",
+            "rtl/src/common/sru_rsqrt.sv",
+            "rtl/src/shade/sru_shade.sv",
+            "rtl/tb/shade/tb_shade.sv",
         ],
         export=_asset_export(_shot),
         default_n=0,
@@ -808,13 +808,13 @@ CASES["shade_random"] = Case(
     name="shade_random",
     top="tb_shade",
     sources=[
-        "rtl/tb/tb_clkrst.sv",
-        "rtl/tb/vec_source.sv",
-        "rtl/tb/vec_sink.sv",
-        "rtl/src/sru_normalize_core.sv",
-        "rtl/src/sru_rsqrt.sv",
-        "rtl/src/sru_shade.sv",
-        "rtl/tb/tb_shade.sv",
+        "rtl/tb/common/tb_clkrst.sv",
+        "rtl/tb/common/vec_source.sv",
+        "rtl/tb/common/vec_sink.sv",
+        "rtl/src/common/sru_normalize_core.sv",
+        "rtl/src/common/sru_rsqrt.sv",
+        "rtl/src/shade/sru_shade.sv",
+        "rtl/tb/shade/tb_shade.sv",
     ],
     export=_random_export,
     default_n=50000,

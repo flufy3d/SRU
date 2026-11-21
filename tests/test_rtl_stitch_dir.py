@@ -49,8 +49,8 @@ def test_stitch_dir_case_registration():
     for name in ("stitch_dir_scenes", "stitch_dir_random"):
         for src in CASES[name].sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_stitch_dir.sv").is_file()
-    assert (REPO / "rtl/tb/tb_stitch_dir.sv").is_file()
+    assert (REPO / "rtl/src/stitch/sru_stitch_dir.sv").is_file()
+    assert (REPO / "rtl/tb/stitch/tb_stitch_dir.sv").is_file()
     out = C.OUT_FIELDS
     assert [f.name for f in out] == [
         "rec", "a_base", "b_base", "a_n", "b_n", "a_num0", "b_num0",

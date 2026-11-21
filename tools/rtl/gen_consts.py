@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """从金模型生成 RTL 用的常数表。
 
-现在只有一张：位宽阈值表 `rtl/src/sru_bw_thresh.svh`。
+现在只有一张：位宽阈值表 `rtl/src/dice/sru_bw_thresh.svh`。
 
-    python -m tools.rtl.gen_consts          # 重新生成 rtl/src/sru_bw_thresh.svh
+    python -m tools.rtl.gen_consts          # 重新生成 rtl/src/dice/sru_bw_thresh.svh
 
 `fill._bw_exceed_threshold(ku, kv)` 给出「`patch.required_bits(ca, ku, kv, "bezier")`
 超过 `golden.DICER_REG_BITS` 的最小 ca」。RTL 的 `sru_patch_split` 判位宽时只做一次
@@ -21,7 +21,7 @@ sys.path.insert(0, str(REPO))
 
 from sru.core import golden, patch  # noqa: E402
 
-OUT = REPO / "rtl" / "src" / "sru_bw_thresh.svh"
+OUT = REPO / "rtl" / "src" / "dice" / "sru_bw_thresh.svh"
 
 # ku、kv 的取值范围：1..KC（金模型 `golden.K_CAP`）；0 在 RTL 里被钳到 1，不进表。
 KU_MIN, KU_MAX = 1, 4
@@ -34,7 +34,7 @@ def _thresh(ku: int, kv: int) -> int:
 
 
 def bw_thresh_svh() -> str:
-    """`rtl/src/sru_bw_thresh.svh` 的完整内容（逐字）。"""
+    """`rtl/src/dice/sru_bw_thresh.svh` 的完整内容（逐字）。"""
     vals = {}
     for ku in range(KU_MIN, KU_MAX + 1):
         for kv in range(KU_MIN, KU_MAX + 1):

@@ -65,9 +65,13 @@ def _compile_and_sim(case: Case, seed: int, bp: int, work: Path,
         print(Q.tail(work / "vlib.log"))
         return 2
 
-    args = ["-sv", "-quiet",
-            f"+incdir+{_p(work)}", f"+incdir+{_p(REPO / 'rtl' / 'tb')}",
-            "-work", "work"] + [_p(REPO / src) for src in case.sources]
+    args = ["-sv", "-quiet", f"+incdir+{_p(work)}"]
+    # 头文件：rtl/src 与 rtl/tb 下按子系统分的各个子目录
+    for base in ("src", "tb"):
+        for sub in sorted((REPO / "rtl" / base).iterdir()):
+            if sub.is_dir():
+                args.append(f"+incdir+{_p(sub)}")
+    args += ["-work", "work"] + [_p(REPO / src) for src in case.sources]
     rc = Q.run_tool("vlog.exe", args, work, work / "vlog.log")
     if rc != 0:
         print(f"vlog 退出码 {rc}，日志末尾 30 行：")

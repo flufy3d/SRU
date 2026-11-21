@@ -63,8 +63,8 @@ def test_rsqrt_case_registration():
     assert case.default_n == 200000
     for src in case.sources:
         assert (REPO / src).is_file(), f"缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_rsqrt.sv").is_file()
-    assert (REPO / "rtl/tb/tb_rsqrt.sv").is_file()
+    assert (REPO / "rtl/src/common/sru_rsqrt.sv").is_file()
+    assert (REPO / "rtl/tb/common/tb_rsqrt.sv").is_file()
 
 
 def test_rsqrt_odd_constant():
@@ -204,8 +204,8 @@ def test_normal_cases_registration():
         assert case.default_n == 50000
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert "rtl/src/sru_block_float.sv" in CASES[NORMAL_TAN_CASE].sources
-    assert "rtl/src/sru_normalize_core.sv" in CASES[NORMAL_TAN_CASE].sources
+    assert "rtl/src/common/sru_block_float.sv" in CASES[NORMAL_TAN_CASE].sources
+    assert "rtl/src/common/sru_normalize_core.sv" in CASES[NORMAL_TAN_CASE].sources
 
 
 def test_normal_tan_export():

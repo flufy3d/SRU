@@ -28,8 +28,8 @@ def test_dice_front_case_sources():
     assert case.name == CASE
     assert case.top == "tb_dice_front"
     assert case.default_n == 0
-    assert case.sources[0] == "rtl/src/sru_pkg.sv"
-    assert "rtl/src/sru_dice_front.sv" in case.sources
+    assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
+    assert "rtl/src/dice/sru_dice_front.sv" in case.sources
     for src in case.sources:
         assert (REPO / src).is_file(), f"缺少源文件 {src}"
 

@@ -50,8 +50,8 @@ def test_frame_writer_cases_registered():
         assert case.sources, f"{name} 没有源文件"
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-        assert "rtl/src/sru_frame_writer.sv" in case.sources
-        assert "rtl/tb/tb_frame_writer.sv" in case.sources
+        assert "rtl/src/tex/sru_frame_writer.sv" in case.sources
+        assert "rtl/tb/tex/tb_frame_writer.sv" in case.sources
     assert CASES[SMALL].default_n == 27
     assert CASES[BADLAST].default_n == 18
     assert CASES[FULL].default_n == 1200

@@ -40,10 +40,10 @@ def test_fill_lanes_case_registration():
         assert case.top == top
         assert case.default_n == 0
         assert case.export is CASES[ref].export
-        for src in ("rtl/src/sru_lane_map.sv",
-                    "rtl/src/sru_quad_front.sv",
-                    "rtl/src/sru_fill_lane.sv",
-                    "rtl/tb/tb_fill_lanes.sv"):
+        for src in ("rtl/src/fill/sru_lane_map.sv",
+                    "rtl/src/dice/sru_quad_front.sv",
+                    "rtl/src/fill/sru_fill_lane.sv",
+                    "rtl/tb/fill/tb_fill_lanes.sv"):
             assert src in case.sources, f"{name} 缺少源文件 {src}"
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"

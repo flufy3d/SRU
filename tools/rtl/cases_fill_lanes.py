@@ -23,7 +23,7 @@ from tools.rtl.cases_gbuf_pipe import _SOURCES
 # 复用 gbuf_pipe 的源文件表（`_SOURCES` 里已经加上前端与填充路的文件），只把测试平台
 # 换成 tb_fill_lanes.sv。
 _SOURCES_FILL = [src for src in _SOURCES if not src.endswith("tb_gbuf_pipe.sv")]
-_SOURCES_FILL.append("rtl/tb/tb_fill_lanes.sv")
+_SOURCES_FILL.append("rtl/tb/fill/tb_fill_lanes.sv")
 
 # (用例名, 测试平台顶层, 期望值来自哪个 gbuf_pipe 用例)
 _CASES = [

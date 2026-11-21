@@ -76,8 +76,8 @@ def test_div_floor_case_registration():
     assert case.default_n == 100000
     for src in case.sources:
         assert (REPO / src).is_file(), f"缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_div_floor.sv").is_file()
-    assert (REPO / "rtl/tb/tb_div_floor.sv").is_file()
+    assert (REPO / "rtl/src/common/sru_div_floor.sv").is_file()
+    assert (REPO / "rtl/tb/common/tb_div_floor.sv").is_file()
 
 
 def test_div_floor_export_matches_python_floor_div():

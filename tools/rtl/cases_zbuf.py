@@ -58,10 +58,10 @@ _SOURCE_FRAME_IN = ("sru.core.fill._fill_quads（exact_interp + interp，"
 _SOURCE_FRAME_OUT = "sru.core.fill.render_prepared（depth + gbuffer）"
 
 _SOURCES = [
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_zbuf.sv",
-    "rtl/tb/tb_zbuf.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/fill/sru_zbuf.sv",
+    "rtl/tb/fill/tb_zbuf.sv",
 ]
 
 

@@ -42,7 +42,7 @@ def test_stitch_owner_case_registration():
         assert case.default_n == 0
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/tb/tb_stitch_owner.sv").is_file()
+    assert (REPO / "rtl/tb/stitch/tb_stitch_owner.sv").is_file()
 
     assert [f.name for f in C.Q_FIELDS] == [
         "before", "eid", "e", "num0", "flip", "n"]

@@ -43,9 +43,9 @@ def test_shade_cases_registered():
         assert case.top == "tb_shade"
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-        assert "rtl/src/sru_shade.sv" in case.sources
-        assert "rtl/src/sru_normalize_core.sv" in case.sources
-        assert "rtl/src/sru_rsqrt.sv" in case.sources
+        assert "rtl/src/shade/sru_shade.sv" in case.sources
+        assert "rtl/src/common/sru_normalize_core.sv" in case.sources
+        assert "rtl/src/common/sru_rsqrt.sv" in case.sources
     assert CASES[CASE].default_n == 50000
     for name in ASSET_CASES:
         assert CASES[name].default_n == 0
@@ -115,7 +115,7 @@ def test_shade_random_export():
                 "covered", "uncovered"):
         assert counts[key] > 0, f"分支 {key} 没有像素走到"
     assert all(counts["pow"][k] > 0 for k in range(1, 9)), counts["pow"]
-    # 线性色下界 0 不可达（所有项非负，rim_mix 最小为 0），见 rtl/src/sru_shade.sv 的文件头。
+    # 线性色下界 0 不可达（所有项非负，rim_mix 最小为 0），见 rtl/src/shade/sru_shade.sv 的文件头。
     assert counts["clamp_lo"] == 0
 
 

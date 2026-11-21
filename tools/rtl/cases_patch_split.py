@@ -173,15 +173,15 @@ def _patch_split_export(params: dict, scene_name: str, eye=(0.0, 2.2, 4.0),
 
 
 _PATCH_SPLIT_SOURCES = [
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_recip.sv",
-    "rtl/src/sru_project.sv",
-    "rtl/src/sru_k_select.sv",
-    "rtl/src/sru_bezier_split.sv",
-    "rtl/src/sru_patch_split.sv",
-    "rtl/tb/tb_patch_split.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/common/sru_recip.sv",
+    "rtl/src/dice/sru_project.sv",
+    "rtl/src/dice/sru_k_select.sv",
+    "rtl/src/dice/sru_bezier_split.sv",
+    "rtl/src/dice/sru_patch_split.sv",
+    "rtl/tb/dice/tb_patch_split.sv",
 ]
 
 

@@ -67,10 +67,10 @@ COORD_MIN = -(1 << 19)
 _SOURCE_OUT = "tools.rtl.cases_hiz.HizModel（硬件定义的块表；判据同 sru.core.fill._quad_cull_mask）"
 
 _SOURCES = [
-    "rtl/src/sru_hiz.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_hiz.sv",
+    "rtl/src/fill/sru_hiz.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/fill/tb_hiz.sv",
 ]
 
 

@@ -40,16 +40,16 @@ def test_gbuf_hiz_case_registration():
             case = CASES[name]
             assert case.top == ("tb_gbuf_pipe_hiz" if mode == "on" else "tb_gbuf_pipe")
             assert case.default_n == 0
-            assert case.sources[0] == "rtl/src/sru_pkg.sv"
-            assert "rtl/src/sru_hiz.sv" in case.sources
-            assert "rtl/src/sru_gbuf_pipe.sv" in case.sources
+            assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
+            assert "rtl/src/fill/sru_hiz.sv" in case.sources
+            assert "rtl/src/top/sru_gbuf_pipe.sv" in case.sources
             for src in case.sources:
                 assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
 
     # 原有的 gbuf_pipe_* 也必须能编译到 sru_hiz（sru_gbuf_pipe 实例化了它）。
     for name in ("gbuf_pipe_teapot", "gbuf_pipe_torus",
                  "gbuf_pipe_teapot_close", "gbuf_pipe_torus_inside"):
-        assert "rtl/src/sru_hiz.sv" in CASES[name].sources
+        assert "rtl/src/fill/sru_hiz.sv" in CASES[name].sources
 
 
 def test_gbuf_hiz_export_shape():

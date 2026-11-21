@@ -1,4 +1,4 @@
-# 综合脚本：对 rtl/src 里的一个模块单独建工程（所有端口设成虚拟引脚），跑综合，可选再跑布局布线与时序。
+# 综合脚本：对 rtl/src（各子目录）里的一个模块单独建工程（所有端口设成虚拟引脚），跑综合，可选再跑布局布线与时序。
 #
 # 用法（在仓库根目录；Quartus Prime Pro 25.1 只在 FPGA 机上）：
 #   quartus_sh -t rtl/syn/syn.tcl <顶层模块名> [syn|fit] [时钟周期 ns，默认 6.667 = 150 MHz]
@@ -29,11 +29,14 @@ set_global_assignment -name FAMILY "Arria 10"
 set_global_assignment -name DEVICE 10AXF40AA
 set_global_assignment -name TOP_LEVEL_ENTITY $top
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
-set_global_assignment -name SEARCH_PATH $srcdir
+# 源码按子系统分在 rtl/src 的各个子目录里；头文件搜索路径每个子目录加一条
+foreach d [lsort [glob -directory $srcdir -type d *]] {
+    set_global_assignment -name SEARCH_PATH $d
+}
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 4
 # 包文件先加，其余按文件名顺序
-set_global_assignment -name SYSTEMVERILOG_FILE [file join $srcdir sru_pkg.sv]
-foreach f [lsort [glob -directory $srcdir *.sv]] {
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $srcdir common sru_pkg.sv]
+foreach f [lsort [glob -directory $srcdir -- */*.sv]] {
     if {[file tail $f] ne "sru_pkg.sv"} {
         set_global_assignment -name SYSTEMVERILOG_FILE $f
     }

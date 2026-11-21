@@ -77,13 +77,13 @@ STAT_FIELDS = [
 ]
 
 _SOURCES = [
-    "rtl/src/sru_tex_loader.sv",
-    "rtl/src/sru_tex_sample.sv",
-    "rtl/src/sru_frag_color.sv",
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_frag_color.sv",
+    "rtl/src/tex/sru_tex_loader.sv",
+    "rtl/src/tex/sru_tex_sample.sv",
+    "rtl/src/tex/sru_frag_color.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/tex/tb_frag_color.sv",
 ]
 
 _SRC_CFG = "sru.asset.ddrimage.build_image(...)[1] 的 base / dir_words"

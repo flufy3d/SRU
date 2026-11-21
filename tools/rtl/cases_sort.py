@@ -66,11 +66,11 @@ _SOURCE_RANDOM_OUT = ("sru.core.golden.depth_bucket_order 的 dmin 段"
                       "（lo / hi / step / b / lexsort）")
 
 _SOURCES = [
-    "rtl/src/sru_div_floor.sv",
-    "rtl/src/sru_depth_sort.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_depth_sort.sv",
+    "rtl/src/common/sru_div_floor.sv",
+    "rtl/src/dice/sru_depth_sort.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/dice/tb_depth_sort.sv",
 ]
 
 

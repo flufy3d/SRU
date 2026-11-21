@@ -245,11 +245,11 @@ def _vertex_export(params: dict, scene_name: str):
 
 
 _VERTEX_SOURCES = [
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_vertex_q16.sv",
-    "rtl/tb/tb_vertex_q16.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/dice/sru_vertex_q16.sv",
+    "rtl/tb/dice/tb_vertex_q16.sv",
 ]
 
 

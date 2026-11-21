@@ -67,11 +67,11 @@ TEX_SOURCE_OUT = ("sru.core.texfetch.disp_sample / alpha_sample / color_sample_5
                   "（颜色打包成 {r5,g6,b5}）")
 
 _SOURCES = [
-    "rtl/src/sru_tex_sample.sv",
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_tex_sample.sv",
+    "rtl/src/tex/sru_tex_sample.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/tex/tb_tex_sample.sv",
 ]
 
 _KIND_NAME = {0: "disp", 1: "alpha", 2: "color"}

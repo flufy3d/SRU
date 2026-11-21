@@ -32,7 +32,7 @@ RTL_SIM_LEVEL = os.environ.get("SRU_RTL_SIM", "")
 
 CASE = "gbuf_disp_face"
 DISP_CASES = ("gbuf_disp_upper", "gbuf_disp_face", "gbuf_disp_full")
-TB = "rtl/tb/tb_gbuf_pipe.sv"
+TB = "rtl/tb/top/tb_gbuf_pipe.sv"
 
 
 def test_gbuf_disp_case_registration():
@@ -40,18 +40,18 @@ def test_gbuf_disp_case_registration():
         case = CASES[name]
         assert case.top == "tb_gbuf_pipe_disp"
         assert case.default_n == 0
-        assert case.sources[0] == "rtl/src/sru_pkg.sv"
-        for src in ("rtl/src/sru_gbuf_pipe.sv", "rtl/src/sru_quad_front.sv",
-                    "rtl/src/sru_vertex_disp.sv", "rtl/src/sru_tex_loader.sv",
-                    "rtl/src/sru_tex_sample.sv", "rtl/src/sru_disp_select.sv",
-                    "rtl/src/sru_displace.sv", "rtl/src/sru_stitch.sv", TB):
+        assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
+        for src in ("rtl/src/top/sru_gbuf_pipe.sv", "rtl/src/dice/sru_quad_front.sv",
+                    "rtl/src/tex/sru_vertex_disp.sv", "rtl/src/tex/sru_tex_loader.sv",
+                    "rtl/src/tex/sru_tex_sample.sv", "rtl/src/tex/sru_disp_select.sv",
+                    "rtl/src/tex/sru_displace.sv", "rtl/src/stitch/sru_stitch.sv", TB):
             assert src in case.sources, f"{name} 缺少源文件 {src}"
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
 
 
 def test_gbuf_disp_cfg_layout():
-    """配置流的记录布局与 rtl/tb/tb_gbuf_pipe.sv 里写死的常数一致。"""
+    """配置流的记录布局与 rtl/tb/top/tb_gbuf_pipe.sv 里写死的常数一致。"""
     assert vec.record_bytes(CFG_FIELDS) == CFG_RECORD_BYTES
     lsb = {d["name"]: d["lsb"] for d in vec.field_layout(CFG_FIELDS)}
     assert lsb == CFG_LSB
@@ -95,8 +95,8 @@ def test_gbuf_owner_cases_registered():
     for cam in ("upper", "face", "full"):
         case = CASES[f"gbuf_owner_{cam}"]
         assert case.top == "tb_gbuf_pipe_disp"
-        assert "rtl/src/sru_owner_buf.sv" in case.sources
+        assert "rtl/src/stitch/sru_owner_buf.sv" in case.sources
     names = [f.name for f in CFG_FIELDS]
     assert names[-2:] == ["owner_en", "color_en"]
     for cam in ("upper", "face", "full"):
-        assert "rtl/src/sru_frag_color.sv" in CASES[f"gbuf_color_{cam}"].sources
+        assert "rtl/src/tex/sru_frag_color.sv" in CASES[f"gbuf_color_{cam}"].sources

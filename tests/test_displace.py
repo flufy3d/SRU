@@ -129,8 +129,8 @@ def test_case_registration():
         assert case.default_n == default_n
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_displace.sv").is_file()
-    assert (REPO / "rtl/tb/tb_displace.sv").is_file()
+    assert (REPO / "rtl/src/tex/sru_displace.sv").is_file()
+    assert (REPO / "rtl/tb/tex/tb_displace.sv").is_file()
 
 
 def test_random_export_matches_and_covers_boundaries():

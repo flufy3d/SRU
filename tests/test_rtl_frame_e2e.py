@@ -32,7 +32,7 @@ RTL_SIM_LEVEL = os.environ.get("SRU_RTL_SIM", "")
 
 CASE = "frame_e2e_upper"
 CASES_ALL = ("frame_e2e_upper", "frame_e2e_face", "frame_e2e_full")
-TB = "rtl/tb/tb_frame_e2e.sv"
+TB = "rtl/tb/top/tb_frame_e2e.sv"
 ASSET = REPO / "tmp" / "m41_shade.sru"
 
 
@@ -43,12 +43,12 @@ def test_frame_e2e_case_registration():
         assert case.name == name
         assert case.top == "tb_frame_e2e"
         assert case.default_n == 0
-        for src in ("rtl/src/sru_gbuf_pipe.sv", "rtl/src/sru_shade.sv",
-                    "rtl/src/sru_frame_writer.sv", "rtl/tb/tb_gbuf_pipe_ddr.sv",
-                    "rtl/src/sru_normalize_core.sv", "rtl/src/sru_rsqrt.sv", TB):
+        for src in ("rtl/src/top/sru_gbuf_pipe.sv", "rtl/src/shade/sru_shade.sv",
+                    "rtl/src/tex/sru_frame_writer.sv", "rtl/tb/top/tb_gbuf_pipe_ddr.sv",
+                    "rtl/src/common/sru_normalize_core.sv", "rtl/src/common/sru_rsqrt.sv", TB):
             assert src in case.sources, f"{name} 缺少源文件 {src}"
         # tb_gbuf_pipe.sv 是别的顶层，不要编进这个用例（会多一个 800x600 的顶层）。
-        assert "rtl/tb/tb_gbuf_pipe.sv" not in case.sources
+        assert "rtl/tb/top/tb_gbuf_pipe.sv" not in case.sources
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
 

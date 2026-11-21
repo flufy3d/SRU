@@ -182,8 +182,8 @@ def test_vertex_case_registration():
         assert case.default_n == 20000
         for src in case.sources:
             assert (REPO / src).is_file(), f"缺少源文件 {src}"
-        assert (REPO / "rtl/src/sru_vertex_q16.sv").is_file()
-        assert (REPO / "rtl/tb/tb_vertex_q16.sv").is_file()
+        assert (REPO / "rtl/src/dice/sru_vertex_q16.sv").is_file()
+        assert (REPO / "rtl/tb/dice/tb_vertex_q16.sv").is_file()
 
         ins, exps = case.export({"n": 50, "seed": 1})
         assert [s.arg for s in ins] == ["cfg", "in"]

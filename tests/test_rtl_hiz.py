@@ -65,8 +65,8 @@ def test_hiz_case_registration():
     for name in ("hiz_random", "hiz_edges", "hiz_small"):
         for src in CASES[name].sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_hiz.sv").is_file()
-    assert (REPO / "rtl/tb/tb_hiz.sv").is_file()
+    assert (REPO / "rtl/src/fill/sru_hiz.sv").is_file()
+    assert (REPO / "rtl/tb/fill/tb_hiz.sv").is_file()
 
 
 def _depth_maps(rng):

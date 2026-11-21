@@ -36,8 +36,8 @@ def test_gbuf_pipe_case_registration():
         case = CASES[name]
         assert case.top == "tb_gbuf_pipe"
         assert case.default_n == 0
-        assert case.sources[0] == "rtl/src/sru_pkg.sv"
-        assert "rtl/src/sru_gbuf_pipe.sv" in case.sources
+        assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
+        assert "rtl/src/top/sru_gbuf_pipe.sv" in case.sources
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
 

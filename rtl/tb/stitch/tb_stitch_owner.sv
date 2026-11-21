@@ -1,34 +1,36 @@
 `default_nettype none
-// 缝合单元顶层 sru_stitch 的测试平台。
+// 缝合单元顶层 sru_stitch 的查询口（oq_* / or_*）测试平台。
 //
-// 两路输入：
-//   pi（面片信息，一个提交的根面片一条，含之后被剔除的面片）、
-//   in（顶点流，与送进微四边形组装单元的同一路），格式与 tb_edge_capture.sv 相同，
-//   由 tools/rtl/cases_stitch_top.py 导出。
-// 一路输出 out：每个缝合三角形一条（keep、四个角点的 x / y / d / u / v / 法线、
-//   pid、local、corner、pad）。
+// 输入三路：
+//   pi（面片信息，与 tb_stitch_top 同格式）、
+//   in（顶点流，与 tb_stitch_top 同格式）、
+//   q（查询：每条一个子片的接口片描述符 + 「在第几条 in 记录之前发」）。
+// 输出两路：
+//   out（缝合三角形，与 tb_stitch_top 相同）、
+//   or （查询应答：n + 1 条，逐条按顺序比较）。
 //
-// 启动顺序：复位后先给一拍 frame_start，等 DUT 的 st_frame（目录的 FRAME_START
-// 应答）出现再放开顶点流；pi 源不受这个闸门限制（和 tb_edge_capture 一样先灌一段）。
-// 顶点流读完、pi 流也读完以后给一拍 flush，等 busy 为低再收工。
+// 查询时机：每个子片的第一个顶点之前停住顶点流，等 DUT 的 `oq_ready` 连续 3 拍为高
+// （以及这个子片的第一个顶点还没发出去），把这个子片的查询一条接一条发出去
+// （上一条的 or_last 收到后再发下一条），全部应答收完再放这个子片的顶点。
+// `oq_ready` 只看“没有待处理的接口片工作”，不看截取单元的 busy（它包含 cap_open
+// 与面片信息 FIFO 非空），所以同一个面片的第二个及以后的子片也能查询。
 //
-// 结束时打印三角形数、其中 corner 的个数、keep = 0 的个数、配对数、目录的峰值
-// 占用槽数（DUT 的 st_slots，就是应答里 SLOTS - 最小 nfree）、总拍数、v_ready 为低
-// 的拍数占比。
+// 面片信息流与 tb_stitch_top 一样预灌（多带一位 culled：被剔除的面片置 1）。
 //
-// 顶点存储器没有上电初值（可综合代码里也没有）：没写过的项在仿真里是 X，读到它的
-// 三角形叉积为 X、配对单元不发射，所以「读在写之前」一类的错误表现为记录数变少。
+// 结束时打印 queries / lookups / hits / query_cycles 与三角形统计。lookups 只数
+// 非笼顶点（num = 0 或 2^E 的应答不查，与 owner_stream 的 edge_lookups 统计相同）。
 //
 // 记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口按字段表生成。
 
 `include "pi_vec.svh"
 `include "in_vec.svh"
+`include "q_vec.svh"
 `include "out_vec.svh"
+`include "or_vec.svh"
 
-// 面片信息源：与 vec_source 相同的握手规则，但没有随机空拍（pi 流要跑在顶点流前面，
-// FIFO 满了 DUT 的 pi_ready 会挡住它）。来源：rtl/tb/vec_source.sv 去掉 bp 随机门
-// （与 rtl/tb/tb_edge_capture.sv 里的 tb_edge_pi_source 相同）。
-module tb_stitch_pi_source #(parameter int RB = 4, parameter string ARG = "pi") (
+// 没有随机空拍的数据源（pi / q 两路用）。来源：rtl/tb/stitch/tb_stitch_top.sv 的
+// tb_stitch_pi_source（同一个握手规则，去掉随机门）。
+module tb_owner_source #(parameter int RB = 4, parameter string ARG = "in") (
     input  wire logic        clk,
     input  wire logic        rst,
     output logic             valid,
@@ -100,8 +102,8 @@ module tb_stitch_pi_source #(parameter int RB = 4, parameter string ARG = "pi") 
 
 endmodule
 
-module tb_stitch_top_core #(
-    parameter int SLOTS = 2048          // 顶点存储器槽数（破坏实验把它改成 64）
+module tb_stitch_owner_core #(
+    parameter int SLOTS = 2048
 ) ();
 
     // 目录能寻址的槽数：sru_stitch_dir 的基地址是 15 位（槽号 × 17 ≤ 32767）
@@ -126,7 +128,7 @@ module tb_stitch_top_core #(
     logic [PI_RW-1:0]  pi_data;
     logic              pi_done;
 
-    tb_stitch_pi_source #(.RB(PI_RB), .ARG("pi")) pi_src (
+    tb_owner_source #(.RB(PI_RB), .ARG("pi")) pi_src (
         .clk   (clk),
         .rst   (rst),
         .valid (pi_valid),
@@ -139,7 +141,6 @@ module tb_stitch_top_core #(
     logic              src_ready;
     logic [IN_RW-1:0]  src_data;
     logic              src_done;
-    logic              v_enable;
 
     vec_source #(.RB(IN_RB), .ARG("in"), .SALT(0)) src (
         .clk   (clk),
@@ -150,9 +151,24 @@ module tb_stitch_top_core #(
         .done  (src_done)
     );
 
+    logic              q_valid;
+    logic              q_ready;
+    logic [Q_RW-1:0]   q_data;
+    logic              q_done;
+
+    tb_owner_source #(.RB(Q_RB), .ARG("q")) q_src (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (q_valid),
+        .ready (q_ready),
+        .data  (q_data),
+        .done  (q_done)
+    );
+
     // ---------------------------------------------------------------- 被测模块
 
     logic              v_ready;
+    logic              v_enable;
     logic              busy;
     logic              m_valid;
     logic              m_ready;
@@ -174,6 +190,22 @@ module tb_stitch_top_core #(
     logic              flush;
     logic              frame_start;
 
+    logic              oq_valid;
+    logic              oq_ready;
+    logic [15:0]       oq_eid;
+    logic [4:0]        oq_e;
+    logic [12:0]       oq_num0;
+    logic              oq_flip;
+    logic [5:0]        oq_n;
+    logic              or_valid;
+    logic              or_ready;
+    logic [4:0]        or_t;
+    logic              or_hit;
+    logic signed [19:0] or_x, or_y;
+    logic [27:0]       or_d;
+    logic              or_dvalid;
+    logic              or_last;
+
     sru_stitch #(.SLOTS(SLOTS)) dut (
         .clk        (clk),
         .rst        (rst),
@@ -189,7 +221,7 @@ module tb_stitch_top_core #(
                       pi_data[PI_COUNT2_LSB +: PI_COUNT2_W],
                       pi_data[PI_COUNT1_LSB +: PI_COUNT1_W],
                       pi_data[PI_COUNT0_LSB +: PI_COUNT0_W]}),
-        .pi_culled  (1'b0),
+        .pi_culled  (pi_data[PI_CULLED_LSB +: PI_CULLED_W]),
         .v_valid    (src_valid && v_enable),
         .v_ready    (v_ready),
         .v_pid      (src_data[IN_PID_LSB  +: IN_PID_W]),
@@ -208,23 +240,22 @@ module tb_stitch_top_core #(
         .v_n        (src_data[IN_N_LSB    +: IN_N_W]),
         .flush      (flush),
         .frame_start(frame_start),
-        // 查询口暂不使用：oq_valid = 0、or_ready = 1（默认行为与拍数不变）
-        .oq_valid   (1'b0),
-        .oq_ready   (),
-        .oq_eid     (16'd0),
-        .oq_e       (5'd0),
-        .oq_num0    (13'd0),
-        .oq_flip    (1'b0),
-        .oq_n       (6'd0),
-        .or_valid   (),
-        .or_ready   (1'b1),
-        .or_t       (),
-        .or_hit     (),
-        .or_x       (),
-        .or_y       (),
-        .or_d       (),
-        .or_dvalid  (),
-        .or_last    (),
+        .oq_valid   (oq_valid),
+        .oq_ready   (oq_ready),
+        .oq_eid     (oq_eid),
+        .oq_e       (oq_e),
+        .oq_num0    (oq_num0),
+        .oq_flip    (oq_flip),
+        .oq_n       (oq_n),
+        .or_valid   (or_valid),
+        .or_ready   (or_ready),
+        .or_t       (or_t),
+        .or_hit     (or_hit),
+        .or_x       (or_x),
+        .or_y       (or_y),
+        .or_d       (or_d),
+        .or_dvalid  (or_dvalid),
+        .or_last    (or_last),
         .busy       (busy),
         .m_valid    (m_valid),
         .m_ready    (m_ready),
@@ -248,14 +279,150 @@ module tb_stitch_top_core #(
         .st_frame   (st_frame)
     );
 
+    // ---------------------------------------------------------------- 顶点流 / 查询的闸门
+
+    localparam logic [2:0]
+        W_INIT  = 3'd0,     // 等 frame_start 的应答
+        W_RUN   = 3'd1,     // 顶点流正常走
+        W_WAIT  = 3'd2,     // 等 oq_ready 连续 3 拍为高
+        W_ISSUE = 3'd3,     // 发 oq_valid
+        W_RESP  = 3'd4;     // 收应答，直到 or_last
+
+    logic [2:0]      w_state;
+    logic            started;
+    logic [31:0]     v_sent;         // in 流已经交给 DUT 的顶点数
+    logic [1:0]      ready_cnt;      // oq_ready 连续为高的拍数
+
+    // 查询
+    logic [15:0]     qi_eid;
+    logic [4:0]      qi_e;
+    logic [12:0]     qi_num0;
+    logic            qi_flip;
+    logic [5:0]      qi_n;
+    logic [14:0]     qi_n0;
+    logic            q_outstanding;
+    logic [31:0]     n_queries, n_responses, n_lookups, n_hits, query_cycles;
+
+    wire logic [31:0] q_before_w = q_data[Q_BEFORE_LSB +: Q_BEFORE_W];
+
+    // 查询流必须已经知道下一条（或已经到底），否则不放到边界的顶点。
+    wire logic q_known = q_valid || q_done;
+    wire logic q_gate  = q_valid && (q_before_w <= v_sent);
+
+    assign v_enable  = started && (w_state == W_RUN) && q_known && !q_gate;
     assign src_ready = v_ready && v_enable;
 
-    // 顶点存储器**不**预置：可综合代码没有上电初值，仿真里读到没写过的项是 X。
-    // 「读在写之前」这类破坏实验因此表现为那些三角形的叉积是 X（配对单元不发射）、
-    // 记录数变少，由比较器报不一致；测试平台不替 RTL 补初值。
+    // 查询源：一条查询的应答收完（or_last 握手）才收下一条。
+    assign q_ready = (w_state == W_RESP) && or_valid && or_ready && or_last;
 
-    // ---------------------------------------------------------------- 输出记录打包
-    // 每个字段按 vec.py 的字节槽右对齐；有符号字段把符号补进字节槽的高位。
+    // 从查询源直接取字段（q_data 在收下之前保持不变）
+    wire logic [15:0] oq_eid_next  = q_data[Q_EID_LSB  +: Q_EID_W];
+    wire logic [4:0]  oq_e_next    = q_data[Q_E_LSB    +: Q_E_W];
+    wire logic [12:0] oq_num0_next = q_data[Q_NUM0_LSB +: Q_NUM0_W];
+    wire logic        oq_flip_next = q_data[Q_FLIP_LSB +: Q_FLIP_W];
+    wire logic [5:0]  oq_n_next    = q_data[Q_N_LSB    +: Q_N_W];
+    wire logic [14:0] oq_n0_next   = oq_flip_next
+        ? ((15'd1 << oq_e_next) - ({2'b0, oq_num0_next} + {9'b0, oq_n_next}))
+        : {2'b0, oq_num0_next};
+
+    // 应答的规范参数与笼顶点判定（与 owner_stream 相同）
+    wire logic [14:0] resp_num   = qi_n0 + {9'b0, or_t};
+    wire logic [14:0] resp_two_e = 15'd1 << qi_e;
+    wire logic        resp_cage  = (resp_num == '0) || (resp_num == resp_two_e);
+
+    assign oq_valid = (w_state == W_ISSUE);
+    assign oq_eid   = qi_eid;
+    assign oq_e     = qi_e;
+    assign oq_num0  = qi_num0;
+    assign oq_flip  = qi_flip;
+    assign oq_n     = qi_n;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            w_state      <= W_INIT;
+            v_sent       <= '0;
+            ready_cnt    <= '0;
+            qi_eid       <= '0;
+            qi_e         <= '0;
+            qi_num0      <= '0;
+            qi_flip      <= '0;
+            qi_n         <= '0;
+            qi_n0        <= '0;
+            q_outstanding<= 1'b0;
+            n_queries    <= '0;
+            n_responses  <= '0;
+            n_lookups    <= '0;
+            n_hits       <= '0;
+            query_cycles <= '0;
+        end else begin
+            // ---- 顶点流计数 ----
+            if (src_valid && src_ready) v_sent <= v_sent + 32'd1;
+
+            // ---- 统计 ----
+            if (q_outstanding) query_cycles <= query_cycles + 32'd1;
+            if (or_valid && or_ready) begin
+                n_responses <= n_responses + 32'd1;
+                if (or_hit) n_hits <= n_hits + 32'd1;
+                if (!resp_cage) n_lookups <= n_lookups + 32'd1;
+            end
+
+            // ---- 控制 ----
+            case (w_state)
+                W_INIT: begin
+                    if (started) w_state <= W_RUN;
+                end
+
+                W_RUN: begin
+                    if (q_valid && (q_before_w < v_sent)) begin
+                        // 这个子片的第一个顶点已经发出去了，查询来不及了
+                        $display("TB_OWNER_Q_LATE before=%0d sent=%0d",
+                                 q_before_w, v_sent);
+                        $fatal(1);
+                    end
+                    if (q_gate) begin
+                        ready_cnt <= '0;
+                        w_state   <= W_WAIT;
+                    end
+                end
+
+                W_WAIT: begin
+                    if (!oq_ready) begin
+                        ready_cnt <= '0;
+                    end else if (ready_cnt == 2'd2) begin
+                        // oq_ready 连续 3 拍为高：锁存这条查询
+                        qi_eid  <= oq_eid_next;
+                        qi_e    <= oq_e_next;
+                        qi_num0 <= oq_num0_next;
+                        qi_flip <= oq_flip_next;
+                        qi_n    <= oq_n_next;
+                        qi_n0   <= oq_n0_next;
+                        w_state <= W_ISSUE;
+                    end else begin
+                        ready_cnt <= ready_cnt + 2'd1;
+                    end
+                end
+
+                W_ISSUE: begin
+                    if (oq_ready) begin
+                        n_queries     <= n_queries + 32'd1;
+                        q_outstanding <= 1'b1;
+                        w_state       <= W_RESP;
+                    end
+                end
+
+                W_RESP: begin
+                    if (or_valid && or_ready && or_last) begin
+                        q_outstanding <= 1'b0;
+                        w_state       <= W_RUN;
+                    end
+                end
+
+                default: w_state <= W_INIT;
+            endcase
+        end
+    end
+
+    // ---------------------------------------------------------------- 输出记录打包（三角形）
 
     logic              snk_valid;
     logic              snk_ready;
@@ -313,7 +480,39 @@ module tb_stitch_top_core #(
         .count (sink_count)
     );
 
-    // ---------------------------------------------------------------- 统计
+    // ---------------------------------------------------------------- 输出记录打包（查询应答）
+
+    logic              osnk_valid;
+    logic              osnk_ready;
+    logic [OR_RW-1:0]  osnk_data;
+    logic              osnk_done;
+    longint unsigned   osink_count;
+
+    always_comb begin
+        osnk_data = '0;
+        osnk_data[OR_T_LSB  +: OR_T_W] = OR_T_W'(or_t);
+        osnk_data[OR_HIT_LSB +: OR_HIT_W] = or_hit;
+        osnk_data[OR_X_LSB  +: 24] = {{4{or_x[19]}}, or_x};
+        osnk_data[OR_Y_LSB  +: 24] = {{4{or_y[19]}}, or_y};
+        osnk_data[OR_D_LSB  +: OR_D_W] = or_d;
+        osnk_data[OR_DVALID_LSB +: OR_DVALID_W] = or_dvalid;
+        osnk_data[OR_LAST_LSB   +: OR_LAST_W]   = or_last;
+    end
+
+    assign osnk_valid = or_valid;
+    assign or_ready   = osnk_ready;
+
+    vec_sink #(.RB(OR_RB), .ARG("or"), .SALT(2)) osink (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (osnk_valid),
+        .ready (osnk_ready),
+        .data  (osnk_data),
+        .done  (osnk_done),
+        .count (osink_count)
+    );
+
+    // ---------------------------------------------------------------- 三角形统计
 
     longint unsigned n_tri;
     longint unsigned n_corner;
@@ -341,12 +540,12 @@ module tb_stitch_top_core #(
         end
     end
 
-    // ---------------------------------------------------------------- 启动
+    // ---------------------------------------------------------------- 启动 / 收尾
 
     initial begin
         flush       = 1'b0;
         frame_start = 1'b0;
-        v_enable    = 1'b0;
+        started     = 1'b0;
 
         wait (rst == 1'b0);
         repeat (4) @(posedge clk);
@@ -359,9 +558,9 @@ module tb_stitch_top_core #(
         // 目录的 FRAME_START 应答（要等它清完启动表）
         wait (st_frame == 1'b1);
         repeat (2) @(posedge clk);
-        v_enable <= 1'b1;
+        started = 1'b1;
 
-        wait ((src_done && pi_done) || err_pi);
+        wait ((src_done && pi_done && q_done) || err_pi);
         if (!err_pi) begin
             @(posedge clk);
             flush <= 1'b1;
@@ -373,6 +572,7 @@ module tb_stitch_top_core #(
         wait (!busy || err_pi);
         repeat (20) @(posedge clk);
         sink.close();
+        osink.close();
 
         if (err_pi)     $display("TB_STITCH_ERR_PI");
         if (err_full)   $display("TB_STITCH_ERR_FULL");
@@ -383,17 +583,35 @@ module tb_stitch_top_core #(
                  (v_win_cycles == 0) ? 0 : (100 * v_low_cycles / v_win_cycles));
         $display("TB_SLOTS peak=%0d dir_slots=%0d mem_slots=%0d pairs=%0d",
                  st_slots, DIR_SLOTS, SLOTS, st_pairs);
+        $display("TB_STAT queries=%0d lookups=%0d hits=%0d query_cycles=%0d responses=%0d",
+                 n_queries, n_lookups, n_hits, query_cycles, n_responses);
         $display("TB_DONE tris=%0d corners=%0d keep0=%0d pairs=%0d peak_slots=%0d cycles=%0d vlow_pct=%0d",
                  n_tri, n_corner, n_keep0, st_pairs, st_slots, cycle,
                  (v_win_cycles == 0) ? 0 : (100 * v_low_cycles / v_win_cycles));
         $finish;
     end
 
+    // synthesis translate_off
+    // 查询口的握手规则：valid 拉高后数据不变、直到握手；应答必须是 t = 0..n 连续。
+    always_ff @(posedge clk) begin
+        if (!rst) begin
+            if (oq_valid && oq_ready && !q_valid) begin
+                $display("TB_OWNER_Q_GONE");
+                $fatal(1);
+            end
+            if (or_valid && !(or_t <= qi_n) ) begin
+                $display("TB_OWNER_OR_T t=%0d n=%0d", or_t, qi_n);
+                $fatal(1);
+            end
+        end
+    end
+    // synthesis translate_on
+
 endmodule
 
-// 默认尺寸：SLOTS = 2048（顶点存储器 2048 × 17 项）。破坏实验把它改成 64。
-module tb_stitch_top #(parameter int SLOTS = 2048) ();
-    tb_stitch_top_core #(.SLOTS(SLOTS)) u_core ();
+// 默认尺寸：SLOTS = 2048（顶点存储器 2048 × 17 项）。
+module tb_stitch_owner ();
+    tb_stitch_owner_core #(.SLOTS(2048)) u_core ();
 endmodule
 
 `default_nettype wire

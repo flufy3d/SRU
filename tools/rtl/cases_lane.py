@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """屏幕分块到「路」的地址映射 `sru_lane_map` 的整数模型与仿真用例。
 
-定义（与 `rtl/src/sru_lane_map.sv` 的 localparam 逐式相同）：
+定义（与 `rtl/src/fill/sru_lane_map.sv` 的 localparam 逐式相同）：
 
     tx = x >> TLOG          ty = y >> TLOG
     xin = x & (2^TLOG - 1)  yin = y & (2^TLOG - 1)
@@ -47,14 +47,14 @@ LANE_IN_FIELDS = [
 
 LANE_SOURCE_IN = ("tools.rtl.cases_lane._pixel_set（每隔 7 个像素 + 四角 + "
                   "块边界两侧 + 随机）")
-LANE_SOURCE_OUT = "tools.rtl.cases_lane.lane_map（与 rtl/src/sru_lane_map.sv 逐式相同）"
+LANE_SOURCE_OUT = "tools.rtl.cases_lane.lane_map（与 rtl/src/fill/sru_lane_map.sv 逐式相同）"
 
 _SOURCES = [
-    "rtl/src/sru_pkg.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_lane_map.sv",
-    "rtl/tb/tb_lane_map.sv",
+    "rtl/src/common/sru_pkg.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/fill/sru_lane_map.sv",
+    "rtl/tb/fill/tb_lane_map.sv",
 ]
 
 

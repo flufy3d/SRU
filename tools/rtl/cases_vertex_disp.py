@@ -85,15 +85,15 @@ STAT_FIELDS = [
 ]
 
 _SOURCES = [
-    "rtl/src/sru_tex_loader.sv",
-    "rtl/src/sru_tex_sample.sv",
-    "rtl/src/sru_disp_select.sv",
-    "rtl/src/sru_displace.sv",
-    "rtl/src/sru_vertex_disp.sv",
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_vertex_disp.sv",
+    "rtl/src/tex/sru_tex_loader.sv",
+    "rtl/src/tex/sru_tex_sample.sv",
+    "rtl/src/tex/sru_disp_select.sv",
+    "rtl/src/tex/sru_displace.sv",
+    "rtl/src/tex/sru_vertex_disp.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/tex/tb_vertex_disp.sv",
 ]
 
 _SRC_CFG = "sru.asset.ddrimage.build_image(...)[1] 的 base / dir_words / base + bnd_word0"

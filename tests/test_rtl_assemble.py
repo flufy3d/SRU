@@ -69,8 +69,8 @@ def test_quad_assemble_cases_declared():
         assert case.export is not None
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_quad_assemble.sv").is_file()
-    assert (REPO / "rtl/tb/tb_quad_assemble.sv").is_file()
+    assert (REPO / "rtl/src/dice/sru_quad_assemble.sv").is_file()
+    assert (REPO / "rtl/tb/dice/tb_quad_assemble.sv").is_file()
 
     ins, exps = CASES[CASE].export({"n": SMALL_N, "seed": 1})
     assert [s.arg for s in ins] == ["in"]

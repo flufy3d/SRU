@@ -94,7 +94,7 @@ def test_fd_dicer_case_sources():
     case = CASES["fd_dicer"]
     assert case.top == "tb_fd_dicer"
     assert case.default_n == 0
-    assert case.sources[0] == "rtl/src/sru_pkg.sv"
+    assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
     for src in case.sources:
         assert (REPO / src).is_file(), f"缺少源文件 {src}"
 
@@ -108,7 +108,7 @@ def test_patch_setup_case_sources(name, top):
     assert case.name == name
     assert case.top == top
     assert case.default_n == 0
-    assert case.sources[0] == "rtl/src/sru_pkg.sv"
+    assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
     for src in case.sources:
         assert (REPO / src).is_file(), f"缺少源文件 {src}"
 

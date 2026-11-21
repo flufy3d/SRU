@@ -62,7 +62,7 @@ IMG_FIELDS = [
     Field("data", 512, False),
 ]
 
-# 配置记录的布局写死在 rtl/tb/tb_gbuf_pipe.sv 里（测试平台不 include 这两个生成的头，
+# 配置记录的布局写死在 rtl/tb/top/tb_gbuf_pipe.sv 里（测试平台不 include 这两个生成的头，
 # 别的 gbuf 用例没有它们）；tests/test_rtl_gbuf_disp.py 核对这里的 LSB 常数。
 CFG_RECORD_BYTES = 16
 CFG_LSB = {"disp_en": 120, "tex_base": 88, "dir_words": 56, "bnd_base": 24,

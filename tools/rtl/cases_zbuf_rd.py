@@ -33,10 +33,10 @@ _SOURCE_OUT = ("sru.core.zbuffer.run_zbuffer（全部 64 个地址；随机读�
                "读出，比较时按 addr 排序）")
 
 _SOURCES = [
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_zbuf.sv",
-    "rtl/tb/tb_zbuf_rd.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/fill/sru_zbuf.sv",
+    "rtl/tb/fill/tb_zbuf_rd.sv",
 ]
 
 

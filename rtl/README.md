@@ -6,8 +6,15 @@
 ## 目录
 
 ```text
-rtl/src/    可综合源码（SystemVerilog）
-rtl/tb/     测试平台（可复用的流式数据源 / 接收端、各模块的顶层）
+rtl/src/    可综合源码（SystemVerilog），按数据流分子目录：
+  common/   包、流寄存器、倒数 / rsqrt / 除法 / 归一化等运算单元
+  dice/     切分与顶点：面片设置与拆分、前向差分、视图变换、顶点、法线、投影、四边形组装、前端
+  stitch/   缝合与属主复制：边截取、目录、配对、缝合顶层、子片缓冲
+  fill/     填充：覆盖判定、插值、G-buffer 打包、z-buffer、Hi-Z、一路填充
+  tex/      贴图与 DDR：装载、采样、位移、片段颜色、读口仲裁、成品帧写出
+  shade/    延迟着色
+  top/      顶层：深度通路、单路 / 多路 G-buffer 通路
+rtl/tb/     测试平台，子目录与 rtl/src/ 对应；common/ 里是可复用的流式数据源 / 接收端、时钟复位
 rtl/vec/    从金模型导出的测试向量和仿真工作目录（不提交，已忽略）
 rtl/syn/    Quartus 工程：只综合 SRU 核心，器件字符串 10AXF40AA（10AX115 级）
 ```
@@ -81,7 +88,7 @@ python -m tools.rtl_sim --all             # 全部用例的完整回归
 7. **乘法**：操作数不超过 27×27 的写成一个 `*`，让综合映射到一个 DSP 块；更宽的自己拆级并写明拆法。除法只允许常数除数。
 8. **存储器**：随机访问只在片上 M20K（`docs/rtl.md` 第 3 节第 4 条）。按 Intel 推荐的推断模板写（同步读、单独的写口），
    读-改-写的前递逻辑自己写，不依赖器件的读写同址行为。
-9. **参数**：路数、位宽、深度用 `parameter int`；跨模块共用的常数放 `rtl/src/sru_pkg.sv`，数值与金模型常数同名同值。
+9. **参数**：路数、位宽、深度用 `parameter int`；跨模块共用的常数放 `rtl/src/common/sru_pkg.sv`，数值与金模型常数同名同值。
 10. **不做的事**：通用三角形光栅化、可编程着色器、任意属性插值（`AGENTS.md`「不要做」）。
 
 ## 测试向量与测试平台
@@ -90,7 +97,7 @@ python -m tools.rtl_sim --all             # 全部用例的完整回归
   定义在 `tools/rtl/vec.py` 文件头。字段按字节对齐、大端，测试平台 `$fread` 进一个打包向量后按生成的
   `<流名>_vec.svh` 里的 `*_LSB` / `*_W` 切字段。不用 DPI。
 - 期望值只从金模型函数导出（JSON 头的 `source` 字段记是哪个函数）；测试平台不自己算期望值。
-- `rtl/tb/vec_source.sv`、`rtl/tb/vec_sink.sv` 是通用的数据源和接收端，带可复现的随机空拍 / 反压（`+seed`、`+bp`）。
+- `rtl/tb/common/vec_source.sv`、`rtl/tb/common/vec_sink.sv` 是通用的数据源和接收端，带可复现的随机空拍 / 反压（`+seed`、`+bp`）。
   每个模块的测试平台顶层只做连线。
 - 新用例写在 `tools/rtl/cases_<名字>.py` 里（`tools/rtl/cases.py` 末尾自动导入），不要都往 `cases.py` 末尾追加。
 - pytest 默认只启动两次仿真（`stream_reg` 和 `dice_front_teapot`），其余仿真测试在 `SRU_RTL_SIM=all` 时才跑；完整回归用 `python -m tools.rtl_sim --all`。

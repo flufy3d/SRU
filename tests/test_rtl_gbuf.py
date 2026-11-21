@@ -85,8 +85,8 @@ def test_gbuf_case_registration():
     assert case.default_n == 50000
     for src in case.sources:
         assert (REPO / src).is_file(), f"缺少源文件 {src}"
-    assert "rtl/src/sru_gbuf_pack.sv" in case.sources
-    assert "rtl/src/sru_recip.sv" in case.sources
+    assert "rtl/src/fill/sru_gbuf_pack.sv" in case.sources
+    assert "rtl/src/common/sru_recip.sv" in case.sources
 
 
 def test_gbuf_export():

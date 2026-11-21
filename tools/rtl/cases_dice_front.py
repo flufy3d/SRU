@@ -231,21 +231,21 @@ def _dice_front_export(params: dict, scene_name: str, eye, target):
 
 
 _SOURCES = [
-    "rtl/src/sru_pkg.sv",
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_recip.sv",
-    "rtl/src/sru_project.sv",
-    "rtl/src/sru_k_select.sv",
-    "rtl/src/sru_bezier_split.sv",
-    "rtl/src/sru_patch_split.sv",
-    "rtl/src/sru_bs2bz.sv",
-    "rtl/src/sru_stream_reg.sv",
-    "rtl/src/sru_patch_setup.sv",
-    "rtl/src/sru_fd_dicer.sv",
-    "rtl/src/sru_dice_front.sv",
-    "rtl/tb/tb_dice_front.sv",
+    "rtl/src/common/sru_pkg.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/common/sru_recip.sv",
+    "rtl/src/dice/sru_project.sv",
+    "rtl/src/dice/sru_k_select.sv",
+    "rtl/src/dice/sru_bezier_split.sv",
+    "rtl/src/dice/sru_patch_split.sv",
+    "rtl/src/dice/sru_bs2bz.sv",
+    "rtl/src/common/sru_stream_reg.sv",
+    "rtl/src/dice/sru_patch_setup.sv",
+    "rtl/src/dice/sru_fd_dicer.sv",
+    "rtl/src/dice/sru_dice_front.sv",
+    "rtl/tb/dice/tb_dice_front.sv",
 ]
 
 # (用例名, 场景, 相机眼点, 看向的点)，视场 800x600，g_q4 = 64。

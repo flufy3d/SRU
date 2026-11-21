@@ -17,7 +17,7 @@ package sru_pkg;
     // 块边长 = 2^TLOG 像素；TXN = ceil(W / 2^TLOG)、TYN = ceil(H / 2^TLOG)、
     // KW = ceil(TXN / LANES)。每一路存储器的项数 LANE_NPIX = TYN * KW * 2^(2*TLOG)，
     // 地址位宽 LAW = 能放下 LANE_NPIX - 1 的最小位宽（至少 1 位）。
-    // 与 rtl/src/sru_lane_map.sv 的 localparam、tools/rtl/cases_lane.py 的
+    // 与 rtl/src/fill/sru_lane_map.sv 的 localparam、tools/rtl/cases_lane.py 的
     // lane_geometry / lane_npix / lane_law 逐式相同。
     function automatic int lane_npix(input int W, input int H,
                                      input int TLOG, input int LANES);

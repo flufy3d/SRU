@@ -96,10 +96,10 @@ _SOURCE_RANDOM = "sru.core.stitch_stream._pair_stats（随机合成的一对接�
 _SOURCE_OUT = "sru.core.stitch_stream._pair_stats"
 
 _SOURCES = [
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_stitch_pair.sv",
-    "rtl/tb/tb_stitch_pair.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/stitch/sru_stitch_pair.sv",
+    "rtl/tb/stitch/tb_stitch_pair.sv",
 ]
 
 

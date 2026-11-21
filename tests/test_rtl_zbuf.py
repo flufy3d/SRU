@@ -52,8 +52,8 @@ def test_zbuf_case_registration():
     for name in ("zbuf_small", "zbuf_teapot", "zbuf_torus"):
         for src in CASES[name].sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_zbuf.sv").is_file()
-    assert (REPO / "rtl/tb/tb_zbuf.sv").is_file()
+    assert (REPO / "rtl/src/fill/sru_zbuf.sv").is_file()
+    assert (REPO / "rtl/tb/fill/tb_zbuf.sv").is_file()
 
 
 def test_zbuf_small_export_shape():

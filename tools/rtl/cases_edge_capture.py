@@ -102,11 +102,11 @@ _PI_COLS = [f.name for f in PI_FIELDS]
 _IN_COLS = [f.name for f in IN_FIELDS]
 
 _SOURCES = [
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_edge_capture.sv",
-    "rtl/tb/tb_edge_capture.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/stitch/sru_edge_capture.sv",
+    "rtl/tb/stitch/tb_edge_capture.sv",
 ]
 
 EV_PIECE = _sd.EV_PIECE

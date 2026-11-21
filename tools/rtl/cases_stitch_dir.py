@@ -118,10 +118,10 @@ EIDW_DEFAULT = 16
 _SOURCE_OUT = "tools.rtl.cases_stitch_dir.StitchDirModel"
 
 _SOURCES = [
-    "rtl/src/sru_stitch_dir.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_stitch_dir.sv",
+    "rtl/src/stitch/sru_stitch_dir.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/stitch/tb_stitch_dir.sv",
 ]
 
 WIDTH, HEIGHT = 800, 600

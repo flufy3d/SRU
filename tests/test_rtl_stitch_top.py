@@ -40,8 +40,8 @@ def test_stitch_top_case_registration():
         assert case.default_n == 0
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_stitch.sv").is_file()
-    assert (REPO / "rtl/tb/tb_stitch_top.sv").is_file()
+    assert (REPO / "rtl/src/stitch/sru_stitch.sv").is_file()
+    assert (REPO / "rtl/tb/stitch/tb_stitch_top.sv").is_file()
     out = C.OUT_FIELDS
     assert [f.name for f in out[:1]] == ["keep"]
     assert [f.name for f in out[-4:]] == ["pid", "local", "corner", "pad"]

@@ -232,11 +232,11 @@ def _assemble_export(params: dict, scene_name: str, eye, target,
 
 
 _SOURCES = [
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_quad_assemble.sv",
-    "rtl/tb/tb_quad_assemble.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/dice/sru_quad_assemble.sv",
+    "rtl/tb/dice/tb_quad_assemble.sv",
 ]
 
 # (用例名, 场景, 相机眼点, 看向的点, 对应的 quad_fill 用例)：场景与机位同 quad_fill_*。

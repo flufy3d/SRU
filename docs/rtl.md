@@ -98,7 +98,7 @@ python -m pytest tests/test_rtl_vec.py tests/test_rtl_sim.py -q
 - 组成：向量文件库 `tools/rtl/vec.py`（格式 `sru-vec-1`：二进制记录 + JSON 头，字段可宽于 64 位、可有符号；
   按顺序比较和按键排序后比较两种方式）；`tools/rtl/questa.py`（按 `QUESTA_ROOTDIR`、`D:/questasim64_2024.1/win64` 找 Questa）；
   用例表 `tools/rtl/cases.py`；入口 `tools/rtl_sim.py`；测试平台 `rtl/tb/`（`vec_source`、`vec_sink`、`tb_clkrst`）；
-  直通模块 `rtl/src/sru_stream_reg.sv`。目录、模块表、编码约定见 `rtl/README.md`。不用 DPI。
+  直通模块 `rtl/src/common/sru_stream_reg.sv`。目录、模块表、编码约定见 `rtl/README.md`。不用 DPI。
 - 仿真串行：入口先拿 `tmp/questa.lock`，再等机器上别的 `vsim / vlog / vopt` 进程结束（默认最多等 30 分钟，`--wait` 可改）。
   许可证能否同时跑多个仿真没有确认过。
 - 实测（Questa 2024.1）：
@@ -538,7 +538,7 @@ python -m tools.rtl_sim gbuf_lanes4_stitch_teapot     # 另有 lanes1 / lanes2 �
   只有多个主端口共用读口时才会碰到。`tb_vertex_disp.sv`、`tb_frag_color.sv` 里是同样的写法，但只有一个主端口、碰不到，没有改。
   还没做：alpha（正式资产全不透明，映像里也还没有 alpha 的模式与阈值）。
 - **多路顶层的正式资产整帧（2026-11-21）。** `sru_gbuf_lanes` 接上了位移、属主复制、每一路的颜色级；DDR 读口经 `sru_rd_arb` 由前端和各路共用（`LANES + 1` 个主端口）。
-  测试平台的 DDR 读口模型搬到 `rtl/tb/tb_gbuf_pipe_ddr.sv`，单路、多路两个测试平台共用。用例 `gbuf_lanes<N>_color_<机位>_<on|off>`（N = 1 / 2 / 4，on / off = Hi-Z 开关），期望帧与 `gbuf_color_<机位>` 相同。
+  测试平台的 DDR 读口模型搬到 `rtl/tb/top/tb_gbuf_pipe_ddr.sv`，单路、多路两个测试平台共用。用例 `gbuf_lanes<N>_color_<机位>_<on|off>`（N = 1 / 2 / 4，on / off = Hi-Z 开关），期望帧与 `gbuf_color_<机位>` 相同。
 
   ```
   python -m tools.rtl_sim gbuf_lanes4_color_upper_on

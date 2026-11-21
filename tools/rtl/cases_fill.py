@@ -227,10 +227,10 @@ def _quad_raster_export(params: dict, scene_name: str, eye, target):
 
 
 _SOURCES = [
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_quad_raster.sv",
-    "rtl/tb/tb_quad_raster.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/fill/sru_quad_raster.sv",
+    "rtl/tb/fill/tb_quad_raster.sv",
 ]
 
 
@@ -390,12 +390,12 @@ def _quad_fill_export(params: dict, scene_name: str, eye, target):
 
 
 _FILL_SOURCES = [
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_div_floor.sv",
-    "rtl/src/sru_quad_raster.sv",
-    "rtl/src/sru_quad_interp.sv",
-    "rtl/tb/tb_quad_fill.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/common/sru_div_floor.sv",
+    "rtl/src/fill/sru_quad_raster.sv",
+    "rtl/src/fill/sru_quad_interp.sv",
+    "rtl/tb/fill/tb_quad_fill.sv",
 ]
 
 # (用例名, 场景, 相机眼点)：与对应的 quad_raster_* 完全相同。

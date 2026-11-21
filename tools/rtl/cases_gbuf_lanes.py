@@ -30,10 +30,10 @@ for _src in _SOURCES:
     if _src.endswith("tb_gbuf_pipe.sv"):
         continue
     if _src.endswith("sru_gbuf_pipe.sv"):
-        _SOURCES_LANES.append("rtl/src/sru_gbuf_lanes.sv")
+        _SOURCES_LANES.append("rtl/src/top/sru_gbuf_lanes.sv")
         continue
     _SOURCES_LANES.append(_src)
-_SOURCES_LANES.append("rtl/tb/tb_gbuf_lanes.sv")
+_SOURCES_LANES.append("rtl/tb/top/tb_gbuf_lanes.sv")
 
 _SCENES = ("teapot", "torus", "teapot_close", "torus_inside")
 _LANES = (1, 2, 4)

@@ -84,14 +84,14 @@ OR_FIELDS = [
 ]
 
 _SOURCES = [
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_edge_capture.sv",
-    "rtl/src/sru_stitch_dir.sv",
-    "rtl/src/sru_stitch_pair.sv",
-    "rtl/src/sru_stitch.sv",
-    "rtl/tb/tb_stitch_owner.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/stitch/sru_edge_capture.sv",
+    "rtl/src/stitch/sru_stitch_dir.sv",
+    "rtl/src/stitch/sru_stitch_pair.sv",
+    "rtl/src/stitch/sru_stitch.sv",
+    "rtl/tb/stitch/tb_stitch_owner.sv",
 ]
 
 _SCENES = [

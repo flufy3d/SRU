@@ -41,8 +41,8 @@ def test_stitch_case_registration():
     for name in ("stitch_pair_scenes", "stitch_pair_random"):
         for src in CASES[name].sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_stitch_pair.sv").is_file()
-    assert (REPO / "rtl/tb/tb_stitch_pair.sv").is_file()
+    assert (REPO / "rtl/src/stitch/sru_stitch_pair.sv").is_file()
+    assert (REPO / "rtl/tb/stitch/tb_stitch_pair.sv").is_file()
     out = C.STITCH_OUT_FIELDS
     assert [f.name for f in out] == ["tag", "tri", "last", "apex", "a", "b",
                                     "local", "corner", "fine_is_a"]

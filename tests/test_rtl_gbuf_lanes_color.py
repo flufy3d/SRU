@@ -27,7 +27,7 @@ QUESTA = Q.find_questa()
 RTL_SIM_LEVEL = os.environ.get("SRU_RTL_SIM", "")
 
 CASE = "gbuf_lanes2_color_upper_off"
-TB = "rtl/tb/tb_gbuf_lanes.sv"
+TB = "rtl/tb/top/tb_gbuf_lanes.sv"
 
 LANES = (1, 2, 4)
 CAMERAS = ("upper", "face", "full")
@@ -56,15 +56,15 @@ def test_gbuf_lanes_color_case_registration():
                 case = CASES[name]
                 assert case.top == TOP[(n, mode)]
                 assert case.default_n == 0
-                for src in ("rtl/src/sru_gbuf_lanes.sv",
-                            "rtl/tb/tb_gbuf_lanes.sv",
-                            "rtl/tb/tb_gbuf_pipe_ddr.sv",
-                            "rtl/src/sru_owner_buf.sv",
-                            "rtl/src/sru_frag_color.sv",
-                            "rtl/src/sru_rd_arb.sv"):
+                for src in ("rtl/src/top/sru_gbuf_lanes.sv",
+                            "rtl/tb/top/tb_gbuf_lanes.sv",
+                            "rtl/tb/top/tb_gbuf_pipe_ddr.sv",
+                            "rtl/src/stitch/sru_owner_buf.sv",
+                            "rtl/src/tex/sru_frag_color.sv",
+                            "rtl/src/tex/sru_rd_arb.sv"):
                     assert src in case.sources, f"{name} 缺少源文件 {src}"
-                assert "rtl/src/sru_gbuf_pipe.sv" not in case.sources
-                assert "rtl/tb/tb_gbuf_pipe.sv" not in case.sources
+                assert "rtl/src/top/sru_gbuf_pipe.sv" not in case.sources
+                assert "rtl/tb/top/tb_gbuf_pipe.sv" not in case.sources
                 for src in case.sources:
                     assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
 
@@ -74,7 +74,7 @@ def test_gbuf_lanes_color_case_registration():
 
 
 def test_gbuf_lanes_color_cfg_layout():
-    """配置流的记录布局与 rtl/tb/tb_gbuf_lanes.sv 里写死的常数一致。"""
+    """配置流的记录布局与 rtl/tb/top/tb_gbuf_lanes.sv 里写死的常数一致。"""
     assert CFG_RECORD_BYTES == 16
     assert CFG_LSB == {"disp_en": 120, "tex_base": 88, "dir_words": 56,
                        "bnd_base": 24, "owner_en": 16, "color_en": 8}
@@ -90,7 +90,7 @@ def test_gbuf_lanes_color_cfg_layout():
         assert f"module {top}" in text
 
     # 多路顶层的颜色统计是各路之和，端口是 32 位。
-    src = (REPO / "rtl/src/sru_gbuf_lanes.sv").read_text(encoding="utf-8")
+    src = (REPO / "rtl/src/top/sru_gbuf_lanes.sv").read_text(encoding="utf-8")
     assert "output logic [31:0]             st_color_loads" in src
     assert "output logic [31:0]             st_color_wait" in src
     assert "sru_rd_arb #(.N(LANES + 1))" in src

@@ -38,11 +38,11 @@ def test_gbuf_stitch_case_registration():
     for name in STITCH_CASES:
         case = CASES[name]
         assert case.default_n == 0
-        assert case.sources[0] == "rtl/src/sru_pkg.sv"
-        for src in ("rtl/src/sru_gbuf_pipe.sv", "rtl/src/sru_stitch.sv",
-                    "rtl/src/sru_edge_capture.sv", "rtl/src/sru_stitch_dir.sv",
-                    "rtl/src/sru_stitch_pair.sv",
-                    "rtl/tb/tb_gbuf_pipe.sv"):
+        assert case.sources[0] == "rtl/src/common/sru_pkg.sv"
+        for src in ("rtl/src/top/sru_gbuf_pipe.sv", "rtl/src/stitch/sru_stitch.sv",
+                    "rtl/src/stitch/sru_edge_capture.sv", "rtl/src/stitch/sru_stitch_dir.sv",
+                    "rtl/src/stitch/sru_stitch_pair.sv",
+                    "rtl/tb/top/tb_gbuf_pipe.sv"):
             assert src in case.sources, f"{name} 缺少源文件 {src}"
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"

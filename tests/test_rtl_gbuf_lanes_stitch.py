@@ -52,12 +52,12 @@ def test_gbuf_lanes_stitch_case_registration():
         case = CASES[name]
         assert case.top == top
         assert case.default_n == 0
-        assert "rtl/src/sru_gbuf_lanes.sv" in case.sources
-        assert "rtl/tb/tb_gbuf_lanes.sv" in case.sources
-        assert "rtl/src/sru_gbuf_pipe.sv" not in case.sources
-        assert "rtl/tb/tb_gbuf_pipe.sv" not in case.sources
-        for src in ("rtl/src/sru_stitch.sv", "rtl/src/sru_edge_capture.sv",
-                    "rtl/src/sru_stitch_dir.sv", "rtl/src/sru_stitch_pair.sv"):
+        assert "rtl/src/top/sru_gbuf_lanes.sv" in case.sources
+        assert "rtl/tb/top/tb_gbuf_lanes.sv" in case.sources
+        assert "rtl/src/top/sru_gbuf_pipe.sv" not in case.sources
+        assert "rtl/tb/top/tb_gbuf_pipe.sv" not in case.sources
+        for src in ("rtl/src/stitch/sru_stitch.sv", "rtl/src/stitch/sru_edge_capture.sv",
+                    "rtl/src/stitch/sru_stitch_dir.sv", "rtl/src/stitch/sru_stitch_pair.sv"):
             assert src in case.sources, f"{name} 缺少源文件 {src}"
         for src in case.sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"

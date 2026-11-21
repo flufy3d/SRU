@@ -20,7 +20,7 @@
 `include "out_vec.svh"
 
 // 面片信息源：与 vec_source 相同的握手规则，但没有随机空拍（bp = 0），
-// 记录格式见 tools/rtl/vec.py。来源：rtl/tb/vec_source.sv 去掉 bp 随机门。
+// 记录格式见 tools/rtl/vec.py。来源：rtl/tb/common/vec_source.sv 去掉 bp 随机门。
 module tb_edge_pi_source #(parameter int RB = 4, parameter string ARG = "pi") (
     input  wire logic        clk,
     input  wire logic        rst,

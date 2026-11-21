@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """端到端整帧用例：RTL 填充 → RTL 着色 → 成品帧写出，三个机位逐位对拍。
 
-测试平台 `tb_frame_e2e`（`rtl/tb/tb_frame_e2e.sv`）把三段连起来：
+测试平台 `tb_frame_e2e`（`rtl/tb/top/tb_frame_e2e.sv`）把三段连起来：
 
     sru_gbuf_pipe 的读出流（按地址顺序，行优先）
         → sru_shade（材质表、灯光照 tb_shade）
@@ -69,11 +69,11 @@ _SOURCE_RGB = ("sru.shading.shade.shade（对 gbuf_color_* 的期望帧，shadow
                "不描边、颜色模式）")
 _SOURCE_FB = "sru.core.framebuf.pack_frame（每 64 字节一个 512 位字，小端）"
 
-_SOURCES = ([s for s in _GBUF_SOURCES if s != "rtl/tb/tb_gbuf_pipe.sv"]
+_SOURCES = ([s for s in _GBUF_SOURCES if s != "rtl/tb/top/tb_gbuf_pipe.sv"]
             + [
-                "rtl/src/sru_shade.sv",
-                "rtl/src/sru_frame_writer.sv",
-                "rtl/tb/tb_frame_e2e.sv",
+                "rtl/src/shade/sru_shade.sv",
+                "rtl/src/tex/sru_frame_writer.sv",
+                "rtl/tb/top/tb_frame_e2e.sv",
             ])
 
 

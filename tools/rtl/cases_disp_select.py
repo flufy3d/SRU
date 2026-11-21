@@ -66,11 +66,11 @@ ASSET_SOURCE_IN = ("tools.rtl.cases_disp_select._asset_records（正式资产均
 ASSET_SOURCE_OUT = "sru.core.fill._shared_edge_samples"
 
 _SOURCES = [
-    "rtl/src/sru_disp_select.sv",
-    "rtl/tb/tb_clkrst.sv",
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/tb/tb_disp_select.sv",
+    "rtl/src/tex/sru_disp_select.sv",
+    "rtl/tb/common/tb_clkrst.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/tb/tex/tb_disp_select.sv",
 ]
 
 GRID = 17                       # 每片 17x17 参数网格

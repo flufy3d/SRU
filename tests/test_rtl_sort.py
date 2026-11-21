@@ -63,8 +63,8 @@ def test_depth_sort_case_registration():
     for name in ("depth_sort_scenes", "depth_sort_asset", "depth_sort_random"):
         for src in CASES[name].sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-    assert (REPO / "rtl/src/sru_depth_sort.sv").is_file()
-    assert (REPO / "rtl/tb/tb_depth_sort.sv").is_file()
+    assert (REPO / "rtl/src/dice/sru_depth_sort.sv").is_file()
+    assert (REPO / "rtl/tb/dice/tb_depth_sort.sv").is_file()
 
 
 # --------------------------------------------------------------------------- 桶号范围

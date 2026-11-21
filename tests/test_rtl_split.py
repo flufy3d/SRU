@@ -148,9 +148,9 @@ def test_bezier_split_export_matches_definition():
 # --------------------------------------------------------------------------- 自适应拆分（纯 Python）
 
 def test_bw_thresh_svh_matches_generator():
-    """`rtl/src/sru_bw_thresh.svh` 必须与生成函数逐字相同，且表里的常数等于金模型阈值。"""
-    path = REPO / "rtl" / "src" / "sru_bw_thresh.svh"
-    assert path.is_file(), "缺少 rtl/src/sru_bw_thresh.svh（python -m tools.rtl.gen_consts 生成）"
+    """`rtl/src/dice/sru_bw_thresh.svh` 必须与生成函数逐字相同，且表里的常数等于金模型阈值。"""
+    path = REPO / "rtl" / "src" / "dice" / "sru_bw_thresh.svh"
+    assert path.is_file(), "缺少 rtl/src/dice/sru_bw_thresh.svh（python -m tools.rtl.gen_consts 生成）"
     text = path.read_text(encoding="utf-8")
     assert text == gen_consts.bw_thresh_svh(), "文件与生成函数不一致，重新跑 python -m tools.rtl.gen_consts"
     assert text.splitlines()[0].startswith("// 由 tools/rtl/gen_consts.py 生成")

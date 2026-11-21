@@ -17,7 +17,7 @@
 - `word`：这一帧的 512 位字按地址顺序，来自 `sru.core.framebuf.pack_frame` 的
   64 字节分组（小端）。
 
-测试平台见 `rtl/tb/tb_frame_writer.sv`。这里不自己算字节序或地址，只调用
+测试平台见 `rtl/tb/tex/tb_frame_writer.sv`。这里不自己算字节序或地址，只调用
 `sru.core.framebuf`；输入像素由用例生成。
 
 跑法：
@@ -59,10 +59,10 @@ CMD_SOURCE = "sru.core.framebuf.write_trace"
 WORD_SOURCE = "sru.core.framebuf.pack_frame（每 64 字节一个 512 位字，小端）"
 
 _SOURCES = [
-    "rtl/tb/vec_source.sv",
-    "rtl/tb/vec_sink.sv",
-    "rtl/src/sru_frame_writer.sv",
-    "rtl/tb/tb_frame_writer.sv",
+    "rtl/tb/common/vec_source.sv",
+    "rtl/tb/common/vec_sink.sv",
+    "rtl/src/tex/sru_frame_writer.sv",
+    "rtl/tb/tex/tb_frame_writer.sv",
 ]
 
 

@@ -35,8 +35,8 @@ def test_case_registration():
         assert CASES[name].export is not None
         for src in CASES[name].sources:
             assert (REPO / src).is_file(), f"{name} 缺少源文件 {src}"
-        assert "rtl/src/sru_frag_color.sv" in CASES[name].sources
-        assert "rtl/tb/tb_frag_color.sv" in CASES[name].sources
+        assert "rtl/src/tex/sru_frag_color.sv" in CASES[name].sources
+        assert "rtl/tb/tex/tb_frag_color.sv" in CASES[name].sources
 
 
 # --------------------------------------------------------------------------- 需要 Questa
