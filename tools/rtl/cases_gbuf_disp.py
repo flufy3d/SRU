@@ -78,13 +78,16 @@ _SOURCE_OUT = ("sru.core.fill.prepare（关掉属主复制）+ stitch_prepared +
                "render_prepared（位移后的 depth + gbuffer）")
 
 
-def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = False,
-                      color: bool = False, lanes: int = 0):
-    """一个机位的向量：in = 前 n 片的根面片，out = 每像素的 (filled, depth, word)。"""
-    from sru.asset.ddrimage import build_image
+def _gbuf_disp_scene(params: dict, label: str, camera_name: str, owner: bool = False,
+                     color: bool = False) -> dict:
+    """一个机位的金模型帧与导出要用的中间量（`_gbuf_disp_export` 与端到端用例共用）。
+
+    只算金模型：根面片、提交顺序、带缝合 / 属主复制 / 颜色模式的帧，以及每像素的
+    (filled, depth, word)。不构造数据流，也不打印。
+    """
     from sru.asset.format import read_sru
     from sru.asset.textures import dense_disp, render_kwargs
-    from sru.core import fill, golden, quantize, stitch_stream, xp
+    from sru.core import fill, golden, quantize, xp
     from tools import evaluate_bake as E
 
     n = int(params["n"])
@@ -151,6 +154,35 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = 
     where = f"{label}（{camera_name} 机位）"
     filled, depth, word = _frame_columns(where, frame, allow_empty=True)
 
+    return {
+        "asset": asset, "cam": cam, "cam_q": cam_q, "ctrl": ctrl,
+        "ctrl_view": ctrl_view, "total_roots": total_roots, "count": count,
+        "order": order, "pids_in": pids_in, "pcs_in": pcs_in,
+        "prep": prep, "st": st, "frame": frame, "kw": kw, "dm": dm,
+        "filled": filled, "depth": depth, "word": word,
+        "where": where, "camera_name": camera_name, "seed": seed,
+        "label": label,
+    }
+
+
+def _gbuf_disp_streams(sc: dict, owner: bool = False, color: bool = False,
+                       lanes: int = 0):
+    """一个机位的输入流（cfg / img / lut / rlut / cam / in）与期望输出流（out）。
+
+    `sc` 来自 `_gbuf_disp_scene`；同一份 `sc` 也给端到端用例复用，保证期望帧与
+    这片 G-buffer 是同一个。
+    """
+    from sru.asset.ddrimage import build_image
+    from sru.core import golden, stitch_stream
+
+    label = sc["label"]
+    asset, cam_q, prep, st, frame = (sc["asset"], sc["cam_q"], sc["prep"],
+                                     sc["st"], sc["frame"])
+    pids_in, pcs_in = sc["pids_in"], sc["pcs_in"]
+    filled, depth, word, where = (sc["filled"], sc["depth"], sc["word"],
+                                  sc["where"])
+    count, seed = sc["count"], sc["seed"]
+
     writes = int(frame.stats.get("writes", 0))
     cycles = golden.frame_cycles({"samples": prep.n_vertices,
                                   "quads": prep.n_quads,
@@ -158,13 +190,13 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = 
                                   "writes": writes,
                                   "lanes": int(lanes)})
     lane_note = f"，{lanes} 路（周期模型与路数无关）" if lanes else ""
-    print(f"{label} 向量：{camera_name} 机位 {WIDTH}x{HEIGHT}，"
-          f"根面片 {count} / {total_roots}，被接受 {int(prep.accepted.sum())}，"
+    print(f"{label} 向量：{sc['camera_name']} 机位 {WIDTH}x{HEIGHT}，"
+          f"根面片 {count} / {sc['total_roots']}，被接受 {int(prep.accepted.sum())}，"
           f"子片 {len(prep.subs)}，顶点 {prep.n_vertices}，四边形 {prep.n_quads}，"
           f"缝合三角形 {int(st['triangles'])}，覆盖像素 {int(filled.sum())} / {NPIX}，"
           f"写入 {writes}，金模型周期 {cycles}{lane_note}（seed={seed}）", flush=True)
     if int(filled.sum()) == 0:
-        print(f"  注意：前 {count} 片面片号 0..{count - 1} 在 {camera_name} 机位"
+        print(f"  注意：前 {count} 片面片号 0..{count - 1} 在 {sc['camera_name']} 机位"
               f"全部被剔除，期望帧是空的", flush=True)
 
     # 邻接表：与带缝合的用例相同（按提交后的顺序取）。
@@ -207,6 +239,13 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = 
                               GBUF_IN_FIELDS_STITCH, _SOURCE_IN, filled, depth,
                               word, _SOURCE_OUT)
     return [cfg_stream, img_stream] + ins, exps
+
+
+def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = False,
+                      color: bool = False, lanes: int = 0):
+    """一个机位的向量：in = 前 n 片的根面片，out = 每像素的 (filled, depth, word)。"""
+    sc = _gbuf_disp_scene(params, label, camera_name, owner, color)
+    return _gbuf_disp_streams(sc, owner, color, lanes)
 
 
 # (用例名, 机位)：机位名同 tools/evaluate_bake.make_camera。
