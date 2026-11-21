@@ -18,10 +18,13 @@
 // TB_STAT render_cycles=<放行输入到 idle 的拍数>、quads / hiz_culled / seam_quads、
 // 每一路的 lane_quads / lane_frags 与 upd_dropped（更新 FIFO 满时丢掉的事件数）。
 //
-// 参数 LANES（1 / 2 / 4）、HIZ_EN（0 / 1）与 STITCH_EN（0 / 1）由下面的顶层固定
-// （用例名里带路数、Hi-Z 与缝合开关）。时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；
-// 清空 4 路 z-buffer、渲染、再按行读出 480000 个像素，看门狗放宽到 30,000,000 拍。
-// 记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。
+// 参数 LANES（1 / 2 / 4）、HIZ_EN（0 / 1）、STITCH_EN（0 / 1）与 DISP_EN（0 / 1）
+// 由下面的顶层固定（用例名里带路数、Hi-Z、缝合与位移开关）。DISP_EN = 1 时照
+// `tb_gbuf_pipe` 的接法读一条配置流 +cfg=（16 字节，含 owner_en / color_en）并把
+// +img= 映像装进测试平台里的 DDR 读口模型（共用 `tb_gbuf_pipe_ddr`）；默认 0 时读口
+// 钉死、行为与接入位移之前逐拍相同。时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；
+// 清空 4 路 z-buffer、渲染、再按行读出 480000 个像素，看门狗放宽到 30,000,000 拍
+// （DISP_EN = 1 时 200,000,000 拍）。记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。
 
 `include "lut_vec.svh"
 `include "rlut_vec.svh"
@@ -40,14 +43,16 @@ module tb_gbuf_lanes #(
     parameter int TLOG      = 4,
     parameter int LANES     = 4,
     parameter int HIZ_EN    = 0,        // 1 = 打开四边形级 Hi-Z
-    parameter int STITCH_EN = 0         // 1 = 打开缝合（普通微四边形 + 缝合三角形一起进填充）
+    parameter int STITCH_EN = 0,        // 1 = 打开缝合（普通微四边形 + 缝合三角形一起进填充）
+    parameter int DISP_EN   = 0         // 1 = 顶点位移 / 属主复制 / 片段颜色打开，DDR 读口模型接上
 ) ();
 
     localparam int AW         = 19;
     localparam int DW         = 28;
     localparam int HALF_NS    = 5;             // 时钟周期 10 ns
     localparam int RST_CYCLES = 8;
-    localparam longint unsigned TIMEOUT = 64'd30_000_000;
+    localparam longint unsigned TIMEOUT = (DISP_EN != 0) ? 64'd200_000_000
+                                                         : 64'd30_000_000;
 
     logic              clk;
     logic              rst;
@@ -114,6 +119,17 @@ module tb_gbuf_lanes #(
 
     localparam logic   CFG_HIZ_EN    = (HIZ_EN != 0);
     localparam logic   CFG_STITCH_EN = (STITCH_EN != 0);
+    localparam logic   CFG_DISP_EN   = (DISP_EN != 0);
+
+    // 配置流记录的字节布局（与 tb_gbuf_pipe.sv / tools/rtl/cases_gbuf_disp.py 相同）。
+    localparam int CFG_RB            = 16;
+    localparam int CFG_RW            = 8 * CFG_RB;
+    localparam int CFG_DISP_EN_LSB   = 120;
+    localparam int CFG_TEX_BASE_LSB  = 88;
+    localparam int CFG_DIR_WORDS_LSB = 56;
+    localparam int CFG_BND_BASE_LSB  = 24;
+    localparam int CFG_OWNER_EN_LSB  = 16;
+    localparam int CFG_COLOR_EN_LSB  = 8;
 
     // 缝合用例的根面片记录在 pid 后面多 9 个字段（eid0..3、flip、count0..3）。
     // 偏移由 `in_vec.svh` 的 IN_PID_LSB 推出来；不缝合的用例没有这些字段，偏移落在
@@ -147,6 +163,31 @@ module tb_gbuf_lanes #(
     logic              err_overflow;
     logic              err_range;
     logic              err_stitch;
+    logic              err_disp;
+    logic              err_owner;
+
+    // 位移 / 属主复制 / 颜色：配置流、DDR 读口与统计
+    logic [24:0]       cfg_tex_base;
+    logic [24:0]       cfg_dir_words;
+    logic [24:0]       cfg_bnd_base;
+    logic              cfg_disp_en;
+    logic              cfg_owner_en;
+    logic              cfg_color_en;
+    logic              cfg_ok;
+    logic [31:0]       st_color_loads;
+    logic [31:0]       st_color_wait;
+    logic [31:0]       st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait;
+    logic              rd_cmd_valid;
+    logic              rd_cmd_ready;
+    logic [24:0]       rd_cmd_addr;
+    logic [6:0]        rd_cmd_len;
+    logic              rd_dat_valid;
+    logic              rd_dat_ready;
+    logic [511:0]      rd_dat_data;
+    logic              rd_dat_last;
+    logic              img_read_done;
+    logic [31:0]       ddr_cmds;
+    logic [31:0]       ddr_words;
 
     logic              run;           // 两组查找表、相机参数与清空都就绪后才放行 in 流
     longint unsigned   render_start;
@@ -236,6 +277,49 @@ module tb_gbuf_lanes #(
             cfg_g_q4        <= cam_data[CAM_G_Q4_LSB +: CAM_G_Q4_W];
             cfg_bspline     <= cam_data[CAM_BSPLINE_LSB +: CAM_BSPLINE_W];
         end
+    end
+
+    // ---- 配置流：DISP_EN = 1 时读 +cfg= 的一条记录，锁存各字段 ----
+    // 与 tb_gbuf_pipe.sv 一样在时间 0 读完；DISP_EN = 0 时不打开文件，字段全 0。
+    initial begin
+        int                fd;
+        int                nread;
+        string             path;
+        logic [CFG_RW-1:0] rec;
+
+        cfg_tex_base  = 25'd0;
+        cfg_dir_words = 25'd0;
+        cfg_bnd_base  = 25'd0;
+        cfg_disp_en   = 1'b0;
+        cfg_owner_en  = 1'b0;
+        cfg_color_en  = 1'b0;
+        cfg_ok        = 1'b0;
+        if (CFG_DISP_EN) begin
+            path = "";
+            void'($value$plusargs("cfg=%s", path));
+            if (path == "") begin
+                $display("TB_CFG_NOARG");
+                $fatal(1);
+            end
+            fd = $fopen(path, "rb");
+            if (fd == 0) begin
+                $display("TB_CFG_OPEN path=%s", path);
+                $fatal(1);
+            end
+            nread = $fread(rec, fd);
+            $fclose(fd);
+            if (nread != CFG_RB) begin
+                $display("TB_CFG_SHORT bytes=%0d record_bytes=%0d", nread, CFG_RB);
+                $fatal(1);
+            end
+            cfg_disp_en   = 1'(rec[CFG_DISP_EN_LSB   +: 1]);
+            cfg_tex_base  = 25'(rec[CFG_TEX_BASE_LSB  +: 25]);
+            cfg_dir_words = 25'(rec[CFG_DIR_WORDS_LSB +: 25]);
+            cfg_bnd_base  = 25'(rec[CFG_BND_BASE_LSB  +: 25]);
+            cfg_owner_en  = 1'(rec[CFG_OWNER_EN_LSB  +: 1]);
+            cfg_color_en  = 1'(rec[CFG_COLOR_EN_LSB  +: 1]);
+        end
+        cfg_ok = 1'b1;
     end
 
     // ---- 数据流：run 之前不放行（valid 压 0、ready 压 0，源会保持第一条记录） ----
@@ -330,6 +414,28 @@ module tb_gbuf_lanes #(
         .cfg_bspline     (cfg_bspline),
         .cfg_hiz_en      (CFG_HIZ_EN),
         .cfg_stitch_en   (CFG_STITCH_EN),
+        .cfg_disp_en     (cfg_disp_en),
+        .cfg_tex_base    (cfg_tex_base),
+        .cfg_dir_words   (cfg_dir_words),
+        .cfg_bnd_base    (cfg_bnd_base),
+        .rd_cmd_valid    (rd_cmd_valid),
+        .rd_cmd_ready    (rd_cmd_ready),
+        .rd_cmd_addr     (rd_cmd_addr),
+        .rd_cmd_len      (rd_cmd_len),
+        .rd_dat_valid    (rd_dat_valid),
+        .rd_dat_ready    (rd_dat_ready),
+        .rd_dat_data     (rd_dat_data),
+        .rd_dat_last     (rd_dat_last),
+        .err_disp        (err_disp),
+        .cfg_owner_en    (cfg_owner_en),
+        .cfg_color_en    (cfg_color_en),
+        .st_color_loads  (st_color_loads),
+        .st_color_wait   (st_color_wait),
+        .err_owner       (err_owner),
+        .st_owner_queries(st_owner_queries),
+        .st_owner_edge   (st_owner_edge),
+        .st_owner_corner (st_owner_corner),
+        .st_owner_wait   (st_owner_wait),
         .start_clear     (start_clear),
         .start_dump      (start_dump),
         .frame_flush     (frame_flush),
@@ -359,6 +465,34 @@ module tb_gbuf_lanes #(
         .err_range       (err_range),
         .err_stitch      (err_stitch)
     );
+
+    // ---- DDR 读口模型：DISP_EN = 1 时接上；= 0 时把读口钉死（与接入前逐拍相同）----
+    generate
+        if (DISP_EN != 0) begin : g_ddr
+            tb_gbuf_pipe_ddr u_ddr (
+                .clk       (clk),
+                .rst       (rst),
+                .base      (cfg_tex_base),
+                .cmd_valid (rd_cmd_valid),
+                .cmd_ready (rd_cmd_ready),
+                .cmd_addr  (rd_cmd_addr),
+                .cmd_len   (rd_cmd_len),
+                .dat_valid (rd_dat_valid),
+                .dat_ready (rd_dat_ready),
+                .dat_data  (rd_dat_data),
+                .dat_last  (rd_dat_last),
+                .img_done  (img_read_done),
+                .n_cmds    (ddr_cmds),
+                .n_words   (ddr_words)
+            );
+        end else begin : g_no_ddr
+            assign rd_cmd_ready  = 1'b0;
+            assign rd_dat_valid  = 1'b0;
+            assign rd_dat_data   = 512'd0;
+            assign rd_dat_last   = 1'b0;
+            assign img_read_done = 1'b1;
+        end
+    endgenerate
 
     // ---- 输出记录：addr(32 无符号) filled(1) depth(28) word(64) ----
     // 不足一字节的字段在字节槽里右对齐（与 tb_gbuf_pipe 相同）。
@@ -410,8 +544,8 @@ module tb_gbuf_lanes #(
         wait_busy_high();
         wait_busy_low();
 
-        // 2) 两组查找表与相机参数都装好之后放行 in 流
-        wait (lut_done && rlut_done && cam_done);
+        // 2) 两组查找表与相机参数都装好之后放行 in 流（位移打开时还要等映像装完）
+        wait (lut_done && rlut_done && cam_done && cfg_ok && img_read_done);
         render_start = cycle;
         run = 1'b1;
 
@@ -436,9 +570,10 @@ module tb_gbuf_lanes #(
 
         repeat (200) @(posedge clk);
         sink.close();
-        if (err_overflow || err_range || err_stitch) begin
-            $display("TB_PIPE_ERROR overflow=%0b range=%0b stitch=%0b",
-                     err_overflow, err_range, err_stitch);
+        if (err_overflow || err_range || err_stitch ||
+            (CFG_DISP_EN && (err_disp || err_owner))) begin
+            $display("TB_PIPE_ERROR overflow=%0b range=%0b stitch=%0b disp=%0b owner=%0b",
+                     err_overflow, err_range, err_stitch, err_disp, err_owner);
             $fatal(1);
         end
         $display("TB_STAT render_cycles=%0d", render_cycles);
@@ -455,6 +590,14 @@ module tb_gbuf_lanes #(
             $display("TB_STAT lane_quads_total=%0d", quad_sum);
         end
         $display("TB_STAT upd_dropped=%0d", stat_upd_dropped);
+        if (CFG_DISP_EN)
+            $display("TB_STAT ddr_cmds=%0d ddr_words=%0d", ddr_cmds, ddr_words);
+        if (CFG_DISP_EN && cfg_color_en)
+            $display("TB_STAT color_loads=%0d color_wait_cycles=%0d",
+                     st_color_loads, st_color_wait);
+        if (CFG_DISP_EN && cfg_owner_en)
+            $display("TB_STAT owner_queries=%0d owner_edge_hits=%0d owner_corner_changed=%0d owner_wait_cycles=%0d",
+                     st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end
@@ -502,6 +645,32 @@ endmodule
 // 缝合和 Hi-Z 都开：用例 `gbuf_lanes4_stitch_teapot_hiz` 用它。
 module tb_gbuf_lanes_4_stitch_hiz ();
     tb_gbuf_lanes #(.LANES(4), .HIZ_EN(1), .STITCH_EN(1)) u_tb ();
+endmodule
+
+// 顶点位移 + 属主复制 + 颜色（缝合开，Hi-Z 关）：用例 `gbuf_lanes<N>_color_*_off` 用它。
+module tb_gbuf_lanes_1_disp ();
+    tb_gbuf_lanes #(.LANES(1), .HIZ_EN(0), .STITCH_EN(1), .DISP_EN(1)) u_tb ();
+endmodule
+
+module tb_gbuf_lanes_2_disp ();
+    tb_gbuf_lanes #(.LANES(2), .HIZ_EN(0), .STITCH_EN(1), .DISP_EN(1)) u_tb ();
+endmodule
+
+module tb_gbuf_lanes_4_disp ();
+    tb_gbuf_lanes #(.LANES(4), .HIZ_EN(0), .STITCH_EN(1), .DISP_EN(1)) u_tb ();
+endmodule
+
+// 同上再打开 Hi-Z：用例 `gbuf_lanes<N>_color_*_on` 用它。
+module tb_gbuf_lanes_1_disp_hiz ();
+    tb_gbuf_lanes #(.LANES(1), .HIZ_EN(1), .STITCH_EN(1), .DISP_EN(1)) u_tb ();
+endmodule
+
+module tb_gbuf_lanes_2_disp_hiz ();
+    tb_gbuf_lanes #(.LANES(2), .HIZ_EN(1), .STITCH_EN(1), .DISP_EN(1)) u_tb ();
+endmodule
+
+module tb_gbuf_lanes_4_disp_hiz ();
+    tb_gbuf_lanes #(.LANES(4), .HIZ_EN(1), .STITCH_EN(1), .DISP_EN(1)) u_tb ();
 endmodule
 
 `undef GP_CTRL

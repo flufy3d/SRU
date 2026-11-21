@@ -341,6 +341,7 @@ _SOURCES = [
     "rtl/src/sru_stitch_pair.sv",
     "rtl/src/sru_stitch.sv",
     "rtl/src/sru_gbuf_pipe.sv",
+    "rtl/tb/tb_gbuf_pipe_ddr.sv",
     "rtl/tb/tb_gbuf_pipe.sv",
 ]
 
