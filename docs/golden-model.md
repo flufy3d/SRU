@@ -429,6 +429,8 @@ tests/test_zbuffer.py tests/test_golden.py` 62 passed / 2 skipped / 19.0 s；全
   测试：`tests/test_bake_shared_edge.py::test_owner_is_first_arrived_patch`（把属主改回面片号最小会失败）。
   同日起「同一条边」按缝合的邻接表认（边界控制点的值相同，`stitch_stream.edge_table`），不再用 `disp_edge` 的拓扑边号；笼顶点仍按顶点号。
   正式资产三个机位只变 1 个像素，原因与数字见 [rtl.md](rtl.md) 第 5 节。
+  只归并被两个及以上面片用到的边（只有一个面片用到的边上相邻子片的公共端点各算各的，正式资产上它们本来就逐位相同，画面不变）。
+  同一件事的流式版本（硬件定义）在 `sru/core/owner_stream.py::fix_positions`，与本函数逐顶点相同。
 - 被剔除的原始面片：模型在开始前就把它们对边的引用扣掉（用了整帧的 `prep.accepted`）。硬件要到处理那个面片时才知道它被剔除。
   这只影响边的释放时刻和缓冲峰值，不影响补出的三角形；RTL 的释放时刻会晚一些，峰值要在 RTL 里重新统计。
 - 邻接表是按这一帧的控制点数值分的组。带动画时控制点每帧在变，邻接表要按拓扑离线定一次；

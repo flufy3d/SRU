@@ -325,3 +325,45 @@ def test_owner_is_first_arrived_patch(monkeypatch):
              for i in range(pr.n_vertices)}
     assert key_f.keys() == key_r.keys()
     assert any(key_f[k] != key_r[k] for k in key_f)
+
+
+@pytest.mark.parametrize("force_ks,reverse", [
+    (None, False), (None, True),
+    ({0: (1, 1), 1: (3, 2), 4: (2, 3)}, False),
+    ({0: (3, 3), 1: (1, 2), 5: (2, 1)}, True),
+])
+def test_owner_stream_model_matches_golden(monkeypatch, force_ks, reverse):
+    """流式的属主复制（硬件定义，`owner_stream.fix_positions`）与金模型逐顶点相同。"""
+    from sru.core import owner_stream
+
+    n = 4
+    v = np.array([[float(i), float(j), 0.35 * np.sin(1.3 * i + 0.4) * np.cos(0.9 * j)]
+                  for j in range(n) for i in range(n)])
+    _, q = grid_case(n)
+    cam = camera()
+    st, ctrl_q, C, P = stencil_asset(v, q, cam)
+    tab = build_edge_table(q, C.reshape(P, 4, 4, 3), n_vertices=len(v))
+    de = make_payload(tab, ramp_mm=60.0, vertex_mm={5: 25.0, 6: -25.0, 9: 12.0})
+    ctrl = C.reshape(P * 16, 3)
+    index = np.arange(P * 16, dtype=np.int64).reshape(P, 4, 4)
+    order = np.arange(P, dtype=np.int64)[::-1].copy() if reverse else None
+
+    def run(owner):
+        if not owner:
+            monkeypatch.setattr(fill, "_shared_edge_stitch_positions", lambda prep, de: {})
+        p = fill.prepare(ctrl, index, "bezier", cam, fill.density_from_g(4 * 16, 0),
+                         disp_map=np.full((P, 64, 64), 128, np.int64),
+                         disp_step_q16=np.ones(P, np.int64), disp_edge=de, order=order,
+                         force_ks=force_ks)
+        monkeypatch.undo()
+        return p
+
+    gold = run(True)
+    raw = run(False)
+    assert not (np.array_equal(raw.vx, gold.vx) and np.array_equal(raw.vy, gold.vy)
+                and np.array_equal(raw.vd, gold.vd)), "金模型没有改写任何顶点，测不出东西"
+    stats = owner_stream.fix_positions(raw, de)
+    assert np.array_equal(raw.vx, gold.vx)
+    assert np.array_equal(raw.vy, gold.vy)
+    assert np.array_equal(raw.vd, gold.vd)
+    assert stats["edge_changed"] + stats["corner_changed"] > 0

@@ -472,6 +472,9 @@ def _shared_edge_stitch_positions(prep, de):
     _tab = _ss.edge_table(prep.pc_all)
     peid = np.asarray(_tab["edge_id"], dtype=np.int64)
     pflip = np.asarray(_tab["edge_flip"], dtype=bool)
+    # 只归并被两个及以上面片用到的边（缝合单元也只缓冲这些边）。只有一个面片用到的边上，
+    # 相邻子片共用的端点各算各的；正式资产三个机位里它们本来就逐位相同。
+    pecount = np.asarray(_tab["edge_count"], dtype=np.int64)
     pcorner = np.asarray(de["patch_corner_vid"], dtype=np.int64)
     if "patch_degenerate" in de:
         pdeg = np.asarray(de["patch_degenerate"], dtype=bool)
@@ -493,7 +496,7 @@ def _shared_edge_stitch_positions(prep, de):
                 continue
             sel = np.nonzero(m)[0]
             eid = peid[pid[sel], side]
-            good = eid >= 0
+            good = pecount[eid] >= 2
             sel = sel[good]; eid = eid[good]
             if sel.size == 0:
                 continue
@@ -518,7 +521,7 @@ def _shared_edge_stitch_positions(prep, de):
                 continue
             sel = np.nonzero(m)[0]
             eid = peid[pid[sel], side]
-            good = eid >= 0
+            good = pecount[eid] >= 2
             sel = sel[good]; eid = eid[good]
             if sel.size == 0:
                 continue
