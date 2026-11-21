@@ -444,6 +444,7 @@ def _shared_edge_stitch_positions(prep, de):
     「先到」按硬件的流式顺序定义：先比子片在 `prep.subs` 里的位置（面片按提交顺序
     `order`，面片内是深度优先的子片顺序），同一个子片内比顶点的行优先序号。
     不传 `order`（按面片号提交）时，跨面片的属主就是面片号最小的一侧。
+    笼顶点仍按 `de["patch_corner_vid"]` 的顶点号归并。
     2026-11-21 之前的规则是「面片号最小的一侧」，与提交顺序无关；流式硬件按深度
     排序后的顺序处理面片时拿不到后到一侧的值，所以改成现在这样。
 
@@ -463,8 +464,14 @@ def _shared_edge_stitch_positions(prep, de):
     vbase = np.array([s["vbase"] for s in subs], dtype=np.int64)
     nu1 = np.array([s["nu1"] for s in subs], dtype=np.int64)
     nv1 = np.array([s["nv1"] for s in subs], dtype=np.int64)
-    peid = np.asarray(de["patch_edge_id"], dtype=np.int64)
-    pflip = np.asarray(de["patch_edge_flip"], dtype=bool)
+    # 哪些边界点算「同一条边上的同一个点」：用缝合的邻接表（边界控制点的值相同就是同一条边，
+    # `stitch_stream.edge_table`），不用 `de` 里按笼拓扑编的边号。硬件里缝合与属主复制
+    # 因此共用一套边号、一个边缓冲。两套编号在正式资产上只差二十来条边（几何重合但拓扑
+    # 不相邻、或拓扑相邻但两侧边界控制点不同），换过来三个机位最多变 1 个像素。
+    from . import stitch_stream as _ss
+    _tab = _ss.edge_table(prep.pc_all)
+    peid = np.asarray(_tab["edge_id"], dtype=np.int64)
+    pflip = np.asarray(_tab["edge_flip"], dtype=bool)
     pcorner = np.asarray(de["patch_corner_vid"], dtype=np.int64)
     if "patch_degenerate" in de:
         pdeg = np.asarray(de["patch_degenerate"], dtype=bool)
