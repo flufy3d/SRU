@@ -1,6 +1,6 @@
 `default_nettype none
-// 贴图装载单元：按面片号从 DDR 读口取目录、步长和贴图块，输出面片贴图信息与
-// 装载记录（喂给 sru_tex_sample 的装载口）。金模型是
+// 贴图装载单元：按面片号从 DDR 读口取目录、步长、边界记录和贴图块，输出面片
+// 贴图信息与装载记录（喂给 sru_tex_sample 的装载口）。金模型是
 // sru/asset/ddrimage.py::LoaderModel，RTL 以它为准。
 //
 // 一、映像与记录（sru/asset/ddrimage.py 模块头，字节 0 是 512 位字的 [7:0]）
@@ -14,6 +14,11 @@
 //     [127:112] 保留
 //   步长字：16 条记录一字，记录号 patch[3:0]，起点 bit 32*(patch & 15)，
 //     每条 32 位有符号 `<i4`（asset.bake_disp_step_q16）。
+//   边界记录表：每片两个 512 位字（128 字节），按面片号顺序，第 p 片从
+//     cfg_bnd_base + 2*p 开始（cfg_bnd_base = base + bnd_word0）。内容照
+//     sru/core/dispedge.py 的模块头：4 条边的边列样本、长度 / 方向位 / 有效位 /
+//     步长，4 个角点的码值与步长。资产没有共享边数据时，每片都是「四条边全无效、
+//     角点码值 128、步长全 1」。
 //   贴图块：从目录里的字偏移（相对 cfg_tex_base）开始，行优先、每块从字边界开始。
 //     位移 / alpha 每字 64 个 8 位纹素，颜色每字 32 个 RGB565（每纹素 2 字节）。
 //
@@ -22,7 +27,9 @@
 //   一次处理一个请求（s_ready 只在空闲时为高）。目录字与步长字各缓存一个字
 //   （字地址 + 512 位数据）：这次要的字地址与缓存相同就不发读命令；frame_start
 //   单拍把两个缓存置无效。步长只在 s_want_disp 为真时读；不要位移时不读，信息
-//   里的步长字段给 0。常数块的目录字段当值字段用时，低 8 / 16 位就是常数值。
+//   里的步长字段给 0。边界记录不缓存：要位移的请求每片都读两个字，地址由
+//   cfg_bnd_base 加片号的移位得到（没有乘法器）。常数块的目录字段当值字段用时，
+//   低 8 / 16 位就是常数值。
 //
 // 三、面片贴图信息（一条记录，先于这一片的任何装载记录被收下）
 //
@@ -35,33 +42,42 @@
 //
 // 四、贴图块与装载记录
 //
-//   块顺序固定为 [位移][颜色][alpha]，只输出被请求的那些。非常数块读
+//   块顺序固定为 [位移][颜色][alpha]，只输出被请求的那些。请求位移时先读这一片
+//   的边界记录（两个字），再输出 [边界记录 0][边界记录 1][位移][颜色][alpha]：
+//   两条给定序记录 kind = 3、word = 0 / 1、last 在第二条为 1、done 恒 0（请求的
+//   done 仍随最后一条贴图块记录带出）。非常数块读
 //   n = ceil(L*L*每纹素字节数 / 64) 个字，一条命令最多 64 字（等级 6 的颜色块
 //   128 字，分两条），每个字原样输出一条装载记录。常数块不读 DDR，合成一条
 //   word = 0、last = 1、done 随请求的记录：最低一个纹素是常数值（位移取偏移
 //   字段低 8 位、颜色取低 16 位、alpha 恒 255），其余位 0。
-//   ld_kind：0 位移、1 alpha、2 颜色（与 sru_tex_sample 的 KIND 相同）。
-//   ld_word：块内字号（位移 / alpha 0..63，颜色 0..127）。
+//   ld_kind：0 位移、1 alpha、2 颜色、3 边界记录（前三个与 sru_tex_sample 的
+//   KIND 相同）。
+//   ld_word：块内字号（位移 / alpha 0..63，颜色 0..127，边界记录 0..1）。
 //
 //   请求结束标记用 i_done / ld_done 两位：随最后一条装载记录带出；没有任何块
 //   要读时随信息记录带出（i_done = 1）。这样下游不用另接一条 done 脉冲。
 //
-// 五、状态机（9 个状态）与拍数
+// 五、状态机（11 个状态）与拍数
 //
 //   IDLE →（缓存都不命中）META_CMD → META_DAT →（还要读步长）META_CMD →
-//   META_DAT → PREP → INFO → {CONST | BLK_CMD → BLK_DAT} → NEXT → …
+//   META_DAT → PREP → INFO →（要位移）BND_CMD → BND_DAT ×2 → NEXT →
+//   {CONST | BLK_CMD → BLK_DAT} → NEXT → …
 //   META_CMD 是目录 / 步长命令握手，META_DAT 是收那一个字；PREP 把信息记录
-//   装进寄存器；INFO 等信息被收下；CONST 输出合成的常数记录；BLK_CMD 发当前
-//   命令（每条命令最多 64 字），BLK_DAT 收字并逐条输出装载记录（ld_ready 为 0
-//   时停住，不丢字）；NEXT 选下一块或回 IDLE。
+//   装进寄存器；INFO 等信息被收下；BND_CMD 是边界记录命令握手，BND_DAT 收两个
+//   字（各输出一条装载记录，ld_ready 为 0 时停住，不丢字）；CONST 输出合成的
+//   常数记录；BLK_CMD 发当前命令（每条命令最多 64 字），BLK_DAT 收字并逐条输出
+//   装载记录；NEXT 选下一块或回 IDLE（从边界记录进来时启动的是 blk_sel_q 本身，
+//   不是它的下一块）。
 //   固定开销（不含 DDR 回数据的等待）：目录命中、不要步长时 2 拍（PREP、INFO）；
-//   每读一个目录 / 步长字加 2 拍（命令握手 + 数据握手）；每块开始 / 结束各 1 拍
-//   （INFO 握手后进 BLK_CMD 或 CONST，块结束后进 NEXT）；贴图块的连续字在
-//   BLK_DAT 里一拍一个（受 DDR 数据通道和 ld_ready 反压）。
+//   每读一个目录 / 步长字加 2 拍（命令握手 + 数据握手）；要位移时边界记录再加
+//   1 拍命令握手 + 2 拍收字 + 1 拍 NEXT（收字与装载记录握手重叠，反压时停住）；
+//   每块开始 / 结束各 1 拍（INFO 握手后进 BLK_CMD 或 CONST，块结束后进 NEXT）；
+//   贴图块的连续字在 BLK_DAT 里一拍一个（受 DDR 数据通道和 ld_ready 反压）。
 //   frame_start 在 IDLE 采样（帧与帧之间给）；请求处理中来的 frame_start 忽略。
 //
 //   所有运算只有加法、移位和比较：块字数 n = (1 << (2·lvl + bpp_log2) + 63) >> 6，
-//   等级是 2 的幂；没有乘法器、没有除法器。
+//   等级是 2 的幂；边界记录地址 = cfg_bnd_base + {patch, 1'b0}；没有乘法器、
+//   没有除法器。
 //   握手：rd_cmd_valid / rd_dat_ready / i_valid / ld_valid 都不组合依赖同一通道
 //   的 ready；i_valid、ld_valid 是寄存器，拉高后保持到握手、数据不变。
 //   纯数据寄存器（i_*、ld_data 等）不复位，控制寄存器（valid、状态机、计数器、
@@ -71,6 +87,7 @@ module sru_tex_loader (
     input  wire logic         rst,              // 同步、高有效
     input  wire logic [24:0]  cfg_tex_base,     // 贴图区第一个字的地址（meta["base"]）
     input  wire logic [24:0]  cfg_dir_words,    // 目录占多少个字（meta["dir_words"]）
+    input  wire logic [24:0]  cfg_bnd_base,     // 边界记录表第一个字的绝对地址（base + bnd_word0）
     input  wire logic         frame_start,      // 单拍：两个字缓存置无效
     // 请求
     input  wire logic         s_valid,
@@ -116,6 +133,8 @@ module sru_tex_loader (
         ST_META_DAT,    // 收目录 / 步长的那个字
         ST_PREP,        // 把信息记录与第一块参数装进寄存器
         ST_INFO,        // 信息记录等待被收下
+        ST_BND_CMD,     // 边界记录命令握手
+        ST_BND_DAT,     // 收边界记录的两个字
         ST_CONST,       // 输出合成的常数装载记录
         ST_BLK_CMD,     // 贴图块当前命令握手
         ST_BLK_DAT,     // 收字并逐条输出装载记录
@@ -140,6 +159,11 @@ module sru_tex_loader (
     // ---- 当前读命令 ----
     logic [24:0] cmd_addr_q;
     logic [6:0]  cmd_len_q;                     // 字数减 1
+
+    // ---- 边界记录 ----
+    logic [1:0]  bnd_rem_q;                     // 还没收的字数（2 -> 0）
+    logic        bnd_word_q;                    // 下一字的字号（0 / 1）
+    logic        bnd_first_q;                   // 边界记录之后先启动 blk_sel_q 本身
 
     // ---- 面片贴图信息 ----
     logic        i_valid_q;
@@ -193,10 +217,12 @@ module sru_tex_loader (
     logic [24:0] step_addr_in;
     logic [24:0] dir_addr;
     logic [24:0] step_addr;
+    logic [24:0] bnd_addr;
     assign dir_addr_in  = cfg_tex_base + {11'd0, s_patch[13:2]};
     assign step_addr_in = cfg_tex_base + cfg_dir_words + {10'd0, s_patch[13:4]};
     assign dir_addr     = cfg_tex_base + {11'd0, patch_q[13:2]};
     assign step_addr    = cfg_tex_base + cfg_dir_words + {10'd0, patch_q[13:4]};
+    assign bnd_addr     = cfg_bnd_base + {10'd0, patch_q, 1'b0};
 
     // ---------------------------------------------------------------- 块参数
     // 每块的参数从目录字段组合算：是否常数、字数、起始字地址、装载记录的 kind、
@@ -274,13 +300,17 @@ module sru_tex_loader (
     assign busy        = (state_q != ST_IDLE);
     assign s_ready     = (state_q == ST_IDLE) && !frame_start;
 
-    assign rd_cmd_valid = (state_q == ST_META_CMD) || (state_q == ST_BLK_CMD);
+    assign rd_cmd_valid = (state_q == ST_META_CMD) || (state_q == ST_BND_CMD)
+                       || (state_q == ST_BLK_CMD);
     assign rd_cmd_addr  = cmd_addr_q;
     assign rd_cmd_len   = cmd_len_q;
 
-    // 收字条件：元数据一个字；贴图块要还有字没收到，且装载记录寄存器空或正被
-    // 收下（同一拍收旧记录、装新字）。反压时数据保持，不丢字。
+    // 收字条件：元数据一个字；边界记录还有字没收且装载记录寄存器空或正被收下；
+    // 贴图块要还有字没收到，且装载记录寄存器空或正被收下（同一拍收旧记录、
+    // 装新字）。反压时数据保持，不丢字。
     assign rd_dat_ready = (state_q == ST_META_DAT)
+                       || ((state_q == ST_BND_DAT) && (bnd_rem_q != 2'd0)
+                           && (!ld_valid_q || ld_ready))
                        || ((state_q == ST_BLK_DAT) && (cmd_left_q != 8'd0)
                            && (!ld_valid_q || ld_ready));
 
@@ -325,6 +355,9 @@ module sru_tex_loader (
             blk_rem_q    <= 8'd0;
             blk_word_q   <= 8'd0;
             cmd_left_q   <= 8'd0;
+            bnd_rem_q    <= 2'd0;
+            bnd_word_q   <= 1'b0;
+            bnd_first_q  <= 1'b0;
         end else begin
             case (state_q)
                 // -------------------------------------------------- 空闲
@@ -406,6 +439,14 @@ module sru_tex_loader (
                         i_valid_q <= 1'b0;
                         if (blk_sel_q == 2'd3) begin
                             state_q <= ST_IDLE;
+                        end else if (want_disp_q) begin
+                            // 先读这一片的边界记录（两个字），再输出第一块。
+                            cmd_addr_q  <= bnd_addr;
+                            cmd_len_q   <= 7'd1;
+                            bnd_rem_q   <= 2'd2;
+                            bnd_word_q  <= 1'b0;
+                            bnd_first_q <= 1'b1;
+                            state_q     <= ST_BND_CMD;
                         end else begin
                             bp = blk_of(blk_sel_q);
                             blk_kind_q <= bp.kind;
@@ -428,6 +469,30 @@ module sru_tex_loader (
                                 state_q      <= ST_BLK_CMD;
                             end
                         end
+                    end
+                end
+
+                // -------------------------------------------------- 边界记录
+                ST_BND_CMD: begin
+                    if (rd_cmd_ready) state_q <= ST_BND_DAT;
+                end
+
+                ST_BND_DAT: begin
+                    // 旧装载记录握手；两个字都交出去以后从 NEXT 启动第一块。
+                    if (ld_valid_q && ld_ready) begin
+                        ld_valid_q <= 1'b0;
+                        if (bnd_rem_q == 2'd0) state_q <= ST_NEXT;
+                    end
+                    // 捕获一个边界记录字，装进装载记录寄存器。
+                    if (rd_dat_valid && rd_dat_ready) begin
+                        ld_valid_q <= 1'b1;
+                        ld_kind_q  <= 2'd3;
+                        ld_word_q  <= {6'd0, bnd_word_q};
+                        ld_data_q  <= rd_dat_data;
+                        ld_last_q  <= (bnd_rem_q == 2'd1);
+                        ld_done_q  <= 1'b0;
+                        bnd_word_q <= bnd_word_q + 1'b1;
+                        bnd_rem_q  <= bnd_rem_q - 2'd1;
                     end
                 end
 
@@ -477,7 +542,11 @@ module sru_tex_loader (
 
                 // -------------------------------------------------- 下一块 / 结束
                 default: begin  // ST_NEXT
-                    nb = next_blk(blk_sel_q, want_disp_q, want_color_q, want_alpha_q);
+                    // 从边界记录进来时启动 blk_sel_q 本身（第一块），否则前进一块。
+                    nb = bnd_first_q ? blk_sel_q
+                                     : next_blk(blk_sel_q, want_disp_q, want_color_q,
+                                                want_alpha_q);
+                    bnd_first_q <= 1'b0;
                     if (nb == 2'd3) begin
                         state_q <= ST_IDLE;
                     end else begin

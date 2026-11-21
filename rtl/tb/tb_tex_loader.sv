@@ -2,7 +2,7 @@
 // 贴图装载单元 sru_tex_loader 的测试平台。
 //
 // 输入流：
-//   cfg：一条记录（cfg_tex_base、cfg_dir_words）；
+//   cfg：一条记录（cfg_tex_base、cfg_dir_words、cfg_bnd_base）；
 //   img：映像的 512 位字，按字地址顺序（文件里第 i 条就是 base + i 的字）；
 //   in ：请求流。start = 1 的记录是 frame_start（单拍清缓存，其余字段忽略），
 //        否则是一条请求（patch、三个 want）。
@@ -52,6 +52,7 @@ module tb_tex_loader ();
 
     logic [24:0] cfg_base;
     logic [24:0] cfg_dir_words;
+    logic [24:0] cfg_bnd_base;
     logic        cfg_ok;
 
     initial begin
@@ -62,6 +63,7 @@ module tb_tex_loader ();
 
         cfg_base      = '0;
         cfg_dir_words = '0;
+        cfg_bnd_base  = '0;
         cfg_ok        = 1'b0;
         path          = "";
         void'($value$plusargs("cfg=%s", path));
@@ -82,6 +84,7 @@ module tb_tex_loader ();
         end
         cfg_base      = 25'(rec[CFG_BASE_LSB +: CFG_BASE_W]);
         cfg_dir_words = 25'(rec[CFG_DIR_WORDS_LSB +: CFG_DIR_WORDS_W]);
+        cfg_bnd_base  = 25'(rec[CFG_BND_BASE_LSB +: CFG_BND_BASE_W]);
         cfg_ok        = 1'b1;
     end
 
@@ -209,6 +212,7 @@ module tb_tex_loader ();
         .rst          (rst),
         .cfg_tex_base (cfg_base),
         .cfg_dir_words(cfg_dir_words),
+        .cfg_bnd_base (cfg_bnd_base),
         .frame_start  (frame_start),
         .s_valid      (s_valid),
         .s_ready      (s_ready),
