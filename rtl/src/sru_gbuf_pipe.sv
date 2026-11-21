@@ -108,6 +108,11 @@ module sru_gbuf_pipe
     // 位移后公共边的属主复制（sru_quad_front 里的 sru_owner_buf 向 sru_stitch 查边）；
     // 只在 cfg_stitch_en = 1 且 cfg_disp_en = 1 时有意义，cfg_owner_en = 0 时旁路
     input  wire logic               cfg_owner_en,
+    // 片段颜色（填充路里的 sru_frag_color）：1 = G-buffer 字的低 16 位是 RGB565（金模型的颜色模式）。
+    // 与顶点位移共用 cfg_tex_base / cfg_dir_words / cfg_bnd_base 和 DDR 读口（sru_rd_arb 仲裁）。
+    input  wire logic               cfg_color_en,
+    output logic [15:0]             st_color_loads,
+    output logic [31:0]             st_color_wait,
     output logic                    err_owner,
     output logic [31:0]             st_owner_queries,
     output logic [31:0]             st_owner_edge,
@@ -216,6 +221,39 @@ module sru_gbuf_pipe
     logic [27:0]        or_d;
     logic               or_dvalid, or_last;
 
+    // DDR 读口：前端的顶点位移级（主端口 0）与填充路的颜色级（主端口 1）经 sru_rd_arb 共用
+    logic         fr_rd_cmd_valid, fr_rd_cmd_ready, fr_rd_dat_valid, fr_rd_dat_ready;
+    logic [24:0]  fr_rd_cmd_addr;
+    logic [6:0]   fr_rd_cmd_len;
+    logic         ln_rd_cmd_valid, ln_rd_cmd_ready, ln_rd_dat_valid, ln_rd_dat_ready;
+    logic [24:0]  ln_rd_cmd_addr;
+    logic [6:0]   ln_rd_cmd_len;
+    logic [511:0] ar_dat_data;
+    logic         ar_dat_last;
+    wire logic [511:0] fr_rd_dat_data = ar_dat_data;
+    wire logic         fr_rd_dat_last = ar_dat_last;
+
+    sru_rd_arb #(.N(2)) u_rd_arb (
+        .clk         (clk),
+        .rst         (rst),
+        .s_cmd_valid ({ln_rd_cmd_valid, fr_rd_cmd_valid}),
+        .s_cmd_ready ({ln_rd_cmd_ready, fr_rd_cmd_ready}),
+        .s_cmd_addr  ({ln_rd_cmd_addr, fr_rd_cmd_addr}),
+        .s_cmd_len   ({ln_rd_cmd_len, fr_rd_cmd_len}),
+        .s_dat_valid ({ln_rd_dat_valid, fr_rd_dat_valid}),
+        .s_dat_ready ({ln_rd_dat_ready, fr_rd_dat_ready}),
+        .s_dat_data  (ar_dat_data),
+        .s_dat_last  (ar_dat_last),
+        .m_cmd_valid (rd_cmd_valid),
+        .m_cmd_ready (rd_cmd_ready),
+        .m_cmd_addr  (rd_cmd_addr),
+        .m_cmd_len   (rd_cmd_len),
+        .m_dat_valid (rd_dat_valid),
+        .m_dat_ready (rd_dat_ready),
+        .m_dat_data  (rd_dat_data),
+        .m_dat_last  (rd_dat_last)
+    );
+
     sru_quad_front u_front (
         .clk             (clk),
         .rst             (rst),
@@ -237,14 +275,14 @@ module sru_gbuf_pipe
         .cfg_dir_words   (cfg_dir_words),
         .cfg_bnd_base    (cfg_bnd_base),
         .frame_start     (start_clear),
-        .rd_cmd_valid    (rd_cmd_valid),
-        .rd_cmd_ready    (rd_cmd_ready),
-        .rd_cmd_addr     (rd_cmd_addr),
-        .rd_cmd_len      (rd_cmd_len),
-        .rd_dat_valid    (rd_dat_valid),
-        .rd_dat_ready    (rd_dat_ready),
-        .rd_dat_data     (rd_dat_data),
-        .rd_dat_last     (rd_dat_last),
+        .rd_cmd_valid    (fr_rd_cmd_valid),
+        .rd_cmd_ready    (fr_rd_cmd_ready),
+        .rd_cmd_addr     (fr_rd_cmd_addr),
+        .rd_cmd_len      (fr_rd_cmd_len),
+        .rd_dat_valid    (fr_rd_dat_valid),
+        .rd_dat_ready    (fr_rd_dat_ready),
+        .rd_dat_data     (fr_rd_dat_data),
+        .rd_dat_last     (fr_rd_dat_last),
         .err_disp        (err_disp),
         .cfg_owner_en    (cfg_owner_en),
         .s_eid           (s_eid),
@@ -644,6 +682,20 @@ module sru_gbuf_pipe
         .rlut_wdata  (rlut_wdata),
         .cam_width   (cam_width),
         .cam_height  (cam_height),
+        .cfg_color_en (cfg_color_en),
+        .cfg_tex_base (cfg_tex_base),
+        .cfg_dir_words(cfg_dir_words),
+        .cfg_bnd_base (cfg_bnd_base),
+        .rd_cmd_valid (ln_rd_cmd_valid),
+        .rd_cmd_ready (ln_rd_cmd_ready),
+        .rd_cmd_addr  (ln_rd_cmd_addr),
+        .rd_cmd_len   (ln_rd_cmd_len),
+        .rd_dat_valid (ln_rd_dat_valid),
+        .rd_dat_ready (ln_rd_dat_ready),
+        .rd_dat_data  (ar_dat_data),
+        .rd_dat_last  (ar_dat_last),
+        .st_color_loads(st_color_loads),
+        .st_color_wait (st_color_wait),
         .s_valid     (hz_m_valid && !hz_drop),
         .s_ready     (lane_s_ready),
         .s_keep      (hz_keep),

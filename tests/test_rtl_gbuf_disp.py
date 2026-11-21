@@ -97,4 +97,6 @@ def test_gbuf_owner_cases_registered():
         assert case.top == "tb_gbuf_pipe_disp"
         assert "rtl/src/sru_owner_buf.sv" in case.sources
     names = [f.name for f in CFG_FIELDS]
-    assert names[-1] == "owner_en"
+    assert names[-2:] == ["owner_en", "color_en"]
+    for cam in ("upper", "face", "full"):
+        assert "rtl/src/sru_frag_color.sv" in CASES[f"gbuf_color_{cam}"].sources

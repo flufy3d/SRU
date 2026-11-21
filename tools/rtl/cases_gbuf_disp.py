@@ -55,6 +55,7 @@ CFG_FIELDS = [
     Field("dir_words", 25, False),
     Field("bnd_base", 25, False),
     Field("owner_en", 1, False),
+    Field("color_en", 1, False),
 ]
 
 IMG_FIELDS = [
@@ -65,7 +66,7 @@ IMG_FIELDS = [
 # 别的 gbuf 用例没有它们）；tests/test_rtl_gbuf_disp.py 核对这里的 LSB 常数。
 CFG_RECORD_BYTES = 16
 CFG_LSB = {"disp_en": 120, "tex_base": 88, "dir_words": 56, "bnd_base": 24,
-           "owner_en": 16}
+           "owner_en": 16, "color_en": 8}
 
 _SOURCE_CFG = ("sru.asset.ddrimage.build_image(...)[1] 的 base / dir_words / "
                "base + bnd_word0")
@@ -77,7 +78,8 @@ _SOURCE_OUT = ("sru.core.fill.prepare（关掉属主复制）+ stitch_prepared +
                "render_prepared（位移后的 depth + gbuffer）")
 
 
-def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = False):
+def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = False,
+                      color: bool = False):
     """一个机位的向量：in = 前 n 片的根面片，out = 每像素的 (filled, depth, word)。"""
     from sru.asset.ddrimage import build_image
     from sru.asset.format import read_sru
@@ -131,6 +133,10 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = 
     # 期望帧：参数模式、带缝合、不做属主复制（RTL 还没做，见文件头）。
     dm = dense_disp(asset)
     kw = render_kwargs(asset, disp_map=dm)
+    if color:
+        # 颜色模式：G-buffer 低 16 位是 RGB565（与 lighting.render_lit 的传法相同）
+        from sru.asset.textures import dense_maps
+        kw["color_map"] = dense_maps(asset)[1]
     orig_owner = fill._shared_edge_stitch_positions
     if not owner:
         fill._shared_edge_stitch_positions = lambda prep, de: {}
@@ -184,6 +190,7 @@ def _gbuf_disp_export(params: dict, label: str, camera_name: str, owner: bool = 
             "bnd_base": np.array([int(meta["base"]) + int(meta["bnd_word0"])],
                                  dtype=np.int64),
             "owner_en": np.array([1 if owner else 0], dtype=np.int64),
+            "color_en": np.array([1 if color else 0], dtype=np.int64),
         },
         source=_SOURCE_CFG,
     )
@@ -208,9 +215,9 @@ _CAMERAS = [
 ]
 
 
-def _export_for(label: str, camera_name: str, owner: bool = False):
+def _export_for(label: str, camera_name: str, owner: bool = False, color: bool = False):
     def _run(params: dict):
-        return _gbuf_disp_export(params, label, camera_name, owner)
+        return _gbuf_disp_export(params, label, camera_name, owner, color)
     return _run
 
 
@@ -229,5 +236,14 @@ for _name, _camera in _CAMERAS:
         top="tb_gbuf_pipe_disp",
         sources=list(_SOURCES),
         export=_export_for(_oname, _camera, True),
+        default_n=0,
+    )
+    # 再打开片段颜色：金模型的颜色模式（color_map），正式渲染用的就是这一种
+    _cname = _name.replace("gbuf_disp_", "gbuf_color_")
+    CASES[_cname] = Case(
+        name=_cname,
+        top="tb_gbuf_pipe_disp",
+        sources=list(_SOURCES),
+        export=_export_for(_cname, _camera, True, True),
         default_n=0,
     )

@@ -332,6 +332,8 @@ _SOURCES = [
     "rtl/src/sru_displace.sv",
     "rtl/src/sru_vertex_disp.sv",
     "rtl/src/sru_owner_buf.sv",
+    "rtl/src/sru_frag_color.sv",
+    "rtl/src/sru_rd_arb.sv",
     "rtl/src/sru_quad_front.sv",
     "rtl/src/sru_fill_lane.sv",
     "rtl/src/sru_edge_capture.sv",

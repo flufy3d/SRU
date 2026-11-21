@@ -31,7 +31,7 @@
 // `tb_gbuf_pipe_disp` 用 STITCH_EN = 1、DISP_EN = 1。
 //
 // 配置流（+cfg=，只在 DISP_EN = 1 时读）：一条记录 16 字节（大端，末尾补 3 字节 0），
-// 字段依次是 disp_en 1 位、tex_base 25 位、dir_words 25 位、bnd_base 25 位、owner_en 1 位（属主复制开关）。测试平台
+// 字段依次是 disp_en 1 位、tex_base 25 位、dir_words 25 位、bnd_base 25 位、owner_en 1 位（属主复制开关）、color_en 1 位（片段颜色开关）。测试平台
 // 不 include 生成的 cfg_vec.svh / img_vec.svh（别的 gbuf 用例没有这两个文件），所以
 // LSB 常数写在这里；`tools/rtl/cases_gbuf_disp.py` 的 CFG_FIELDS 与它们一致，测试里核对。
 // 映像 +img= 是 512 位字按字地址顺序排列的二进制文件（`build_image` 的输出按 64 字节
@@ -174,6 +174,8 @@ module tb_gbuf_pipe_ddr #(
         int aend;
         int gap_n;
         int midx;
+        int q_inc;
+        int q_dec;
 
         if (rst) begin
             q_count     <= 0;
@@ -189,6 +191,8 @@ module tb_gbuf_pipe_ddr #(
             n_words     <= 32'd0;
         end else begin
             rng <= xs(rng);
+            q_inc = 0;      // 同一拍里收命令与结束突发可以同时发生（多个主端口经仲裁共用读口时）
+            q_dec = 0;
 
             // 1) 队列里的命令各自倒计时。
             for (int i = 0; i < QDEPTH; i++) begin
@@ -214,7 +218,7 @@ module tb_gbuf_pipe_ddr #(
                 q_len[q_tail]   <= cmd_len;
                 q_delay[q_tail] <= (ddr0 != 0) ? 16'd0 : 16'(2 + (rng % 32'd19));
                 q_tail          <= (q_tail == QDEPTH - 1) ? 0 : q_tail + 1;
-                q_count         <= q_count + 1;
+                q_inc           = 1;
                 n_cmds          <= n_cmds + 32'd1;
             end
 
@@ -244,7 +248,7 @@ module tb_gbuf_pipe_ddr #(
                     dat_last_q  <= 1'b0;
                     burst       <= 1'b0;
                     q_head      <= (q_head == QDEPTH - 1) ? 0 : q_head + 1;
-                    q_count     <= q_count - 1;
+                    q_dec       = 1;
                 end else begin
                     beat        <= beat + 7'd1;
                     dat_valid_q <= 1'b0;
@@ -254,6 +258,7 @@ module tb_gbuf_pipe_ddr #(
                     gap_left    <= 16'(gap_n);
                 end
             end
+            q_count <= q_count + q_inc - q_dec;
         end
     end
 
@@ -287,6 +292,7 @@ module tb_gbuf_pipe #(
     localparam int CFG_DIR_WORDS_LSB = 56;
     localparam int CFG_BND_BASE_LSB  = 24;
     localparam int CFG_OWNER_EN_LSB  = 16;     // 属主复制开关（1 位）
+    localparam int CFG_COLOR_EN_LSB  = 8;      // 片段颜色开关（1 位）
 
     logic              clk;
     logic              rst;
@@ -392,6 +398,9 @@ module tb_gbuf_pipe #(
     logic [24:0]       cfg_bnd_base;
     logic              cfg_disp_en;
     logic              cfg_owner_en;
+    logic              cfg_color_en;
+    logic [15:0]       st_color_loads;
+    logic [31:0]       st_color_wait;
     logic              cfg_ok;
     logic              err_owner;
     logic [31:0]       st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait;
@@ -510,6 +519,7 @@ module tb_gbuf_pipe #(
         cfg_bnd_base  = 25'd0;
         cfg_disp_en   = 1'b0;
         cfg_owner_en  = 1'b0;
+        cfg_color_en  = 1'b0;
         cfg_ok        = 1'b0;
         if (CFG_DISP_EN) begin
             path = "";
@@ -534,6 +544,7 @@ module tb_gbuf_pipe #(
             cfg_dir_words = 25'(rec[CFG_DIR_WORDS_LSB +: 25]);
             cfg_bnd_base  = 25'(rec[CFG_BND_BASE_LSB  +: 25]);
             cfg_owner_en  = 1'(rec[CFG_OWNER_EN_LSB  +: 1]);
+            cfg_color_en  = 1'(rec[CFG_COLOR_EN_LSB  +: 1]);
         end
         cfg_ok = 1'b1;
     end
@@ -643,6 +654,9 @@ module tb_gbuf_pipe #(
         .rd_dat_last     (rd_dat_last),
         .err_disp        (err_disp),
         .cfg_owner_en    (cfg_owner_en),
+        .cfg_color_en    (cfg_color_en),
+        .st_color_loads  (st_color_loads),
+        .st_color_wait   (st_color_wait),
         .err_owner       (err_owner),
         .st_owner_queries(st_owner_queries),
         .st_owner_edge   (st_owner_edge),
@@ -787,6 +801,8 @@ module tb_gbuf_pipe #(
         $display("TB_STAT seam_quads=%0d", stat_seam_quads);
         if (CFG_DISP_EN)
             $display("TB_STAT ddr_cmds=%0d ddr_words=%0d", ddr_cmds, ddr_words);
+        if (CFG_DISP_EN && cfg_color_en)
+            $display("TB_STAT color_loads=%0d color_wait_cycles=%0d", st_color_loads, st_color_wait);
         if (CFG_DISP_EN && cfg_owner_en)
             $display("TB_STAT owner_queries=%0d owner_edge_hits=%0d owner_corner_changed=%0d owner_wait_cycles=%0d",
                      st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);

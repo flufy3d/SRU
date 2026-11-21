@@ -54,6 +54,23 @@ module sru_fill_lane #(
     input  wire logic [19:0]        rlut_wdata,
     input  wire logic [11:0]        cam_width,
     input  wire logic [11:0]        cam_height,
+    // 片段颜色（sru_frag_color，接在 G-buffer 打包与 z-buffer 之间）：cfg_color_en = 1 时把字的低 16 位
+    // 换成这个面片颜色贴图上采样出的 RGB565（金模型的颜色模式）；0 时旁路，下面的口都不起作用。
+    // 已装载的面片在 start_clear 时忘掉。
+    input  wire logic               cfg_color_en,
+    input  wire logic [24:0]        cfg_tex_base,
+    input  wire logic [24:0]        cfg_dir_words,
+    input  wire logic [24:0]        cfg_bnd_base,
+    output logic                    rd_cmd_valid,    // DDR 读口（核心侧）
+    input  wire logic               rd_cmd_ready,
+    output logic [24:0]             rd_cmd_addr,
+    output logic [6:0]              rd_cmd_len,
+    input  wire logic               rd_dat_valid,
+    output logic                    rd_dat_ready,
+    input  wire logic [511:0]       rd_dat_data,
+    input  wire logic               rd_dat_last,
+    output logic [15:0]             st_color_loads,  // 本帧颜色块装载次数
+    output logic [31:0]             st_color_wait,   // 本帧因装载挡住片段的拍数
     // 上游：每个微四边形一条（与 sru_quad_front 的输出同一格式；已经过 Hi-Z）
 //   s_pad 是 Q4 外扩量：普通微四边形 0，缝合三角形 1（金模型的 qpad）。
     input  wire logic               s_valid,
@@ -393,9 +410,51 @@ module sru_fill_lane #(
 
     // LANES = 1：addr = py * cam_width + px（12x12 乘法，结果不超过 2^20），与拆分前相同。
     // LANES > 1：addr = sru_lane_map 的路内地址（片段已经过滤过，lane 一定等于 LANE）。
-    // 用 pk_tag 里的像素坐标（与 pk_depth / pk_word 同一拍），再和它们一起打一拍。
-    wire logic [11:0] pk_px = pk_tag[PK_PX_LSB +: 12];
-    wire logic [11:0] pk_py = pk_tag[PK_PY_LSB +: 12];
+    // 用标签里的像素坐标（与深度 / 字同一拍），再和它们一起打一拍。
+    //
+    // 片段颜色级：cfg_color_en = 1 时打包后的片段先过 sru_frag_color，否则直通（逐拍与没有它时相同）。
+    wire logic frag_free = !frag_valid || zb_s_ready;
+    logic                 fc_s_ready, fc_valid, fc_busy;
+    logic [63:0]          fc_word;
+    logic [PK_TAG_W+28-1:0] fc_user;
+
+    sru_frag_color #(.UW(PK_TAG_W + 28)) u_color (
+        .clk          (clk),
+        .rst          (rst),
+        .cfg_color_en (1'b1),
+        .cfg_tex_base (cfg_tex_base),
+        .cfg_dir_words(cfg_dir_words),
+        .cfg_bnd_base (cfg_bnd_base),
+        .frame_start  (start_clear),
+        .s_valid      (pk_valid && cfg_color_en),
+        .s_ready      (fc_s_ready),
+        .s_pid        (pk_tag[PK_PID_LSB +: 14]),
+        .s_word       (pk_word),
+        .s_user       ({pk_tag, pk_depth}),
+        .m_valid      (fc_valid),
+        .m_ready      (frag_free),
+        .m_word       (fc_word),
+        .m_user       (fc_user),
+        .rd_cmd_valid (rd_cmd_valid),
+        .rd_cmd_ready (rd_cmd_ready),
+        .rd_cmd_addr  (rd_cmd_addr),
+        .rd_cmd_len   (rd_cmd_len),
+        .rd_dat_valid (rd_dat_valid),
+        .rd_dat_ready (rd_dat_ready),
+        .rd_dat_data  (rd_dat_data),
+        .rd_dat_last  (rd_dat_last),
+        .busy         (fc_busy),
+        .st_loads     (st_color_loads),
+        .st_wait      (st_color_wait)
+    );
+
+    wire logic                q_valid = cfg_color_en ? fc_valid : pk_valid;
+    wire logic [PK_TAG_W-1:0] q_tag   = cfg_color_en ? fc_user[28 +: PK_TAG_W] : pk_tag;
+    wire logic [27:0]         q_depth = cfg_color_en ? fc_user[27:0] : pk_depth;
+    wire logic [63:0]         q_word  = cfg_color_en ? fc_word : pk_word;
+
+    wire logic [11:0] pk_px = q_tag[PK_PX_LSB +: 12];
+    wire logic [11:0] pk_py = q_tag[PK_PY_LSB +: 12];
     logic [LAW-1:0] frag_addr_w;
 
     generate
@@ -414,20 +473,18 @@ module sru_fill_lane #(
         end
     endgenerate
 
-    wire logic frag_free = !frag_valid || zb_s_ready;
-
-    assign pk_m_ready = frag_free;
+    assign pk_m_ready = cfg_color_en ? fc_s_ready : frag_free;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             frag_valid <= 1'b0;
         end else if (frag_free) begin
-            frag_valid   <= pk_valid;
+            frag_valid   <= q_valid;
             frag_addr    <= frag_addr_w;
-            frag_depth   <= pk_depth;              // 插值深度的低 28 位
-            frag_payload <= pk_word;
-            frag_px      <= pk_tag[PK_PX_LSB +: 12];
-            frag_py      <= pk_tag[PK_PY_LSB +: 12];
+            frag_depth   <= q_depth;               // 插值深度的低 28 位
+            frag_payload <= q_word;
+            frag_px      <= pk_px;
+            frag_py      <= pk_py;
         end
     end
 
@@ -480,6 +537,7 @@ module sru_fill_lane #(
 
     assign busy = rt_valid | ip_valid
                 | nz_valid | pk_valid | frag_valid
+                | (cfg_color_en & (fc_valid | fc_busy))
                 | !rt_s_ready | m_valid | zbuf_busy;
 
 endmodule
