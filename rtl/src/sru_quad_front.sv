@@ -5,10 +5,17 @@
 // 数据流：
 //   sru_dice_front   每个根面片 16 个视图空间控制点 → 每个采样点（标识 + 局部原点 + 位置 + 两个切向量）
 //   ── 分叉（采样点在这里一分为二，两路都 ready 时才握手）──
-//   位置一路  sru_vertex_q16 → sru_project → 亚像素坐标 px_sub / py_sub + dvalid
+//   位置一路  sru_vertex_q16  → 视图空间位置 x_q / y_q / d_q（Q16）
 //   法线一路  sru_normal_tan  两个切向量 → 顶点法线 Q1.14（3 x 16 位）
 //   ── 汇合（两个同步 FIFO，各深 64，都非空时同时弹出一条）──
+//   sru_vertex_disp   顶点位移级：按面片装载位移贴图与边界记录，沿法线位移
+//                     （cfg_disp_en = 0 时旁路，位置原样通过、不发 DDR 读命令）
+//   sru_project       → 亚像素坐标 px_sub / py_sub + dvalid
 //   sru_quad_assemble  EXTW = 48（附加数据 = 顶点法线）→ 微四边形
+//
+// 位移要用法线，所以汇合在投影之前（2026-11-21 之前投影与法线并行、在组装前汇合）。
+// 顶点的面片参数（位移级采样用）照 sru_quad_assemble 的式子：
+//   u_q16 = (iu * 2^ku + ju) << (16 - su - ku)，v 同（su + ku <= 12，移位是精确的）。
 //
 // 输出是送给「一路填充」的微四边形流，字段分开列出（与原来打进 Hi-Z 的 tag 一一对应）：
 //   m_keep、四个角点的 m_x / m_y（20 位有符号 Q4）、m_d（32 位有符号）、m_u / m_v（32 位有符号）、
@@ -31,8 +38,8 @@
 //   两个 FIFO 的读使能，所以弹出的永远是两路上序号相同的那一条。仿真里用断言查两路的
 //   采样点标签（TAG2，含 pid / 子片号 / 行列号）逐条相同。
 //
-// 位置一路比法线一路长（11 + 14 级对 19 级，另有两级寄存器片），所以汇合 FIFO 深度 64
-//   足够吸收差值；反压时两路一起停（两个 FIFO 都不弹），不会丢数据。
+// 汇合前位置一路 11 级、法线一路 19 级，汇合 FIFO 深度 64 足够吸收差值；反压时两路
+//   一起停（两个 FIFO 都不弹），不会丢数据。
 //
 // busy：本级所有 valid、sru_dice_front 的 busy（内部拆分控制器）、两个 FIFO 的非空
 //   全部或起来。上层用它和填充通路的 busy 一起判 idle。
@@ -55,6 +62,21 @@ module sru_quad_front (
     input  wire logic [11:0]        cam_height,
     input  wire logic [7:0]         cfg_g_q4,
     input  wire logic               cfg_bspline,
+    // 顶点位移（sru_vertex_disp）：cfg_disp_en = 0 时旁路，下面几个口都不起作用
+    input  wire logic               cfg_disp_en,
+    input  wire logic [24:0]        cfg_tex_base,
+    input  wire logic [24:0]        cfg_dir_words,
+    input  wire logic [24:0]        cfg_bnd_base,
+    input  wire logic               frame_start,     // 单拍：位移级忘掉已装载的面片
+    output logic                    rd_cmd_valid,    // DDR 读口（核心侧）
+    input  wire logic               rd_cmd_ready,
+    output logic [24:0]             rd_cmd_addr,
+    output logic [6:0]              rd_cmd_len,
+    input  wire logic               rd_dat_valid,
+    output logic                    rd_dat_ready,
+    input  wire logic [511:0]       rd_dat_data,
+    input  wire logic               rd_dat_last,
+    output logic                    err_disp,        // 位移级的越界 / 步长超宽（粘滞）
     // 上游：每个根面片一条
     input  wire logic               s_valid,
     output logic                    s_ready,
@@ -113,9 +135,9 @@ module sru_quad_front (
     localparam int T2_PID_LSB = 40;
     localparam int TAG2_W     = 54;
 
-    // 第 3 级（sru_project）的标签：{tag2, d_q(40)}，深度随采样点一起走，组装时要用。
+    // 第 3 级（sru_project）的标签：{法线(48), tag2, d_q(40)}，深度与法线随采样点一起走，组装时要用。
     localparam int DQW      = 40;
-    localparam int TAG3_W   = TAG2_W + DQW;         // 94
+    localparam int TAG3_W   = 48 + TAG2_W + DQW;    // 142：{法线, tag2, d_q}
 
     // ---------------------------------------------------------------- 第 1 级：切分前端
 
@@ -244,7 +266,7 @@ module sru_quad_front (
         .m_d_q       (vx_d_q)
     );
 
-    // ---------------------------------------------------------------- 位置一路：寄存器片 → 投影
+    // ---------------------------------------------------------------- 位置一路：寄存器片 → 汇合 FIFO
 
     localparam int R2_W = TAG2_W + 3 * DQW;         // 174
     logic               r2_valid, r2_ready;
@@ -261,10 +283,16 @@ module sru_quad_front (
         .m_data  (r2_data)
     );
 
-    wire logic [TAG2_W-1:0]  pj_s_tag2 = r2_data[R2_W-1 -: TAG2_W];
-    wire logic signed [39:0] pj_s_x    = r2_data[2*DQW +: DQW];
-    wire logic signed [39:0] pj_s_y    = r2_data[DQW +: DQW];
-    wire logic signed [39:0] pj_s_d    = r2_data[DQW-1:0];
+    // 位移级的输出（定义在后面「汇合」一段）：投影的输入
+    logic                    vd_valid, vd_ready;
+    logic signed [39:0]      vd_x, vd_y, vd_d;
+    logic [TAG2_W+48-1:0]    vd_user;               // {tag2, 法线}
+
+    wire logic [TAG2_W-1:0]  pj_s_tag2 = vd_user[48 +: TAG2_W];
+    wire logic [47:0]        pj_s_n    = vd_user[47:0];
+    wire logic signed [39:0] pj_s_x    = vd_x;
+    wire logic signed [39:0] pj_s_y    = vd_y;
+    wire logic signed [39:0] pj_s_d    = vd_d;
 
     logic                    pj_valid;
     logic                    pj_m_ready_w;
@@ -282,9 +310,9 @@ module sru_quad_front (
         .cam_near16 (cam_near16),
         .cam_width  (cam_width),
         .cam_height (cam_height),
-        .s_valid    (r2_valid),
-        .s_ready    (r2_ready),
-        .s_tag      ({pj_s_tag2, pj_s_d}),
+        .s_valid    (vd_valid),
+        .s_ready    (vd_ready),
+        .s_tag      ({pj_s_n, pj_s_tag2, pj_s_d}),
         .s_x        ({{24{pj_s_x[39]}}, pj_s_x}),   // 符号扩展到 64 位
         .s_y        ({{24{pj_s_y[39]}}, pj_s_y}),
         .s_d        ({{24{pj_s_d[39]}}, pj_s_d}),
@@ -297,7 +325,7 @@ module sru_quad_front (
         .m_dvalid   (pj_dvalid)
     );
 
-    localparam int R3_W = TAG3_W + 2 * 64 + 1;      // 223
+    localparam int R3_W = TAG3_W + 2 * 64 + 1;      // 271
     logic               r3_valid, r3_ready;
     logic [R3_W-1:0]    r3_data;
 
@@ -315,7 +343,7 @@ module sru_quad_front (
     // ---------------------------------------------------------------- 位置一路：汇合 FIFO
     // 同步 FIFO，深度 64（寄存器组，组合读）。写口在 push 时写、读口只在 pop 时前进。
 
-    localparam int FAW    = R3_W;                   // 223
+    localparam int FAW    = R2_W;                   // 174：{tag2, x_q, y_q, d_q}
     localparam int FDEPTH = 64;                     // 2 的幂
     localparam int FPW    = 6;                      // 指针位宽（log2(FDEPTH)）
 
@@ -336,9 +364,9 @@ module sru_quad_front (
     wire logic fa_push = fa_s_valid && fa_s_ready;
     wire logic fa_pop  = fa_m_valid && fa_m_ready;
 
-    assign fa_s_valid = r3_valid;
-    assign fa_s_data  = r3_data;
-    assign r3_ready   = fa_s_ready;
+    assign fa_s_valid = r2_valid;
+    assign fa_s_data  = r2_data;
+    assign r2_ready   = fa_s_ready;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -428,18 +456,80 @@ module sru_quad_front (
         end
     end
 
-    // ---------------------------------------------------------------- 汇合：微四边形组装
+    // ---------------------------------------------------------------- 汇合：位置 + 法线 → 顶点位移级
 
-    wire logic [TAG3_W-1:0]  ja_r3 = fa_m_data[R3_W-1 -: TAG3_W];
-    wire logic [TAG2_W-1:0]  ja_t2 = ja_r3[DQW +: TAG2_W];
-    wire logic signed [63:0] ja_py = fa_m_data[1 +: 64];        // 记录排法 {tag3, px, py, dvalid}
-    wire logic signed [63:0] ja_px = fa_m_data[1 + 64 +: 64];
-    wire logic              ja_dv = fa_m_data[0];
+    wire logic [TAG2_W-1:0]  jv_t2 = fa_m_data[R2_W-1 -: TAG2_W];
+    wire logic signed [39:0] jv_x  = fa_m_data[2*DQW +: DQW];
+    wire logic signed [39:0] jv_y  = fa_m_data[DQW +: DQW];
+    wire logic signed [39:0] jv_d  = fa_m_data[DQW-1:0];
 
     wire logic [TAG2_W-1:0]  jb_t2 = fb_m_data[FBW-1 -: TAG2_W];
     wire logic [3*16-1:0]    jb_n  = fb_m_data[3*16-1:0];
 
-    // 两个 FIFO 都非空才交给组装单元；它的 s_ready 同时是两个 FIFO 的读使能。
+    // 面片参数 Q16（0..65536）：(i * 2^k + j) << (16 - s - k)
+    wire logic [4:0]  jv_shu = 5'd16 - {1'b0, jv_t2[T2_SU_LSB +: 4]} - {2'b0, jv_t2[T2_KU_LSB +: 3]};
+    wire logic [4:0]  jv_shv = 5'd16 - {1'b0, jv_t2[T2_SV_LSB +: 4]} - {2'b0, jv_t2[T2_KV_LSB +: 3]};
+    wire logic [16:0] jv_u = 17'((17'(jv_t2[T2_IU_LSB +: 8]) << jv_t2[T2_KU_LSB +: 3])
+                                 + 17'(jv_t2[T2_JU_LSB +: 5])) << jv_shu;
+    wire logic [16:0] jv_v = 17'((17'(jv_t2[T2_IV_LSB +: 8]) << jv_t2[T2_KV_LSB +: 3])
+                                 + 17'(jv_t2[T2_JV_LSB +: 5])) << jv_shv;
+
+    wire logic join_valid = fa_m_valid && fb_m_valid;
+    logic      vdi_ready;
+    logic      vd_busy;
+
+    assign fa_m_ready = join_valid && vdi_ready;
+    assign fb_m_ready = fa_m_ready;
+
+    sru_vertex_disp #(.UW(TAG2_W + 48)) u_vdisp (
+        .clk          (clk),
+        .rst          (rst),
+        .cfg_disp_en  (cfg_disp_en),
+        .cfg_tex_base (cfg_tex_base),
+        .cfg_dir_words(cfg_dir_words),
+        .cfg_bnd_base (cfg_bnd_base),
+        .frame_start  (frame_start),
+        .s_valid      (join_valid),
+        .s_ready      (vdi_ready),
+        .s_pid        (jv_t2[T2_PID_LSB +: 14]),
+        .s_x          (jv_x),
+        .s_y          (jv_y),
+        .s_d          (jv_d),
+        .s_nx         ($signed(jb_n[15:0])),
+        .s_ny         ($signed(jb_n[31:16])),
+        .s_nz         ($signed(jb_n[47:32])),
+        .s_u          (jv_u),
+        .s_v          (jv_v),
+        .s_user       ({jv_t2, jb_n}),
+        .m_valid      (vd_valid),
+        .m_ready      (vd_ready),
+        .m_x          (vd_x),
+        .m_y          (vd_y),
+        .m_d          (vd_d),
+        .m_user       (vd_user),
+        .rd_cmd_valid (rd_cmd_valid),
+        .rd_cmd_ready (rd_cmd_ready),
+        .rd_cmd_addr  (rd_cmd_addr),
+        .rd_cmd_len   (rd_cmd_len),
+        .rd_dat_valid (rd_dat_valid),
+        .rd_dat_ready (rd_dat_ready),
+        .rd_dat_data  (rd_dat_data),
+        .rd_dat_last  (rd_dat_last),
+        .busy         (vd_busy),
+        .st_loads     (),
+        .err_range    (err_disp)
+    );
+
+    // ---------------------------------------------------------------- 投影之后：微四边形组装
+
+    wire logic [TAG3_W-1:0]  ja_r3 = r3_data[R3_W-1 -: TAG3_W];
+    wire logic [TAG2_W-1:0]  ja_t2 = ja_r3[DQW +: TAG2_W];
+    wire logic [47:0]        ja_n  = ja_r3[DQW + TAG2_W +: 48];
+    wire logic signed [63:0] ja_py = r3_data[1 +: 64];          // 记录排法 {tag3, px, py, dvalid}
+    wire logic signed [63:0] ja_px = r3_data[1 + 64 +: 64];
+    wire logic              ja_dv = r3_data[0];
+
+    // 投影后的寄存器片有数据才交给组装单元；它与旁听口都收下时才前进。
     logic                    as_s_ready;
     logic                    as_valid;
     logic                    as_m_ready;
@@ -451,15 +541,12 @@ module sru_quad_front (
     logic [4*48-1:0]         as_ext;
     logic                    as_slast;
 
-    wire logic join_valid = fa_m_valid && fb_m_valid;
-    wire logic join_ready = as_s_ready && tap_ready;
-
-    assign fa_m_ready = join_valid && join_ready;
-    assign fb_m_ready = fa_m_ready;
+    wire logic asm_valid = r3_valid;
+    assign r3_ready = as_s_ready && tap_ready;
 
     // 旁听口的握手（照分叉那一段）：组装单元收下时本口也能收，本口收下时组装单元
-    // 也能收，两边同时成立才从 FIFO 弹出。tap_valid / tap_* 不组合依赖 tap_ready。
-    assign tap_valid  = join_valid && as_s_ready;
+    // 也能收，两边同时成立才前进。tap_valid / tap_* 不组合依赖 tap_ready。
+    assign tap_valid  = asm_valid && as_s_ready;
     assign tap_pid    = ja_t2[T2_PID_LSB +: 14];
     assign tap_ku     = ja_t2[T2_KU_LSB  +: 3];
     assign tap_kv     = ja_t2[T2_KV_LSB  +: 3];
@@ -473,12 +560,12 @@ module sru_quad_front (
     assign tap_y      = ja_py[19:0];
     assign tap_d      = ja_r3[27:0];        // 与 sru_quad_assemble 的 s_d_q[31:0] 同源
     assign tap_dvalid = ja_dv;
-    assign tap_n      = jb_n;
+    assign tap_n      = ja_n;
 
     sru_quad_assemble #(.TW(14), .XW(20), .EXTW(48)) u_assemble (
         .clk       (clk),
         .rst       (rst),
-        .s_valid   (join_valid && tap_ready),
+        .s_valid   (asm_valid && tap_ready),
         .s_ready   (as_s_ready),
         .s_tag     (ja_t2[T2_PID_LSB +: 14]),
         .s_ku      (ja_t2[T2_KU_LSB +: 3]),
@@ -493,7 +580,7 @@ module sru_quad_front (
         .s_py_sub  (ja_py),
         .s_d_q     ($signed(ja_r3[DQW-1:0])),
         .s_dvalid  (ja_dv),
-        .s_ext     (jb_n),
+        .s_ext     (ja_n),
         .m_valid   (as_valid),
         .m_ready   (as_m_ready),
         .m_tag     (as_pid),
@@ -528,14 +615,14 @@ module sru_quad_front (
     assign busy = f_valid | f_busy
                 | r1p_valid | r1t_valid | vx_valid | nt_valid
                 | r2_valid | pj_valid | r3_valid
-                | (fa_cnt != '0) | (fb_cnt != '0)
+                | (fa_cnt != '0) | (fb_cnt != '0) | vd_valid | vd_busy
                 | as_valid;
 
     // synthesis translate_off
     // 汇合时两路的采样点标签必须逐条相同（ju / jv / ku / kv / iu / iv / su / sv / pid）。
     always_ff @(posedge clk) begin
-        if (!rst && join_valid && as_s_ready && (ja_t2 !== jb_t2)) begin
-            $display("QUAD_FRONT_JOIN tag a=%h b=%h", ja_t2, jb_t2);
+        if (!rst && join_valid && (jv_t2 !== jb_t2)) begin
+            $display("QUAD_FRONT_JOIN tag a=%h b=%h", jv_t2, jb_t2);
             $fatal(1);
         end
     end

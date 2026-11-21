@@ -91,6 +91,20 @@ module sru_gbuf_pipe
     input  wire logic               cfg_bspline,
     input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效
     input  wire logic               cfg_stitch_en,   // 一帧内保持不变：1 = 缝合三角形也进填充
+    // 顶点位移（直通 sru_quad_front 里的 sru_vertex_disp）；cfg_disp_en = 0 时旁路，DDR 读口不动
+    input  wire logic               cfg_disp_en,
+    input  wire logic [24:0]        cfg_tex_base,
+    input  wire logic [24:0]        cfg_dir_words,
+    input  wire logic [24:0]        cfg_bnd_base,
+    output logic                    rd_cmd_valid,
+    input  wire logic               rd_cmd_ready,
+    output logic [24:0]             rd_cmd_addr,
+    output logic [6:0]              rd_cmd_len,
+    input  wire logic               rd_dat_valid,
+    output logic                    rd_dat_ready,
+    input  wire logic [511:0]       rd_dat_data,
+    input  wire logic               rd_dat_last,
+    output logic                    err_disp,        // 位移级的越界 / 步长超宽（粘滞）
     // 帧控制（单拍脉冲）
     input  wire logic               start_clear,     // 清空 z-buffer 与 Hi-Z 块表（同时给缝合单元 frame_start）
     input  wire logic               start_dump,      // 读出深度图与 G-buffer（调用方先等 idle）
@@ -196,6 +210,20 @@ module sru_gbuf_pipe
         .cam_height      (cam_height),
         .cfg_g_q4        (cfg_g_q4),
         .cfg_bspline     (cfg_bspline),
+        .cfg_disp_en     (cfg_disp_en),
+        .cfg_tex_base    (cfg_tex_base),
+        .cfg_dir_words   (cfg_dir_words),
+        .cfg_bnd_base    (cfg_bnd_base),
+        .frame_start     (start_clear),
+        .rd_cmd_valid    (rd_cmd_valid),
+        .rd_cmd_ready    (rd_cmd_ready),
+        .rd_cmd_addr     (rd_cmd_addr),
+        .rd_cmd_len      (rd_cmd_len),
+        .rd_dat_valid    (rd_dat_valid),
+        .rd_dat_ready    (rd_dat_ready),
+        .rd_dat_data     (rd_dat_data),
+        .rd_dat_last     (rd_dat_last),
+        .err_disp        (err_disp),
         .s_valid         (s_valid && (!cfg_stitch_en || !rq_full)),
         .s_ready         (front_s_ready),
         .s_pid           (s_pid),
