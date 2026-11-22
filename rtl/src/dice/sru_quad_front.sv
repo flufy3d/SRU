@@ -38,7 +38,8 @@
 //   两个 FIFO 的读使能，所以弹出的永远是两路上序号相同的那一条。仿真里用断言查两路的
 //   采样点标签（TAG2，含 pid / 子片号 / 行列号）逐条相同。
 //
-// 汇合前位置一路 11 级、法线一路 19 级，汇合 FIFO 深度 64 足够吸收差值；反压时两路
+// 位置一路（顶点截短 68 级 + u/v 两拍）比法线一路（35 级）长 35 级，汇合 FIFO 深度 64
+// 足够吸收差值；反压时两路
 //   一起停（两个 FIFO 都不弹），不会丢数据。
 //
 // busy：本级所有 valid、sru_dice_front 的 busy（内部拆分控制器）、两个 FIFO 的非空
@@ -294,16 +295,54 @@ module sru_quad_front (
 
     // ---------------------------------------------------------------- 位置一路：寄存器片 → 汇合 FIFO
 
-    localparam int R2_W = TAG2_W + 3 * DQW;         // 174
-    logic               r2_valid, r2_ready;
-    logic [R2_W-1:0]    r2_data;
+    // U1：由子片标签算 u / v 的两个分项（各一次桶形移位，与顶点截短分成两拍）：
+    //   u = (iu * 2^ku + ju) << (16 - su - ku) = (iu << (16 - su)) + (ju << (16 - su - ku))
+    localparam int UVW  = 24;                       // 分项的中间宽度（最终值 <= 65536）
+    localparam int U1_W = TAG2_W + 3 * DQW + 4 * UVW;
+    logic               u1_valid, u1_ready;
+    logic [U1_W-1:0]    u1_data;
 
-    sru_stream_reg #(.W(R2_W)) u_reg2 (
+    wire logic [4:0]    ux_shu = 5'd16 - {1'b0, vx_m_tag[T2_SU_LSB +: 4]};
+    wire logic [4:0]    ux_shv = 5'd16 - {1'b0, vx_m_tag[T2_SV_LSB +: 4]};
+    wire logic [UVW-1:0] ux_i = UVW'(vx_m_tag[T2_IU_LSB +: 8]) << ux_shu;
+    wire logic [UVW-1:0] ux_j = UVW'(vx_m_tag[T2_JU_LSB +: 5])
+                                << (ux_shu - {2'b0, vx_m_tag[T2_KU_LSB +: 3]});
+    wire logic [UVW-1:0] ux_i_v = UVW'(vx_m_tag[T2_IV_LSB +: 8]) << ux_shv;
+    wire logic [UVW-1:0] ux_j_v = UVW'(vx_m_tag[T2_JV_LSB +: 5])
+                                  << (ux_shv - {2'b0, vx_m_tag[T2_KV_LSB +: 3]});
+
+    sru_stream_reg #(.W(U1_W)) u_reg_u1 (
         .clk     (clk),
         .rst     (rst),
         .s_valid (vx_valid),
         .s_ready (vx_ready),
-        .s_data  ({vx_m_tag, vx_x_q, vx_y_q, vx_d_q}),
+        .s_data  ({vx_m_tag, vx_x_q, vx_y_q, vx_d_q, ux_i, ux_j, ux_i_v, ux_j_v}),
+        .m_valid (u1_valid),
+        .m_ready (u1_ready),
+        .m_data  (u1_data)
+    );
+
+    wire logic [TAG2_W-1:0]  u1_tag = u1_data[U1_W-1 -: TAG2_W];
+    wire logic signed [39:0] u1_x   = u1_data[(4*UVW + 2*DQW) +: DQW];
+    wire logic signed [39:0] u1_y   = u1_data[(4*UVW + DQW)     +: DQW];
+    wire logic signed [39:0] u1_d   = u1_data[(4*UVW)           +: DQW];
+    wire logic [UVW-1:0]     u1_i   = u1_data[(3*UVW) +: UVW];
+    wire logic [UVW-1:0]     u1_j   = u1_data[(2*UVW) +: UVW];
+    wire logic [UVW-1:0]     u1_iv  = u1_data[(UVW) +: UVW];
+    wire logic [UVW-1:0]     u1_jv  = u1_data[0 +: UVW];
+
+    localparam int R2_W = TAG2_W + 3 * DQW + 2 * 17;    // 208：{tag, x, y, d, u, v}
+    logic               r2_valid, r2_ready;
+    logic [R2_W-1:0]    r2_data;
+
+    // U2：分项相加（一次加法），结果与顶点一起进 FIFO。
+    sru_stream_reg #(.W(R2_W)) u_reg2 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (u1_valid),
+        .s_ready (u1_ready),
+        .s_data  ({u1_tag, u1_x, u1_y, u1_d,
+                   17'(u1_i + u1_j), 17'(u1_iv + u1_jv)}),
         .m_valid (r2_valid),
         .m_ready (r2_ready),
         .m_data  (r2_data)
@@ -371,7 +410,7 @@ module sru_quad_front (
     // ---------------------------------------------------------------- 位置一路：汇合 FIFO
     // 同步 FIFO，深度 64（寄存器组，组合读）。写口在 push 时写、读口只在 pop 时前进。
 
-    localparam int FAW    = R2_W;                   // 174：{tag2, x_q, y_q, d_q}
+    localparam int FAW    = R2_W;                   // 208：{tag2, x_q, y_q, d_q, u, v}
     localparam int FDEPTH = 64;                     // 2 的幂
     localparam int FPW    = 6;                      // 指针位宽（log2(FDEPTH)）
 
@@ -487,27 +526,46 @@ module sru_quad_front (
     // ---------------------------------------------------------------- 汇合：位置 + 法线 → 顶点位移级
 
     wire logic [TAG2_W-1:0]  jv_t2 = fa_m_data[R2_W-1 -: TAG2_W];
-    wire logic signed [39:0] jv_x  = fa_m_data[2*DQW +: DQW];
-    wire logic signed [39:0] jv_y  = fa_m_data[DQW +: DQW];
-    wire logic signed [39:0] jv_d  = fa_m_data[DQW-1:0];
+    wire logic signed [39:0] jv_x  = fa_m_data[(2*DQW + 2*17) +: DQW];
+    wire logic signed [39:0] jv_y  = fa_m_data[(DQW + 2*17)     +: DQW];
+    wire logic signed [39:0] jv_d  = fa_m_data[(2*17)           +: DQW];
+    wire logic [16:0]        jv_u  = fa_m_data[17 +: 17];
+    wire logic [16:0]        jv_v  = fa_m_data[0 +: 17];
 
     wire logic [TAG2_W-1:0]  jb_t2 = fb_m_data[FBW-1 -: TAG2_W];
     wire logic [3*16-1:0]    jb_n  = fb_m_data[3*16-1:0];
-
-    // 面片参数 Q16（0..65536）：(i * 2^k + j) << (16 - s - k)
-    wire logic [4:0]  jv_shu = 5'd16 - {1'b0, jv_t2[T2_SU_LSB +: 4]} - {2'b0, jv_t2[T2_KU_LSB +: 3]};
-    wire logic [4:0]  jv_shv = 5'd16 - {1'b0, jv_t2[T2_SV_LSB +: 4]} - {2'b0, jv_t2[T2_KV_LSB +: 3]};
-    wire logic [16:0] jv_u = 17'((17'(jv_t2[T2_IU_LSB +: 8]) << jv_t2[T2_KU_LSB +: 3])
-                                 + 17'(jv_t2[T2_JU_LSB +: 5])) << jv_shu;
-    wire logic [16:0] jv_v = 17'((17'(jv_t2[T2_IV_LSB +: 8]) << jv_t2[T2_KV_LSB +: 3])
-                                 + 17'(jv_t2[T2_JV_LSB +: 5])) << jv_shv;
 
     wire logic join_valid = fa_m_valid && fb_m_valid;
     logic      vdi_ready;
     logic      vd_busy;
 
-    assign fa_m_ready = join_valid && vdi_ready;
+    // 汇合后先入寄存器（存储器读出的数据不直接进运算）：这一级只做连线，
+    // 顶点位移级入口的截短比较从它的输出寄存器出发。
+    localparam int JR_W = R2_W + 48;                // {tag, x, y, d, u, v, n}
+    logic               jr_valid, jr_s_ready;
+    logic [JR_W-1:0]    jr_data;
+
+    sru_stream_reg #(.W(JR_W)) u_reg_join (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (join_valid),
+        .s_ready (jr_s_ready),
+        .s_data  ({jv_t2, jv_x, jv_y, jv_d, jv_u, jv_v, jb_n}),
+        .m_valid (jr_valid),
+        .m_ready (vdi_ready),
+        .m_data  (jr_data)
+    );
+
+    assign fa_m_ready = join_valid && jr_s_ready;
     assign fb_m_ready = fa_m_ready;
+
+    wire logic [TAG2_W-1:0]  js_t2 = jr_data[JR_W-1 -: TAG2_W];
+    wire logic signed [39:0] js_x  = jr_data[(48 + 2*17 + 2*DQW) +: DQW];
+    wire logic signed [39:0] js_y  = jr_data[(48 + 2*17 + DQW)     +: DQW];
+    wire logic signed [39:0] js_d  = jr_data[(48 + 2*17)           +: DQW];
+    wire logic [16:0]        js_u  = jr_data[(48 + 17) +: 17];
+    wire logic [16:0]        js_v  = jr_data[48 +: 17];
+    wire logic [47:0]        js_n  = jr_data[0 +: 48];
 
     sru_vertex_disp #(.UW(TAG2_W + 48)) u_vdisp (
         .clk          (clk),
@@ -517,18 +575,18 @@ module sru_quad_front (
         .cfg_dir_words(cfg_dir_words),
         .cfg_bnd_base (cfg_bnd_base),
         .frame_start  (frame_start),
-        .s_valid      (join_valid),
+        .s_valid      (jr_valid),
         .s_ready      (vdi_ready),
-        .s_pid        (jv_t2[T2_PID_LSB +: 14]),
-        .s_x          (jv_x),
-        .s_y          (jv_y),
-        .s_d          (jv_d),
-        .s_nx         ($signed(jb_n[15:0])),
-        .s_ny         ($signed(jb_n[31:16])),
-        .s_nz         ($signed(jb_n[47:32])),
-        .s_u          (jv_u),
-        .s_v          (jv_v),
-        .s_user       ({jv_t2, jb_n}),
+        .s_pid        (js_t2[T2_PID_LSB +: 14]),
+        .s_x          (js_x),
+        .s_y          (js_y),
+        .s_d          (js_d),
+        .s_nx         ($signed(js_n[15:0])),
+        .s_ny         ($signed(js_n[31:16])),
+        .s_nz         ($signed(js_n[47:32])),
+        .s_u          (js_u),
+        .s_v          (js_v),
+        .s_user       ({js_t2, js_n}),
         .m_valid      (vd_valid),
         .m_ready      (vd_ready),
         .m_x          (vd_x),
@@ -722,9 +780,9 @@ module sru_quad_front (
     // ---------------------------------------------------------------- busy
 
     assign busy = f_valid | f_busy
-                | r1p_valid | r1t_valid | vx_valid | nt_valid
+                | r1p_valid | r1t_valid | vx_valid | u1_valid | nt_valid
                 | r2_valid | pj_valid | r3_valid
-                | (fa_cnt != '0) | (fb_cnt != '0) | vd_valid | vd_busy
+                | (fa_cnt != '0) | (fb_cnt != '0) | jr_valid | vd_valid | vd_busy
                 | (cfg_owner_en & ob_busy)
                 | as_valid;
 

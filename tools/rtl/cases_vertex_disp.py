@@ -85,6 +85,7 @@ STAT_FIELDS = [
 ]
 
 _SOURCES = [
+    "rtl/src/common/sru_stream_reg.sv",
     "rtl/src/tex/sru_tex_loader.sv",
     "rtl/src/tex/sru_tex_sample.sv",
     "rtl/src/tex/sru_disp_select.sv",

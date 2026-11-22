@@ -36,12 +36,20 @@
 // 记录里的步长是无符号 8 位；正式资产边步长 1..4、顶点步长 1..2，
 // 都在 SW = 8 位有符号的范围内。
 //
-// 流水线 3 级、II = 1：
-//   第 1 级  边界分类、槽位、t / p / i0 / i1 / f，连同角点样本、标志、
-//            code_in / step_in / user 进寄存器（只做移位、减法、比较）；
-//   第 2 级  16 选 1 边列样本 c0 / c1 单独进寄存器（只做选择，不做算术）；
-//   第 3 级  一个 9x17 乘法器（第二个操作数只有低 16 位有效）算插值，
-//            选角点 / 边 / 内部，结果进输出寄存器。
+// 流水线 13 级、II = 1，每级寄存器之间最多一层宽运算：
+//   D0  输入寄存器：vu / vv / code / step / user（与上游隔开）。
+//   D1  边界分类、槽位、角点下标、边标志 / 步长 / 角点样本的 4 选 1、t 的来源。
+//   D2  t' = flip ? 65536 - t : t（一次减法）。
+//   D3  t = clip(t', 0, 65535)（一次比较 + 二选一）。
+//   D4  t * 2^log2(len)（桶形移位）。
+//   D5  p = t * (len - 1)（一次减法）。
+//   D6  i0 = p >> 16、i1p = i0 + 1、f = p 的低 16 位。
+//   D7  i1 = min(i1p, len - 1)（一次比较 + 二选一）。
+//   D8  16 选 1 边列样本 c0 / c1（只做选择）。
+//   D9  c1 - c0。
+//   D10 乘 f（乘法器输入、输出都是寄存器）。
+//   D11 加 c0 * 65536（算术右移 16 仍是连线）。
+//   D12 选角点 / 边 / 内部，m_code / m_step / m_user 进输出寄存器。
 // 内部顶点与边界顶点延迟相同；记录装载由上层保证与顶点流不同时发生。
 // 同步高有效复位；记录寄存器不复位，valid 链复位；没有上电初值。
 // 握手：adv = !m_valid || m_ready，s_ready = !rst && adv；
@@ -111,164 +119,267 @@ module sru_disp_select #(
         end
     end
 
-    // ---------------------------------------------------------------- 第 1 级：分类与地址
-    logic        bu, bv, u1, v1, corner, u_edge, v_edge, bnd;
-    logic [1:0]  side;
-    logic [16:0] t_raw, t_flip;
-    logic [15:0] t;
-    logic [2:0]  llog;
-    logic [4:0]  len5;
-    logic [3:0]  lenm1;
-    logic [19:0] paddr;
-    logic [3:0]  i0, i1, i1p;
-    logic [15:0] frac;
-    logic [7:0]  eflag, estep_sel;
-    logic [1:0]  corner_idx;
-    logic [7:0]  ccode_sel, cstep_sel;
-
-    assign bu = (s_vu <= 17'd0) || (s_vu >= LAST17);
-    assign bv = (s_vv <= 17'd0) || (s_vv >= LAST17);
-    assign u1 = (s_vu >= LAST17);
-    assign v1 = (s_vv >= LAST17);
-    assign corner = bu && bv;
-    assign u_edge = bu && !bv;
-    assign v_edge = bv && !bu;
-    assign bnd    = bu || bv;
-
-    // 槽位：0/1 = u=0/u=1（沿 v），2/3 = v=0/v=1（沿 u）。
-    assign side = u_edge ? {1'b0, u1} : {1'b1, v1};
-
-    assign eflag = efl[side];
-    assign llog  = eflag[2:0];
-    assign len5  = 5'd1 << llog;
-    assign lenm1 = len5[3:0] - 4'd1;                // 0/1/3/7/15，不用乘法器
-
-    // 沿边参数：u 边用 vv，v 边用 vu；方向位翻转后裁到 0..65535。
-    assign t_raw  = u_edge ? s_vv : s_vu;
-    assign t_flip = eflag[3] ? (ONE17 - t_raw) : t_raw;
-    assign t      = (t_flip >= LAST17) ? 16'd65535 : t_flip[15:0];
-
-    logic [19:0] t_shift;
-
-    assign t_shift = {4'b0, t} << llog;             // t * 2^L，<= 65535 * 16
-    assign paddr = t_shift - {4'b0, t};             // t * (len - 1)，移位减法
-    assign i0    = paddr[19:16];
-    assign i1p   = i0 + 4'd1;
-    assign i1    = (i1p > lenm1) ? lenm1 : i1p;     // min(i0 + 1, len - 1)
-    assign frac  = paddr[15:0];
-
-    assign estep_sel = est[side];
-    assign corner_idx = v1 ? (u1 ? 2'd2 : 2'd1) : (u1 ? 2'd3 : 2'd0);
-    assign ccode_sel = cc[corner_idx];
-    assign cstep_sel = cs[corner_idx];
-
-    logic                 p1_valid;
-    logic [1:0]           p1_side;
-    logic [3:0]           p1_i0, p1_i1;
-    logic [15:0]          p1_frac;
-    logic                 p1_corner, p1_bnd, p1_ev;
-    logic [7:0]           p1_estep, p1_ccode, p1_cstep;
-    logic [7:0]           p1_code;
-    logic signed [SW-1:0] p1_step;
-    logic [UW-1:0]        p1_user;
-
-    // ---------------------------------------------------------------- 第 2 级：16 选 1
-    logic [7:0] mux_c0, mux_c1;
-
-    always_comb begin
-        case (p1_side)
-            2'd0: begin mux_c0 = e0[p1_i0]; mux_c1 = e0[p1_i1]; end
-            2'd1: begin mux_c0 = e1[p1_i0]; mux_c1 = e1[p1_i1]; end
-            2'd2: begin mux_c0 = e2[p1_i0]; mux_c1 = e2[p1_i1]; end
-            default: begin mux_c0 = e3[p1_i0]; mux_c1 = e3[p1_i1]; end
-        endcase
-    end
-
-    logic                 p2_valid;
-    logic [7:0]           p2_c0, p2_c1;
-    logic [15:0]          p2_frac;
-    logic                 p2_corner, p2_bnd, p2_ev;
-    logic [7:0]           p2_estep, p2_ccode, p2_cstep;
-    logic [7:0]           p2_code;
-    logic signed [SW-1:0] p2_step;
-    logic [UW-1:0]        p2_user;
-
-    // ---------------------------------------------------------------- 第 3 级：插值与选择
-    logic signed [8:0]  diff;
-    logic signed [24:0] prod;                       // 9 位有符号 x 17 位（16 位有效）
-    logic signed [25:0] num;                        // c0*65536 + prod
-    logic [7:0]         edge_code;
-    logic [7:0]         out_code;
-    logic signed [SW-1:0] out_step;
-
-    assign diff = $signed({1'b0, p2_c1}) - $signed({1'b0, p2_c0});
-    assign prod = diff * $signed({1'b0, p2_frac});
-    assign num  = ($signed({1'b0, p2_c0}) <<< 16) + prod;
-    assign edge_code = 8'(num >>> 16);              // 数学上 0..255
-
-    always_comb begin
-        if (p2_corner) begin
-            out_code = p2_ccode;
-            out_step = SW'(p2_cstep);
-        end else if (p2_bnd) begin
-            if (p2_ev) begin
-                out_code = edge_code;
-                out_step = SW'(p2_estep);
-            end else begin
-                out_code = 8'd128;                  // 无效边：码值 128、步长 1
-                out_step = SW'(1);
-            end
-        end else begin
-            out_code = p2_code;
-            out_step = p2_step;
-        end
-    end
-
-    // ---------------------------------------------------------------- 握手与流水线
+    // ---------------------------------------------------------------- 握手
     logic adv;
-
     assign adv     = !m_valid || m_ready;
     assign s_ready = !rst && adv;
 
+    // ---------------------------------------------------------------- 流水级
+    // 随顶点走的字段（不参与算术的部分整包寄存器）。
+    typedef struct packed {
+        logic [7:0]           estep;
+        logic [7:0]           ccode;
+        logic [7:0]           cstep;
+        logic [7:0]           code;
+        logic signed [SW-1:0] step;
+        logic [UW-1:0]        user;
+    } tail_t;
+
+    // 分类结果 + 边列长度 + 方向位（D1 起带在流上）。
+    typedef struct packed {
+        logic       corner;
+        logic       bnd;
+        logic       ev;
+        logic       flip;
+        logic [1:0] side;
+        logic [2:0] llog;
+        logic [3:0] lenm1;
+    } cls_t;
+
+    // D0：输入寄存器
+    logic        p0_valid;
+    logic [16:0] vu0, vv0;
+    tail_t       tail0;
+
+    // D1
+    logic        p1_valid;
+    cls_t        p1_cls;
+    logic [16:0] p1_t;
+    tail_t       p1_tail;
+    // D2
+    logic        p2_valid;
+    cls_t        p2_cls;
+    logic [16:0] p2_tflip;
+    tail_t       p2_tail;
+    // D3
+    logic        p3_valid;
+    cls_t        p3_cls;
+    logic [15:0] p3_t;
+    tail_t       p3_tail;
+    // D4
+    logic        p4_valid;
+    cls_t        p4_cls;
+    logic [19:0] p4_tshift;
+    logic [15:0] p4_t;
+    tail_t       p4_tail;
+    // D5
+    logic        p5_valid;
+    cls_t        p5_cls;
+    logic [19:0] p5_paddr;
+    tail_t       p5_tail;
+    // D6
+    logic        p6_valid;
+    cls_t        p6_cls;
+    logic [3:0]  p6_i0, p6_i1p;
+    logic [15:0] p6_frac;
+    tail_t       p6_tail;
+    // D7
+    logic        p7_valid;
+    cls_t        p7_cls;
+    logic [3:0]  p7_i0, p7_i1;
+    logic [15:0] p7_frac;
+    tail_t       p7_tail;
+    // D8
+    logic        p8_valid;
+    cls_t        p8_cls;
+    logic [7:0]  p8_c0, p8_c1;
+    logic [15:0] p8_frac;
+    tail_t       p8_tail;
+    // D9
+    logic        p9_valid;
+    cls_t        p9_cls;
+    logic signed [8:0] p9_diff;
+    logic [7:0]  p9_c0;
+    logic [15:0] p9_frac;
+    tail_t       p9_tail;
+    // D10
+    logic        p10_valid;
+    cls_t        p10_cls;
+    logic signed [24:0] p10_prod;
+    logic [7:0]  p10_c0;
+    tail_t       p10_tail;
+    // D11
+    logic        p11_valid;
+    cls_t        p11_cls;
+    logic signed [25:0] p11_num;
+    tail_t       p11_tail;
+
+    // ---------------------------------------------------------------- 组合：D1 的分类
+    logic        bu, bv, u1, v1, corner, u_edge, bnd;
+    logic [1:0]  side;
+    logic [16:0] t_raw;
+    logic [7:0]  eflag, estep_sel;
+    logic [1:0]  corner_idx;
+    logic [7:0]  ccode_sel, cstep_sel;
+    logic [2:0]  llog;
+    logic [4:0]  len5;
+    logic [3:0]  lenm1;
+
+    assign bu      = (vu0 <= 17'd0) || (vu0 >= LAST17);
+    assign bv      = (vv0 <= 17'd0) || (vv0 >= LAST17);
+    assign u1      = (vu0 >= LAST17);
+    assign v1      = (vv0 >= LAST17);
+    assign corner  = bu && bv;
+    assign u_edge  = bu && !bv;
+    assign bnd     = bu || bv;
+
+    // 槽位：0/1 = u=0/u=1（沿 v），2/3 = v=0/v=1（沿 u）。
+    assign side    = u_edge ? {1'b0, u1} : {1'b1, v1};
+    assign eflag   = efl[side];
+    assign llog    = eflag[2:0];
+    assign len5    = 5'd1 << llog;
+    assign lenm1   = len5[3:0] - 4'd1;              // 0/1/3/7/15，不用乘法器
+
+    // 沿边参数：u 边用 vv，v 边用 vu。
+    assign t_raw   = u_edge ? vv0 : vu0;
+
+    assign estep_sel  = est[side];
+    assign corner_idx = v1 ? (u1 ? 2'd2 : 2'd1) : (u1 ? 2'd3 : 2'd0);
+    assign ccode_sel  = cc[corner_idx];
+    assign cstep_sel  = cs[corner_idx];
+
+    // ---------------------------------------------------------------- D0..D12
     always_ff @(posedge clk) begin
-        if (rst) begin
-            p1_valid <= 1'b0;
-            p2_valid <= 1'b0;
-            m_valid  <= 1'b0;
-        end else if (adv) begin
-            p1_valid <= s_valid;
-            p1_side  <= side;
-            p1_i0    <= i0;
-            p1_i1    <= i1;
-            p1_frac  <= frac;
-            p1_corner <= corner;
-            p1_bnd   <= bnd;
-            p1_ev    <= eflag[4];
-            p1_estep <= estep_sel;
-            p1_ccode <= ccode_sel;
-            p1_cstep <= cstep_sel;
-            p1_code  <= s_code;
-            p1_step  <= s_step;
-            p1_user  <= s_user;
+        if (adv) begin
+            // D0
+            vu0        <= s_vu;
+            vv0        <= s_vv;
+            tail0.estep <= 8'd0;
+            tail0.ccode <= 8'd0;
+            tail0.cstep <= 8'd0;
+            tail0.code  <= s_code;
+            tail0.step  <= s_step;
+            tail0.user  <= s_user;
 
+            // D0 的 valid（与 vu0 / vv0 同拍）
+            p0_valid <= s_valid;
+            // D1：分类、槽位、角点样本、边标志
+            p1_valid <= p0_valid;
+            p1_cls.corner <= corner;
+            p1_cls.bnd    <= bnd;
+            p1_cls.ev     <= eflag[4];
+            p1_cls.flip   <= eflag[3];
+            p1_cls.side   <= side;
+            p1_cls.llog   <= llog;
+            p1_cls.lenm1  <= lenm1;
+            p1_t          <= t_raw;
+            p1_tail.estep <= estep_sel;
+            p1_tail.ccode <= ccode_sel;
+            p1_tail.cstep <= cstep_sel;
+            p1_tail.code  <= tail0.code;
+            p1_tail.step  <= tail0.step;
+            p1_tail.user  <= tail0.user;
+
+            // D2：t' = flip ? 65536 - t : t
             p2_valid <= p1_valid;
-            p2_c0    <= mux_c0;
-            p2_c1    <= mux_c1;
-            p2_frac  <= p1_frac;
-            p2_corner <= p1_corner;
-            p2_bnd   <= p1_bnd;
-            p2_ev    <= p1_ev;
-            p2_estep <= p1_estep;
-            p2_ccode <= p1_ccode;
-            p2_cstep <= p1_cstep;
-            p2_code  <= p1_code;
-            p2_step  <= p1_step;
-            p2_user  <= p1_user;
+            p2_cls   <= p1_cls;
+            p2_tflip <= p1_cls.flip ? (ONE17 - p1_t) : p1_t;
+            p2_tail  <= p1_tail;
 
-            m_code  <= out_code;
-            m_step  <= out_step;
-            m_user  <= p2_user;
-            m_valid <= p2_valid;
+            // D3：t = clip(t', 0, 65535)
+            p3_valid <= p2_valid;
+            p3_cls   <= p2_cls;
+            p3_t     <= (p2_tflip >= LAST17) ? 16'd65535 : p2_tflip[15:0];
+            p3_tail  <= p2_tail;
+
+            // D4：t * 2^log2(len)
+            p4_valid  <= p3_valid;
+            p4_cls    <= p3_cls;
+            p4_tshift <= {4'b0, p3_t} << p3_cls.llog;
+            p4_t      <= p3_t;
+            p4_tail   <= p3_tail;
+
+            // D5：p = t * (len - 1)
+            p5_valid <= p4_valid;
+            p5_cls   <= p4_cls;
+            p5_paddr <= p4_tshift - {4'b0, p4_t};
+            p5_tail  <= p4_tail;
+
+            // D6：i0 / i1p / f
+            p6_valid <= p5_valid;
+            p6_cls   <= p5_cls;
+            p6_i0    <= p5_paddr[19:16];
+            p6_i1p   <= p5_paddr[19:16] + 4'd1;
+            p6_frac  <= p5_paddr[15:0];
+            p6_tail  <= p5_tail;
+
+            // D7：i1 = min(i1p, len - 1)
+            p7_valid <= p6_valid;
+            p7_cls   <= p6_cls;
+            p7_i0    <= p6_i0;
+            p7_i1    <= (p6_i1p > p6_cls.lenm1) ? p6_cls.lenm1 : p6_i1p;
+            p7_frac  <= p6_frac;
+            p7_tail  <= p6_tail;
+
+            // D8：16 选 1
+            p8_valid <= p7_valid;
+            p8_cls   <= p7_cls;
+            case (p7_cls.side)
+                2'd0: begin
+                    p8_c0 <= e0[p7_i0]; p8_c1 <= e0[p7_i1];
+                end
+                2'd1: begin
+                    p8_c0 <= e1[p7_i0]; p8_c1 <= e1[p7_i1];
+                end
+                2'd2: begin
+                    p8_c0 <= e2[p7_i0]; p8_c1 <= e2[p7_i1];
+                end
+                default: begin
+                    p8_c0 <= e3[p7_i0]; p8_c1 <= e3[p7_i1];
+                end
+            endcase
+            p8_frac <= p7_frac;
+            p8_tail <= p7_tail;
+
+            // D9：c1 - c0
+            p9_valid <= p8_valid;
+            p9_cls   <= p8_cls;
+            p9_diff  <= $signed({1'b0, p8_c1}) - $signed({1'b0, p8_c0});
+            p9_c0    <= p8_c0;
+            p9_frac  <= p8_frac;
+            p9_tail  <= p8_tail;
+
+            // D10：乘 f
+            p10_valid <= p9_valid;
+            p10_cls   <= p9_cls;
+            p10_prod  <= p9_diff * $signed({1'b0, p9_frac});
+            p10_c0    <= p9_c0;
+            p10_tail  <= p9_tail;
+
+            // D11：加 c0 * 65536
+            p11_valid <= p10_valid;
+            p11_cls   <= p10_cls;
+            p11_num   <= ($signed({1'b0, p10_c0}) <<< 16) + p10_prod;
+            p11_tail  <= p10_tail;
+
+            // D12：选来源、输出寄存器
+            m_valid <= p11_valid;
+            if (p11_cls.corner) begin
+                m_code <= p11_tail.ccode;
+                m_step <= SW'(p11_tail.cstep);
+            end else if (p11_cls.bnd) begin
+                if (p11_cls.ev) begin
+                    m_code <= 8'(p11_num >>> 16);
+                    m_step <= SW'(p11_tail.estep);
+                end else begin
+                    m_code <= 8'd128;               // 无效边：码值 128、步长 1
+                    m_step <= SW'(1);
+                end
+            end else begin
+                m_code <= p11_tail.code;
+                m_step <= p11_tail.step;
+            end
+            m_user <= p11_tail.user;
         end
     end
 

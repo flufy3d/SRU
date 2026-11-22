@@ -11,15 +11,21 @@
 //   s          = 47 + shift_down                                     （24..51）
 //   d == 0 时输出 r = 0、s = 1。
 //
-// 流水线 7 级、II = 1：每级一组寄存器，整条流水线共用一个全局使能
-// en = !m_valid || m_ready（s_ready = en）。各级：
-//   S1 求位长、归一化得 m、算 shift_down 与 s；
-//   S2 同步读查找表：读地址取自 S1 的寄存器（m1[22:15]），读数据在 S2 寄存，r = LUT << 14；
-//   S3 第一次牛顿的第一乘 p = m * r（48 位），r 同时带到 S4；
-//   S4 u = p[47:23]、factor = 2^25 - u，第二乘 r * factor，取 [47:24] 得第一次牛顿后的 r；
-//   S5 第二次牛顿的第一乘 p = m * r（48 位），r 同时带到 S6；
-//   S6 再求 u、factor，第二乘 r * factor，取 [47:24] 得第二次牛顿后的 r；
-//   S7 输出寄存器（d == 0 时改成 r = 0、s = 1）。
+// 流水线 13 级、II = 1：每级一组寄存器，整条流水线共用一个全局使能
+// en = !m_valid || m_ready（s_ready = en），每级寄存器之间最多一层宽运算：
+//   S1  求位长 bl（28 位优先级编码）；
+//   S2  由 bl 算 shift_down / 移位量 / s（窄逻辑）；
+//   S3  归一化得 m = d >> shift_down 或 d << -shift_down（一次桶形移位）；
+//   S4  同步读查找表：读地址取自 S3 的寄存器（m1[22:15]），读数据在 S4 寄存，r = LUT << 14；
+//   S5  第一次牛顿的第一乘 p = m * r（48 位）；
+//   S6  u = p[47:23]、factor = 2^25 - u（26 位减法）；
+//   S7  第二乘 r * factor（49 位）；
+//   S8  取 [47:24] 得第一次牛顿后的 r；
+//   S9  第二次牛顿的第一乘 p = m * r（48 位）；
+//   S10 u、factor；
+//   S11 第二乘 r * factor；
+//   S12 取 [47:24] 得第二次牛顿后的 r；
+//   S13 输出寄存器（d == 0 时改成 r = 0、s = 1）。
 // 每级最多一个乘法，操作数 24x24 或 24x25（都 ≤ 27x27，各映射一个 DSP 块）。
 // 右移都写成乘积高位的下标切片，避免赋值上下文把高位提前截掉；与金模型的 >> 一样向下取整。
 //
@@ -64,7 +70,7 @@ module sru_recip #(parameter int TW = 32) (
     assign en      = !m_valid || m_ready;
     assign s_ready = en;
 
-    // ---- S1 的组合部分：位长、归一化、移位数 ----
+    // ---- S1：位长 ----
     logic [5:0] bl;                    // d 的位长，0..28（d = 0 时为 0）
     always_comb begin
         bl = 6'd0;
@@ -75,190 +81,257 @@ module sru_recip #(parameter int TW = 32) (
         end
     end
 
-    wire logic signed [5:0] sd;        // shift_down = bl - 24，-24..4（d = 0 时为 -24）
-    wire logic [4:0]        smag;      // |shift_down|，0..24
-    wire logic [27:0]       dsh;       // 归一化中间值；左移结果 < 2^24，只取低 24 位
-    wire logic [23:0]       m_norm;    // 归一化尾数，Q23，[2^23, 2^24)
-    wire logic [5:0]        s_norm;    // 移位数 = 47 + shift_down，23..51（d = 0 时不用）
-
-    assign sd     = $signed(bl) - 6'sd24;   // 有符号减，0 - 24 得 -24
-    assign smag   = sd[5] ? 5'(-sd) : 5'(sd[4:0]);
-    assign dsh    = (sd >= 0) ? (s_d >> smag) : (s_d << smag);
-    assign m_norm = dsh[23:0];
-    assign s_norm = 6'(47 + sd);
-
-    // ---- 流水线寄存器 ----
-    // S1：归一化尾数、移位数、d == 0 标志
     logic            v1;
     logic [TW-1:0]   tag1;
-    logic [23:0]     m1;               // 归一化尾数，Q23
-    logic [5:0]      s1;               // 移位数
-    logic            z1;               // d == 0
+    logic [5:0]      bl1;
+    logic [27:0]     d1;
 
-    // S2：查表结果
+    // ---- S2：shift_down / 移位量 / s ----
+    wire logic signed [5:0] sd;        // shift_down = bl - 24，-24..4（d = 0 时为 -24）
+    wire logic [4:0]        smag;      // |shift_down|，0..24
+    wire logic [5:0]        s_norm;    // 移位数 = 47 + shift_down，23..51（d = 0 时不用）
+    wire logic              z_c;       // d == 0
+
+    assign sd     = $signed(bl1) - 6'sd24;   // 有符号减，0 - 24 得 -24
+    assign smag   = sd[5] ? 5'(-sd) : 5'(sd[4:0]);
+    assign s_norm = 6'(47 + sd);
+    assign z_c    = (bl1 == 6'd0);
+
     logic            v2;
     logic [TW-1:0]   tag2;
-    logic [23:0]     m2;
+    logic [4:0]      smag2;
+    logic            down2;
     logic [5:0]      s2;
     logic            z2;
-    logic [23:0]     r2;               // LUT[idx] << 14，24 位
+    logic [27:0]     d2;
 
-    // S3：第一次牛顿的第一乘
+    // ---- S3：归一化尾数 ----
+    wire logic [27:0] dsh;
+    assign dsh = down2 ? (d2 >> smag2) : (d2 << smag2);
+    wire logic [23:0] m_norm;
+    assign m_norm = dsh[23:0];
+
     logic            v3;
     logic [TW-1:0]   tag3;
-    logic [23:0]     m3;
+    logic [23:0]     m1;
     logic [5:0]      s3;
     logic            z3;
-    logic [23:0]     ra3;              // 本次牛顿的输入 r，24 位
-    logic [47:0]     pa3;              // m * r，48 位
 
-    // S4：第一次牛顿的第二乘的结果
+    // ---- S4：查表 ----
     logic            v4;
     logic [TW-1:0]   tag4;
-    logic [23:0]     m4;
+    logic [23:0]     m2;
     logic [5:0]      s4;
     logic            z4;
-    logic [23:0]     rb4;              // 第一次牛顿后的 r，24 位
+    logic [23:0]     r4;               // LUT[idx] << 14，24 位
 
-    // S5：第二次牛顿的第一乘
+    // ---- S5：第一次牛顿的第一乘 ----
     logic            v5;
     logic [TW-1:0]   tag5;
+    logic [23:0]     m3;
     logic [5:0]      s5;
     logic            z5;
-    logic [23:0]     rb5;              // 第一次牛顿后的 r 带过来
-    logic [47:0]     pc5;              // m * r，48 位
+    logic [23:0]     ra5;              // 本次牛顿的输入 r，24 位
+    logic [47:0]     pa5;              // m * r，48 位
 
-    // S6：第二次牛顿的第二乘的结果
+    // ---- S6：u、factor ----
     logic            v6;
     logic [TW-1:0]   tag6;
+    logic [23:0]     m4;
     logic [5:0]      s6;
     logic            z6;
-    logic [23:0]     rb6;              // 第二次牛顿后的 r，24 位
+    logic [23:0]     ra6;
+    logic [24:0]     f6;
 
-    // S7：输出
+    // ---- S7：第一次牛顿的第二乘 ----
     logic            v7;
     logic [TW-1:0]   tag7;
+    logic [23:0]     m5;
     logic [5:0]      s7;
     logic            z7;
-    logic [23:0]     r7;               // 尾数倒数，24 位
+    logic [48:0]     pb7;              // r * factor
+
+    // ---- S8：第一次牛顿后的 r ----
+    logic            v8;
+    logic [TW-1:0]   tag8;
+    logic [23:0]     m6;
+    logic [5:0]      s8;
+    logic            z8;
+    logic [23:0]     rb8;
+
+    // ---- S9：第二次牛顿的第一乘 ----
+    logic            v9;
+    logic [TW-1:0]   tag9;
+    logic [5:0]      s9;
+    logic            z9;
+    logic [23:0]     ra9;
+    logic [47:0]     pa9;
+
+    // ---- S10：u、factor ----
+    logic            v10;
+    logic [TW-1:0]   tag10;
+    logic [5:0]      s10;
+    logic            z10;
+    logic [23:0]     ra10;
+    logic [24:0]     f10;
+
+    // ---- S11：第二次牛顿的第二乘 ----
+    logic            v11;
+    logic [TW-1:0]   tag11;
+    logic [5:0]      s11;
+    logic            z11;
+    logic [48:0]     pb11;
+
+    // ---- S12：第二次牛顿后的 r ----
+    logic            v12;
+    logic [TW-1:0]   tag12;
+    logic [5:0]      s12;
+    logic            z12;
+    logic [23:0]     rb12;
+
+    // ---- S13：输出 ----
+    logic            v13;
+    logic [TW-1:0]   tag13;
+    logic [5:0]      s13;
+    logic            z13;
+    logic [23:0]     r13;
 
     // u = (m * r) >> 23：直接取 48 位乘积的高 25 位，向下取整（与金模型的 >> 一致）。
-    wire logic [24:0] u4;
-    wire logic [24:0] u6;
-    // 第二乘的乘积，49 位（24 x 25）。
-    wire logic [48:0] pb4;
-    wire logic [48:0] pd6;
+    wire logic [24:0] u6_n;
+    wire logic [24:0] u10_n;
+    assign u6_n  = pa5[47:23];
+    assign u10_n = pa9[47:23];
+
     // factor = 2^25 - u，25 位（u ≤ 2^25-1 时非负）。
-    wire logic [24:0] f4;
-    wire logic [24:0] f6;
-
-    function automatic logic [24:0] newton_factor(input logic [24:0] u);
-        logic [25:0] diff;
-        diff = 26'd33_554_432 - 26'(u);            // 2^25 - u，先算 26 位再截
-        return diff[24:0];
-    endfunction
-
-    assign u4  = pa3[47:23];
-    assign f4  = newton_factor(u4);
-    assign pb4 = ra3 * f4;                         // 24 x 25 -> 49 位（实际 < 2^48）
-    assign u6  = pc5[47:23];
-    assign f6  = newton_factor(u6);
-    assign pd6 = rb5 * f6;                         // 24 x 25 -> 49 位（实际 < 2^48）
+    wire logic [25:0] fdiff6;
+    wire logic [25:0] fdiff10;
+    assign fdiff6  = 26'd33_554_432 - 26'(u6_n);
+    assign fdiff10 = 26'd33_554_432 - 26'(u10_n);
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            v1 <= 1'b0;
+            v1  <= 1'b0;
+            v2  <= 1'b0;
+            v3  <= 1'b0;
+            v4  <= 1'b0;
+            v5  <= 1'b0;
+            v6  <= 1'b0;
+            v7  <= 1'b0;
+            v8  <= 1'b0;
+            v9  <= 1'b0;
+            v10 <= 1'b0;
+            v11 <= 1'b0;
+            v12 <= 1'b0;
+            v13 <= 1'b0;
         end else if (en) begin
-            v1   <= s_valid;
+            // S1
+            v1  <= s_valid;
             tag1 <= s_tag;
-            m1   <= m_norm;
-            s1   <= s_norm;
-            z1   <= (s_d == 28'd0);
-        end
-    end
+            bl1 <= bl;
+            d1  <= s_d;
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v2 <= 1'b0;
-        end else if (en) begin
-            v2   <= v1;
-            tag2 <= tag1;
-            m2   <= m1;
-            s2   <= s1;
-            z2   <= z1;
-            r2   <= {lut_mem[m1[22:15]], 14'd0};   // 同步读：读地址是 S1 的寄存器
-        end
-    end
+            // S2
+            v2    <= v1;
+            tag2  <= tag1;
+            smag2 <= smag;
+            down2 <= !sd[5];
+            s2    <= s_norm;
+            z2    <= z_c;
+            d2    <= d1;
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v3 <= 1'b0;
-        end else if (en) begin
+            // S3
             v3   <= v2;
             tag3 <= tag2;
-            m3   <= m2;
+            m1   <= m_norm;
             s3   <= s2;
             z3   <= z2;
-            ra3  <= r2;
-            pa3  <= m2 * r2;                        // 24 x 24 -> 48 位（不溢出）
-        end
-    end
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v4 <= 1'b0;
-        end else if (en) begin
+            // S4
             v4   <= v3;
             tag4 <= tag3;
-            m4   <= m3;
+            m2   <= m1;
             s4   <= s3;
             z4   <= z3;
-            rb4  <= pb4[47:24];                     // 向下取整（与金模型的 >> 一致）
-        end
-    end
+            r4   <= {lut_mem[m1[22:15]], 14'd0};   // 同步读：读地址是 S3 的寄存器
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v5 <= 1'b0;
-        end else if (en) begin
+            // S5
             v5   <= v4;
             tag5 <= tag4;
+            m3   <= m2;
             s5   <= s4;
             z5   <= z4;
-            rb5  <= rb4;
-            pc5  <= m4 * rb4;                       // 24 x 24 -> 48 位（不溢出）
-        end
-    end
+            ra5  <= r4;
+            pa5  <= m2 * r4;                        // 24 x 24 -> 48 位（不溢出）
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v6 <= 1'b0;
-        end else if (en) begin
+            // S6
             v6   <= v5;
             tag6 <= tag5;
+            m4   <= m3;
             s6   <= s5;
             z6   <= z5;
-            rb6  <= pd6[47:24];                     // 向下取整
-        end
-    end
+            ra6  <= ra5;
+            f6   <= fdiff6[24:0];
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v7 <= 1'b0;
-        end else if (en) begin
+            // S7
             v7   <= v6;
             tag7 <= tag6;
+            m5   <= m4;
             s7   <= s6;
             z7   <= z6;
-            r7   <= rb6;
+            pb7  <= ra6 * f6;                       // 24 x 25 -> 49 位（实际 < 2^48）
+
+            // S8
+            v8   <= v7;
+            tag8 <= tag7;
+            m6   <= m5;
+            s8   <= s7;
+            z8   <= z7;
+            rb8  <= pb7[47:24];                     // 向下取整（与金模型的 >> 一致）
+
+            // S9
+            v9   <= v8;
+            tag9 <= tag8;
+            s9   <= s8;
+            z9   <= z8;
+            ra9  <= rb8;
+            pa9  <= m6 * rb8;                       // 24 x 24 -> 48 位（不溢出）
+
+            // S10
+            v10  <= v9;
+            tag10 <= tag9;
+            s10  <= s9;
+            z10  <= z9;
+            ra10 <= ra9;
+            f10  <= fdiff10[24:0];
+
+            // S11
+            v11  <= v10;
+            tag11 <= tag10;
+            s11  <= s10;
+            z11  <= z10;
+            pb11 <= ra10 * f10;
+
+            // S12
+            v12  <= v11;
+            tag12 <= tag11;
+            s12  <= s11;
+            z12  <= z11;
+            rb12 <= pb11[47:24];
+
+            // S13
+            v13  <= v12;
+            tag13 <= tag12;
+            s13  <= s12;
+            z13  <= z12;
+            r13  <= rb12;
         end
     end
 
     // 输出直接来自寄存器；d == 0 时改写成 r = 0、s = 1。
-    assign m_valid = v7;
-    assign m_tag   = tag7;
-    assign m_r     = z7 ? 25'd0 : {1'b0, r7};
-    assign m_s     = z7 ? 6'd1  : s7;
+    assign m_valid = v13;
+    assign m_tag   = tag13;
+    assign m_r     = z13 ? 25'd0 : {1'b0, r13};
+    assign m_s     = z13 ? 6'd1  : s13;
 
 endmodule
 `default_nettype wire

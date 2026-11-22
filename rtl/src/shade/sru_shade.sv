@@ -107,7 +107,7 @@
 //   S1  dx/dy = 屏幕坐标 x depth_q12；面片表、sRGB->线性表的读地址
 //   S2  面片表数据 -> 材质表读地址；dx/dy 的高/低半 x inv2f
 //   S3  pos、c_v、材质行；两个归一化单元开始
-//   S18 归一化输出（15 级）+ 零向量改写（1 级）
+//   S18 归一化输出（28 级）+ 零向量改写（1 级）
 //   L1  5 组点积          L2  右移得 dot_q16 / dotnv
 //   L3  (dot-a)*inv、tt、半球 t
 //   L4  sh、{(256-sm)*sh}、{(sky-ground)*t}、tt*tt
@@ -223,7 +223,7 @@ module sru_shade (
     localparam int MAT_EMIS_G_LSB     = 221;    // 13
     localparam int MAT_EMIS_B_LSB     = 234;    // 13
 
-    // 穿过流水线的随像素数据。放在归一化单元的 tag 里带过 15 级，保证与法线/视线对齐。
+    // 穿过流水线的随像素数据。放在归一化单元的 tag 里带过 28 级，保证与法线/视线对齐。
     typedef struct packed {
         logic               last;
         logic               deg_n;      // 法线归一化 mag2 == 0（输出改写成 0）
@@ -537,7 +537,7 @@ module sru_shade (
         tag3.covered   = cov3;
     end
 
-    // ---------------- 两个归一化单元（15 级）----------------
+    // ---------------- 两个归一化单元（28 级）----------------
     // s_c 的 32 位分量要符号扩展（18 位的 c_n）。
     // s_valid 与 en 相与：en = 0 时单元内部的输出级可能是空的，它自己的 en 会推进；
     // 不再送新数据，否则同一像素会被收两次（随机反压下实测到过重复输出）。
