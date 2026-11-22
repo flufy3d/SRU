@@ -28,7 +28,8 @@
 // 打印：TB_STAT render_cycles=<放行输入到 idle 的拍数> shade_cycles=<start_dump 到
 // 最后一个像素被帧写出单元收下的拍数> wr_cmds=<写命令条数> wr_words=<写入的字数>，
 // 以及 tb_gbuf_pipe 已有的 quads / hiz_culled / seam_quads / ddr_cmds / ddr_words /
-// color_loads / owner_*。
+// color_loads / owner_*。G-buffer 的 DDR 口另接一个 tb_zbuf_split_ddr（基址
+// GBUF_BASE = 4096），结束时多打印 gd_wr_cmds / gd_rd_cmds / gd_tie_reads。
 //
 // 记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。看门狗 32,000,000 拍
 // （整帧约 5–8 百万拍，映像装载约 47 万拍）；测试平台另有一个 20 万拍无进展的检查，
@@ -68,6 +69,8 @@ module tb_frame_e2e ();
     localparam int AFIFO      = 128;           // 着色输出地址小 FIFO（流水线 36 级）
     localparam int CMQ        = 8;             // DDR 写口模型的命令队列深度
     localparam int FRAME_WORDS = (WIDTH / 16) * HEIGHT;
+    localparam logic [25:0] GBUF_BASE  = 26'd4096;   // G-buffer 载荷区的 DDR 字基址
+    localparam int          GBUF_WORDS = 1 << 17;
     localparam longint unsigned TIMEOUT = 64'd32_000_000;
 
     // 配置流记录的字节布局（与 tb_gbuf_pipe.sv、tools/rtl/cases_gbuf_disp.py 一致）。
@@ -461,6 +464,16 @@ module tb_frame_e2e ();
     logic              img_read_done;
     logic [31:0]       ddr_cmds, ddr_words;
 
+    // G-buffer 的 DDR 口（z-buffer 载荷）与统计
+    logic              gd_valid, gd_ready, gd_write;
+    logic [25:0]       gd_addr;
+    logic [511:0]      gd_wdata;
+    logic [63:0]       gd_be;
+    logic              gd_rvalid;
+    logic [511:0]      gd_rdata;
+    logic [31:0]       gd_wr_cmds, gd_rd_cmds;
+    logic [31:0]       st_tie_reads;
+
     sru_gbuf_pipe #(.NPIX(NPIX), .AW(AW)) dut_gbuf (
         .clk             (clk),
         .rst             (rst),
@@ -483,6 +496,7 @@ module tb_frame_e2e ();
         .cfg_tex_base    (cfg_tex_base),
         .cfg_dir_words   (cfg_dir_words),
         .cfg_bnd_base    (cfg_bnd_base),
+        .cfg_gbuf_base   (GBUF_BASE),
         .rd_cmd_valid    (rd_cmd_valid),
         .rd_cmd_ready    (rd_cmd_ready),
         .rd_cmd_addr     (rd_cmd_addr),
@@ -491,6 +505,14 @@ module tb_frame_e2e ();
         .rd_dat_ready    (rd_dat_ready),
         .rd_dat_data     (rd_dat_data),
         .rd_dat_last     (rd_dat_last),
+        .gd_valid        (gd_valid),
+        .gd_ready        (gd_ready),
+        .gd_write        (gd_write),
+        .gd_addr         (gd_addr),
+        .gd_wdata        (gd_wdata),
+        .gd_be           (gd_be),
+        .gd_rvalid       (gd_rvalid),
+        .gd_rdata        (gd_rdata),
         .err_disp        (err_disp),
         .cfg_owner_en    (cfg_owner_en),
         .cfg_color_en    (cfg_color_en),
@@ -509,6 +531,7 @@ module tb_frame_e2e ();
         .stat_quads      (stat_quads),
         .stat_hiz_culled (stat_hiz_culled),
         .stat_seam_quads (stat_seam_quads),
+        .st_tie_reads    (st_tie_reads),
         .s_valid         (s_valid),
         .s_ready         (s_ready),
         .s_pid           (s_pid),
@@ -544,6 +567,23 @@ module tb_frame_e2e ();
         .img_done  (img_read_done),
         .n_cmds    (ddr_cmds),
         .n_words   (ddr_words)
+    );
+
+    // G-buffer 的 DDR 口模型（复用 z-buffer 拆分单元的 DDR 模型：随机命令反压、
+    // 读数据 1–8 拍随机延迟、没写过的字节读出来是地址哈希）。
+    tb_zbuf_split_ddr #(.MEM_WORDS(GBUF_WORDS), .DAW(26)) u_gbuf_ddr (
+        .clk     (clk),
+        .rst     (rst),
+        .d_valid (gd_valid),
+        .d_ready (gd_ready),
+        .d_write (gd_write),
+        .d_addr  (gd_addr),
+        .d_wdata (gd_wdata),
+        .d_be    (gd_be),
+        .d_rvalid(gd_rvalid),
+        .d_rdata (gd_rdata),
+        .wr_cmds (gd_wr_cmds),
+        .rd_cmds (gd_rd_cmds)
     );
 
     // ================================================================ G-buffer 读出 → 着色
@@ -1031,6 +1071,8 @@ module tb_frame_e2e ();
                  st_color_loads, st_color_wait);
         $display("TB_STAT owner_queries=%0d owner_edge_hits=%0d owner_corner_changed=%0d owner_wait_cycles=%0d",
                  st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);
+        $display("TB_STAT gd_wr_cmds=%0d gd_rd_cmds=%0d gd_tie_reads=%0d",
+                 gd_wr_cmds, gd_rd_cmds, st_tie_reads);
         $display("TB_DONE records=%0d cycles=%0d", gb_snk_count, cycle);
         $finish;
     end

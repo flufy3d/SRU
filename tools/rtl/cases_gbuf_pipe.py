@@ -324,6 +324,8 @@ _SOURCES = [
     "rtl/src/common/sru_div_floor.sv",
     "rtl/src/fill/sru_quad_interp.sv",
     "rtl/src/fill/sru_zbuf.sv",
+    "rtl/src/fill/sru_zbuf_split.sv",
+    "rtl/src/tex/sru_ddr_arb.sv",
     "rtl/src/fill/sru_hiz.sv",
     "rtl/src/fill/sru_lane_map.sv",
     "rtl/src/tex/sru_tex_loader.sv",
@@ -341,6 +343,7 @@ _SOURCES = [
     "rtl/src/stitch/sru_stitch_pair.sv",
     "rtl/src/stitch/sru_stitch.sv",
     "rtl/src/top/sru_gbuf_pipe.sv",
+    "rtl/tb/fill/tb_zbuf_split_ddr.sv",
     "rtl/tb/top/tb_gbuf_pipe_ddr.sv",
     "rtl/tb/top/tb_gbuf_pipe.sv",
 ]

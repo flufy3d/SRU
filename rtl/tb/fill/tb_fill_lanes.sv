@@ -13,7 +13,15 @@
 // 算出 (lane, addr)，从对应那一路的随机读口读，输出 (addr, filled, depth, word)。
 // 全局 addr = py * 800 + px，与 `gbuf_pipe_*` 的期望记录一一对应。
 //
-// 结束前打印每一路的 stat_frags 与它们的和。
+// 结束前打印每一路的 stat_frags 与它们的和，以及 G-buffer DDR 口的
+// gd_wr_cmds / gd_rd_cmds / gd_tie_reads（并列回读次数为各路之和）。
+//
+// G-buffer 的 DDR 口：每一路一组，经 sru_ddr_arb 共用一个命令口，接到
+// tb_zbuf_split_ddr（随机命令反压、读数据 1–8 拍随机延迟、没写过的字节读出哈希）。
+// 每一路的字基址 = GBUF_BASE + i * 2^(LAW-3)。
+//
+// 广播握手：只有所有路都 ready 的那一拍才把同一个四边形同时交给每一路（s_valid 用
+// all_ready 限定）。否则先空出来的路会先收一次、另一路空出来时又收一次。
 //
 // 时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；整帧（清空 + 渲染 + 逐像素随机读）比单路
 // 读出多花几百万拍，看门狗同样放宽到 30,000,000 拍。
@@ -42,6 +50,8 @@ module tb_fill_lanes #(
     localparam int HALF_NS    = 5;             // 时钟周期 10 ns
     localparam int RST_CYCLES = 8;
     localparam longint unsigned TIMEOUT = 64'd30_000_000;
+    localparam logic [25:0] GBUF_BASE  = 26'd4096;   // G-buffer 载荷区的 DDR 字基址
+    localparam int          GBUF_WORDS = 1 << 17;
 
     logic              clk;
     logic              rst;
@@ -129,10 +139,28 @@ module tb_fill_lanes #(
     logic [31:0]       lane_frags   [LANES];
     logic [LAW-1:0]    lane_rd_addr [LANES];
     logic              lane_rd_valid[LANES];
+    logic              lane_rd_ready[LANES];
     logic              lane_rd_ack  [LANES];
     logic              lane_rd_filled[LANES];
     logic [DW-1:0]     lane_rd_depth[LANES];
     logic [63:0]       lane_rd_word [LANES];
+    logic [31:0]       lane_tie_reads[LANES];
+
+    // G-buffer 的 DDR 口：每一路一组，经 sru_ddr_arb 共用
+    logic [LANES-1:0]  lane_gd_valid, lane_gd_ready, lane_gd_write;
+    logic [LANES*26-1:0] lane_gd_addr;
+    logic [LANES*512-1:0] lane_gd_wdata;
+    logic [LANES*64-1:0] lane_gd_be;
+    logic [LANES-1:0]  lane_gd_rvalid;
+    logic [511:0]      gbuf_rdata;
+    logic [31:0]       gd_wr_cmds, gd_rd_cmds;
+    logic [31:0]       st_tie_reads;
+    logic              gd_valid, gd_ready, gd_write;
+    logic [25:0]       gd_addr;
+    logic [511:0]      gd_wdata;
+    logic [63:0]       gd_be;
+    logic              gd_rvalid;
+    logic [511:0]      gd_rdata;
 
     // 测试平台的地址映射（读出用）
     logic [9:0]        map_x, map_y;
@@ -371,10 +399,24 @@ module tb_fill_lanes #(
         .err_range       (err_range)
     );
 
-    // ---- 并排的 LANES 路填充；所有路都 ready 才从前面取一条 ----
+    // ---- 并排的 LANES 路填充；所有路都 ready 才握手 ----
+    // 广播必须按「所有路都 ready」这一拍同时交给每一路：只把 q_valid 直接接给每一路
+    // 时，先空出来的那一路会先收下这一条，等另一路也空出来时又收一次（新 z-buffer
+    // 会反压，两路进度可以差很多）。s_valid 用 all_ready 限定后，每一路只在同一个
+    // 握手上收一次。
+    logic quad_ready_all;
+
+    always_comb begin
+        quad_ready_all = 1'b1;
+        for (int i = 0; i < LANES; i++) quad_ready_all = quad_ready_all && lane_s_ready[i];
+    end
+
     genvar gi;
     generate
         for (gi = 0; gi < LANES; gi++) begin : g_lane
+            // 本路的 DDR 字基址：每路 2^(LAW-3) 个字（= 2^LAW 个像素），用移位。
+            wire logic [25:0] lane_gbuf_base = GBUF_BASE + (26'(gi) << (LAW - 3));
+
             sru_fill_lane #(.W(W), .H(H), .LANES(LANES), .LANE(gi), .TLOG(TLOG)) u_lane (
                 .clk         (clk),
                 .rst         (rst),
@@ -390,6 +432,7 @@ module tb_fill_lanes #(
                 .cfg_tex_base (25'd0),
                 .cfg_dir_words(25'd0),
                 .cfg_bnd_base (25'd0),
+                .cfg_gbuf_base(lane_gbuf_base),
                 .rd_cmd_valid (),
                 .rd_cmd_ready (1'b0),
                 .rd_cmd_addr  (),
@@ -400,7 +443,7 @@ module tb_fill_lanes #(
                 .rd_dat_last  (1'b0),
                 .st_color_loads(),
                 .st_color_wait (),
-                .s_valid     (q_valid),
+                .s_valid     (q_valid && quad_ready_all),
                 .s_ready     (lane_s_ready[gi]),
                 .s_keep      (q_keep),
                 .s_pad       ('0),
@@ -418,6 +461,15 @@ module tb_fill_lanes #(
                 .busy        (lane_busy[gi]),
                 .zbuf_busy   (),
                 .stat_frags  (lane_frags[gi]),
+                .st_tie_reads(lane_tie_reads[gi]),
+                .gd_valid    (lane_gd_valid[gi]),
+                .gd_ready    (lane_gd_ready[gi]),
+                .gd_write    (lane_gd_write[gi]),
+                .gd_addr     (lane_gd_addr[gi*26 +: 26]),
+                .gd_wdata    (lane_gd_wdata[gi*512 +: 512]),
+                .gd_be       (lane_gd_be[gi*64 +: 64]),
+                .gd_rvalid   (lane_gd_rvalid[gi]),
+                .gd_rdata    (gbuf_rdata),
                 .acc_valid   (),
                 .acc_first   (),
                 .acc_depth   (),
@@ -431,6 +483,7 @@ module tb_fill_lanes #(
                 .m_word      (),
                 .m_last      (),
                 .rd_valid    (lane_rd_valid[gi]),
+                .rd_ready    (lane_rd_ready[gi]),
                 .rd_addr     (lane_rd_addr[gi]),
                 .rd_ack      (lane_rd_ack[gi]),
                 .rd_filled   (lane_rd_filled[gi]),
@@ -440,11 +493,51 @@ module tb_fill_lanes #(
         end
     endgenerate
 
+    // ---- G-buffer 的 DDR 口：各路经 sru_ddr_arb 共用一个命令口 + 复用 z-buffer 拆分
+    //      单元的 DDR 模型（随机命令反压、读数据 1–8 拍随机延迟）----
+    sru_ddr_arb #(.N(LANES), .QD(16), .DAW(26)) u_gd_arb (
+        .clk       (clk),
+        .rst       (rst),
+        .s_d_valid (lane_gd_valid),
+        .s_d_ready (lane_gd_ready),
+        .s_d_write (lane_gd_write),
+        .s_d_addr  (lane_gd_addr),
+        .s_d_wdata (lane_gd_wdata),
+        .s_d_be    (lane_gd_be),
+        .s_d_rvalid(lane_gd_rvalid),
+        .s_d_rdata (gbuf_rdata),
+        .m_d_valid (gd_valid),
+        .m_d_ready (gd_ready),
+        .m_d_write (gd_write),
+        .m_d_addr  (gd_addr),
+        .m_d_wdata (gd_wdata),
+        .m_d_be    (gd_be),
+        .m_d_rvalid(gd_rvalid),
+        .m_d_rdata (gd_rdata)
+    );
+
+    tb_zbuf_split_ddr #(.MEM_WORDS(GBUF_WORDS), .DAW(26)) u_gbuf_ddr (
+        .clk     (clk),
+        .rst     (rst),
+        .d_valid (gd_valid),
+        .d_ready (gd_ready),
+        .d_write (gd_write),
+        .d_addr  (gd_addr),
+        .d_wdata (gd_wdata),
+        .d_be    (gd_be),
+        .d_rvalid(gd_rvalid),
+        .d_rdata (gd_rdata),
+        .wr_cmds (gd_wr_cmds),
+        .rd_cmds (gd_rd_cmds)
+    );
+
     always_comb begin
-        q_ready = 1'b1;
-        for (int i = 0; i < LANES; i++) begin
-            q_ready = q_ready && lane_s_ready[i];
-        end
+        st_tie_reads = 32'd0;
+        for (int i = 0; i < LANES; i++) st_tie_reads = st_tie_reads + lane_tie_reads[i];
+    end
+
+    always_comb begin
+        q_ready = quad_ready_all;
     end
 
     // ---- 读出用的地址映射 ----
@@ -543,7 +636,9 @@ module tb_fill_lanes #(
         end
         render_cycles = cycle - render_start;
 
-        // 4) 按行扫描顺序逐像素从对应路的随机读口读
+        // 4) 按行扫描顺序逐像素从对应路的随机读口读。请求必须等 rd_ready 为高才
+        //    握手（新 z-buffer 的读口会因 DDR 反压、并列回读而拉低 ready，延迟也
+        //    不固定），握手之后等 rd_ack。
         for (int y = 0; y < H; y++) begin
             for (int x = 0; x < W; x++) begin
                 map_x = 10'(x);
@@ -553,6 +648,7 @@ module tb_fill_lanes #(
                     lane_rd_valid[i] = (i == int'(map_lane));
                 end
                 lane_rd_addr[int'(map_lane)] = map_addr;
+                while (!lane_rd_ready[int'(map_lane)]) @(negedge clk);
                 @(posedge clk);                 // 请求在沿上被选中那一路收下
                 @(negedge clk);
                 lane_rd_valid[int'(map_lane)] = 1'b0;
@@ -587,6 +683,8 @@ module tb_fill_lanes #(
             $display("TB_STAT frags_total=%0d", frag_sum);
         end
         $display("TB_STAT render_cycles=%0d", render_cycles);
+        $display("TB_STAT gd_wr_cmds=%0d gd_rd_cmds=%0d gd_tie_reads=%0d",
+                 gd_wr_cmds, gd_rd_cmds, st_tie_reads);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end

@@ -30,6 +30,10 @@
 // 默认 0 时读流不打开、读口钉死、行为与接入位移之前逐拍相同。顶层
 // `tb_gbuf_pipe_disp` 用 STITCH_EN = 1、DISP_EN = 1。
 //
+// G-buffer 的 DDR 口：DUT 的 gd_* 接到 tb_zbuf_split_ddr（随机命令反压、读数据
+// 1–8 拍随机延迟、没写过的字节读出哈希），基址 GBUF_BASE = 4096。结束时多打印
+// TB_STAT gd_wr_cmds=<n> gd_rd_cmds=<n> gd_tie_reads=<n>。
+//
 // 配置流（+cfg=，只在 DISP_EN = 1 时读）：一条记录 16 字节（大端，末尾补 3 字节 0），
 // 字段依次是 disp_en 1 位、tex_base 25 位、dir_words 25 位、bnd_base 25 位、owner_en 1 位（属主复制开关）、color_en 1 位（片段颜色开关）。测试平台
 // 不 include 生成的 cfg_vec.svh / img_vec.svh（别的 gbuf 用例没有这两个文件），所以
@@ -68,6 +72,9 @@ module tb_gbuf_pipe #(
     // 正式资产整帧要 10^7 拍量级；位移打开的用例还要先装约 47 万字的映像。
     localparam longint unsigned TIMEOUT = (DISP_EN != 0) ? 64'd200_000_000
                                                          : 64'd30_000_000;
+    // G-buffer 载荷区的 DDR 字基址（非 0，验证 cfg_gbuf_base 真的接到了 z-buffer）。
+    localparam logic [25:0] GBUF_BASE  = 26'd4096;
+    localparam int          GBUF_WORDS = 1 << 17;
 
     // 配置流记录的字节布局（见文件头）。与 tools/rtl/cases_gbuf_disp.py 的
     // CFG_FIELDS 一致：record_bytes = 16，各字段 LSB 如下。
@@ -201,6 +208,16 @@ module tb_gbuf_pipe #(
     logic              img_read_done;
     logic [31:0]       ddr_cmds;
     logic [31:0]       ddr_words;
+
+    // G-buffer 的 DDR 口（z-buffer 载荷）与统计
+    logic              gd_valid, gd_ready, gd_write;
+    logic [25:0]       gd_addr;
+    logic [511:0]      gd_wdata;
+    logic [63:0]       gd_be;
+    logic              gd_rvalid;
+    logic [511:0]      gd_rdata;
+    logic [31:0]       gd_wr_cmds, gd_rd_cmds;
+    logic [31:0]       st_tie_reads;
 
     logic              run;           // 两组查找表、相机参数与清空都就绪后才放行 in 流
     longint unsigned   render_start;
@@ -430,6 +447,7 @@ module tb_gbuf_pipe #(
         .cfg_tex_base    (cfg_tex_base),
         .cfg_dir_words   (cfg_dir_words),
         .cfg_bnd_base    (cfg_bnd_base),
+        .cfg_gbuf_base   (GBUF_BASE),
         .rd_cmd_valid    (rd_cmd_valid),
         .rd_cmd_ready    (rd_cmd_ready),
         .rd_cmd_addr     (rd_cmd_addr),
@@ -438,6 +456,14 @@ module tb_gbuf_pipe #(
         .rd_dat_ready    (rd_dat_ready),
         .rd_dat_data     (rd_dat_data),
         .rd_dat_last     (rd_dat_last),
+        .gd_valid        (gd_valid),
+        .gd_ready        (gd_ready),
+        .gd_write        (gd_write),
+        .gd_addr         (gd_addr),
+        .gd_wdata        (gd_wdata),
+        .gd_be           (gd_be),
+        .gd_rvalid       (gd_rvalid),
+        .gd_rdata        (gd_rdata),
         .err_disp        (err_disp),
         .cfg_owner_en    (cfg_owner_en),
         .cfg_color_en    (cfg_color_en),
@@ -456,6 +482,7 @@ module tb_gbuf_pipe #(
         .stat_quads      (stat_quads),
         .stat_hiz_culled (stat_hiz_culled),
         .stat_seam_quads (stat_seam_quads),
+        .st_tie_reads    (st_tie_reads),
         .s_valid         (s_valid),
         .s_ready         (s_ready),
         .s_pid           (s_pid),
@@ -502,6 +529,23 @@ module tb_gbuf_pipe #(
             assign img_read_done = 1'b1;
         end
     endgenerate
+
+    // ---- G-buffer 的 DDR 口模型（复用 z-buffer 拆分单元的 DDR 模型：随机命令反压、
+    //      读数据 1–8 拍随机延迟、没写过的字节读出来是地址哈希）----
+    tb_zbuf_split_ddr #(.MEM_WORDS(GBUF_WORDS), .DAW(26)) u_gbuf_ddr (
+        .clk     (clk),
+        .rst     (rst),
+        .d_valid (gd_valid),
+        .d_ready (gd_ready),
+        .d_write (gd_write),
+        .d_addr  (gd_addr),
+        .d_wdata (gd_wdata),
+        .d_be    (gd_be),
+        .d_rvalid(gd_rvalid),
+        .d_rdata (gd_rdata),
+        .wr_cmds (gd_wr_cmds),
+        .rd_cmds (gd_rd_cmds)
+    );
 
     // ---- 输出记录：addr(32 无符号) filled(1) depth(28) word(64) ----
     // 不足一字节的字段在字节槽里右对齐（与 tb_zbuf / tb_depth_pipe 相同）。
@@ -592,6 +636,8 @@ module tb_gbuf_pipe #(
         if (CFG_DISP_EN && cfg_owner_en)
             $display("TB_STAT owner_queries=%0d owner_edge_hits=%0d owner_corner_changed=%0d owner_wait_cycles=%0d",
                      st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);
+        $display("TB_STAT gd_wr_cmds=%0d gd_rd_cmds=%0d gd_tie_reads=%0d",
+                 gd_wr_cmds, gd_rd_cmds, st_tie_reads);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end
