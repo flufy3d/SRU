@@ -705,7 +705,7 @@ rtl\syn\syn.ps1 <顶层模块名> [syn|fit] [时钟周期 ns]      # PowerShell�
 - 拆分控制：min / max 与 max_abs 的比较树每层一次比较；位宽阈值查表与比较放 `ST_KWAIT`，判定放 `ST_EVAL`，装输出寄存器另加 `ST_LOAD`；栈写口的使能与数据先打一拍；仿真自检保留。
 - Bézier 拆分：输入先进寄存器，分子拆成三级加法。
 - 拍数：整帧不变（`gbuf_stitch_teapot`、`gbuf_owner_upper --n 600`、`gbuf_color_upper --n 600` 的帧拍数与改前相同，前端多出的延迟被填充路遮住）；单元用例多 6%–10%（`patch_split_torus` 45 632 → 49 115）。
-- `rtlsynsyn.ps1 sru_patch_split fit`（含选幂次、投影、Bézier 拆分）：**159.0 MHz，没有不达标的终点**；30 001 ALM、61 个 M20K、16 DSP。说明这条规则在这块器件上够用。
+- `rtl\syn\syn.ps1 sru_patch_split fit`（含选幂次、投影、Bézier 拆分）：**159.0 MHz，没有不达标的终点**；30 001 ALM、61 个 M20K、16 DSP。说明这条规则在这块器件上够用。
 
 填充路的时序报告另有一个发现：`u_lane` 里两万多个不达标的终点几乎全部从 z-buffer 片上存储器的读数据出发——新单元的 `s_ready` 组合依赖深度比较与并列判断，又沿各级的 ready 一路组合传回光栅化单元。
 所以填充路主要是切断这条 ready 链（z-buffer 的 `s_ready` 改成寄存器输出、级间插寄存器片），外加除法器每级只做一位；这一项正在做。
