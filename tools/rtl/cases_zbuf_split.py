@@ -33,7 +33,7 @@ from collections import Counter
 
 import numpy as np
 
-from tools.rtl.cases import CASES, Case
+from tools.rtl.cases import CASES, Case, Stream
 from tools.rtl.cases_zbuf import (
     NPIX_SMALL,
     _SMALL_DEPTHS,
@@ -44,6 +44,7 @@ from tools.rtl.cases_zbuf import (
     _in_stream,
     _out_stream,
 )
+from tools.rtl.vec import Field
 
 # --------------------------------------------------------------------------- 公共
 
@@ -110,6 +111,69 @@ def _tie_stats(addr, depth, payload) -> dict:
     }
 
 
+def _order_stats(addr, depth, payload) -> dict:
+    """按输入顺序数：写命令数、并列回读次数、首次写入（空像素第一次赢）的像素数。
+
+    正确实现按输入顺序处理（并列只把后面的片段原地重放，不改变相对顺序），所以这三个
+    数由输入顺序唯一确定：写命令 = 每像素 (深度, 载荷) 严格变小的次数；并列回读 =
+    深度与键都与当前值相等的次数；首次写入 = 被写过的像素数。
+    """
+    cur: dict[int, tuple[int, int]] = {}
+    writes = ties = firsts = 0
+    for a, d, p in zip(np.asarray(addr, dtype=np.int64).tolist(),
+                       np.asarray(depth, dtype=np.int64).tolist(),
+                       np.asarray(payload, dtype=np.uint64).tolist()):
+        if a not in cur:
+            cur[a] = (d, p)
+            writes += 1
+            firsts += 1
+            continue
+        cd, cp = cur[a]
+        if d < cd:
+            cur[a] = (d, p)
+            writes += 1
+        elif d == cd:
+            k = (p >> 40) & 0xFF
+            ck = (cp >> 40) & 0xFF
+            if k < ck:
+                cur[a] = (d, p)
+                writes += 1
+            elif k == ck:
+                ties += 1
+                if p < cp:
+                    cur[a] = (d, p)
+                    writes += 1
+    return {"writes": writes, "ties": ties, "firsts": firsts}
+
+
+_STAT_FIELDS = [
+    Field("writes", 32, False),
+    Field("ties", 32, False),
+    Field("firsts", 32, False),
+]
+
+
+def _stat_stream(addr, depth, payload) -> Stream:
+    """写命令数 / 并列回读次数 / 首次写入像素数，各一条记录（金模型按输入顺序数）。
+
+    重放队列少放一项、顺序颠倒、写 FIFO 提前判据少留余量，都会让这三个数中的某一个
+    变掉；输出帧本身对片段顺序不敏感（z-buffer 是取最小），单靠输出比较抓不到。
+    """
+    s = _order_stats(addr, depth, payload)
+    return Stream(
+        arg="stat",
+        fields=list(_STAT_FIELDS),
+        columns={
+            "writes": np.array([s["writes"]], dtype=np.int64),
+            "ties": np.array([s["ties"]], dtype=np.int64),
+            "firsts": np.array([s["firsts"]], dtype=np.int64),
+        },
+        source=("tools.rtl.cases_zbuf_split._order_stats（按输入顺序数："
+                "(深度, 载荷) 严格变小的次数、深度与键相等的次数、被写过的像素数）"),
+        mode="ordered",
+    )
+
+
 def _split_samples(n: int, seed: int):
     """n 条写入：尾巴（并列 / 前递 / 重放）+ 主体（同像素同深度同键的 4–5 条一组）。
 
@@ -135,7 +199,7 @@ def _split_samples(n: int, seed: int):
         kbig = 0xE0 + (a % 16)                  # 比 k0 / k1 都大
         l0 = _r40(rng)
         l1 = _big_low(rng)
-        kind = idx % 5
+        kind = idx % 6
         if kind == 0:
             # 最后一拍是「应该输」的并列：正确结果是 l1；不回读直接当新片段赢、
             # 或者回读时没等前一条写被 DDR 收下（读到更老的 l0 那一版），都会
@@ -173,13 +237,27 @@ def _split_samples(n: int, seed: int):
                 (b, int(_SMALL_DEPTHS[4]), _payload(int(_SMALL_DEPTHS[4]), _FILL_KEY, lb)),
                 (a, d, _payload(d, k1, l1)),
             ]
-        else:
+        elif kind == 4:
             # 赢的并列就是最终结果：不回读 / 保留旧值会留下 l1。
             l2 = int(rng.integers(0, l1, dtype=np.uint64))
             tail += [
                 (a, d, _payload(d, kbig, l0)),
                 (a, d, _payload(d, k0, l1)),
                 (a, d, _payload(d, k0, l2)),
+            ]
+        else:
+            # 赢的并列后面紧跟同一像素的三条深度递减的片段。s_ready 是寄存器，所以
+            # 并列那一拍后面的三条正好都在途（P2 / P1 / 刚握手进来的），重放队列三项
+            # 全用上：少放一项最终深度会变大（输出不同）；顺序颠倒则赢的次数从 3
+            # 变成 1（TB 的写命令数检查抓到）。d-1 / d-2 / d-3 都大于该像素更低的那一档。
+            l2 = int(rng.integers(0, l1, dtype=np.uint64))
+            tail += [
+                (a, d, _payload(d, kbig, l0)),
+                (a, d, _payload(d, k0, l1)),
+                (a, d, _payload(d, k0, l2)),
+                (a, d - 1, _payload(d - 1, k0, _r40(rng))),
+                (a, d - 2, _payload(d - 2, k0, _r40(rng))),
+                (a, d - 3, _payload(d - 3, k0, _r40(rng))),
             ]
 
     if n <= len(tail):
@@ -240,7 +318,8 @@ def _zbuf_split_small_export(params: dict):
     addr, depth, payload, mem_depth, mem_payload = _split_vector(
         params, "zbuf_split_small")
     return ([_in_stream(addr, depth, payload, _SOURCE_SMALL_IN)],
-            [_out_stream(mem_depth, mem_payload, NPIX_SMALL, _SOURCE_SMALL_OUT)])
+            [_out_stream(mem_depth, mem_payload, NPIX_SMALL, _SOURCE_SMALL_OUT),
+             _stat_stream(addr, depth, payload)])
 
 
 def _zbuf_split_rd_export(params: dict):
@@ -255,10 +334,22 @@ def _zbuf_split_rd_export(params: dict):
         "读出，比较时按 addr 排序）")
     out_stream.mode = "sorted"
     out_stream.key = ["addr"]
-    return [in_stream], [out_stream]
+    return [in_stream], [out_stream, _stat_stream(addr, depth, payload)]
 
 
 # --------------------------------------------------------------------------- 登记
+
+def _zbuf_split_frame_export(scene_name: str, eye, target):
+    """整帧用例：在原来的 in / out 之后多输出一条 stat（写命令数 / 并列 / 首次写入）。"""
+    base = _export_for_split(scene_name, eye, target)
+
+    def _run(params: dict):
+        ins, exps = base(params)
+        src = ins[0].columns
+        return ins, list(exps) + [_stat_stream(src["addr"], src["depth"],
+                                               src["payload"])]
+    return _run
+
 
 CASES["zbuf_split_small"] = Case(
     name="zbuf_split_small",
@@ -282,6 +373,6 @@ for _name, _scene_name in (("zbuf_split_teapot", "teapot"),
         name=_name,
         top="tb_zbuf_split_frame",
         sources=list(_SOURCES),
-        export=_export_for_split(_scene_name, (0.0, 2.2, 4.0), (0.0, 0.0, 0.0)),
+        export=_zbuf_split_frame_export(_scene_name, (0.0, 2.2, 4.0), (0.0, 0.0, 0.0)),
         default_n=0,
     )

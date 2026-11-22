@@ -28,14 +28,14 @@
 //   三个通道共 36 个。每个乘积先零/符号扩展到 64 位再按常数移位（移位只是连线），
 //   然后和 den//2 一起进 13 项（12 个部分积 + den//2）加法树。
 //
-// 流水线（II = 1，共 24 拍）：
+// 流水线（II = 1，共 72 拍）：
 //   R1 六个权重 + 按 t1 选三角形与三个角点属性
 //   R2 12 个部分积；同时 wA+wB
 //   R3 部分积两两相加（6 项）；den = max(wA+wB+wC, 1)
 //   R4 6 项相加 -> 4 项，第 4 项是 den//2
 //   R5 4 项 -> 2 项
 //   R6 2 项 -> 被除数
-//   DIV sru_div_floor（18 拍）-> 商的低 32 位
+//   DIV sru_div_floor（每级一位长除法，66 拍）-> 商的低 32 位
 // 每级寄存器之间最多一层乘法或一层（两输入）加法。
 // 反压：所有通道的除法器同时进、同时出，共用第 0 个通道的 valid/ready；全局使能
 //   adv = !m_valid || m_ready 让整条流水线一起前进（除法器内部也是这个语义）。
@@ -254,7 +254,7 @@ module sru_quad_interp #(
                 end
             end
 
-            sru_div_floor #(.NW(NWD), .DW(DW), .TW(TW)) u_div (
+            sru_div_floor #(.NW(NWD), .DW(DW), .TW(TW), .BITS_PER_STAGE(1)) u_div (
                 .clk     (clk),
                 .rst     (rst),
                 .s_valid (r6_valid),

@@ -1,15 +1,29 @@
 `default_nettype none
 // 一路填充：微四边形 → 覆盖判定 → 属性插值 → 法线归一化 → G-buffer 打包 → z-buffer。
-// 从 `sru_gbuf_pipe` 原样搬出，运算、位宽、流水级数与搬出前相同。
+// 从 `sru_gbuf_pipe` 原样搬出，运算、位宽不变；各级之间插了 sru_stream_reg 寄存器片
+// （见下面「时序切分」），总延迟比搬出时多几拍。
 //
 // 数据流：
 //   sru_quad_raster    覆盖判定 → 每个被覆盖像素
 //   （LANES > 1 时在这里按 sru_lane_map 的 lane 丢弃别的路的片段，见下）
+//   sr1                valid/ready 寄存器片
 //   sru_quad_interp    NCH = 6（深度、u、v、nx、ny、nz）
+//   sr2                valid/ready 寄存器片（带 px / py）
 //   sru_normalize_q14  插值后的法线归一化
+//   sr3                valid/ready 寄存器片
 //   sru_gbuf_pack      u8 / v8 + 八面体编码 → (深度, 64 位字)
+//   sr4                valid/ready 寄存器片
+//   sru_frag_color     片段颜色（cfg_color_en = 0 时它内部旁路，仍然经过这一级）
+//   sr5                valid/ready 寄存器片（带像素地址）
 //   sru_zbuf_split     深度取插值深度的低 28 位，载荷 = 64 位字；片上只留有效位 /
 //                      深度 / 8 位并列键，64 位字经 DDR 口存到 cfg_gbuf_base 起
+//
+// 时序切分（每个 ready 到上一级寄存器使能之间最多跨一个模块）：
+//   z-buffer 的 s_ready → sr5（寄存器）→ 颜色级 → sr4 → 打包 → sr3 → 归一化 → sr2 →
+//   插值 → sr1 → 光栅化。插值 / 归一化 / 打包 / 颜色内部都是「下游 ready 组合地
+//   冻结整条内部流水线」的写法，这里不改内部，只在输出端加寄存器片，所以冻结信号
+//   最多经过一个模块的组合逻辑。颜色级 cfg_color_en = 0 时走它自己的旁路寄存器，
+//   仍然前进经过 sr4 → 颜色 → sr5 这两个寄存器片，拍数与打开颜色时一样。
 //
 // LANES = 1（generate 的单路分支）：z-buffer 的地址 = py * cam_width + px，项数 W * H，
 //   与拆分前完全一样（逐拍行为不变）。start_dump 的整帧读出流 m_* 给上层用。
@@ -18,26 +32,25 @@
 //   地址 = sru_lane_map 的 addr；每一路只存分给它的 16x16 块。start_dump 按本路的地址
 //   顺序读出（上层不用它，多路读出用随机读口 rd_*）。
 //
-// 丢弃点：在 sru_quad_raster 之后、sru_quad_interp 之前。光栅化仍然对每个微四边形做
+// 丢弃点：在 sru_quad_raster 之后、sr1 之前。光栅化仍然对每个微四边形做
 //   完整的覆盖判定（四个角点都在，不能提前按包围盒丢，否则会改变覆盖结果），逐片段
 //   用 sru_lane_map 算出 (lane, addr)，lane != LANE 的片段在这一级吃掉：rt_ready = 1，
-//   但不送进插值。插值后的固定延迟（LAT = 24）靠一条与插值同一个使能 ip_s_ready 的
+//   但不送进插值。插值后的固定延迟（LAT = 72）靠一条与插值同一个使能 ip_s_ready 的
 //   px / py 延迟线对齐；延迟线的输入 valid 用过滤后的 flt_valid（而不是 rt_valid），
 //   被吃掉的片段只让 rt_ready 有效、不推动延迟线，所以插值的输入与延迟线始终同拍。
-//   插值下游的 valid 链不受影响，反压时整条流水线一起停。
 //
-// 时序对齐：插值之后每个像素还要过 sru_normalize_q14（17 级）和 sru_gbuf_pack（11 级），
-//   像素地址与像素号放进这两级的 tag 里带过去，不再另加延迟线。
+// 延迟对齐：插值出来之后 px / py 随 sr2 与插值结果一起走，后续每级都从标签里取，
+//   不再加延迟线。sr2 之前插值内部 66 拍除法器的冻结只由 sr2 的 s_ready（寄存器）给。
 //
 // z-buffer 的 DDR 口（gd_*）：直通 sru_zbuf_split 的 d_*，本路的 DDR 字基址由上层
 //   算好从 cfg_gbuf_base 给进来（多路时每路一段不重叠的字区间）。新单元的 s_ready
-//   会因 DDR 反压、并列回读而拉低，本文件里所有向 z-buffer 送片段的路径都按
-//   frag_valid / zb_s_ready 握手，不假定每拍都收。
+//   是寄存器输出，但会因 DDR 反压、并列回读而拉低，本文件里所有向 z-buffer 送片段的
+//   路径都按 sr5 / zb_s_ready 握手，不假定每拍都收。
 //
-// busy：光栅化、插值、归一化、打包、z-buffer 的 valid / 状态全部或起来（含覆盖单元
-//   没有 valid 输出的空档：它的 s_ready 为低表示在忙）。上层用它和前端、Hi-Z 的 busy
-//   一起判 idle。zbuf_busy 只反映 z-buffer 自己（清空 / 读出 / 并列回读 / 写入在途，
-//   新单元的 busy 已包含 DDR 写 FIFO 未排空），给上一级组合 zbuf_busy 用。
+// busy：光栅化、各级寄存器片、插值、归一化、打包、颜色、z-buffer 的 valid / 状态全部
+//   或起来（含覆盖单元没有 valid 输出的空档：它的 s_ready 为低表示在忙）。上层用它和
+//   前端、Hi-Z 的 busy 一起判 idle。zbuf_busy 只反映 z-buffer 自己（清空 / 读出 /
+//   并列回读 / 写入在途，新单元的 busy 已包含 DDR 写 FIFO 未排空）。
 //
 // stat_frags：本帧送进 z-buffer 的片段数（s_valid && s_ready 的握手数），清空时归零。
 // st_tie_reads：本帧并列回读的次数（z-buffer 在空闲、非读出、非随机读时发出的
@@ -150,9 +163,10 @@ module sru_fill_lane #(
     localparam int NCH      = 6;
     localparam int ATTR_W   = NCH * 4 * AW32;       // 768
     localparam int TAG_RW   = ATTR_W + 14;          // 782
+    localparam int EW       = 44;                   // 边函数位宽（sru_quad_raster 的输出）
 
     localparam int DW       = 28;                   // z-buffer 深度位宽
-    localparam int LAT      = 24;                   // sru_quad_interp 的固定延迟（R1..R6 + div 18）
+    localparam int LAT      = 72;                   // sru_quad_interp 的固定延迟（R1..R6 + div 66）
 
     // sru_normalize_q14 的标签（82 位，LSB 起）：low16(16) depth(28) pid(14) px(12) py(12)
     localparam int NZ_LOW16_LSB = 0;
@@ -167,6 +181,59 @@ module sru_fill_lane #(
     localparam int PK_PX_LSB  = 14;
     localparam int PK_PY_LSB  = 26;
     localparam int PK_TAG_W   = 38;
+
+    // ---------------------------------------------------------------- 寄存器片的数据排法
+    // sr1：边函数（5 x EW）| s1(2) | s2(2) | t1(1) | px(12) | py(12) | tag
+    localparam int S1_ED  = 0;
+    localparam int S1_E30 = EW;
+    localparam int S1_E23 = 2 * EW;
+    localparam int S1_E12 = 3 * EW;
+    localparam int S1_E01 = 4 * EW;
+    localparam int S1_S1  = 5 * EW;
+    localparam int S1_S2  = S1_S1 + 2;
+    localparam int S1_T1  = S1_S2 + 2;
+    localparam int S1_PX  = S1_T1 + 1;
+    localparam int S1_PY  = S1_PX + 12;
+    localparam int S1_TAG = S1_PY + 12;
+    localparam int SR1_W  = S1_TAG + TAG_RW;
+
+    // sr2：插值结果（NCH x AW32）| px(12) | py(12) | tag
+    localparam int S2_VAL = 0;
+    localparam int S2_PX  = NCH * AW32;
+    localparam int S2_PY  = S2_PX + 12;
+    localparam int S2_TAG = S2_PY + 12;
+    localparam int SR2_W  = S2_TAG + TAG_RW;
+
+    // sr3：法线（3 x 16）| 归一化标签
+    localparam int S3_N   = 0;
+    localparam int S3_TAG = 3 * 16;
+    localparam int SR3_W  = S3_TAG + NZ_TAG_W;
+
+    // sr4：打包标签 | 深度 | 64 位字
+    localparam int S4_TAG = 0;
+    localparam int S4_DEP = PK_TAG_W;
+    localparam int S4_WRD = PK_TAG_W + 28;
+    localparam int SR4_W  = S4_WRD + 64;
+
+    // sr5：打包标签 | 深度 | 64 位字 | 像素地址
+    localparam int S5_TAG  = 0;
+    localparam int S5_DEP  = PK_TAG_W;
+    localparam int S5_WRD  = PK_TAG_W + 28;
+    localparam int S5_ADDR = PK_TAG_W + 28 + 64;
+    localparam int SR5_W   = S5_ADDR + LAW;
+
+    // ---------------------------------------------------------------- 寄存器片的握手线
+    // 先声明，后面的 generate（多路过滤）要用 sr1_s_ready。
+    logic              sr1_s_ready, sr1_m_valid, sr1_m_ready;
+    logic [SR1_W-1:0]  sr1_s_data, sr1_m_data;
+    logic              sr2_s_ready, sr2_m_valid, sr2_m_ready;
+    logic [SR2_W-1:0]  sr2_s_data, sr2_m_data;
+    logic              sr3_s_ready, sr3_m_valid, sr3_m_ready;
+    logic [SR3_W-1:0]  sr3_s_data, sr3_m_data;
+    logic              sr4_s_ready, sr4_m_valid, sr4_m_ready;
+    logic [SR4_W-1:0]  sr4_s_data, sr4_m_data;
+    logic              sr5_s_ready, sr5_m_valid, sr5_m_ready;
+    logic [SR5_W-1:0]  sr5_s_data, sr5_m_data;
 
     // ---------------------------------------------------------------- 第 5 级：覆盖判定
 
@@ -202,9 +269,9 @@ module sru_fill_lane #(
     logic [11:0]             rt_px, rt_py;
     logic                    rt_t1;
     logic signed [1:0]       rt_s1, rt_s2;
-    logic signed [43:0]      rt_e01, rt_e12, rt_e23, rt_e30, rt_ed;
+    logic signed [EW-1:0]    rt_e01, rt_e12, rt_e23, rt_e30, rt_ed;
 
-    sru_quad_raster #(.TW(TAG_RW), .XW(20), .EW(44)) u_raster (
+    sru_quad_raster #(.TW(TAG_RW), .XW(20), .EW(EW)) u_raster (
         .clk        (clk),
         .rst        (rst),
         .cam_width  (cam_width),
@@ -234,20 +301,13 @@ module sru_fill_lane #(
 
     assign s_ready = rt_s_ready;
 
-    // ---------------------------------------------------------------- 第 6 级：属性插值
-
-    logic                    ip_s_ready;
-    logic                    ip_valid, ip_ready;
-    logic [NCH*AW32-1:0]     ip_val;
-    logic [TAG_RW-1:0]       ip_tag;
-
-    // 过滤：LANES = 1 时直通；多路时按片段的像素查 sru_lane_map，别的路的片段在这里吃掉。
+    // ---------------------------------------------------------------- 多路过滤
+    // LANES = 1 时直通；多路时按片段的像素查 sru_lane_map，别的路的片段在这里吃掉。
     logic                    flt_valid;
 
     generate
         if (LANES == 1) begin : g_filter_single
             assign flt_valid = rt_valid;
-            assign rt_ready  = ip_s_ready;
         end else begin : g_filter_multi
             logic [1:0]      flt_lane;
             logic [LAW-1:0]  flt_addr_unused;
@@ -262,34 +322,82 @@ module sru_fill_lane #(
 
             assign flt_match = (flt_lane == 2'(LANE));
             assign flt_valid = rt_valid && flt_match;
-            // 别的路的片段：吃掉（rt_ready = 1），不占用插值的反压；本路的片段跟插值一起停。
-            assign rt_ready  = flt_match ? ip_s_ready : 1'b1;
+            // 别的路的片段：吃掉（rt_ready = 1），不占用 sr1 的反压；本路的片段跟 sr1 一起停。
+            assign rt_ready  = flt_match ? sr1_s_ready : 1'b1;
         end
     endgenerate
 
-    sru_quad_interp #(.TW(TAG_RW), .EW(44), .NCH(NCH), .AW(AW32)) u_interp (
+    assign sr1_s_data[S1_ED  +: EW]    = rt_ed;
+    assign sr1_s_data[S1_E30 +: EW]    = rt_e30;
+    assign sr1_s_data[S1_E23 +: EW]    = rt_e23;
+    assign sr1_s_data[S1_E12 +: EW]    = rt_e12;
+    assign sr1_s_data[S1_E01 +: EW]    = rt_e01;
+    assign sr1_s_data[S1_S1  +: 2]     = rt_s1;
+    assign sr1_s_data[S1_S2  +: 2]     = rt_s2;
+    assign sr1_s_data[S1_T1]           = rt_t1;
+    assign sr1_s_data[S1_PX  +: 12]    = rt_px;
+    assign sr1_s_data[S1_PY  +: 12]    = rt_py;
+    assign sr1_s_data[S1_TAG +: TAG_RW] = rt_tag;
+
+    // LANES = 1 时 rt_ready 也要由 sr1 给（generate 的多路分支里已经接好）。
+    if (LANES == 1) begin : g_rt_ready_single
+        assign rt_ready = sr1_s_ready;
+    end
+
+    sru_stream_reg #(.W(SR1_W)) u_sr1 (
         .clk     (clk),
         .rst     (rst),
         .s_valid (flt_valid),
+        .s_ready (sr1_s_ready),
+        .s_data  (sr1_s_data),
+        .m_valid (sr1_m_valid),
+        .m_ready (sr1_m_ready),
+        .m_data  (sr1_m_data)
+    );
+
+    wire logic signed [EW-1:0] s1_e01 = $signed(sr1_m_data[S1_E01 +: EW]);
+    wire logic signed [EW-1:0] s1_e12 = $signed(sr1_m_data[S1_E12 +: EW]);
+    wire logic signed [EW-1:0] s1_e23 = $signed(sr1_m_data[S1_E23 +: EW]);
+    wire logic signed [EW-1:0] s1_e30 = $signed(sr1_m_data[S1_E30 +: EW]);
+    wire logic signed [EW-1:0] s1_ed  = $signed(sr1_m_data[S1_ED  +: EW]);
+    wire logic signed [1:0]    s1_s1  = $signed(sr1_m_data[S1_S1 +: 2]);
+    wire logic signed [1:0]    s1_s2  = $signed(sr1_m_data[S1_S2 +: 2]);
+    wire logic [11:0]          s1_px  = sr1_m_data[S1_PX +: 12];
+    wire logic [11:0]          s1_py  = sr1_m_data[S1_PY +: 12];
+    wire logic [TAG_RW-1:0]    s1_tag = sr1_m_data[S1_TAG +: TAG_RW];
+
+    // ---------------------------------------------------------------- 第 6 级：属性插值
+
+    logic                    ip_s_ready;
+    logic                    ip_valid, ip_ready;
+    logic [NCH*AW32-1:0]     ip_val;
+    logic [TAG_RW-1:0]       ip_tag;
+
+    sru_quad_interp #(.TW(TAG_RW), .EW(EW), .NCH(NCH), .AW(AW32)) u_interp (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (sr1_m_valid),
         .s_ready (ip_s_ready),
-        .s_tag   (rt_tag),
-        .s_t1    (rt_t1),
-        .s_s1    (rt_s1),
-        .s_s2    (rt_s2),
-        .s_e01   (rt_e01),
-        .s_e12   (rt_e12),
-        .s_e23   (rt_e23),
-        .s_e30   (rt_e30),
-        .s_ed    (rt_ed),
-        .s_attr  (rt_tag[ATTR_W-1:0]),
+        .s_tag   (s1_tag),
+        .s_t1    (sr1_m_data[S1_T1]),
+        .s_s1    (s1_s1),
+        .s_s2    (s1_s2),
+        .s_e01   (s1_e01),
+        .s_e12   (s1_e12),
+        .s_e23   (s1_e23),
+        .s_e30   (s1_e30),
+        .s_ed    (s1_ed),
+        .s_attr  (s1_tag[ATTR_W-1:0]),
         .m_valid (ip_valid),
         .m_ready (ip_ready),
         .m_tag   (ip_tag),
         .m_val   (ip_val)
     );
 
-    // px / py 延迟线：与插值流水线同一个使能（插值单元的 s_ready），第 LAT 级与 m_valid 同拍。
-    // 输入 valid 用过滤后的 flt_valid：被丢掉的片段不许推动延迟线。
+    assign sr1_m_ready = ip_s_ready;
+
+    // px / py 延迟线：与插值流水线同一个使能（插值单元的 s_ready），第 LAT 级与 m_valid
+    // 同拍。输入来自 sr1 的输出（多路过滤之后），被吃掉的片段不推动延迟线。
     logic                    dly_valid [LAT];
     logic [11:0]             dly_px    [LAT];
     logic [11:0]             dly_py    [LAT];
@@ -302,9 +410,9 @@ module sru_fill_lane #(
                 dly_py[i]    <= 12'd0;
             end
         end else if (ip_s_ready) begin
-            dly_valid[0] <= flt_valid;
-            dly_px[0]    <= rt_px;
-            dly_py[0]    <= rt_py;
+            dly_valid[0] <= sr1_m_valid;
+            dly_px[0]    <= s1_px;
+            dly_py[0]    <= s1_py;
             for (int i = 1; i < LAT; i++) begin
                 dly_valid[i] <= dly_valid[i-1];
                 dly_px[i]    <= dly_px[i-1];
@@ -323,6 +431,31 @@ module sru_fill_lane #(
     end
     // synthesis translate_on
 
+    // ---------------------------------------------------------------- sr2：插值输出
+
+    assign sr2_s_data[S2_VAL +: NCH*AW32] = ip_val;
+    assign sr2_s_data[S2_PX  +: 12]       = dly_px[LAT-1];
+    assign sr2_s_data[S2_PY  +: 12]       = dly_py[LAT-1];
+    assign sr2_s_data[S2_TAG +: TAG_RW]   = ip_tag;
+
+    sru_stream_reg #(.W(SR2_W)) u_sr2 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (ip_valid),
+        .s_ready (sr2_s_ready),
+        .s_data  (sr2_s_data),
+        .m_valid (sr2_m_valid),
+        .m_ready (sr2_m_ready),
+        .m_data  (sr2_m_data)
+    );
+
+    assign ip_ready = sr2_s_ready;
+
+    wire logic [NCH*AW32-1:0]  q2_val = sr2_m_data[S2_VAL +: NCH*AW32];
+    wire logic [11:0]          q2_px  = sr2_m_data[S2_PX +: 12];
+    wire logic [11:0]          q2_py  = sr2_m_data[S2_PY +: 12];
+    wire logic [TAG_RW-1:0]    q2_tag = sr2_m_data[S2_TAG +: TAG_RW];
+
     // ---------------------------------------------------------------- 片段后处理：u8 / v8
     // 金模型 `fill._pack_frame`：u8 = clip((u * 256 + 2^15) >> 16, 0, 255)，v8 同理。
     // u、v 是插值结果（32 位有符号），乘积与舍入项用 41 位有符号算，右移是算术右移。
@@ -337,8 +470,8 @@ module sru_fill_lane #(
         end
     endfunction
 
-    wire logic signed [31:0] ip_u = $signed(ip_val[1*AW32 +: AW32]);
-    wire logic signed [31:0] ip_v = $signed(ip_val[2*AW32 +: AW32]);
+    wire logic signed [31:0] ip_u = $signed(q2_val[1*AW32 +: AW32]);
+    wire logic signed [31:0] ip_v = $signed(q2_val[2*AW32 +: AW32]);
 
     wire logic signed [40:0] u8_pre = ({{9{ip_u[31]}}, ip_u} * 41'sd256 + 41'sd32768) >>> 16;
     wire logic signed [40:0] v8_pre = ({{9{ip_v[31]}}, ip_v} * 41'sd256 + 41'sd32768) >>> 16;
@@ -347,12 +480,12 @@ module sru_fill_lane #(
     wire logic [7:0] ip_v8 = clip8(v8_pre);
 
     wire logic [15:0] ip_low16  = {ip_u8, ip_v8};
-    wire logic [27:0] ip_depth  = ip_val[DW-1:0];
-    wire logic [13:0] ip_pid    = ip_tag[ATTR_W +: 14];
+    wire logic [27:0] ip_depth  = q2_val[DW-1:0];
+    wire logic [13:0] ip_pid    = q2_tag[ATTR_W +: 14];
 
-    wire logic signed [31:0] ip_nx = $signed(ip_val[3*AW32 +: AW32]);
-    wire logic signed [31:0] ip_ny = $signed(ip_val[4*AW32 +: AW32]);
-    wire logic signed [31:0] ip_nz = $signed(ip_val[5*AW32 +: AW32]);
+    wire logic signed [31:0] ip_nx = $signed(q2_val[3*AW32 +: AW32]);
+    wire logic signed [31:0] ip_ny = $signed(q2_val[4*AW32 +: AW32]);
+    wire logic signed [31:0] ip_nz = $signed(q2_val[5*AW32 +: AW32]);
 
     // ---------------------------------------------------------------- 第 7 级：片段法线归一化
 
@@ -360,8 +493,8 @@ module sru_fill_lane #(
     assign nz_s_tag[NZ_LOW16_LSB +: 16] = ip_low16;
     assign nz_s_tag[NZ_DEPTH_LSB +: 28] = ip_depth;
     assign nz_s_tag[NZ_PID_LSB   +: 14] = ip_pid;
-    assign nz_s_tag[NZ_PX_LSB    +: 12] = dly_px[LAT-1];
-    assign nz_s_tag[NZ_PY_LSB    +: 12] = dly_py[LAT-1];
+    assign nz_s_tag[NZ_PX_LSB    +: 12] = q2_px;
+    assign nz_s_tag[NZ_PY_LSB    +: 12] = q2_py;
 
     logic                    nz_valid, nz_s_ready, nz_m_ready;
     logic [NZ_TAG_W-1:0]     nz_tag;
@@ -373,7 +506,7 @@ module sru_fill_lane #(
         .lut_we    (rlut_we),
         .lut_addr  (rlut_addr),
         .lut_wdata (rlut_wdata),
-        .s_valid   (ip_valid),
+        .s_valid   (sr2_m_valid),
         .s_ready   (nz_s_ready),
         .s_tag     (nz_s_tag),
         .s_vec     ({ip_nz, ip_ny, ip_nx}),
@@ -383,14 +516,35 @@ module sru_fill_lane #(
         .m_n       (nz_n)
     );
 
-    assign ip_ready = nz_s_ready;
+    assign sr2_m_ready = nz_s_ready;
+
+    // ---------------------------------------------------------------- sr3：归一化输出
+
+    assign sr3_s_data[S3_N   +: 3*16] = nz_n;
+    assign sr3_s_data[S3_TAG +: NZ_TAG_W] = nz_tag;
+
+    sru_stream_reg #(.W(SR3_W)) u_sr3 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (nz_valid),
+        .s_ready (sr3_s_ready),
+        .s_data  (sr3_s_data),
+        .m_valid (sr3_m_valid),
+        .m_ready (sr3_m_ready),
+        .m_data  (sr3_m_data)
+    );
+
+    assign nz_m_ready = sr3_s_ready;
+
+    wire logic [3*16-1:0]      q3_n   = sr3_m_data[S3_N +: 3*16];
+    wire logic [NZ_TAG_W-1:0]  q3_tag = sr3_m_data[S3_TAG +: NZ_TAG_W];
 
     // ---------------------------------------------------------------- 第 8 级：G-buffer 打包
 
     wire logic [PK_TAG_W-1:0] pk_s_tag;
-    assign pk_s_tag[PK_PID_LSB +: 14] = nz_tag[NZ_PID_LSB +: 14];
-    assign pk_s_tag[PK_PX_LSB  +: 12] = nz_tag[NZ_PX_LSB  +: 12];
-    assign pk_s_tag[PK_PY_LSB  +: 12] = nz_tag[NZ_PY_LSB  +: 12];
+    assign pk_s_tag[PK_PID_LSB +: 14] = q3_tag[NZ_PID_LSB +: 14];
+    assign pk_s_tag[PK_PX_LSB  +: 12] = q3_tag[NZ_PX_LSB  +: 12];
+    assign pk_s_tag[PK_PY_LSB  +: 12] = q3_tag[NZ_PY_LSB  +: 12];
 
     logic                    pk_valid, pk_s_ready, pk_m_ready;
     logic [PK_TAG_W-1:0]     pk_tag;
@@ -403,13 +557,13 @@ module sru_fill_lane #(
         .lut_we    (lut_we),
         .lut_addr  (lut_addr),
         .lut_wdata (lut_wdata),
-        .s_valid   (nz_valid),
+        .s_valid   (sr3_m_valid),
         .s_ready   (pk_s_ready),
         .s_tag     (pk_s_tag),
-        .s_depth   (nz_tag[NZ_DEPTH_LSB +: 28]),
-        .s_n       ({nz_n[32 +: 16], nz_n[16 +: 16], nz_n[0 +: 16]}),
-        .s_patch   (nz_tag[NZ_PID_LSB +: 14]),
-        .s_low16   (nz_tag[NZ_LOW16_LSB +: 16]),
+        .s_depth   (q3_tag[NZ_DEPTH_LSB +: 28]),
+        .s_n       ({q3_n[32 +: 16], q3_n[16 +: 16], q3_n[0 +: 16]}),
+        .s_patch   (q3_tag[NZ_PID_LSB +: 14]),
+        .s_low16   (q3_tag[NZ_LOW16_LSB +: 16]),
         .m_valid   (pk_valid),
         .m_ready   (pk_m_ready),
         .m_tag     (pk_tag),
@@ -417,43 +571,54 @@ module sru_fill_lane #(
         .m_word    (pk_word)
     );
 
-    assign nz_m_ready = pk_s_ready;
+    assign sr3_m_ready = pk_s_ready;
 
-    // ---------------------------------------------------------------- 第 9 级：字地址与 z-buffer
+    // ---------------------------------------------------------------- sr4：打包输出
 
-    logic             zb_s_ready;
-    logic             frag_valid;
-    logic [LAW-1:0]   frag_addr;
-    logic [DW-1:0]    frag_depth;
-    logic [63:0]      frag_payload;
-    logic [11:0]      frag_px;
-    logic [11:0]      frag_py;
+    assign sr4_s_data[S4_TAG +: PK_TAG_W] = pk_tag;
+    assign sr4_s_data[S4_DEP +: 28]       = pk_depth;
+    assign sr4_s_data[S4_WRD +: 64]       = pk_word;
 
-    // LANES = 1：addr = py * cam_width + px（12x12 乘法，结果不超过 2^20），与拆分前相同。
-    // LANES > 1：addr = sru_lane_map 的路内地址（片段已经过滤过，lane 一定等于 LANE）。
-    // 用标签里的像素坐标（与深度 / 字同一拍），再和它们一起打一拍。
-    //
-    // 片段颜色级：cfg_color_en = 1 时打包后的片段先过 sru_frag_color，否则直通（逐拍与没有它时相同）。
-    wire logic frag_free = !frag_valid || zb_s_ready;
-    logic                 fc_s_ready, fc_valid, fc_busy;
-    logic [63:0]          fc_word;
+    sru_stream_reg #(.W(SR4_W)) u_sr4 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (pk_valid),
+        .s_ready (sr4_s_ready),
+        .s_data  (sr4_s_data),
+        .m_valid (sr4_m_valid),
+        .m_ready (sr4_m_ready),
+        .m_data  (sr4_m_data)
+    );
+
+    assign pk_m_ready = sr4_s_ready;
+
+    wire logic [PK_TAG_W-1:0]  q4_tag   = sr4_m_data[S4_TAG +: PK_TAG_W];
+    wire logic [27:0]          q4_depth = sr4_m_data[S4_DEP +: 28];
+    wire logic [63:0]          q4_word  = sr4_m_data[S4_WRD +: 64];
+
+    // ---------------------------------------------------------------- 第 9 级：片段颜色
+    // cfg_color_en = 1 时把字的低 16 位换成颜色贴图上采样出的 RGB565；0 时走模块内部的
+    // 旁路寄存器。两种模式都经过 sr4 → 颜色 → sr5，后面的握手不变。
+
+    logic                   fc_s_ready, fc_valid, fc_busy;
+    logic [63:0]            fc_word;
     logic [PK_TAG_W+28-1:0] fc_user;
 
     sru_frag_color #(.UW(PK_TAG_W + 28)) u_color (
         .clk          (clk),
         .rst          (rst),
-        .cfg_color_en (1'b1),
+        .cfg_color_en (cfg_color_en),
         .cfg_tex_base (cfg_tex_base),
         .cfg_dir_words(cfg_dir_words),
         .cfg_bnd_base (cfg_bnd_base),
         .frame_start  (start_clear),
-        .s_valid      (pk_valid && cfg_color_en),
+        .s_valid      (sr4_m_valid),
         .s_ready      (fc_s_ready),
-        .s_pid        (pk_tag[PK_PID_LSB +: 14]),
-        .s_word       (pk_word),
-        .s_user       ({pk_tag, pk_depth}),
+        .s_pid        (q4_tag[PK_PID_LSB +: 14]),
+        .s_word       (q4_word),
+        .s_user       ({q4_tag, q4_depth}),
         .m_valid      (fc_valid),
-        .m_ready      (frag_free),
+        .m_ready      (sr5_s_ready),
         .m_word       (fc_word),
         .m_user       (fc_user),
         .rd_cmd_valid (rd_cmd_valid),
@@ -469,45 +634,70 @@ module sru_fill_lane #(
         .st_wait      (st_color_wait)
     );
 
-    wire logic                q_valid = cfg_color_en ? fc_valid : pk_valid;
-    wire logic [PK_TAG_W-1:0] q_tag   = cfg_color_en ? fc_user[28 +: PK_TAG_W] : pk_tag;
-    wire logic [27:0]         q_depth = cfg_color_en ? fc_user[27:0] : pk_depth;
-    wire logic [63:0]         q_word  = cfg_color_en ? fc_word : pk_word;
+    assign sr4_m_ready = fc_s_ready;
 
-    wire logic [11:0] pk_px = q_tag[PK_PX_LSB +: 12];
-    wire logic [11:0] pk_py = q_tag[PK_PY_LSB +: 12];
+    // ---------------------------------------------------------------- sr5：颜色输出与字地址
+
+    wire logic [PK_TAG_W-1:0]   q_tag   = fc_user[28 +: PK_TAG_W];
+    wire logic [27:0]           q_depth = fc_user[27:0];
+    wire logic [63:0]           q_word  = fc_word;
+
+    wire logic [11:0] q_px = q_tag[PK_PX_LSB +: 12];
+    wire logic [11:0] q_py = q_tag[PK_PY_LSB +: 12];
     logic [LAW-1:0] frag_addr_w;
 
     generate
         if (LANES == 1) begin : g_addr_single
-            assign frag_addr_w = LAW'(24'(pk_py) * 24'(cam_width)
-                                      + 24'(pk_px));
+            assign frag_addr_w = LAW'(24'(q_py) * 24'(cam_width)
+                                      + 24'(q_px));
         end else begin : g_addr_multi
             logic [1:0]     frag_lane_unused;
 
             sru_lane_map #(.W(W), .H(H), .TLOG(TLOG), .LANES(LANES)) u_addr_map (
-                .x    (pk_px[9:0]),
-                .y    (pk_py[9:0]),
+                .x    (q_px[9:0]),
+                .y    (q_py[9:0]),
                 .lane (frag_lane_unused),
                 .addr (frag_addr_w)
             );
         end
     endgenerate
 
-    assign pk_m_ready = cfg_color_en ? fc_s_ready : frag_free;
+    assign sr5_s_data[S5_TAG  +: PK_TAG_W] = q_tag;
+    assign sr5_s_data[S5_DEP  +: 28]       = q_depth;
+    assign sr5_s_data[S5_WRD  +: 64]       = q_word;
+    assign sr5_s_data[S5_ADDR +: LAW]      = frag_addr_w;
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            frag_valid <= 1'b0;
-        end else if (frag_free) begin
-            frag_valid   <= q_valid;
-            frag_addr    <= frag_addr_w;
-            frag_depth   <= q_depth;               // 插值深度的低 28 位
-            frag_payload <= q_word;
-            frag_px      <= pk_px;
-            frag_py      <= pk_py;
-        end
-    end
+    sru_stream_reg #(.W(SR5_W)) u_sr5 (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (fc_valid),
+        .s_ready (sr5_s_ready),
+        .s_data  (sr5_s_data),
+        .m_valid (sr5_m_valid),
+        .m_ready (sr5_m_ready),
+        .m_data  (sr5_m_data)
+    );
+
+    wire logic [PK_TAG_W-1:0]  f_tag  = sr5_m_data[S5_TAG +: PK_TAG_W];
+    wire logic [27:0]          f_depth = sr5_m_data[S5_DEP +: 28];
+    wire logic [63:0]          f_word  = sr5_m_data[S5_WRD +: 64];
+
+    logic             zb_s_ready;
+    logic             frag_valid;
+    logic [LAW-1:0]   frag_addr;
+    logic [DW-1:0]    frag_depth;
+    logic [63:0]      frag_payload;
+    logic [11:0]      frag_px;
+    logic [11:0]      frag_py;
+
+    assign frag_valid   = sr5_m_valid;
+    assign frag_addr    = sr5_m_data[S5_ADDR +: LAW];
+    assign frag_depth   = DW'(f_depth);
+    assign frag_payload = f_word;
+    assign frag_px      = f_tag[PK_PX_LSB +: 12];
+    assign frag_py      = f_tag[PK_PY_LSB +: 12];
+
+    // ---------------------------------------------------------------- z-buffer
 
     // z-buffer 的写入被接受事件送进 Hi-Z 块表；s_user 带像素的 (x, y)（各 10 位）。
     wire logic [19:0] acc_user;
@@ -554,6 +744,7 @@ module sru_fill_lane #(
         .d_rdata     (gd_rdata)
     );
 
+    assign sr5_m_ready = zb_s_ready;
     assign acc_x = acc_user[9:0];
     assign acc_y = acc_user[19:10];
 
@@ -599,9 +790,9 @@ module sru_fill_lane #(
         end
     end
 
-    assign busy = rt_valid | ip_valid
-                | nz_valid | pk_valid | frag_valid
-                | (cfg_color_en & (fc_valid | fc_busy))
+    assign busy = rt_valid | sr1_m_valid | sr2_m_valid | sr3_m_valid
+                | sr4_m_valid | sr5_m_valid | fc_valid | fc_busy
+                | ip_valid | nz_valid | pk_valid
                 | !rt_s_ready | m_valid | zbuf_busy;
 
 endmodule

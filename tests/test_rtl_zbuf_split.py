@@ -36,8 +36,8 @@ SMALL_EMPTY = 8
 def _export(name: str, n: int = 0, seed: int = 1):
     ins, exps = CASES[name].export({"n": n, "seed": seed})
     assert [s.arg for s in ins] == ["in"]
-    assert [s.arg for s in exps] == ["out"]
-    return ins[0], exps[0]
+    assert [s.arg for s in exps][0] == "out"
+    return ins[0], exps[0], exps[1:]
 
 
 # --------------------------------------------------------------------------- 用例与导出
@@ -63,7 +63,8 @@ def test_zbuf_split_case_registration():
 
 def test_zbuf_split_small_export_shape_and_ties():
     """n = 3000：64 条输出、8 个空像素，并列比例满足要求。"""
-    stream_in, stream_out = _export("zbuf_split_small", 3000, 1)
+    stream_in, stream_out, extra = _export("zbuf_split_small", 3000, 1)
+    assert [s.arg for s in extra] == ["stat"]
     assert [f.name for f in stream_in.fields] == ["addr", "depth", "payload"]
     assert [f.name for f in stream_out.fields] == ["addr", "filled", "depth", "payload"]
     assert stream_in.mode == "ordered"
@@ -100,6 +101,38 @@ def test_zbuf_split_small_export_shape_and_ties():
     assert stats["same_key_diff"] > stats["same_depth"] // 2
     # 少量整个载荷相同。
     assert 0 < stats["identical"] < n // 20
+
+    # 统计流（一条记录）：按输入顺序独立数一遍，与导出值逐项相同。
+    stat = extra[0]
+    assert [f.name for f in stat.fields] == ["writes", "ties", "firsts"]
+    cur: dict[int, tuple[int, int]] = {}
+    writes = ties = firsts = 0
+    for a, d, p in zip(addr.tolist(), depth.tolist(), payload.tolist()):
+        if a not in cur:
+            cur[a] = (d, p)
+            writes += 1
+            firsts += 1
+            continue
+        cd, cp = cur[a]
+        if d < cd:
+            cur[a] = (d, p)
+            writes += 1
+        elif d == cd:
+            k = (p >> 40) & 0xFF
+            ck = (cp >> 40) & 0xFF
+            if k < ck:
+                cur[a] = (d, p)
+                writes += 1
+            elif k == ck:
+                ties += 1
+                if p < cp:
+                    cur[a] = (d, p)
+                    writes += 1
+    assert int(stat.columns["writes"][0]) == writes
+    assert int(stat.columns["ties"][0]) == ties
+    assert int(stat.columns["firsts"][0]) == firsts
+    assert firsts == SMALL_NPIX - SMALL_EMPTY
+    assert ties > 0 and firsts <= writes <= n
 
 
 # --------------------------------------------------------------------------- 需要 Questa

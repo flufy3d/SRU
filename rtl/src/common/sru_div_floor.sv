@@ -7,9 +7,12 @@
 //
 // 算法：对 |num| 做无符号的恢复余数长除法，从最高位起每位「余数左移一位、并入被除数的
 // 下一位、试减」，共 NW 位；每级寄存器之间做 BITS_PER_STAGE 位商（NW 必须是它的倍数，
-// 默认 64 / 4 = 16 级）。每级内部是 BITS_PER_STAGE 次逐位试减，没有除法器：
+// 默认 1 位 = NW 级，64 位就是 64 级）。每级内部是 BITS_PER_STAGE 次逐位试减，没有除法器：
 //   rem < den <= 2^DW - 1，t = rem*2 + bit 最大 2^DW+1 - 3，用 DW+1 位表示；
 //   t >= den 时 t - den < den，仍在 DW 位以内。
+// 2026-11-22 起默认每级一位：这块器件两个寄存器之间只放得下一层宽运算（一次减法 + 选择），
+// 每级多试减一次就超。插值单元（NW = 64）延迟从 18 拍变成 66 拍，深度排序（NW = 36）
+// 从 11 拍变成 38 拍；两处的调用方都已按新延迟改好。
 //
 // 最后一级换回有符号的向下取整（余数 rem 满足 0 <= rem < den）：
 //   num >= 0：quo = Q
@@ -20,8 +23,8 @@
 // 余数是 DW 位无符号；tag 是 TW 位无符号。
 //
 // 流水线：输入捕获 1 级 + 长除法 NST 级 + 符号修正与输出 1 级，共 NST + 2 级
-// （默认参数 18 拍延迟），II = 1，级间用全局使能 adv = !m_valid || m_ready 一起前进
-// （模块内部没有反压）。每级只读上一级的**寄存器**，级间组合路径只有 BITS_PER_STAGE 次
+// （默认参数 NW = 64、每级 1 位时 66 拍延迟），II = 1，级间用全局使能 adv = !m_valid || m_ready
+// 一起前进（模块内部没有反压）。每级只读上一级的**寄存器**，级间组合路径只有 BITS_PER_STAGE 次
 // 逐位试减。
 //
 // s_den == 0 不在契约里（调用方保证不会出现），但为了不产生 X，按 1 处理。
@@ -32,7 +35,7 @@ module sru_div_floor #(
     parameter int NW = 64,                    // 被除数位宽（有符号）
     parameter int DW = 32,                    // 除数位宽（无符号，> 0）
     parameter int TW = 32,
-    parameter int BITS_PER_STAGE = 4          // 每级寄存器之间做几位商（NW 必须是它的倍数）
+    parameter int BITS_PER_STAGE = 1          // 每级寄存器之间做几位商（NW 必须是它的倍数）
 ) (
     input  wire logic                 clk,
     input  wire logic                 rst,
@@ -47,7 +50,7 @@ module sru_div_floor #(
     output logic signed [NW-1:0]      m_quo      // floor(s_num / s_den)
 );
 
-    localparam int NST = NW / BITS_PER_STAGE;   // 长除法的级数（默认 16）
+    localparam int NST = NW / BITS_PER_STAGE;   // 长除法的级数（默认 NW 级）
 
     // ---------------------------------------------------------------- 输入捕获之前
 

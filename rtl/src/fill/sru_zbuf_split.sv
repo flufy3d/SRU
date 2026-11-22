@@ -18,38 +18,49 @@
 // 存储器：一块 NPIX x (1 + DW + KW) 位的片上存储器，按 Intel 推荐模板写成简单的
 // 双口（一个同步写口、一个同步读口，读延迟 2 拍 = 地址寄存器 ra_q + 数据寄存器
 // rd_q，没有初值、不写 initial、不写 $readmemh）。不依赖器件读写同址行为：
-// 与 sru_zbuf 一样用两级前递覆盖还没落盘的赢家。
+// 用两级前递（写级 + 影子）覆盖还没落盘的赢家。
 //
-// 片段流水线（II = 1，没有并列且 DDR 不反压时每拍收一个片段）：
-//   第 t   拍：握手，ra_q <= 本片段地址，片段进 S1；
-//   第 t+1 拍：S1；
-//   第 t+2 拍：S2，rd_q 是本片段的存储器旧值，与前递值比较，定出 赢 / 输 / 并列；
-//   第 t+3 拍：S3，赢家的 (有效位, 深度, 键) 写片上存储器，同时把 (地址, 载荷)
+// 片段流水线（II = 1，没有并列且 DDR 不反压时每拍收一个片段）。为把
+// 「读数据 → 前递选择 → 比较」拆成两拍，流水线比旧版多一级：
+//   第 t   拍：握手，ra_q <= 本片段地址，片段进 P1；
+//   第 t+1 拍：P1（纯寄存器，等存储器读数据）；
+//   第 t+2 拍：P2，rd_q 是本片段的存储器旧值；用写级（P4）与影子做前递选择，
+//              把选出的当前值 (有效位, 深度, 键) 打进 P3；
+//   第 t+3 拍：P3，前递里最年轻的那一个（上一片段，正在 P4）在这里补选一次，
+//              然后与片段自己的（深度, 键）比较，结果（赢 / 输 / 并列）进寄存器；
+//   第 t+4 拍：P4，赢家的 (有效位, 深度, 键) 写片上存储器，同时把 (地址, 载荷)
 //              推进 DDR 写 FIFO，并给出 acc_* 事件。
-// 比较只在 S2 做一层：28 位无符号深度比较 + 8 位键比较，结果进寄存器。要写回
-// 的数据就是本片段自己的深度和键，不需要再选一次 28–36 位的值。前递用地址相等
-// 选 28+8 位，地址相等是窄比较；64 位载荷的比较单独在 ST_TIE_CMP2 占一拍。
+// 两个寄存器之间只剩：P2 的两级 2 选 1（36 位）+ 19 位地址相等；P3 的一级
+// 2 选 1（36 位）+ 28 位深度比较 + 8 位键比较。前递选择与比较不再在同一拍。
+// 前递共三级（写级 P4、影子、P3 的上一片段补选），每一级的选择条件都来自寄存器。
 // 没有乘法器。
 //
-// 前递（2 级，与 sru_zbuf 相同）：
-//   第 t+2 拍比较时，rd_q 只包含第 t+3 拍以前已经落盘的写入（≤ t-3 的片段）。
-//   还没进存储器的只有 S3 里第 t-1 个片段（本拍末尾才写回）和影子寄存器里第 t-2
-//   个片段（刚在同一个沿写入）。影子只在 S3 的片段赢了时更新，存的是该片段的
-//   (深度, 键)；输了的片段不更新影子，因为没写存储器，更早的赢家与 rd_q 一致。
+// 前递（3 级）：
+//   第 t+2 拍选择时，rd_q 只包含第 t+2 拍以前已经落盘的写入（≤ t-4 的片段）。
+//   还没进存储器的有 P4 里的第 t-2 个、影子里的第 t-3 个，以及 P3 里第 t-1 个。
+//   前两个在 P2 选（写级与影子）；第 t-1 个在 P3 与片段自己的比较之前补选。
+//   影子里是最近一次真正写存储器的赢家，只在 P4 真的赢时更新；本单元进入
+//   清空 / 读出 / 并列回读时清掉，避免并列回读直接写 DDR 之后影子比存储器的值旧。
 //
 // 并列的处理（冻结 + 重放）：
-//   S2 发现（深度, 键）与当前值完全相等时：
-//     - 把并列片段搬进 tie_* 寄存器，把它后面已经在 S1 里的那一个片段搬进重放
-//       寄存器 rp_*（并列那一拍 s_ready 组合拉低，所以后面不会有新的握手进来），
-//       清掉 S1 / S2 / 影子；
+//   P3 发现（深度, 键）与当前值完全相等时（tie_now）：
+//     - 把并列片段搬进 tie_* 寄存器；
+//     - 这一拍上游还在握手（s_ready 是寄存器，下一拍才拉低），所以在途的还有
+//       P2、P1 各一个，以及本拍刚握手进来的一个，共 3 个：按顺序搬进 3 项重放
+//       队列 rq_*；
+//     - 清掉 P1..P4 与影子；P4 里更早的那个片段（输赢已定）照常在同一个沿写盘；
 //     - 等 S3 的写落盘、DDR 写 FIFO 全部被 DDR 口收下（这时同一个口上先握手的
 //       写对后握手的读可见，所以回读一定看到该像素的最新载荷）；
 //     - 发一条 DDR 读命令，取回 512 位字，按 addr[2:0] 选出旧载荷，单独一拍比较；
 //     - 新的严格小就写片上（深度、键不变也照写）并推一条 DDR 写命令、发 acc 事件；
 //       否则什么都不写；
-//     - 回到空闲，把 rp_* 里的片段重新送进流水线（重新读片上存储器），然后才放开
-//       上游。重放期间 s_ready = 0，所以冻结后再继续时流水线里没有用旧值比较的
-//       片段；连续几拍写同一像素、中间夹着并列也正确。
+//     - 回到空闲，把重放队列里的片段按原顺序每拍一个重新送进流水线（重新读片上
+//       存储器），队列空之前 s_ready = 0；所以冻结后再继续时流水线里没有用旧值
+//       比较的片段；连续几拍写同一像素、中间夹着并列也正确。
+//   重放队列深度 3 的依据：并列在 P3 发现，s_ready 是寄存器，所以并列拍之后
+//   上游最多再握手一个；P2 / P1 / 本拍握手正好 3 个。重放期间队列先于第一个
+//   重放片段走到 P3 排空（3 项、每拍注入一个，第一次到 P3 是注入后第 3 拍），
+//   所以重放途中再遇到并列时队列一定是空的，不会丢片段（仿真断言核对）。
 //   并列回读期间 busy = 1，start_clear / start_dump 不接收。
 //
 // DDR 口（核心时钟，命令口 + 读数据口）：
@@ -57,9 +68,10 @@
 //   8 字节里（低地址在低位）。写一个像素 = 一条 d_write = 1 的命令，d_be 只有
 //   对应那 8 个字节为 1；读 = d_write = 0，读整个字。d_addr = cfg_base + (addr >> 3)。
 //   读数据不能反压，按读命令的顺序返回；同一口上命令按握手顺序生效。
-//   写命令经 WQ 深的同步 FIFO 送出；s_ready 的快满判据是
-//   wf_count + inflight + 1 <= WQ，inflight 是流水线里还没到 S3 的片段数，
-//   所以最多再冒出 inflight+1 条写命令也不会溢出。FIFO 真的溢出时由仿真断言抓。
+//   写命令经 WQ 深的同步 FIFO 送出。s_ready 是寄存器输出，快满判据用寄存器里的
+//   wf_count 与「在途片段数」（P1..P4 + 重放队列 + 待裁决的并列片段）提前算：
+//   要求 wf_count + inflight + 本拍握手数 + 1 <= WQ（+1 给下一拍可能新收的一条）。
+//   在途最多 4 + 3 + 1 = 8 个，所以最坏情况下 FIFO 也不会溢出（仿真断言另抓真溢出）。
 //
 // 清空：start_clear 后等流水线排空（含 DDR 写 FIFO 排空），再逐地址写全 0
 //   （有效位 0），不碰 DDR；期间 s_ready = 0。
@@ -78,7 +90,7 @@
 //   也发一拍（在比较完整个载荷之后）。拍位置与 sru_zbuf 不同。
 //
 // 同步高有效复位；valid 拉高后保持到握手、数据不变；valid 不组合依赖 ready；
-// 不用乘法器。
+// s_ready 是寄存器输出；不用乘法器。
 
 module sru_zbuf_split #(
     parameter int AW   = 19,          // 像素地址位宽
@@ -141,6 +153,7 @@ module sru_zbuf_split #(
     localparam int NWORDS = (NPIX + 7) / 8;          // DDR 字数
     localparam int WW     = $clog2(NWORDS + 1);      // 字计数位宽
     localparam int OFD    = 16;                      // 读出输出 FIFO 深度（条）
+    localparam int RQD    = 3;                       // 重放队列深度（在途片段数）
 
     localparam logic [3:0] ST_IDLE     = 4'd0;
     localparam logic [3:0] ST_CLEAR    = 4'd1;
@@ -171,43 +184,58 @@ module sru_zbuf_split #(
     logic [AW-1:0]   wa;
     logic [MEMW-1:0] wd;
 
-    logic [AW-1:0]   frag_addr;
+    logic [AW-1:0]   ac_a;          // 本拍进流水线的片段（外部或重放队列）
+    logic [DW-1:0]   ac_d;
+    logic [KW-1:0]   ac_k;
+    logic [PW-1:0]   ac_p;
+    logic [UW-1:0]   ac_u;
     logic [AW-1:0]   dump_ra;
     logic            dump_issue;
     logic            rf_issue;
 
-    logic [3:0]      inflight;
     logic            accept;
-    logic            take_ext;
-    logic            pipe_empty;
+    logic            inj;           // 从重放队列注入
+    logic            take_ext;      // 从上游握手
+    logic            pipe_empty;    // 流水线（不含重放队列）空
+    logic            rq_empty;
     logic            rf_busy;
 
-    logic            v1, v2, v3;
-    logic [AW-1:0]   a1, a2, a3;
-    logic [DW-1:0]   d1, d2, d3;
-    logic [KW-1:0]   k1, k2, k3;
-    logic [PW-1:0]   p1, p2, p3;
-    logic [UW-1:0]   u1, u2, u3;
-    logic            w3;
-    logic            af3;
-    logic            fv2;
-    logic [AW-1:0]   fa2;
-    logic [DW-1:0]   fd2;
-    logic [KW-1:0]   fk2;
+    // P1..P4（P1 等读数据、P2 前递选择、P3 比较、P4 写）
+    logic            v1, v2, v3, v4;
+    logic [AW-1:0]   a1, a2, a3, a4;
+    logic [DW-1:0]   d1, d2, d3, d4;
+    logic [KW-1:0]   k1, k2, k3, k4;
+    logic [PW-1:0]   p1, p2, p3, p4;
+    logic [UW-1:0]   u1, u2, u3, u4;
+    logic            w4;            // P4 的片段赢了（写存储器的使能）
+    logic            af4;           // P4 的片段让空像素第一次被写
 
+    // P2 选出、P3 使用的当前值
+    logic            c3_f;
+    logic [DW-1:0]   c3_d;
+    logic [KW-1:0]   c3_k;
+
+    // 影子：最近一次真正写存储器的赢家（rd_q 还看不到它）
+    logic            sh_v;
+    logic [AW-1:0]   sh_a;
+    logic [DW-1:0]   sh_d;
+    logic [KW-1:0]   sh_k;
+
+    // 重放队列：rq_*[0] 最老
+    logic [RQD-1:0]  rq_v;
+    logic [AW-1:0]   rq_a [0:RQD-1];
+    logic [DW-1:0]   rq_d [0:RQD-1];
+    logic [KW-1:0]   rq_k [0:RQD-1];
+    logic [PW-1:0]   rq_p [0:RQD-1];
+    logic [UW-1:0]   rq_u [0:RQD-1];
+
+    // 并列片段
     logic            tie_v;
     logic [AW-1:0]   tie_a;
     logic [DW-1:0]   tie_d;
     logic [KW-1:0]   tie_k;
     logic [PW-1:0]   tie_p;
     logic [UW-1:0]   tie_u;
-
-    logic            rp_v;
-    logic [AW-1:0]   rp_a;
-    logic [DW-1:0]   rp_d;
-    logic [KW-1:0]   rp_k;
-    logic [PW-1:0]   rp_p;
-    logic [UW-1:0]   rp_u;
 
     logic [AW-1:0]   wf_a [0:WQ-1];
     logic [PW-1:0]   wf_p [0:WQ-1];
@@ -264,13 +292,16 @@ module sru_zbuf_split #(
     logic [DW-1:0]   of_depth_in;
     logic [PW-1:0]   of_payload_in;
 
-    logic            cur_filled;
-    logic [DW-1:0]   cur_d;
-    logic [KW-1:0]   cur_k;
-    logic            use_f1;
-    logic            use_f2;
+    // 前递选择与比较
+    logic            use_p4_2;      // P2 用 P4（写级）的值
+    logic            use_sh_2;      // P2 用影子的值
+    logic [MEMW-1:0] sel_cur;       // P2 选出的当前值
+    logic            use_prev;      // P3 用上一片段（P4）的值
+    logic            e3_f;          // P3 的当前值有效位
+    logic [DW-1:0]   e3_d;
+    logic [KW-1:0]   e3_k;
     logic            win;
-    logic            tie_go;
+    logic            tie_now;
 
     logic            cmd_wr;
     logic            cmd_tie;
@@ -278,6 +309,12 @@ module sru_zbuf_split #(
     logic            cmd_rd;
     logic [2:0]      wr_lane;
     logic [AW-1:0]   acc_addr;
+
+    // 在途片段数（可能产生写命令的片段）：P1..P4 + 重放队列 + 并列片段
+    logic [2:0]      pipe_cnt;
+    logic [2:0]      rq_cnt;
+    logic [3:0]      inflight;
+    logic            next_ready;
 
     // ---------------------------------------------------------------- 片上存储器
     always_ff @(posedge clk) begin
@@ -305,26 +342,50 @@ module sru_zbuf_split #(
         end else if (rf_issue) begin
             ra_sel = rd_addr;
         end else if (state == ST_IDLE) begin
-            ra_sel = frag_addr;
+            ra_sel = ac_a;
         end else begin
             ra_sel = ra_q;
         end
     end
 
     // ---------------------------------------------------------------- 组合判据
-    assign frag_addr = rp_v ? rp_a : s_addr;
-    assign rf_busy   = (rf_state != RF_IDLE);
-    assign wf_empty  = (wf_count == 0);
+    assign rq_empty = (rq_v == {RQD{1'b0}});
+    assign rf_busy  = (rf_state != RF_IDLE);
+    assign wf_empty = (wf_count == 0);
 
+    // 本拍的片段来源：重放队列优先（队列非空时 s_ready 为 0）。
+    assign inj      = (state == ST_IDLE) && rq_v[0];
     assign take_ext = s_valid && s_ready;
-    assign accept   = (state == ST_IDLE) && (rp_v || take_ext);
+    assign accept   = (state == ST_IDLE) && (inj || take_ext);
 
-    // FIFO 余量：在途片段每个最多冒一条写命令，再加本拍新收的一条。
-    assign s_ready = (state == ST_IDLE) && !rp_v && !rf_busy && !tie_go
-                     && ((wf_count + int'(inflight) + 1) <= WQ);
+    assign ac_a = inj ? rq_a[0] : s_addr;
+    assign ac_d = inj ? rq_d[0] : s_depth;
+    assign ac_k = inj ? rq_k[0] : s_payload[KMSB -: KW];
+    assign ac_p = inj ? rq_p[0] : s_payload;
+    assign ac_u = inj ? rq_u[0] : s_user;
 
-    assign pipe_empty = !v1 && !v2 && !v3 && wf_empty;
-    assign busy = (state != ST_IDLE) || !pipe_empty || rp_v;
+    assign pipe_cnt = 3'(v1) + 3'(v2) + 3'(v3) + 3'(v4);
+    assign rq_cnt   = 3'(rq_v[0]) + 3'(rq_v[1]) + 3'(rq_v[2]);
+    assign inflight = 4'(pipe_cnt) + 4'(rq_cnt) + 4'(tie_v);
+
+    // s_ready 是寄存器输出：本拍收不收由上一拍的判据决定。快满判据只用寄存器
+    // （wf_count、各 valid）算出，去掉在途片段可能冒出的写命令再加本拍的一条。
+    // 本拍已经握手的那一条还没有进 P1（下一拍才进），所以判据里要把它算上；
+    // 再加一留出下一拍的握手。tie_now 也要算进来：并列这一拍 s_ready 还是 1，
+    // 下一拍必须已经是 0，否则下一拍上游握手进来的片段会和重放队列的注入抢入口。
+    assign next_ready = (state == ST_IDLE) && !tie_now && rq_empty && !rf_busy
+                        && ((wf_count + int'(inflight) + int'(take_ext) + 1) <= WQ);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            s_ready <= 1'b1;
+        end else begin
+            s_ready <= next_ready;
+        end
+    end
+
+    assign pipe_empty = !v1 && !v2 && !v3 && !v4 && wf_empty;
+    assign busy = (state != ST_IDLE) || !pipe_empty || !rq_empty;
 
     assign of_full    = (of_count == OFD);
     assign of_advance = push_busy && !of_full;
@@ -336,42 +397,43 @@ module sru_zbuf_split #(
     logic clear_start_ok;
     logic dump_start_ok;
     assign clear_start_ok = (state == ST_IDLE) && start_clear && pipe_empty
-                            && !rp_v && !rf_busy;
+                            && rq_empty && !rf_busy;
     assign dump_start_ok  = (state == ST_IDLE) && start_dump && !start_clear
-                            && pipe_empty && !rp_v && !rf_busy
+                            && pipe_empty && rq_empty && !rf_busy
                             && (of_count == 0);
 
-    // 取当前值：存储器读数据，同地址的在途赢家优先（S3 优先于影子）。
+    // ---------------------------------------------------------------- P2：前递选择
+    // 写级（P4，本拍写盘）和影子（上一拍写盘、rd_q 还没看到）都只用寄存器。
     always_comb begin
-        cur_filled = rd_q[MEMW-1];
-        cur_d      = rd_q[KW +: DW];
-        cur_k      = rd_q[KW-1:0];
-        use_f1     = v3 && w3 && (a3 == a2);
-        use_f2     = !use_f1 && fv2 && (fa2 == a2);
-        if (use_f1) begin
-            cur_filled = 1'b1;
-            cur_d      = d3;
-            cur_k      = k3;
-        end else if (use_f2) begin
-            cur_filled = 1'b1;
-            cur_d      = fd2;
-            cur_k      = fk2;
+        use_p4_2 = v4 && w4 && (a4 == a2);
+        use_sh_2 = sh_v && (sh_a == a2) && !use_p4_2;
+        if (use_p4_2) begin
+            sel_cur = {1'b1, d4, k4};
+        end else if (use_sh_2) begin
+            sel_cur = {1'b1, sh_d, sh_k};
+        end else begin
+            sel_cur = rd_q;
         end
     end
 
-    // 一层比较：28 位深度（加 8 位键）比较，结果进寄存器；不选 28–36 位的值。
+    // ---------------------------------------------------------------- P3：补选与比较
+    // 上一片段（P4，本拍写盘）的赢位是寄存器；它比 P2 选出的值新，先补选一次。
     always_comb begin
-        win    = 1'b0;
-        tie_go = 1'b0;
-        if (v2) begin
-            if (!cur_filled) begin
+        use_prev = v4 && w4 && (a4 == a3);
+        e3_f     = c3_f || use_prev;
+        e3_d     = use_prev ? d4 : c3_d;
+        e3_k     = use_prev ? k4 : c3_k;
+        win      = 1'b0;
+        tie_now  = 1'b0;
+        if (v3) begin
+            if (!e3_f) begin
                 win = 1'b1;
-            end else if (d2 < cur_d) begin
+            end else if (d3 < e3_d) begin
                 win = 1'b1;
-            end else if ((d2 == cur_d) && (k2 < cur_k)) begin
+            end else if ((d3 == e3_d) && (k3 < e3_k)) begin
                 win = 1'b1;
-            end else if ((d2 == cur_d) && (k2 == cur_k)) begin
-                tie_go = 1'b1;
+            end else if ((d3 == e3_d) && (k3 == e3_k)) begin
+                tie_now = 1'b1;
             end
         end
     end
@@ -382,41 +444,43 @@ module sru_zbuf_split #(
             v1  <= 1'b0;
             v2  <= 1'b0;
             v3  <= 1'b0;
-            w3  <= 1'b0;
-            af3 <= 1'b0;
-            fv2 <= 1'b0;
-            inflight <= 4'd0;
+            v4  <= 1'b0;
+            w4  <= 1'b0;
+            af4 <= 1'b0;
+            sh_v <= 1'b0;
         end else begin
-            if (tie_go) begin
-                // 并列：S2 进 tie_*，S1 进 rp_*，S1 / S2 / 影子清掉。
+            if (tie_now) begin
+                // 并列：P1 / P2 与本拍握手进来的片段进重放队列，流水线清掉。
                 v1  <= 1'b0;
                 v2  <= 1'b0;
                 v3  <= 1'b0;
-                w3  <= 1'b0;
-                af3 <= 1'b0;
-                fv2 <= 1'b0;
+                v4  <= 1'b0;
+                w4  <= 1'b0;
+                af4 <= 1'b0;
+                sh_v <= 1'b0;
             end else begin
-                v1  <= accept;
-                v2  <= v1;
-                v3  <= v2;
-                w3  <= v2 && win;
-                af3 <= v2 && win && !cur_filled;
-                if (v3 && w3) begin
-                    fv2 <= 1'b1;
-                    fa2 <= a3;
-                    fd2 <= d3;
-                    fk2 <= k3;
+                v1 <= accept;
+                v2 <= v1;
+                v3 <= v2;
+                v4 <= v3;
+                w4  <= v3 && win;
+                af4 <= v3 && win && !e3_f;
+                if (v4 && w4) begin
+                    sh_v <= 1'b1;
+                    sh_a <= a4;
+                    sh_d <= d4;
+                    sh_k <= k4;
                 end
                 if (state != ST_IDLE) begin
-                    fv2 <= 1'b0;
+                    sh_v <= 1'b0;
                 end
             end
 
-            a1 <= frag_addr;
-            d1 <= rp_v ? rp_d : s_depth;
-            k1 <= rp_v ? rp_k : s_payload[KMSB -: KW];
-            p1 <= rp_v ? rp_p : s_payload;
-            u1 <= rp_v ? rp_u : s_user;
+            a1 <= ac_a;
+            d1 <= ac_d;
+            k1 <= ac_k;
+            p1 <= ac_p;
+            u1 <= ac_u;
 
             a2 <= a1;
             d2 <= d1;
@@ -430,10 +494,15 @@ module sru_zbuf_split #(
             p3 <= p2;
             u3 <= u2;
 
-            inflight <= inflight + (accept ? 4'd1 : 4'd0)
-                        - (v3 ? 4'd1 : 4'd0)
-                        - (tie_go ? 4'd1 : 4'd0)
-                        - ((tie_go && v1) ? 4'd1 : 4'd0);
+            a4 <= a3;
+            d4 <= d3;
+            k4 <= k3;
+            p4 <= p3;
+            u4 <= u3;
+
+            c3_f <= sel_cur[MEMW-1];
+            c3_d <= sel_cur[KW +: DW];
+            c3_k <= sel_cur[KW-1:0];
         end
     end
 
@@ -441,29 +510,37 @@ module sru_zbuf_split #(
     always_ff @(posedge clk) begin
         if (rst) begin
             tie_v <= 1'b0;
-            rp_v  <= 1'b0;
+            rq_v  <= '0;
         end else begin
-            if (tie_go) begin
+            if (tie_now) begin
                 tie_v <= 1'b1;
-                tie_a <= a2;
-                tie_d <= d2;
-                tie_k <= k2;
-                tie_p <= p2;
-                tie_u <= u2;
-                rp_v  <= v1;
-                if (v1) begin
-                    rp_a <= a1;
-                    rp_d <= d1;
-                    rp_k <= k1;
-                    rp_p <= p1;
-                    rp_u <= u1;
-                end
+                tie_a <= a3;
+                tie_d <= d3;
+                tie_k <= k3;
+                tie_p <= p3;
+                tie_u <= u3;
+                // 在途的三个：P2 最老、P1 次之、本拍刚握手的最年轻。
+                rq_v[0] <= v2;
+                rq_v[1] <= v1;
+                rq_v[2] <= accept;
+                rq_a[0] <= a2;  rq_d[0] <= d2;  rq_k[0] <= k2;
+                rq_p[0] <= p2;  rq_u[0] <= u2;
+                rq_a[1] <= a1;  rq_d[1] <= d1;  rq_k[1] <= k1;
+                rq_p[1] <= p1;  rq_u[1] <= u1;
+                rq_a[2] <= ac_a; rq_d[2] <= ac_d; rq_k[2] <= ac_k;
+                rq_p[2] <= ac_p; rq_u[2] <= ac_u;
             end else begin
                 if (state == ST_TIE_DEC) begin
                     tie_v <= 1'b0;
                 end
-                if (accept && rp_v) begin
-                    rp_v <= 1'b0;
+                if ((state == ST_IDLE) && !rq_empty) begin
+                    rq_v[0] <= rq_v[1];
+                    rq_v[1] <= rq_v[2];
+                    rq_v[2] <= 1'b0;
+                    rq_a[0] <= rq_a[1]; rq_d[0] <= rq_d[1]; rq_k[0] <= rq_k[1];
+                    rq_p[0] <= rq_p[1]; rq_u[0] <= rq_u[1];
+                    rq_a[1] <= rq_a[2]; rq_d[1] <= rq_d[2]; rq_k[1] <= rq_k[2];
+                    rq_p[1] <= rq_p[2]; rq_u[1] <= rq_u[2];
                 end
             end
         end
@@ -473,9 +550,9 @@ module sru_zbuf_split #(
     always_comb begin
         acc_valid = 1'b0;
         acc_first = 1'b0;
-        acc_depth = d3;
-        acc_user  = u3;
-        acc_addr  = a3;
+        acc_depth = d4;
+        acc_user  = u4;
+        acc_addr  = a4;
         if (state == ST_TIE_DEC) begin
             acc_valid = tie_win_q;
             acc_first = 1'b0;
@@ -483,13 +560,13 @@ module sru_zbuf_split #(
             acc_user  = tie_u;
             acc_addr  = tie_a;
         end else if (state == ST_IDLE) begin
-            acc_valid = v3 && w3;
-            acc_first = af3;
+            acc_valid = v4 && w4;
+            acc_first = af4;
         end
     end
 
     // ---------------------------------------------------------------- 片上写口
-    assign push_norm = v3 && w3;
+    assign push_norm = v4 && w4;
     assign push_tie  = (state == ST_TIE_DEC) && tie_win_q;
     assign push_wf   = push_norm || push_tie;
 
@@ -507,8 +584,8 @@ module sru_zbuf_split #(
             wd = {1'b1, tie_d, tie_k};
         end else if (push_norm) begin
             we = 1'b1;
-            wa = a3;
-            wd = {1'b1, d3, k3};
+            wa = a4;
+            wd = {1'b1, d4, k4};
         end
     end
 
@@ -520,8 +597,8 @@ module sru_zbuf_split #(
             wf_count <= 0;
         end else begin
             if (push_wf) begin
-                wf_a[wf_tail] <= push_tie ? tie_a : a3;
-                wf_p[wf_tail] <= push_tie ? tie_p : p3;
+                wf_a[wf_tail] <= push_tie ? tie_a : a4;
+                wf_p[wf_tail] <= push_tie ? tie_p : p4;
                 wf_tail <= (wf_tail == WQ - 1) ? 0 : wf_tail + 1;
             end
             if (wf_pop) begin
@@ -701,7 +778,7 @@ module sru_zbuf_split #(
     assign m_last    = m_valid && (of_addr[of_head] == AW'(NPIX - 1));
 
     // ---------------------------------------------------------------- 随机读口
-    assign rd_ready = (state == ST_IDLE) && pipe_empty && !rp_v && !rf_busy
+    assign rd_ready = (state == ST_IDLE) && pipe_empty && rq_empty && !rf_busy
                       && !start_clear && !start_dump;
     assign rf_issue = rd_valid && rd_ready;
 
@@ -781,7 +858,7 @@ module sru_zbuf_split #(
         end else begin
             case (state)
                 ST_IDLE: begin
-                    if (tie_go) begin
+                    if (tie_now) begin
                         state <= ST_TIE_WAIT;
                     end else if (clear_start_ok) begin
                         state      <= ST_CLEAR;
@@ -842,16 +919,24 @@ module sru_zbuf_split #(
                 $display("ZBUF_SPLIT_WF_OVF count=%0d depth=%0d", wf_count, WQ);
                 $fatal(1);
             end
-            if (inflight > 4'd3) begin
+            if (inflight > 4'd8) begin
                 $display("ZBUF_SPLIT_INFLIGHT n=%0d", inflight);
                 $fatal(1);
             end
-            if (tie_go && (state != ST_IDLE)) begin
+            if (tie_now && (state != ST_IDLE)) begin
                 $display("ZBUF_SPLIT_TIE_STATE state=%0d", state);
                 $fatal(1);
             end
             if (tie_v && (state == ST_IDLE)) begin
                 $display("ZBUF_SPLIT_TIE_IDLE");
+                $fatal(1);
+            end
+            if (tie_now && (rq_v != {RQD{1'b0}})) begin
+                $display("ZBUF_SPLIT_TIE_RQ_FULL v=%b", rq_v);
+                $fatal(1);
+            end
+            if ((state == ST_CLEAR) && !pipe_empty) begin
+                $display("ZBUF_SPLIT_CLEAR_BUSY");
                 $fatal(1);
             end
         end

@@ -10,7 +10,7 @@
 //   sru_quad_interp  重心权重插值（NCH = 3：深度、u、v）
 //   sru_zbuf         字地址 = py * cam_width + px，深度取插值结果的低 28 位，载荷 0
 //
-// 地址乘法单独一级寄存器：px / py 由一条 24 拍的延迟线跟着 sru_quad_interp 走
+// 地址乘法单独一级寄存器：px / py 由一条 72 拍的延迟线跟着 sru_quad_interp 走
 // （与 tb_quad_fill 相同），乘法结果与插值深度那一拍一起打一拍，再送 z-buffer。
 //
 // 所有模块自己带 valid/ready 握手；本模块只打包 / 拆包字段，没有算术（地址乘法除外）。
@@ -89,7 +89,7 @@ module sru_depth_pipe
     localparam int TAG_RW   = ATTR_W + 14;          // 398
 
     localparam int DW       = 28;                   // z-buffer 深度位宽
-    localparam int LAT      = 24;                   // sru_quad_interp 的固定延迟（R1..R6 + div 18）
+    localparam int LAT      = 72;                   // sru_quad_interp 的固定延迟（R1..R6 + div 66）
 
     // ---------------------------------------------------------------- 第 1 级：切分前端
 

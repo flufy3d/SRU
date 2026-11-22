@@ -130,7 +130,7 @@ module sru_depth_sort #(
     logic               k_feed;             // 这一拍 k_dmin 有效
     logic [AW:0]        k_out;
 
-    // 除法器（sru_div_floor 不许改，NW = 36 是 BITS_PER_STAGE = 4 的倍数）
+    // 除法器（sru_div_floor；NW = 36 用每级一位，延迟 38 拍，按输出计数，不依赖固定拍数）
     logic               dv_s_valid;
     logic               dv_s_ready;
     logic [31:0]        dv_tag_in;
@@ -141,7 +141,7 @@ module sru_depth_sort #(
     logic signed [35:0] dv_m_quo;
 
     sru_div_floor #(
-        .NW(NWD), .DW(32), .TW(32), .BITS_PER_STAGE(4)
+        .NW(NWD), .DW(32), .TW(32), .BITS_PER_STAGE(1)
     ) u_div (
         .clk     (clk),
         .rst     (rst),

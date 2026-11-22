@@ -4,7 +4,7 @@
 
 1. 纯 Python：`div_floor` 用例导出 `n = 2000` 条时条数正确，期望值与 Python 整数的
    `//` 逐条相同，并且负数且不整除、负数且整除、正数三类都出现。
-2. 纯 Python：照 RTL 的做法重算一遍（|num| 做 64 位无符号恢复余数长除法、每级 4 位，
+2. 纯 Python：照 RTL 的做法重算一遍（|num| 做 64 位无符号恢复余数长除法、每级 1 位，
    负数有余额时 `-Q-1`），与 `//` 逐条比较——这一条只验证算法，不需要仿真器。
 3. 需要 Questa：跑一次 `div_floor` 仿真（没有设置 `SRU_RTL_SIM=all`、没有仿真器或
    仿真器正忙就跳过）。
@@ -26,7 +26,7 @@ QUESTA = Q.find_questa()
 RTL_SIM_LEVEL = os.environ.get("SRU_RTL_SIM", "")
 
 NW = 64
-BITS_PER_STAGE = 4
+BITS_PER_STAGE = 1
 M64 = (1 << 64) - 1
 
 
