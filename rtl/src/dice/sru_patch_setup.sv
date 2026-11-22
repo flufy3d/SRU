@@ -17,11 +17,28 @@
 // 常数乘法只用移位加减：6x = 4x + 2x，18x = 16x + 2x，3x = 2x + x。
 // 中间量 a0..a3 与 E 在移位之前比 48 位宽，统一用 64 位有符号；输出按 48 位截短
 // （金模型保证最终 d 与递推寄存器都在 48 位有符号以内）。
+// 为了每级只有一层加减，t_coeff 用相邻差：
+//   d10 = p1 - p0，d21 = p2 - p1，d32 = p3 - p2
+//   a1 = 18*d10，a2 = 18*(d21 - d10)，a3 = 6*((d32 - d21) - (d21 - d10))
+// 与上面的式子逐项相同（整数加法的结合律）。
 //
-// 四级流水线，每级一拍，级间用全局使能 adv = !m_valid || m_ready 前进：
-//   1) 沿 a 算每个 (b,c) 的 a0..a3；2) 用 ku 算出 E[i][b][c]；
-//   3) 沿 b 算每个 (i,c) 的 a0..a3；4) 用 kv 算出 d[i][j][c]。
-// 一个子片 4 拍延迟，下游一直 ready 时每拍收一片。
+// 流水线 14 级，每级一拍，级间用全局使能 adv = !m_valid || m_ready 前进，每级寄存器之间
+// 最多一层宽运算：
+//   1) 沿 a 的差 d10/d21/d32 与 a0；
+//   2) a1、d21-d10、d32-d21；
+//   3) a2、它的差；
+//   4) a3 与 6*a3；
+//   5) 按 ku 做三次桶形移位（a0<<3k、a1<<2k、a2<<k、a2<<(k+1)）；
+//   6) d1 的前两个和、d2 的和；
+//   7) 沿 a 的四个输出 {f,d1,d2,d3}（E）；
+//   8) 沿 b 的差与 a0；
+//   9) a1、两个差；
+//  10) a2、它的差；
+//  11) a3 与 6*a3；
+//  12) 按 kv 做三次桶形移位；
+//  13) d1 的前两个和、d2 的和；
+//  14) 沿 b 的四个输出，截到 48 位。
+// 一个子片 14 拍延迟，下游一直 ready 时每拍收一片。
 // 握手：valid 拉高后保持到握手，数据不变；valid 不组合依赖 ready；同步高有效复位；没有上电初值。
 
 module sru_patch_setup
@@ -71,212 +88,387 @@ module sru_patch_setup
         return {{(P_W-DICER_REG_BITS){x[DICER_REG_BITS-1]}}, x};
     endfunction
 
-    // 6x = 4x + 2x
+    // 6x = 4x + 2x；18x = 16x + 2x（各一次加法）。
     function automatic logic signed [P_W-1:0] mul6(
         input logic signed [P_W-1:0] x
     );
         return (x <<< 2) + (x <<< 1);
     endfunction
 
-    // 18x = 16x + 2x
     function automatic logic signed [P_W-1:0] mul18(
         input logic signed [P_W-1:0] x
     );
         return (x <<< 4) + (x <<< 1);
     endfunction
 
-    // 一维变换的前半：4 个 Bézier 控制点 -> 6 倍幂基系数 a0..a3（还没乘 2^(3k)）。
-    // 3x = 2x + x，只用移位和加减。
-    function automatic void t_coeff(
-        input  logic signed [P_W-1:0] p0,
-        input  logic signed [P_W-1:0] p1,
-        input  logic signed [P_W-1:0] p2,
-        input  logic signed [P_W-1:0] p3,
-        output logic signed [P_W-1:0] a0,
-        output logic signed [P_W-1:0] a1,
-        output logic signed [P_W-1:0] a2,
-        output logic signed [P_W-1:0] a3
-    );
-        a0 = mul6(p0);
-        a1 = mul18(p1 - p0);
-        a2 = mul18(p0 - (p1 <<< 1) + p2);
-        a3 = mul6(p3 - (p2 + (p2 <<< 1)) + (p1 + (p1 <<< 1)) - p0);
-    endfunction
+    // ---------------------------------------------------------------- 第 1..7 级：沿 a
+    // 第 1 级：差与 a0
+    logic signed [P_W-1:0] s1_d10 [4][3];
+    logic signed [P_W-1:0] s1_d21 [4][3];
+    logic signed [P_W-1:0] s1_d32 [4][3];
+    logic signed [P_W-1:0] s1_a0  [4][3];
+    // 第 2 级：a1 与两个差
+    logic signed [P_W-1:0] s2_a0 [4][3];
+    logic signed [P_W-1:0] s2_a1 [4][3];
+    logic signed [P_W-1:0] s2_f1 [4][3];
+    logic signed [P_W-1:0] s2_f2 [4][3];
+    // 第 3 级：a2 与它的差
+    logic signed [P_W-1:0] s3_a0 [4][3];
+    logic signed [P_W-1:0] s3_a1 [4][3];
+    logic signed [P_W-1:0] s3_a2 [4][3];
+    logic signed [P_W-1:0] s3_g  [4][3];
+    // 第 4 级：a3 与 6*a3
+    logic signed [P_W-1:0] s4_a0 [4][3];
+    logic signed [P_W-1:0] s4_a1 [4][3];
+    logic signed [P_W-1:0] s4_a2 [4][3];
+    logic signed [P_W-1:0] s4_a3 [4][3];
+    logic signed [P_W-1:0] s4_a36[4][3];
+    // 第 5 级：按 ku 的移位
+    logic signed [P_W-1:0] s5_s0 [4][3];
+    logic signed [P_W-1:0] s5_s1 [4][3];
+    logic signed [P_W-1:0] s5_s2 [4][3];
+    logic signed [P_W-1:0] s5_s2b[4][3];
+    logic signed [P_W-1:0] s5_a3 [4][3];
+    logic signed [P_W-1:0] s5_a36[4][3];
+    // 第 6 级：两个部分和
+    logic signed [P_W-1:0] s6_s0 [4][3];
+    logic signed [P_W-1:0] s6_u1 [4][3];
+    logic signed [P_W-1:0] s6_d2 [4][3];
+    logic signed [P_W-1:0] s6_a3 [4][3];
+    logic signed [P_W-1:0] s6_a36[4][3];
+    // 第 7 级：E = {f, d1, d2, d3}
+    logic signed [P_W-1:0] s7_e [4][4][3];      // [i][b][c]
 
-    // 一维变换的后半：a0..a3 -> (f, d1, d2, d3)，乘上 2^(3k)。sh1/sh2/sh3 是 k/2k/3k。
-    function automatic void t_out(
-        input  logic signed [P_W-1:0] a0,
-        input  logic signed [P_W-1:0] a1,
-        input  logic signed [P_W-1:0] a2,
-        input  logic signed [P_W-1:0] a3,
-        input  logic [3:0]            sh1,
-        input  logic [3:0]            sh2,
-        input  logic [3:0]            sh3,
-        output logic signed [P_W-1:0] f,
-        output logic signed [P_W-1:0] d1,
-        output logic signed [P_W-1:0] d2,
-        output logic signed [P_W-1:0] d3
-    );
-        f  = a0 <<< sh3;
-        d1 = (a1 <<< sh2) + (a2 <<< sh1) + a3;
-        d2 = (a2 <<< (sh1 + 4'd1)) + mul6(a3);
-        d3 = mul6(a3);
-    endfunction
+    // ---------------------------------------------------------------- 第 8..14 级：沿 b
+    logic signed [P_W-1:0] s8_d10 [4][3];
+    logic signed [P_W-1:0] s8_d21 [4][3];
+    logic signed [P_W-1:0] s8_d32 [4][3];
+    logic signed [P_W-1:0] s8_a0  [4][3];
+    logic signed [P_W-1:0] s9_a0 [4][3];
+    logic signed [P_W-1:0] s9_a1 [4][3];
+    logic signed [P_W-1:0] s9_f1 [4][3];
+    logic signed [P_W-1:0] s9_f2 [4][3];
+    logic signed [P_W-1:0] s10_a0 [4][3];
+    logic signed [P_W-1:0] s10_a1 [4][3];
+    logic signed [P_W-1:0] s10_a2 [4][3];
+    logic signed [P_W-1:0] s10_g  [4][3];
+    logic signed [P_W-1:0] s11_a0 [4][3];
+    logic signed [P_W-1:0] s11_a1 [4][3];
+    logic signed [P_W-1:0] s11_a2 [4][3];
+    logic signed [P_W-1:0] s11_a3 [4][3];
+    logic signed [P_W-1:0] s11_a36[4][3];
+    logic signed [P_W-1:0] s12_s0 [4][3];
+    logic signed [P_W-1:0] s12_s1 [4][3];
+    logic signed [P_W-1:0] s12_s2 [4][3];
+    logic signed [P_W-1:0] s12_s2b[4][3];
+    logic signed [P_W-1:0] s12_a3 [4][3];
+    logic signed [P_W-1:0] s12_a36[4][3];
+    logic signed [P_W-1:0] s13_s0 [4][3];
+    logic signed [P_W-1:0] s13_u1 [4][3];
+    logic signed [P_W-1:0] s13_d2 [4][3];
+    logic signed [P_W-1:0] s13_a3 [4][3];
+    logic signed [P_W-1:0] s13_a36[4][3];
+    logic signed [DICER_REG_BITS-1:0] s14_d [4][4][3];
 
-    // ---------------------------------------------------------------- 第 1 级：沿 a 的前半变换
+    // ---------------------------------------------------------------- valid / tag / ku / kv
+    logic        v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14;
+    logic [TW-1:0] t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14;
+    logic [5:0]  kq1, kq2, kq3, kq4, kq5, kq6, kq7;
+    logic [5:0]  kq8, kq9, kq10, kq11, kq12, kq13, kq14;
+    logic [3:0]  u_sh1, u_sh2, u_sh3;              // k / 2k / 3k
+    logic [3:0]  v_sh1, v_sh2, v_sh3;
 
-    // a_u[i][b][c]：第 1 级的组合结果，i = 0..3 对应 a0..a3
-    logic signed [P_W-1:0] a_u [4][4][3];
-
-    always_comb begin
-        for (int b = 0; b < 4; b++) begin
-            for (int c = 0; c < 3; c++) begin
-                t_coeff(ext(p_in[0][b][c]), ext(p_in[1][b][c]),
-                        ext(p_in[2][b][c]), ext(p_in[3][b][c]),
-                        a_u[0][b][c], a_u[1][b][c], a_u[2][b][c], a_u[3][b][c]);
-            end
-        end
-    end
-
-    // ---------------------------------------------------------------- 流水线寄存器
-
-    logic                       q1_valid, q2_valid, q3_valid, q4_valid;
-    logic [TW-1:0]              q1_tag, q2_tag, q3_tag, q4_tag;
-    logic [2:0]                 q1_ku, q1_kv, q2_ku, q2_kv, q3_ku, q3_kv, q4_ku, q4_kv;
-    logic signed [P_W-1:0]      q1_a [4][4][3];   // [i][b][c]
-    logic signed [P_W-1:0]      q2_e [4][4][3];   // [i][b][c]
-    logic signed [P_W-1:0]      q3_a [4][4][3];   // [j][i][c]
-    logic signed [DICER_REG_BITS-1:0] q4_d [4][4][3];  // [i][j][c]，48 位有符号
-
-    // ---------------------------------------------------------------- 第 2 级：用 ku 算 E
-
-    wire logic [3:0] u_sh1;   // k
-    wire logic [3:0] u_sh2;   // 2k
-    wire logic [3:0] u_sh3;   // 3k
-
-    assign u_sh1 = {1'b0, q1_ku};
+    // 第 5 级用的是第 4 级的 (ku, kv)，第 12 级用的是第 11 级的 (ku, kv)。
+    assign u_sh1 = {1'b0, kq4[5:3]};
     assign u_sh2 = u_sh1 + u_sh1;
     assign u_sh3 = u_sh2 + u_sh1;
-
-    // e_c[i][b][c]：第 2 级的组合结果
-    logic signed [P_W-1:0] e_c [4][4][3];
-
-    always_comb begin
-        for (int b = 0; b < 4; b++) begin
-            for (int c = 0; c < 3; c++) begin
-                t_out(q1_a[0][b][c], q1_a[1][b][c], q1_a[2][b][c], q1_a[3][b][c],
-                      u_sh1, u_sh2, u_sh3,
-                      e_c[0][b][c], e_c[1][b][c], e_c[2][b][c], e_c[3][b][c]);
-            end
-        end
-    end
-
-    // ---------------------------------------------------------------- 第 3 级：沿 b 的前半变换
-
-    // 前半变换与幂次无关，第 3 级只要控制点。
-
-    // a_v[j][i][c]：第 3 级的组合结果，注意第一维是 j（沿 b 的差分阶）
-    logic signed [P_W-1:0] a_v [4][4][3];
-
-    always_comb begin
-        for (int i = 0; i < 4; i++) begin
-            for (int c = 0; c < 3; c++) begin
-                t_coeff(q2_e[i][0][c], q2_e[i][1][c], q2_e[i][2][c], q2_e[i][3][c],
-                        a_v[0][i][c], a_v[1][i][c], a_v[2][i][c], a_v[3][i][c]);
-            end
-        end
-    end
-
-    // ---------------------------------------------------------------- 第 4 级：用 kv 算 d
-
-    wire logic [3:0] v_sh1;   // k
-    wire logic [3:0] v_sh2;   // 2k
-    wire logic [3:0] v_sh3;   // 3k
-
-    assign v_sh1 = {1'b0, q3_kv};
+    assign v_sh1 = {1'b0, kq11[2:0]};
     assign v_sh2 = v_sh1 + v_sh1;
     assign v_sh3 = v_sh2 + v_sh1;
 
-    // d_c[i][j][c]：第 4 级的组合结果，64 位（寄存器里截到 48 位）
-    logic signed [P_W-1:0] d_c [4][4][3];
+    // ---------------------------------------------------------------- 组合：两级各自的 t_coeff / t_out
+    // 第 1..4 级：沿 a 的 t_coeff（输入 (b,c) 组）
+    logic signed [P_W-1:0] d10_n [4][3];
+    logic signed [P_W-1:0] d21_n [4][3];
+    logic signed [P_W-1:0] d32_n [4][3];
+    logic signed [P_W-1:0] a0_n  [4][3];
+    logic signed [P_W-1:0] f1_n  [4][3];
+    logic signed [P_W-1:0] f2_n  [4][3];
+    logic signed [P_W-1:0] g_n   [4][3];
 
     always_comb begin
-        for (int i = 0; i < 4; i++) begin
+        for (int b = 0; b < 4; b++) begin
             for (int c = 0; c < 3; c++) begin
-                t_out(q3_a[0][i][c], q3_a[1][i][c], q3_a[2][i][c], q3_a[3][i][c],
-                      v_sh1, v_sh2, v_sh3,
-                      d_c[i][0][c], d_c[i][1][c], d_c[i][2][c], d_c[i][3][c]);
+                d10_n[b][c] = ext(p_in[1][b][c]) - ext(p_in[0][b][c]);
+                d21_n[b][c] = ext(p_in[2][b][c]) - ext(p_in[1][b][c]);
+                d32_n[b][c] = ext(p_in[3][b][c]) - ext(p_in[2][b][c]);
+                a0_n[b][c]  = mul6(ext(p_in[0][b][c]));
+                f1_n[b][c]  = s1_d21[b][c] - s1_d10[b][c];
+                f2_n[b][c]  = s1_d32[b][c] - s1_d21[b][c];
+                g_n[b][c]   = s2_f2[b][c] - s2_f1[b][c];
             end
         end
     end
 
-    // ---------------------------------------------------------------- 握手与流水线
+    // 第 5..7 级：沿 a 的 t_out
+    logic signed [P_W-1:0] u1_n [4][3];
+    logic signed [P_W-1:0] d2_n [4][3];
+    logic signed [P_W-1:0] d1_n [4][3];
+    always_comb begin
+        for (int b = 0; b < 4; b++) begin
+            for (int c = 0; c < 3; c++) begin
+                u1_n[b][c] = s5_s1[b][c] + s5_s2[b][c];
+                d2_n[b][c] = s5_s2b[b][c] + s5_a36[b][c];
+                d1_n[b][c] = s6_u1[b][c] + s6_a3[b][c];
+            end
+        end
+    end
 
+    // 第 8..11 级：沿 b 的 t_coeff（输入 (i,c) 组）
+    logic signed [P_W-1:0] b10_n [4][3];
+    logic signed [P_W-1:0] b21_n [4][3];
+    logic signed [P_W-1:0] b32_n [4][3];
+    logic signed [P_W-1:0] bf1_n [4][3];
+    logic signed [P_W-1:0] bf2_n [4][3];
+    logic signed [P_W-1:0] bg_n  [4][3];
+
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            for (int c = 0; c < 3; c++) begin
+                b10_n[i][c] = s7_e[i][1][c] - s7_e[i][0][c];
+                b21_n[i][c] = s7_e[i][2][c] - s7_e[i][1][c];
+                b32_n[i][c] = s7_e[i][3][c] - s7_e[i][2][c];
+                bf1_n[i][c] = s8_d21[i][c] - s8_d10[i][c];
+                bf2_n[i][c] = s8_d32[i][c] - s8_d21[i][c];
+                bg_n[i][c]  = s9_f2[i][c] - s9_f1[i][c];
+            end
+        end
+    end
+
+    // 第 12..14 级：沿 b 的 t_out
+    logic signed [P_W-1:0] bu1_n [4][3];
+    logic signed [P_W-1:0] bd2_n [4][3];
+    logic signed [P_W-1:0] bd1_n [4][3];
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            for (int c = 0; c < 3; c++) begin
+                bu1_n[i][c] = s12_s1[i][c] + s12_s2[i][c];
+                bd2_n[i][c] = s12_s2b[i][c] + s12_a36[i][c];
+                bd1_n[i][c] = s13_u1[i][c] + s13_a3[i][c];
+            end
+        end
+    end
+
+    // ---------------------------------------------------------------- 流水线
     wire logic adv;
-
-    assign m_valid = q4_valid;
-    assign adv     = !q4_valid || m_ready;   // 整条流水线一起前进（没有内部反压）
+    assign m_valid = v14;
+    assign adv     = !v14 || m_ready;   // 整条流水线一起前进（没有内部反压）
     assign s_ready = !rst && adv;
-    assign m_tag   = q4_tag;
-    assign m_ku    = q4_ku;
-    assign m_kv    = q4_kv;
+    assign m_tag   = t14;
+    assign m_ku    = kq14[5:3];
+    assign m_kv    = kq14[2:0];
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            q1_valid <= 1'b0;
-            q2_valid <= 1'b0;
-            q3_valid <= 1'b0;
-            q4_valid <= 1'b0;
-            q1_tag   <= '0;
-            q1_ku    <= '0;
-            q1_kv    <= '0;
-            q2_tag   <= '0;
-            q2_ku    <= '0;
-            q2_kv    <= '0;
-            q3_tag   <= '0;
-            q3_ku    <= '0;
-            q3_kv    <= '0;
-            q4_tag   <= '0;
-            q4_ku    <= '0;
-            q4_kv    <= '0;
+            v1 <= 1'b0;  v2 <= 1'b0;  v3 <= 1'b0;  v4 <= 1'b0;
+            v5 <= 1'b0;  v6 <= 1'b0;  v7 <= 1'b0;  v8 <= 1'b0;
+            v9 <= 1'b0;  v10 <= 1'b0; v11 <= 1'b0; v12 <= 1'b0;
+            v13 <= 1'b0; v14 <= 1'b0;
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    for (int c = 0; c < 3; c++)
+                        s14_d[i][j][c] <= '0;
         end else if (adv) begin
-            q1_valid <= s_valid;
-            q1_tag   <= s_tag;
-            q1_ku    <= s_ku;
-            q1_kv    <= s_kv;
-            q2_valid <= q1_valid;
-            q2_tag   <= q1_tag;
-            q2_ku    <= q1_ku;
-            q2_kv    <= q1_kv;
-            q3_valid <= q2_valid;
-            q3_tag   <= q2_tag;
-            q3_ku    <= q2_ku;
-            q3_kv    <= q2_kv;
-            q4_valid <= q3_valid;
-            q4_tag   <= q3_tag;
-            q4_ku    <= q3_ku;
-            q4_kv    <= q3_kv;
+            // 第 1 级
+            v1  <= s_valid;
+            t1  <= s_tag;
+            kq1 <= {s_ku, s_kv};
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s1_d10[b][c] <= d10_n[b][c];
+                    s1_d21[b][c] <= d21_n[b][c];
+                    s1_d32[b][c] <= d32_n[b][c];
+                    s1_a0[b][c]  <= a0_n[b][c];
+                end
+            end
 
+            // 第 2 级
+            v2  <= v1;
+            t2  <= t1;
+            kq2 <= kq1;
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s2_a0[b][c] <= s1_a0[b][c];
+                    s2_a1[b][c] <= mul18(s1_d10[b][c]);
+                    s2_f1[b][c] <= f1_n[b][c];
+                    s2_f2[b][c] <= f2_n[b][c];
+                end
+            end
+
+            // 第 3 级
+            v3  <= v2;
+            t3  <= t2;
+            kq3 <= kq2;
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s3_a0[b][c] <= s2_a0[b][c];
+                    s3_a1[b][c] <= s2_a1[b][c];
+                    s3_a2[b][c] <= mul18(s2_f1[b][c]);
+                    s3_g[b][c]  <= g_n[b][c];
+                end
+            end
+
+            // 第 4 级
+            v4  <= v3;
+            t4  <= t3;
+            kq4 <= kq3;
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s4_a0[b][c]  <= s3_a0[b][c];
+                    s4_a1[b][c]  <= s3_a1[b][c];
+                    s4_a2[b][c]  <= s3_a2[b][c];
+                    s4_a3[b][c]  <= mul6(s3_g[b][c]);
+                end
+            end
+
+            // 第 5 级：按 ku 的桶形移位
+            v5  <= v4;
+            t5  <= t4;
+            kq5 <= kq4;
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s5_s0[b][c]  <= s4_a0[b][c] <<< u_sh3;
+                    s5_s1[b][c]  <= s4_a1[b][c] <<< u_sh2;
+                    s5_s2[b][c]  <= s4_a2[b][c] <<< u_sh1;
+                    s5_s2b[b][c] <= s4_a2[b][c] <<< (u_sh1 + 4'd1);
+                    s5_a3[b][c]  <= s4_a3[b][c];
+                    s5_a36[b][c] <= mul6(s4_a3[b][c]);
+                end
+            end
+
+            // 第 6 级
+            v6 <= v5;
+            t6 <= t5;
+            kq6 <= kq5;
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s6_s0[b][c]  <= s5_s0[b][c];
+                    s6_u1[b][c]  <= u1_n[b][c];
+                    s6_d2[b][c]  <= d2_n[b][c];
+                    s6_a3[b][c]  <= s5_a3[b][c];
+                    s6_a36[b][c] <= s5_a36[b][c];
+                end
+            end
+
+            // 第 7 级：E = {f, d1, d2, d3}
+            v7 <= v6;
+            t7 <= t6;
+            kq7 <= kq6;
+            for (int b = 0; b < 4; b++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s7_e[0][b][c] <= s6_s0[b][c];
+                    s7_e[1][b][c] <= d1_n[b][c];
+                    s7_e[2][b][c] <= s6_d2[b][c];
+                    s7_e[3][b][c] <= s6_a36[b][c];
+                end
+            end
+
+            // 第 8 级：沿 b 的差与 a0
+            v8  <= v7;
+            t8  <= t7;
+            kq8 <= kq7;
             for (int i = 0; i < 4; i++) begin
-                for (int b = 0; b < 4; b++) begin
-                    for (int c = 0; c < 3; c++) begin
-                        q1_a[i][b][c] <= a_u[i][b][c];
-                        q2_e[i][b][c] <= e_c[i][b][c];
-                    end
+                for (int c = 0; c < 3; c++) begin
+                    s8_d10[i][c] <= b10_n[i][c];
+                    s8_d21[i][c] <= b21_n[i][c];
+                    s8_d32[i][c] <= b32_n[i][c];
+                    s8_a0[i][c]  <= mul6(s7_e[i][0][c]);
                 end
             end
-            for (int j = 0; j < 4; j++) begin
-                for (int i = 0; i < 4; i++) begin
-                    for (int c = 0; c < 3; c++) begin
-                        q3_a[j][i][c] <= a_v[j][i][c];
-                    end
+
+            // 第 9 级
+            v9  <= v8;
+            t9  <= t8;
+            kq9 <= kq8;
+            for (int i = 0; i < 4; i++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s9_a0[i][c] <= s8_a0[i][c];
+                    s9_a1[i][c] <= mul18(s8_d10[i][c]);
+                    s9_f1[i][c] <= bf1_n[i][c];
+                    s9_f2[i][c] <= bf2_n[i][c];
                 end
             end
+
+            // 第 10 级
+            v10  <= v9;
+            t10  <= t9;
+            kq10 <= kq9;
+            for (int i = 0; i < 4; i++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s10_a0[i][c] <= s9_a0[i][c];
+                    s10_a1[i][c] <= s9_a1[i][c];
+                    s10_a2[i][c] <= mul18(s9_f1[i][c]);
+                    s10_g[i][c]  <= bg_n[i][c];
+                end
+            end
+
+            // 第 11 级
+            v11  <= v10;
+            t11  <= t10;
+            kq11 <= kq10;
+            for (int i = 0; i < 4; i++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s11_a0[i][c]  <= s10_a0[i][c];
+                    s11_a1[i][c]  <= s10_a1[i][c];
+                    s11_a2[i][c]  <= s10_a2[i][c];
+                    s11_a3[i][c]  <= mul6(s10_g[i][c]);
+                end
+            end
+
+            // 第 12 级：按 kv 的桶形移位
+            v12  <= v11;
+            t12  <= t11;
+            kq12 <= kq11;
+            for (int i = 0; i < 4; i++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s12_s0[i][c]  <= s11_a0[i][c] <<< v_sh3;
+                    s12_s1[i][c]  <= s11_a1[i][c] <<< v_sh2;
+                    s12_s2[i][c]  <= s11_a2[i][c] <<< v_sh1;
+                    s12_s2b[i][c] <= s11_a2[i][c] <<< (v_sh1 + 4'd1);
+                    s12_a3[i][c]  <= s11_a3[i][c];
+                    s12_a36[i][c] <= mul6(s11_a3[i][c]);
+                end
+            end
+
+            // 第 13 级
+            v13 <= v12;
+            t13 <= t12;
+            kq13 <= kq12;
+            for (int i = 0; i < 4; i++) begin
+                for (int c = 0; c < 3; c++) begin
+                    s13_s0[i][c]  <= s12_s0[i][c];
+                    s13_u1[i][c]  <= bu1_n[i][c];
+                    s13_d2[i][c]  <= bd2_n[i][c];
+                    s13_a3[i][c]  <= s12_a3[i][c];
+                    s13_a36[i][c] <= s12_a36[i][c];
+                end
+            end
+
+            // 第 14 级：截到 48 位
+            v14 <= v13;
+            t14 <= t13;
+            kq14 <= kq13;
             for (int i = 0; i < 4; i++) begin
                 for (int j = 0; j < 4; j++) begin
                     for (int c = 0; c < 3; c++) begin
-                        // 截到 48 位有符号（金模型保证不越界，这里只丢高位）
-                        q4_d[i][j][c] <= d_c[i][j][c][DICER_REG_BITS-1:0];
+                        if (j == 0)
+                            s14_d[i][j][c] <= s13_s0[i][c][DICER_REG_BITS-1:0];
+                        else if (j == 1)
+                            s14_d[i][j][c] <= bd1_n[i][c][DICER_REG_BITS-1:0];
+                        else if (j == 2)
+                            s14_d[i][j][c] <= s13_d2[i][c][DICER_REG_BITS-1:0];
+                        else
+                            s14_d[i][j][c] <= s13_a36[i][c][DICER_REG_BITS-1:0];
                     end
                 end
             end
@@ -290,7 +482,7 @@ module sru_patch_setup
             for (goj = 0; goj < 4; goj++) begin : g_out_j
                 for (goc = 0; goc < 3; goc++) begin : g_out_c
                     assign m_d[((goi*4 + goj)*3 + goc)*DICER_REG_BITS +: DICER_REG_BITS] =
-                        q4_d[goi][goj][goc];
+                        s14_d[goi][goj][goc];
                 end
             end
         end

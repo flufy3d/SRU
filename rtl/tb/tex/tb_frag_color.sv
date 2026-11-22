@@ -236,6 +236,23 @@ module tb_frag_color ();
 
     // ---------------------------------------------------------------- 输出流
 
+    // 独立于 DUT 的「已收未出」计数：装载写采样存储器时它必须是 0（模块契约：
+    // 装载与采样不同拍、装载时流水已排空）。DUT 自己的 out_q 出错时这里能抓到。
+    int tb_inflight;
+    always_ff @(posedge clk) begin
+        if (rst) tb_inflight <= 0;
+        else tb_inflight <= tb_inflight
+                            + ((s_valid && s_ready) ? 1 : 0)
+                            - ((m_valid && m_ready) ? 1 : 0);
+    end
+
+    always_ff @(posedge clk) begin
+        if (!rst && dut.smp_ld_valid && (tb_inflight != 0)) begin
+            $display("TB_FRAG_LOAD_BUSY inflight=%0d", tb_inflight);
+            $fatal(1);
+        end
+    end
+
     logic              snk_valid;
     logic              snk_ready;
     logic [OUT_RW-1:0] snk_data;

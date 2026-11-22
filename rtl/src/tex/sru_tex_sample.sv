@@ -74,16 +74,24 @@
 //   但它与 a*Q 的和恰好等于非负的插值中间量，且不超出上面声明的位宽。
 //   因此算术右移与金模型对非负 int64 做 >> 相同。
 //
-// 四、流水（5 级，II = 1）
+// 四、流水（16 级，II = 1；每级寄存器之间最多一层宽运算）
 //
-//   A 地址：四个线性下标 → 字号、字内位置、两个体的四个读地址、每个抽头的读口；
-//           读地址进寄存器。
-//   B 读字：两块存储器各两个同步读口，512 位读数据进寄存器。
-//   C 选纹素：每个抽头先在 4 个读口里选字（4:1 × 512 位），再按字内位置选纹素
-//           （位移 / alpha 64 选 1 的 8 位，颜色 32 选 1 的 16 位）；选纹素的
-//           多路器单独一级，不与读存储器、乘法器同拍。
-//   D u 方向混合（top/bot）。
-//   E v 方向混合 + 输出寄存器：m_valid / m_data / m_user。
+//   R0  输入寄存器：等级、坐标、user（与上游隔开，上游的移位 / 加法不进来）。
+//   R1  p = t * 63（KIND 0，(t << 6) - t 一次减法）或 t8 << 6（KIND 1/2，连线）。
+//   R2  i0 = p >> 16（或 >> 8）、i1 = min(i0 + 1, 63)、权重 f = p 的低位。
+//   R3  块内下标 i >> (6 - lvl)：一次桶形移位。
+//   R4  v 方向再左移 lvl：一次桶形移位。
+//   R5  idx = (iv << lvl) + iu：一次加法（字号、字内位置只是连线切片）。
+//   R6  两个体的四个读地址与每个抽头的读口：只比较 7 位字号、窄二选一。
+//   R7  存储器同步读，读数据进寄存器。
+//   R8  按字内位置从每个读口的 512 位里选出纹素字节（512:1，每抽头每口一份）。
+//   R9  按抽头选口（4:1）得到四个纹素。
+//   R10 u 方向的差 (b - a) 与 a*Q 的底数，三个通道并行。
+//   R11 u 方向乘 fu（乘法器输入、输出都是寄存器）。
+//   R12 u 方向加 a*Q：top / bot 进寄存器。
+//   R13 v 方向的差 (bot - top)。
+//   R14 v 方向乘 fv。
+//   R15 v 方向加 top*Q、算术右移，m_data / m_user / m_valid 进输出寄存器。
 //   整体反压：m_ready = 0 时整条流水停住，s_ready = m_ready | ~m_valid，
 //   各级寄存器共用使能 pipe_adv。valid 拉高后保持到握手、数据不变；
 //   valid 不组合依赖 m_ready（m_valid 是寄存器）。
@@ -125,138 +133,62 @@ module sru_tex_sample #(
     localparam int NB   = NW / 2;
     localparam int WA   = $clog2(NB);             // 体内地址位宽（5 / 6）
 
-    // ------------------------------------------------------------ 地址
-    // 稠密下标 i0/i1（0..63）与权重 f。
-    logic [5:0]    iu0, iu1, iv0, iv1;
-    logic [FW-1:0] fu, fv;
+    // ------------------------------------------------------------ 握手与流水控制
+    logic pipe_adv;
+    logic accept;
+    assign pipe_adv = !m_valid || m_ready;
+    assign s_ready  = pipe_adv;
+    assign accept   = s_valid && s_ready;
 
-    generate
-        if (KIND == 0) begin : g_addr_disp
-            logic [21:0] pu, pv;
-            assign pu  = (22'(s_u) << 6) - 22'(s_u);       // t * 63 = (t << 6) - t
-            assign pv  = (22'(s_v) << 6) - 22'(s_v);
-            assign iu0 = 6'(pu >> 16);                     // 0..62
-            assign iv0 = 6'(pv >> 16);
-            assign fu  = pu[15:0];                         // Q16 权重
-            assign fv  = pv[15:0];
-            assign iu1 = (iu0 == 6'd63) ? 6'd63 : (iu0 + 6'd1);
-            assign iv1 = (iv0 == 6'd63) ? 6'd63 : (iv0 + 6'd1);
-        end else begin : g_addr_frag
-            logic [7:0]  u8, v8;
-            logic [13:0] pu, pv;
-            // KIND 1：Q16 坐标先取高 8 位（金模型的 clip(t,0,65535) >> 8）；
-            // KIND 2：低 8 位就是 u8 / v8，高 8 位忽略。
-            assign u8  = (KIND == 2) ? s_u[7:0] : s_u[15:8];
-            assign v8  = (KIND == 2) ? s_v[7:0] : s_v[15:8];
-            assign pu  = 14'(u8) << 6;                     // t8 * 64
-            assign pv  = 14'(v8) << 6;
-            assign iu0 = 6'(pu >> 8);                      // 0..63
-            assign iv0 = 6'(pv >> 8);
-            assign fu  = pu[7:0];                          // Q8 权重
-            assign fv  = pv[7:0];
-            assign iu1 = (iu0 == 6'd63) ? 6'd63 : (iu0 + 6'd1);
-            assign iv1 = (iv0 == 6'd63) ? 6'd63 : (iv0 + 6'd1);
-        end
-    endgenerate
+    // ------------------------------------------------------------ 各级寄存器
+    // R0
+    logic [2:0]    lvl0;
+    logic [15:0]   u0, v0;
+    logic [UW-1:0] user0;
+    // R1
+    logic [21:0]   pu1, pv1;
+    logic [2:0]    lvl1;
+    // R2
+    logic [5:0]    iu0_2, iu1_2, iv0_2, iv1_2;
+    logic [FW-1:0] fu2, fv2;
+    logic [2:0]    sh2;
+    logic [2:0]    lvl2;
+    // R3
+    logic [5:0]    tiu0_3, tiu1_3, tiv0_3, tiv1_3;
+    logic [FW-1:0] fu3, fv3;
+    logic [2:0]    lvl3;
+    // R4
+    logic [11:0]   tv0l_4, tv1l_4;
+    logic [5:0]    tiu0_4, tiu1_4;
+    logic [FW-1:0] fu4, fv4;
+    // R5
+    logic [6:0]    w5  [0:3];
+    logic [5:0]    of5 [0:3];
+    logic [FW-1:0] fu5, fv5;
+    // R6
+    logic [WA-1:0] ev_p0a6, ev_p1a6, od_p0a6, od_p1a6;
+    logic [1:0]    tsel6 [0:3];
+    logic [5:0]    toff6 [0:3];
+    logic [FW-1:0] fu6, fv6;
+    // R7
+    logic [511:0]  ev_p0d, ev_p1d, od_p0d, od_p1d;
+    logic [1:0]    tsel7 [0:3];
+    logic [5:0]    toff7 [0:3];
+    logic [FW-1:0] fu7, fv7;
+    // R8
+    logic [DW-1:0] byte8 [0:3][0:3];
+    logic [1:0]    tsel8 [0:3];
+    logic [FW-1:0] fu8, fv8;
+    // R9
+    logic [DW-1:0] tex9 [0:3];
+    logic [FW-1:0] fu9, fv9;
+    // user 延迟线（每级一份）
+    logic [UW-1:0] user1, user2, user3, user4, user5, user6, user7, user8, user9;
+    // 混合各级的公共寄存器（三个 KIND 分支共用）
+    logic [FW-1:0] fu10, fv10, fv11, fv12, fv13;
+    logic [UW-1:0] user10, user11, user12, user13, user14;
 
-    // 块内下标：i >> (6 - lvl)，即 (i * L) >> 6。
-    logic [2:0] sh;
-    logic [5:0] tiu0, tiu1, tiv0, tiv1;
-    assign sh   = 3'd6 - s_lvl;
-    assign tiu0 = iu0 >> sh;
-    assign tiu1 = iu1 >> sh;
-    assign tiv0 = iv0 >> sh;
-    assign tiv1 = iv1 >> sh;
-
-    // 四个抽头的块内线性下标 idx = iv * L + iu（texfetch.texel_index）。
-    logic [11:0] idx00, idx10, idx01, idx11;
-    assign idx00 = (12'(tiv0) << s_lvl) + 12'(tiu0);
-    assign idx10 = (12'(tiv0) << s_lvl) + 12'(tiu1);
-    assign idx01 = (12'(tiv1) << s_lvl) + 12'(tiu0);
-    assign idx11 = (12'(tiv1) << s_lvl) + 12'(tiu1);
-
-    // 字号与字内位置。
-    logic [6:0] w00, w10, w01, w11;
-    logic [5:0] of00, of10, of01, of11;
-    assign w00  = 7'(idx00 >> SH);
-    assign w10  = 7'(idx10 >> SH);
-    assign w01  = 7'(idx01 >> SH);
-    assign w11  = 7'(idx11 >> SH);
-    assign of00 = 6'(idx00 & 12'(TPW - 1));
-    assign of10 = 6'(idx10 & 12'(TPW - 1));
-    assign of01 = 6'(idx01 & 12'(TPW - 1));
-    assign of11 = 6'(idx11 & 12'(TPW - 1));
-
-    // 体内地址 = 字号 >> 1（去掉奇偶位）。
-    logic [WA-1:0] wa00, wa10, wa01, wa11;
-    assign wa00 = WA'(w00 >> 1);
-    assign wa10 = WA'(w10 >> 1);
-    assign wa01 = WA'(w01 >> 1);
-    assign wa11 = WA'(w11 >> 1);
-
-    // ------------------------------------------------------------ 每体的两个读口
-    // 抽头顺序固定为 a00 = (iv0,iu0)、a10 = (iv0,iu1)、a01 = (iv1,iu0)、a11 = (iv1,iu1)。
-    logic [6:0]    tw   [0:3];
-    logic [5:0]    toff [0:3];
-    logic [WA-1:0] twa  [0:3];
-    assign tw[0]   = w00;
-    assign tw[1]   = w10;
-    assign tw[2]   = w01;
-    assign tw[3]   = w11;
-    assign toff[0] = of00;
-    assign toff[1] = of10;
-    assign toff[2] = of01;
-    assign toff[3] = of11;
-    assign twa[0]  = wa00;
-    assign twa[1]  = wa10;
-    assign twa[2]  = wa01;
-    assign twa[3]  = wa11;
-
-    logic [6:0]    ev_p0w, od_p0w;                // 口 0 的字号（给抽头选口用）
-    logic [WA-1:0] ev_p0a, ev_p1a;                // 偶数体的两个读地址
-    logic [WA-1:0] od_p0a, od_p1a;                // 奇数体的两个读地址
-
-    always_comb begin
-        ev_p0w = 7'd0;
-        ev_p0a = '0;
-        ev_p1a = '0;
-        od_p0w = 7'd0;
-        od_p0a = '0;
-        od_p1a = '0;
-        // 口 0：该体里第一个抽头的字（抽头按 00、10、01、11 的固定顺序）。
-        if      (tw[0][0] == 1'b0) begin ev_p0w = tw[0]; ev_p0a = twa[0]; end
-        else if (tw[1][0] == 1'b0) begin ev_p0w = tw[1]; ev_p0a = twa[1]; end
-        else if (tw[2][0] == 1'b0) begin ev_p0w = tw[2]; ev_p0a = twa[2]; end
-        else if (tw[3][0] == 1'b0) begin ev_p0w = tw[3]; ev_p0a = twa[3]; end
-        if      (tw[0][0] == 1'b1) begin od_p0w = tw[0]; od_p0a = twa[0]; end
-        else if (tw[1][0] == 1'b1) begin od_p0w = tw[1]; od_p0a = twa[1]; end
-        else if (tw[2][0] == 1'b1) begin od_p0w = tw[2]; od_p0a = twa[2]; end
-        else if (tw[3][0] == 1'b1) begin od_p0w = tw[3]; od_p0a = twa[3]; end
-        // 口 1：该体里第一个与口 0 不同的字（没有就空着，地址 0 的数据不用）。
-        if      ((tw[0][0] == 1'b0) && (tw[0] != ev_p0w)) ev_p1a = twa[0];
-        else if ((tw[1][0] == 1'b0) && (tw[1] != ev_p0w)) ev_p1a = twa[1];
-        else if ((tw[2][0] == 1'b0) && (tw[2] != ev_p0w)) ev_p1a = twa[2];
-        else if ((tw[3][0] == 1'b0) && (tw[3] != ev_p0w)) ev_p1a = twa[3];
-        if      ((tw[0][0] == 1'b1) && (tw[0] != od_p0w)) od_p1a = twa[0];
-        else if ((tw[1][0] == 1'b1) && (tw[1] != od_p0w)) od_p1a = twa[1];
-        else if ((tw[2][0] == 1'b1) && (tw[2] != od_p0w)) od_p1a = twa[2];
-        else if ((tw[3][0] == 1'b1) && (tw[3] != od_p0w)) od_p1a = twa[3];
-    end
-
-    // 抽头选口：{体号, 口号}；字号等于该体口 0 的字就用口 0（同字共用一个读口）。
-    function automatic logic [1:0] tap_sel(input logic [6:0] w,
-                                           input logic [6:0] ev0,
-                                           input logic [6:0] od0);
-        return {w[0], (w == (w[0] ? od0 : ev0)) ? 1'b0 : 1'b1};
-    endfunction
-
-    logic [1:0] tsel [0:3];
-    assign tsel[0] = tap_sel(w00, ev_p0w, od_p0w);
-    assign tsel[1] = tap_sel(w10, ev_p0w, od_p0w);
-    assign tsel[2] = tap_sel(w01, ev_p0w, od_p0w);
-    assign tsel[3] = tap_sel(w11, ev_p0w, od_p0w);
-
-    // ------------------------------------------------------------ 存储体
+    // ------------------------------------------------------------ 存储器
     // 两块：偶数号字、奇数号字。每块 NB x 512 位，一个写口 + 两个同步读口。
     logic [511:0] mem_ev [0:NB-1];
     logic [511:0] mem_od [0:NB-1];
@@ -271,297 +203,424 @@ module sru_tex_sample #(
         end
     end
 
-    // ------------------------------------------------------------ 握手与流水控制
-    logic pipe_adv;
-    logic accept;
-    assign pipe_adv = !m_valid || m_ready;
-    assign s_ready  = pipe_adv;
-    assign accept   = s_valid && s_ready;
-
-    // 第 A 级：读地址、抽头选口、字内位置、权重、user。
-    logic [WA-1:0] ev_p0a_a, ev_p1a_a, od_p0a_a, od_p1a_a;
-    logic [1:0]    tsel_a [0:3];
-    logic [5:0]    toff_a [0:3];
-    logic [FW-1:0] fu_a, fv_a;
-    logic [UW-1:0] user_a;
-
-    // 第 B 级：512 位读数据、选口、字内位置、权重、user。
-    logic [511:0] ev_p0d, ev_p1d, od_p0d, od_p1d;
-    logic [1:0]   tsel_b [0:3];
-    logic [5:0]   toff_b [0:3];
-    logic [FW-1:0] fu_b, fv_b;
-    logic [UW-1:0] user_b;
-
-    // 第 C 级：选出的四个纹素、权重、user。
-    logic [DW-1:0] tex_c [0:3];
-    logic [FW-1:0] fu_c, fv_c;
-    logic [UW-1:0] user_c;
-
-    // 第 D 级：u 方向混合结果（top_d / bot_d 的位宽按 KIND 在下面声明）。
-    logic [FW-1:0] fv_d;
-    logic [UW-1:0] user_d;
-
-    always_ff @(posedge clk) begin
-        if (pipe_adv) begin
-            ev_p0a_a <= ev_p0a;
-            ev_p1a_a <= ev_p1a;
-            od_p0a_a <= od_p0a;
-            od_p1a_a <= od_p1a;
-            tsel_a[0] <= tsel[0];
-            tsel_a[1] <= tsel[1];
-            tsel_a[2] <= tsel[2];
-            tsel_a[3] <= tsel[3];
-            toff_a[0] <= toff[0];
-            toff_a[1] <= toff[1];
-            toff_a[2] <= toff[2];
-            toff_a[3] <= toff[3];
-            fu_a     <= fu;
-            fv_a     <= fv;
-            user_a   <= s_user;
-
-            tsel_b[0] <= tsel_a[0];
-            tsel_b[1] <= tsel_a[1];
-            tsel_b[2] <= tsel_a[2];
-            tsel_b[3] <= tsel_a[3];
-            toff_b[0] <= toff_a[0];
-            toff_b[1] <= toff_a[1];
-            toff_b[2] <= toff_a[2];
-            toff_b[3] <= toff_a[3];
-            fu_b      <= fu_a;
-            fv_b      <= fv_a;
-            user_b    <= user_a;
-
-            fu_c   <= fu_b;
-            fv_c   <= fv_b;
-            user_c <= user_b;
-
-            fv_d   <= fv_c;
-            user_d <= user_c;
-        end
-    end
-
-    // 读数据寄存器：与读地址同拍推进（读地址在第 A 级、读数据在这里打一拍），
-    // 单独一个 always_ff，便于推断成同步读口。
-    always_ff @(posedge clk) begin
-        if (pipe_adv) begin
-            ev_p0d <= mem_ev[ev_p0a_a];
-            ev_p1d <= mem_ev[ev_p1a_a];
-            od_p0d <= mem_od[od_p0a_a];
-            od_p1d <= mem_od[od_p1a_a];
-        end
-    end
-
-    // ------------------------------------------------------------ 第 C 级：选纹素
     // 四个读口按 {体号, 口号} 编号：0 = 偶/口0、1 = 偶/口1、2 = 奇/口0、3 = 奇/口1。
-    logic [511:0] rw [0:3];
-    assign rw[0] = ev_p0d;
-    assign rw[1] = ev_p1d;
-    assign rw[2] = od_p0d;
-    assign rw[3] = od_p1d;
+    logic [511:0] rw_n [0:3];
+    assign rw_n[0] = ev_p0d;
+    assign rw_n[1] = ev_p1d;
+    assign rw_n[2] = od_p0d;
+    assign rw_n[3] = od_p1d;
 
-    logic [511:0] wsel  [0:3];
-    logic [8:0]   boff  [0:3];
-    logic [DW-1:0] tex_n [0:3];
+    // ------------------------------------------------------------ R1..R4 的地址
+    // R1：p = t * 63（KIND 0）或 t8 << 6（KIND 1/2）
+    logic [21:0] pu_n, pv_n;
 
-    genvar t;
     generate
-        for (t = 0; t < 4; t++) begin : g_tap
-            assign wsel[t] = rw[tsel_b[t]];
-            assign boff[t] = 9'(toff_b[t]) << TLOG;     // 字内字节位置
-            assign tex_n[t] = wsel[t][boff[t] +: DW];   // 64:1（8 位）或 32:1（16 位）
+        if (KIND == 0) begin : g_p_disp
+            assign pu_n = (22'(u0) << 6) - 22'(u0);         // t * 63 = (t << 6) - t
+            assign pv_n = (22'(v0) << 6) - 22'(v0);
+        end else begin : g_p_frag
+            logic [7:0] u8, v8;
+            assign u8 = (KIND == 2) ? u0[7:0] : u0[15:8];
+            assign v8 = (KIND == 2) ? v0[7:0] : v0[15:8];
+            assign pu_n = {8'd0, u8} << 6;                  // t8 * 64
+            assign pv_n = {8'd0, v8} << 6;
         end
     endgenerate
 
+    // R2：i0 / i1 / 权重
+    logic [5:0]    iu0_n, iu1_n, iv0_n, iv1_n;
+    logic [FW-1:0] fu_n, fv_n;
+
+    generate
+        if (KIND == 0) begin : g_i_disp
+            assign iu0_n = 6'(pu1 >> 16);                   // 0..62
+            assign iv0_n = 6'(pv1 >> 16);
+            assign fu_n  = pu1[15:0];                       // Q16 权重
+            assign fv_n  = pv1[15:0];
+        end else begin : g_i_frag
+            assign iu0_n = 6'(pu1 >> 8);                    // 0..63
+            assign iv0_n = 6'(pv1 >> 8);
+            assign fu_n  = pu1[7:0];                        // Q8 权重
+            assign fv_n  = pv1[7:0];
+        end
+    endgenerate
+    assign iu1_n = (iu0_n == 6'd63) ? 6'd63 : (iu0_n + 6'd1);
+    assign iv1_n = (iv0_n == 6'd63) ? 6'd63 : (iv0_n + 6'd1);
+
+    // R5 的组合部分：idx = (iv << lvl) + iu
+    logic [11:0] idx_n [0:3];
+    assign idx_n[0] = tv0l_4 + 12'(tiu0_4);
+    assign idx_n[1] = tv0l_4 + 12'(tiu1_4);
+    assign idx_n[2] = tv1l_4 + 12'(tiu0_4);
+    assign idx_n[3] = tv1l_4 + 12'(tiu1_4);
+
+    // ------------------------------------------------------------ R6：两个体的读口
+    // 抽头顺序固定为 a00 = (iv0,iu0)、a10 = (iv0,iu1)、a01 = (iv1,iu0)、a11 = (iv1,iu1)。
+    logic [6:0]    tw   [0:3];
+    logic [WA-1:0] twa  [0:3];
+    assign tw[0] = w5[0];
+    assign tw[1] = w5[1];
+    assign tw[2] = w5[2];
+    assign tw[3] = w5[3];
+    for (genvar gt = 0; gt < 4; gt++) begin : g_twa
+        assign twa[gt] = WA'(w5[gt] >> 1);
+    end
+
+    logic [6:0]    ev_p0w_n, od_p0w_n;
+    logic [WA-1:0] ev_p0a_n, ev_p1a_n, od_p0a_n, od_p1a_n;
+
+    always_comb begin
+        ev_p0w_n = 7'd0;
+        ev_p0a_n = '0;
+        ev_p1a_n = '0;
+        od_p0w_n = 7'd0;
+        od_p0a_n = '0;
+        od_p1a_n = '0;
+        // 口 0：该体里第一个抽头的字（抽头按 00、10、01、11 的固定顺序）。
+        if      (tw[0][0] == 1'b0) begin ev_p0w_n = tw[0]; ev_p0a_n = twa[0]; end
+        else if (tw[1][0] == 1'b0) begin ev_p0w_n = tw[1]; ev_p0a_n = twa[1]; end
+        else if (tw[2][0] == 1'b0) begin ev_p0w_n = tw[2]; ev_p0a_n = twa[2]; end
+        else if (tw[3][0] == 1'b0) begin ev_p0w_n = tw[3]; ev_p0a_n = twa[3]; end
+        if      (tw[0][0] == 1'b1) begin od_p0w_n = tw[0]; od_p0a_n = twa[0]; end
+        else if (tw[1][0] == 1'b1) begin od_p0w_n = tw[1]; od_p0a_n = twa[1]; end
+        else if (tw[2][0] == 1'b1) begin od_p0w_n = tw[2]; od_p0a_n = twa[2]; end
+        else if (tw[3][0] == 1'b1) begin od_p0w_n = tw[3]; od_p0a_n = twa[3]; end
+        // 口 1：该体里第一个与口 0 不同的字（没有就空着，地址 0 的数据不用）。
+        if      ((tw[0][0] == 1'b0) && (tw[0] != ev_p0w_n)) ev_p1a_n = twa[0];
+        else if ((tw[1][0] == 1'b0) && (tw[1] != ev_p0w_n)) ev_p1a_n = twa[1];
+        else if ((tw[2][0] == 1'b0) && (tw[2] != ev_p0w_n)) ev_p1a_n = twa[2];
+        else if ((tw[3][0] == 1'b0) && (tw[3] != ev_p0w_n)) ev_p1a_n = twa[3];
+        if      ((tw[0][0] == 1'b1) && (tw[0] != od_p0w_n)) od_p1a_n = twa[0];
+        else if ((tw[1][0] == 1'b1) && (tw[1] != od_p0w_n)) od_p1a_n = twa[1];
+        else if ((tw[2][0] == 1'b1) && (tw[2] != od_p0w_n)) od_p1a_n = twa[2];
+        else if ((tw[3][0] == 1'b1) && (tw[3] != od_p0w_n)) od_p1a_n = twa[3];
+    end
+
+    // 抽头选口：{体号, 口号}；字号等于该体口 0 的字就用口 0（同字共用一个读口）。
+    function automatic logic [1:0] tap_sel(input logic [6:0] w,
+                                           input logic [6:0] ev0,
+                                           input logic [6:0] od0);
+        return {w[0], (w == (w[0] ? od0 : ev0)) ? 1'b0 : 1'b1};
+    endfunction
+
+    logic [1:0] tsel_n [0:3];
+    assign tsel_n[0] = tap_sel(tw[0], ev_p0w_n, od_p0w_n);
+    assign tsel_n[1] = tap_sel(tw[1], ev_p0w_n, od_p0w_n);
+    assign tsel_n[2] = tap_sel(tw[2], ev_p0w_n, od_p0w_n);
+    assign tsel_n[3] = tap_sel(tw[3], ev_p0w_n, od_p0w_n);
+
+    // ------------------------------------------------------------ R0..R9 寄存器
     always_ff @(posedge clk) begin
         if (pipe_adv) begin
-            tex_c[0] <= tex_n[0];
-            tex_c[1] <= tex_n[1];
-            tex_c[2] <= tex_n[2];
-            tex_c[3] <= tex_n[3];
+            // R0
+            lvl0  <= s_lvl;
+            u0    <= s_u;
+            v0    <= s_v;
+            user0 <= s_user;
+            // R1
+            pu1   <= pu_n;
+            pv1   <= pv_n;
+            lvl1  <= lvl0;
+            user1 <= user0;
+            // R2
+            iu0_2 <= iu0_n;
+            iu1_2 <= iu1_n;
+            iv0_2 <= iv0_n;
+            iv1_2 <= iv1_n;
+            fu2   <= fu_n;
+            fv2   <= fv_n;
+            sh2   <= 3'd6 - lvl1;
+            lvl2  <= lvl1;
+            user2 <= user1;
+            // R3
+            tiu0_3 <= iu0_2 >> sh2;
+            tiu1_3 <= iu1_2 >> sh2;
+            tiv0_3 <= iv0_2 >> sh2;
+            tiv1_3 <= iv1_2 >> sh2;
+            fu3    <= fu2;
+            fv3    <= fv2;
+            lvl3   <= lvl2;
+            user3  <= user2;
+            // R4
+            tv0l_4 <= 12'(tiv0_3) << lvl3;
+            tv1l_4 <= 12'(tiv1_3) << lvl3;
+            tiu0_4 <= tiu0_3;
+            tiu1_4 <= tiu1_3;
+            fu4    <= fu3;
+            fv4    <= fv3;
+            user4  <= user3;
+            // R5
+            for (int t = 0; t < 4; t++) begin
+                w5[t]  <= 7'(idx_n[t] >> SH);
+                of5[t] <= 6'(idx_n[t] & 12'(TPW - 1));
+            end
+            fu5   <= fu4;
+            fv5   <= fv4;
+            user5 <= user4;
+            // R6
+            ev_p0a6 <= ev_p0a_n;
+            ev_p1a6 <= ev_p1a_n;
+            od_p0a6 <= od_p0a_n;
+            od_p1a6 <= od_p1a_n;
+            for (int t = 0; t < 4; t++) begin
+                tsel6[t] <= tsel_n[t];
+                toff6[t] <= of5[t];
+            end
+            fu6   <= fu5;
+            fv6   <= fv5;
+            user6 <= user5;
+            // R7：同步读，读地址是 R6 的寄存器
+            ev_p0d <= mem_ev[ev_p0a6];
+            ev_p1d <= mem_ev[ev_p1a6];
+            od_p0d <= mem_od[od_p0a6];
+            od_p1d <= mem_od[od_p1a6];
+            for (int t = 0; t < 4; t++) begin
+                tsel7[t] <= tsel6[t];
+                toff7[t] <= toff6[t];
+            end
+            fu7   <= fu6;
+            fv7   <= fv6;
+            user7 <= user6;
+            // R8：按字内位置选纹素字节（每个读口一份）
+            for (int t = 0; t < 4; t++) begin
+                for (int p = 0; p < 4; p++)
+                    byte8[t][p] <= rw_n[p][(9'(toff7[t]) << TLOG) +: DW];
+                tsel8[t] <= tsel7[t];
+            end
+            fu8   <= fu7;
+            fv8   <= fv7;
+            user8 <= user7;
+            // R9：按抽头选口
+            for (int t = 0; t < 4; t++) tex9[t] <= byte8[t][tsel8[t]];
+            fu9   <= fu8;
+            fv9   <= fv8;
+            user9 <= user8;
         end
     end
 
-    // ------------------------------------------------------------ valid 流水（5 级）
-    logic v_a, v_b, v_c, v_d;
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v_a     <= 1'b0;
-            v_b     <= 1'b0;
-            v_c     <= 1'b0;
-            v_d     <= 1'b0;
-            m_valid <= 1'b0;
-        end else if (pipe_adv) begin
-            v_a     <= accept;
-            v_b     <= v_a;
-            v_c     <= v_b;
-            v_d     <= v_c;
-            m_valid <= v_d;
-        end
-    end
-
-    // ------------------------------------------------------------ 混合（第 C/D/E 级）
+    // ------------------------------------------------------------ 混合（R10..R15）
     generate
         if (KIND == 0) begin : g_blend_disp
-            // 8 位纹素、Q16 权重。u 方向：top/bot 25 位有符号；v 方向：26 × 16 → 42 位。
-            logic [DW-1:0]      a00, a10, a01, a11;
-            logic signed [8:0]  du0, du1;
-            logic signed [16:0] fu_s;
-            logic signed [24:0] p10, p11, top_n, bot_n;
-            logic signed [24:0] a00_ext, a01_ext;
-            logic signed [16:0] fv_s;
-            logic signed [25:0] dv_c;
-            logic signed [41:0] prod, top_ext, sum;
+            // 8 位纹素、Q16 权重。u 方向 top/bot 25 位有符号；v 方向 26 × 16 → 42 位。
+            logic signed [8:0]  du0_10, du1_10;
+            logic signed [24:0] a00e_10, a01e_10, a00e_11, a01e_11;
+            logic signed [16:0] fu10s;
+            logic signed [24:0] p10_11, p11_11, top12, bot12, top13, top14;
+            logic signed [16:0] fv13s;
+            logic signed [25:0] dv13, dv13_n;
+            logic signed [41:0] prod14, top15e, sum15;
 
-            assign a00 = tex_c[0];
-            assign a10 = tex_c[1];
-            assign a01 = tex_c[2];
-            assign a11 = tex_c[3];
-
-            assign a00_ext = $signed({1'b0, a00});
-            assign a01_ext = $signed({1'b0, a01});
-            assign du0     = $signed({1'b0, a10}) - $signed({1'b0, a00});
-            assign du1     = $signed({1'b0, a11}) - $signed({1'b0, a01});
-            assign fu_s    = $signed({1'b0, fu_c});        // 16 位权重补 1 位符号位
-
-            // top = a00*Q16 + (a10 - a00)*fu
-            assign p10   = du0 * fu_s;                     // 9 × 16 → 25 位
-            assign p11   = du1 * fu_s;
-            assign top_n = (a00_ext <<< 16) + p10;
-            assign bot_n = (a01_ext <<< 16) + p11;
-
-            logic signed [24:0] top_d, bot_d;              // 第 D 级
-            always_ff @(posedge clk) begin
-                if (pipe_adv) begin
-                    top_d <= top_n;
-                    bot_d <= bot_n;
-                end
-            end
-
-            // sum = top*Q16 + (bot - top)*fv；和恒非负，算术右移与金模型相同。
-            assign fv_s    = $signed({1'b0, fv_d});
-            assign dv_c    = bot_d - top_d;                // 26 位
-            assign prod    = dv_c * fv_s;                  // 26 × 16 → 42 位
-            assign top_ext = top_d;
-            assign sum     = (top_ext <<< 16) + prod;
+            assign fu10s  = $signed({1'b0, fu10});
+            assign fv13s  = $signed({1'b0, fv13});
+            assign dv13_n = bot12 - top12;
+            assign top15e = top14;
+            assign sum15  = (top15e <<< 16) + prod14;
 
             always_ff @(posedge clk) begin
                 if (pipe_adv) begin
-                    m_data <= DW'(sum >>> 32);
+                    // R10
+                    du0_10  <= $signed({1'b0, tex9[1]}) - $signed({1'b0, tex9[0]});
+                    du1_10  <= $signed({1'b0, tex9[3]}) - $signed({1'b0, tex9[2]});
+                    a00e_10 <= $signed({1'b0, tex9[0]});
+                    a01e_10 <= $signed({1'b0, tex9[2]});
+                    fu10    <= fu9;
+                    fv10    <= fv9;
+                    user10  <= user9;
+                    // R11
+                    p10_11  <= du0_10 * fu10s;
+                    p11_11  <= du1_10 * fu10s;
+                    a00e_11 <= a00e_10;
+                    a01e_11 <= a01e_10;
+                    fv11    <= fv10;
+                    user11  <= user10;
+                    // R12
+                    top12 <= (a00e_11 <<< 16) + p10_11;
+                    bot12 <= (a01e_11 <<< 16) + p11_11;
+                    fv12  <= fv11;
+                    user12 <= user11;
+                    // R13
+                    dv13  <= dv13_n;
+                    top13 <= top12;
+                    fv13  <= fv12;
+                    user13 <= user12;
+                    // R14
+                    prod14 <= dv13 * fv13s;
+                    top14  <= top13;
+                    user14 <= user13;
+                    // R15
+                    m_data <= DW'(sum15 >>> 32);
+                    m_user <= user14;
                 end
             end
         end else if (KIND == 1) begin : g_blend_alpha
             // 8 位纹素、Q8 权重。top/bot 17 位；v 方向 18 × 8 → 26 位。
-            logic [DW-1:0]      a00, a10, a01, a11;
-            logic signed [8:0]  du0, du1, fu_s, fv_s;
-            logic signed [16:0] p10, p11, top_n, bot_n;
-            logic signed [16:0] a00_ext, a01_ext;
-            logic signed [17:0] dv_c;
-            logic signed [25:0] prod, top_ext, sum;
+            logic signed [8:0]  du0_10, du1_10;
+            logic signed [16:0] a00e_10, a01e_10, a00e_11, a01e_11;
+            logic signed [8:0]  fu10s;
+            logic signed [16:0] p10_11, p11_11, top12, bot12, top13, top14;
+            logic signed [8:0]  fv13s;
+            logic signed [17:0] dv13, dv13_n;
+            logic signed [25:0] prod14, top15e, sum15;
 
-            assign a00 = tex_c[0];
-            assign a10 = tex_c[1];
-            assign a01 = tex_c[2];
-            assign a11 = tex_c[3];
-
-            assign a00_ext = $signed({1'b0, a00});
-            assign a01_ext = $signed({1'b0, a01});
-            assign du0     = $signed({1'b0, a10}) - $signed({1'b0, a00});
-            assign du1     = $signed({1'b0, a11}) - $signed({1'b0, a01});
-            assign fu_s    = $signed({1'b0, fu_c});
-
-            assign p10   = du0 * fu_s;                     // 9 × 8 → 17 位
-            assign p11   = du1 * fu_s;
-            assign top_n = (a00_ext <<< 8) + p10;
-            assign bot_n = (a01_ext <<< 8) + p11;
-
-            logic signed [16:0] top_d, bot_d;              // 第 D 级
-            always_ff @(posedge clk) begin
-                if (pipe_adv) begin
-                    top_d <= top_n;
-                    bot_d <= bot_n;
-                end
-            end
-
-            assign fv_s    = $signed({1'b0, fv_d});
-            assign dv_c    = bot_d - top_d;                // 18 位
-            assign prod    = dv_c * fv_s;                  // 18 × 8 → 26 位
-            assign top_ext = top_d;
-            assign sum     = (top_ext <<< 8) + prod;
+            assign fu10s  = $signed({1'b0, fu10});
+            assign fv13s  = $signed({1'b0, fv13});
+            assign dv13_n = bot12 - top12;
+            assign top15e = top14;
+            assign sum15  = (top15e <<< 8) + prod14;
 
             always_ff @(posedge clk) begin
                 if (pipe_adv) begin
-                    m_data <= DW'(sum >>> 16);
+                    du0_10  <= $signed({1'b0, tex9[1]}) - $signed({1'b0, tex9[0]});
+                    du1_10  <= $signed({1'b0, tex9[3]}) - $signed({1'b0, tex9[2]});
+                    a00e_10 <= $signed({1'b0, tex9[0]});
+                    a01e_10 <= $signed({1'b0, tex9[2]});
+                    fu10    <= fu9;
+                    fv10    <= fv9;
+                    user10  <= user9;
+                    p10_11  <= du0_10 * fu10s;
+                    p11_11  <= du1_10 * fu10s;
+                    a00e_11 <= a00e_10;
+                    a01e_11 <= a01e_10;
+                    fv11    <= fv10;
+                    user11  <= user10;
+                    top12 <= (a00e_11 <<< 8) + p10_11;
+                    bot12 <= (a01e_11 <<< 8) + p11_11;
+                    fv12  <= fv11;
+                    user12 <= user11;
+                    dv13  <= dv13_n;
+                    top13 <= top12;
+                    fv13  <= fv12;
+                    user13 <= user12;
+                    prod14 <= dv13 * fv13s;
+                    top14  <= top13;
+                    user14 <= user13;
+                    m_data <= DW'(sum15 >>> 16);
+                    m_user <= user14;
                 end
             end
         end else begin : g_blend_color
             // RGB565、Q8 权重。按通道插值（避免打包整数的进位串色）。
             // r：位 15:11（5 位）；g：位 10:5（6 位）；b：位 4:0（5 位）。
-            logic [DW-1:0]      a00, a10, a01, a11;
-            logic signed [14:0] top_n [0:2];
-            logic signed [14:0] bot_n [0:2];
-            logic signed [14:0] top_d [0:2];
-            logic signed [14:0] bot_d [0:2];
-            logic signed [23:0] sum   [0:2];
+            logic [5:0]  cw [0:2][0:3];                 // 各通道的纹素，宽 6 位（g 用满）
+            logic signed [8:0]  du0_10 [0:2];
+            logic signed [8:0]  du1_10 [0:2];
+            logic signed [14:0] a00e_10 [0:2];
+            logic signed [14:0] a01e_10 [0:2];
+            logic signed [14:0] a00e_11 [0:2];
+            logic signed [14:0] a01e_11 [0:2];
+            logic signed [14:0] p10_11 [0:2];
+            logic signed [14:0] p11_11 [0:2];
+            logic signed [14:0] top12 [0:2];
+            logic signed [14:0] bot12 [0:2];
+            logic signed [14:0] top13 [0:2];
+            logic signed [14:0] top14 [0:2];
+            logic signed [15:0] dv13   [0:2];
+            logic signed [15:0] dv13_n [0:2];
+            logic signed [23:0] prod14 [0:2];
+            logic signed [8:0]  fu10s, fv13s;
+            logic signed [23:0] top15e [0:2];
+            logic signed [23:0] sum15  [0:2];
 
-            assign a00 = tex_c[0];
-            assign a10 = tex_c[1];
-            assign a01 = tex_c[2];
-            assign a11 = tex_c[3];
+            assign fu10s = $signed({1'b0, fu10});
+            assign fv13s = $signed({1'b0, fv13});
 
             for (genvar ch = 0; ch < 3; ch++) begin : g_ch
                 localparam int CSH = (ch == 0) ? 11 : (ch == 1) ? 5 : 0;
                 localparam int CWD = (ch == 1) ? 6 : 5;
 
-                logic [CWD-1:0]      c00, c10, c01, c11;
-                logic signed [CWD:0] du0, du1;          // 6 / 7 位
-                logic signed [8:0]   fu_s, fv_s;
-                logic signed [14:0]  p10, p11, a00_ext, a01_ext;
-                logic signed [15:0]  dv_d;
-                logic signed [23:0]  prod, top_ext;
+                assign cw[ch][0] = CWD'(tex9[0] >> CSH);
+                assign cw[ch][1] = CWD'(tex9[1] >> CSH);
+                assign cw[ch][2] = CWD'(tex9[2] >> CSH);
+                assign cw[ch][3] = CWD'(tex9[3] >> CSH);
 
-                assign c00 = CWD'(a00 >> CSH);
-                assign c10 = CWD'(a10 >> CSH);
-                assign c01 = CWD'(a01 >> CSH);
-                assign c11 = CWD'(a11 >> CSH);
-
-                assign a00_ext = $signed({1'b0, c00});
-                assign a01_ext = $signed({1'b0, c01});
-                assign du0     = $signed({1'b0, c10}) - $signed({1'b0, c00});
-                assign du1     = $signed({1'b0, c11}) - $signed({1'b0, c01});
-                assign fu_s    = $signed({1'b0, fu_c});
-
-                assign p10    = du0 * fu_s;                 // 6/7 × 8 → 14/15 位
-                assign p11    = du1 * fu_s;
-                assign top_n[ch] = (a00_ext <<< 8) + p10;
-                assign bot_n[ch] = (a01_ext <<< 8) + p11;
-
-                // 第 D 级（与上面的 u 混合同拍推送）
-                assign fv_s   = $signed({1'b0, fv_d});
-                assign dv_d   = bot_d[ch] - top_d[ch];      // 16 位
-                assign prod   = dv_d * fv_s;                // 16 × 8 → 24 位
-                assign top_ext = top_d[ch];
-                assign sum[ch] = (top_ext <<< 8) + prod;
+                assign top15e[ch]  = top14[ch];
+                assign sum15[ch]   = (top15e[ch] <<< 8) + prod14[ch];
+                assign dv13_n[ch]  = bot12[ch] - top12[ch];
             end
 
             always_ff @(posedge clk) begin
                 if (pipe_adv) begin
-                    top_d[0] <= top_n[0];
-                    bot_d[0] <= bot_n[0];
-                    top_d[1] <= top_n[1];
-                    bot_d[1] <= bot_n[1];
-                    top_d[2] <= top_n[2];
-                    bot_d[2] <= bot_n[2];
-                    m_data <= {5'(sum[0] >>> 16), 6'(sum[1] >>> 16), 5'(sum[2] >>> 16)};
+                    fu10   <= fu9;
+                    fv10   <= fv9;
+                    user10 <= user9;
+                    for (int ch = 0; ch < 3; ch++) begin
+                        // R10
+                        du0_10[ch]  <= $signed({1'b0, cw[ch][1]})
+                                     - $signed({1'b0, cw[ch][0]});
+                        du1_10[ch]  <= $signed({1'b0, cw[ch][3]})
+                                     - $signed({1'b0, cw[ch][2]});
+                        a00e_10[ch] <= $signed({1'b0, cw[ch][0]});
+                        a01e_10[ch] <= $signed({1'b0, cw[ch][2]});
+                        // R11
+                        p10_11[ch]  <= du0_10[ch] * fu10s;
+                        p11_11[ch]  <= du1_10[ch] * fu10s;
+                        a00e_11[ch] <= a00e_10[ch];
+                        a01e_11[ch] <= a01e_10[ch];
+                        // R12
+                        top12[ch]   <= (a00e_11[ch] <<< 8) + p10_11[ch];
+                        bot12[ch]   <= (a01e_11[ch] <<< 8) + p11_11[ch];
+                        // R13
+                        dv13[ch]    <= dv13_n[ch];
+                        top13[ch]   <= top12[ch];
+                        // R14
+                        prod14[ch]  <= dv13[ch] * fv13s;
+                        top14[ch]   <= top13[ch];
+                    end
+                    fv11   <= fv10;
+                    user11 <= user10;
+                    fv12   <= fv11;
+                    user12 <= user11;
+                    fv13   <= fv12;
+                    user13 <= user12;
+                    user14 <= user13;
+                    // R15
+                    m_data <= {5'(sum15[0] >>> 16), 6'(sum15[1] >>> 16),
+                               5'(sum15[2] >>> 16)};
+                    m_user <= user14;
                 end
             end
         end
     endgenerate
 
-    // m_user 与 m_data 同拍（第 E 级）。
+    // ------------------------------------------------------------ valid 流水（16 级）
+    logic vld0, vld1, vld2, vld3, vld4, vld5, vld6, vld7, vld8, vld9,
+          vld10, vld11, vld12, vld13, vld14;
+
     always_ff @(posedge clk) begin
-        if (pipe_adv) begin
-            m_user <= user_d;
+        if (rst) begin
+            vld0    <= 1'b0;
+            vld1    <= 1'b0;
+            vld2    <= 1'b0;
+            vld3    <= 1'b0;
+            vld4    <= 1'b0;
+            vld5    <= 1'b0;
+            vld6    <= 1'b0;
+            vld7    <= 1'b0;
+            vld8    <= 1'b0;
+            vld9    <= 1'b0;
+            vld10   <= 1'b0;
+            vld11   <= 1'b0;
+            vld12   <= 1'b0;
+            vld13   <= 1'b0;
+            vld14   <= 1'b0;
+            m_valid <= 1'b0;
+        end else if (pipe_adv) begin
+            vld0    <= accept;
+            vld1    <= vld0;
+            vld2    <= vld1;
+            vld3    <= vld2;
+            vld4    <= vld3;
+            vld5    <= vld4;
+            vld6    <= vld5;
+            vld7    <= vld6;
+            vld8    <= vld7;
+            vld9    <= vld8;
+            vld10   <= vld9;
+            vld11   <= vld10;
+            vld12   <= vld11;
+            vld13   <= vld12;
+            vld14   <= vld13;
+            m_valid <= vld14;
         end
     end
 

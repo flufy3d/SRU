@@ -7,7 +7,8 @@
 //   输入顶点 → sru_tex_sample(KIND = 0) 取内部顶点的码值
 //            → sru_disp_select 按未截断的 Q16 参数选角点 / 边列 / 内部码值与步长
 //            → sru_displace 沿法线位移 → 输出
-//   采样 5 级、选择 3 级、位移 3 级，共 11 级。x / y / d / 法线 / u / v / user
+//   采样 16 级、选择 13 级、位移 7 级，两级之间各一个寄存器片，共 38 级。
+//   x / y / d / 法线 / u / v / user
 //   装成一个打包结构（vtx_t）走三个单元的 user 口，保证与码值、步长逐拍对齐。
 //   u / v 也放在这个结构里：采样坐标先截到 65535，选择单元用原来的 17 位值
 //   （它自己判 >= 65535），两者都取自同一个样本，不会错位。
@@ -19,7 +20,7 @@
 // 二、面片门与装载
 //
 //   只有与已装载面片号相同的顶点才进流水。来一个不同面片号（或 frame_start
-//   之后的第一个顶点）时门立即关上：不再收顶点，等流水里 11 级全部排空
+//   之后的第一个顶点）时门立即关上：不再收顶点，等流水里 38 级全部排空
 //   （用「已收未出」计数器判断），再向 sru_tex_loader 发一个 want_disp = 1 的
 //   请求。收到 done（信息记录的 i_done 或最后一条装载记录的 ld_done）后才重新
 //   开门。同一片第二次到达（中间隔了别的片）会重新装载。
@@ -124,7 +125,7 @@ module sru_vertex_disp #(
     logic        ld_busy_q;                     // 装载请求进行中
     logic        stale_q;                       // 装载中来了 frame_start
     logic [15:0] st_loads_q;
-    logic [3:0]  out_q;                         // 已收未出的顶点数（最多 11）
+    logic [5:0]  out_q;                         // 已收未出的顶点数（最多 40）
     logic [2:0]  lvl_q;                         // 这一片的位移等级
     logic [SW-1:0] step_q;                      // 这一片的步长
     logic        err_step_q;                    // 步长超出 SW 位，粘滞
@@ -180,6 +181,25 @@ module sru_vertex_disp #(
         .m_user   (smp_m_user)
     );
 
+    // 采样 → 选择之间插一个寄存器片：下游 ready 不组合地穿过采样 / 选择 / 位移三级。
+    localparam int SA_W = VW + 8;                   // {user, code}
+    logic        sreg1_valid, sreg1_s_ready, sreg1_m_ready;
+    logic [SA_W-1:0] sreg1_data;
+
+    sru_stream_reg #(.W(SA_W)) u_reg_sa (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (smp_m_valid),
+        .s_ready (sreg1_s_ready),
+        .s_data  ({smp_m_user, smp_m_data}),
+        .m_valid (sreg1_valid),
+        .m_ready (sreg1_m_ready),
+        .m_data  (sreg1_data)
+    );
+
+    wire logic [VW-1:0] sreg1_user = sreg1_data[SA_W-1 -: VW];
+    wire logic [7:0]    sreg1_code = sreg1_data[7:0];
+
     // 来源选择：记录由 kind = 3 的两条装载记录写入。
     logic        sel_s_valid, sel_s_ready;
     logic [16:0] sel_s_vu, sel_s_vv;
@@ -213,6 +233,26 @@ module sru_vertex_disp #(
         .m_step   (sel_m_step),
         .m_user   (sel_m_user)
     );
+
+    // 选择 → 位移之间插一个寄存器片（同上）。
+    localparam int SD_W = VW + 8 + SW;              // {user, code, step}
+    logic        sreg2_valid, sreg2_s_ready, sreg2_m_ready;
+    logic [SD_W-1:0] sreg2_data;
+
+    sru_stream_reg #(.W(SD_W)) u_reg_sd (
+        .clk     (clk),
+        .rst     (rst),
+        .s_valid (sel_m_valid),
+        .s_ready (sreg2_s_ready),
+        .s_data  ({sel_m_user, sel_m_code, sel_m_step}),
+        .m_valid (sreg2_valid),
+        .m_ready (sreg2_m_ready),
+        .m_data  (sreg2_data)
+    );
+
+    wire logic [VW-1:0]     sreg2_user = sreg2_data[SD_W-1 -: VW];
+    wire logic [7:0]         sreg2_code = sreg2_data[SW +: 8];
+    wire logic signed [SW-1:0] sreg2_step = sreg2_data[SW-1:0];
 
     // 位移：s_en = 1；步长 / 码值来自选择单元。
     logic        dsp_s_valid, dsp_s_ready;
@@ -251,9 +291,10 @@ module sru_vertex_disp #(
     );
 
     // 采样 / 选择输出里的属性（用打包结构取 u / v / user）。
-    vtx_t smp_pay, sel_pay, dsp_pay;
+    vtx_t smp_pay, sel_pay, sreg2_pay, dsp_pay;
     assign smp_pay = smp_m_user;
     assign sel_pay = sel_m_user;
+    assign sreg2_pay = sreg2_user;
     assign dsp_pay = dsp_m_user;
 
     // ---------------------------------------------------------------- 装载单元
@@ -332,25 +373,27 @@ module sru_vertex_disp #(
     assign smp_s_v     = sv16;
     assign smp_s_user  = pl_in;
 
-    assign smp_m_ready = sel_s_ready;
-    assign sel_s_valid = smp_m_valid;
-    assign sel_s_vu    = smp_pay.u;
-    assign sel_s_vv    = smp_pay.v;
-    assign sel_s_code  = smp_m_data;
-    assign sel_s_step  = step_q;
-    assign sel_s_user  = smp_m_user;
+    assign smp_m_ready   = sreg1_s_ready;
+    assign sreg1_m_ready = sel_s_ready;
+    assign sel_s_valid   = sreg1_valid;
+    assign sel_s_vu      = sreg1_user[UW + 17 +: 17];
+    assign sel_s_vv      = sreg1_user[UW +: 17];
+    assign sel_s_code    = sreg1_code;
+    assign sel_s_step    = step_q;
+    assign sel_s_user    = sreg1_user;
 
-    assign sel_m_ready = dsp_s_ready;
-    assign dsp_s_valid = sel_m_valid;
-    assign dsp_s_x     = sel_pay.x;
-    assign dsp_s_y     = sel_pay.y;
-    assign dsp_s_d     = sel_pay.d;
-    assign dsp_s_nx    = sel_pay.nx;
-    assign dsp_s_ny    = sel_pay.ny;
-    assign dsp_s_nz    = sel_pay.nz;
-    assign dsp_s_code  = sel_m_code;
-    assign dsp_s_step  = sel_m_step;
-    assign dsp_s_user  = sel_m_user;
+    assign sel_m_ready   = sreg2_s_ready;
+    assign sreg2_m_ready = dsp_s_ready;
+    assign dsp_s_valid = sreg2_valid;
+    assign dsp_s_x     = sreg2_pay.x;
+    assign dsp_s_y     = sreg2_pay.y;
+    assign dsp_s_d     = sreg2_pay.d;
+    assign dsp_s_nx    = sreg2_pay.nx;
+    assign dsp_s_ny    = sreg2_pay.ny;
+    assign dsp_s_nz    = sreg2_pay.nz;
+    assign dsp_s_code  = sreg2_code;
+    assign dsp_s_step  = sreg2_step;
+    assign dsp_s_user  = sreg2_user;
 
     assign dsp_m_ready = m_ready;
 
@@ -456,15 +499,15 @@ module sru_vertex_disp #(
             ld_busy_q  <= 1'b0;
             stale_q    <= 1'b0;
             st_loads_q <= 16'd0;
-            out_q      <= 4'd0;
+            out_q      <= 6'd0;
             lvl_q      <= 3'd0;
             step_q     <= '0;
             err_step_q <= 1'b0;
         end else begin
             // 出队的顶点数（与后面状态机无关，单独更新）。
             case ({out_inc, out_dec})
-                2'b10:   out_q <= out_q + 4'd1;
-                2'b01:   out_q <= out_q - 4'd1;
+                2'b10:   out_q <= out_q + 6'd1;
+                2'b01:   out_q <= out_q - 6'd1;
                 default: out_q <= out_q;
             endcase
 
@@ -487,7 +530,7 @@ module sru_vertex_disp #(
                     if (frame_start) begin
                         // 帧边界：丢弃这次还没发出的请求，回空闲等新顶点。
                         state_q <= ST_RUN;
-                    end else if ((out_q == 4'd0) && !ld_busy_q && !ldr_busy) begin
+                    end else if ((out_q == 6'd0) && !ld_busy_q && !ldr_busy) begin
                         state_q <= ST_REQ;
                     end
                 end

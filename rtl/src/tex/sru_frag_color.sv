@@ -6,9 +6,10 @@
 //
 //   片段 → sru_tex_sample(KIND = 2) 按 (u8, v8) 在这片的 RGB565 贴图块上采样
 //        → 低 16 位换成采样结果 → 输出
-//   sru_tex_sample 自带 5 级流水（地址、读字、选纹素、u 混合、v 混合）。级本身
+//   sru_tex_sample 自带 16 级流水（输入、乘 63/64、稠密下标、块内下标、v 方向移位、
+//   线性下标、读口选择、读字、选纹素字节、选口、差、乘、加、差、乘、加）。级本身
 //   不再加流水：输出的高 48 位与 user 走采样单元的 user 口（48 + UW 位），
-//   与颜色逐拍对齐。所以这一级是 5 级流水、每拍一个片段。
+//   与颜色逐拍对齐。所以这一级是 16 级流水、每拍一个片段。
 //
 //   采样单元内部的两个抽头地址公式与 texfetch.color_addr 相同（t8 * 64、
 //   i0 = p >> 8、f = p & 255、块内下标 i >> (6 - lvl)），混合按通道、Q8 权重、
@@ -23,7 +24,7 @@
 //
 //   只有与已装载面片号相同的片段才进流水。来一个不同面片号（或 frame_start
 //   之后的第一个片段）时门立即关上：不再收片段，等流水里已收的片段全部出去
-//   （用「已收未出」计数器判断，最多 5 个），再向 sru_tex_loader 发一个
+//   （用「已收未出」计数器判断，最多 16 个），再向 sru_tex_loader 发一个
 //   want_color = 1（不要位移、不要 alpha、因此也不要边界记录）的请求。
 //   收到 done（信息记录的 i_done 或最后一条装载记录的 ld_done）后开门。
 //   同一片第二次到达（中间隔了别的片）会重新装载；frame_start 之后的第一片
@@ -35,7 +36,7 @@
 //   在等级 0 下四个抽头落在同一个纹素，混合恰好还原它，所以不需要另走一条路。
 //
 //   换片的固定开销（DDR 回数据的等待另计）：
-//     门关上后等流水排空          0..5 拍（已收未出的片段数）
+//     门关上后等流水排空          0..16 拍（已收未出的片段数）
 //     检测换片 + 请求握手         1..2 拍
 //     装载单元目录命中            4 拍（PREP、INFO、块开始、块结束）
 //     装载单元目录不命中          6 拍（多 2 拍读目录字）
@@ -119,7 +120,7 @@ module sru_frag_color #(
     logic        stale_q;                       // 装载中来了 frame_start
     logic [15:0] st_loads_q;
     logic [31:0] st_wait_q;
-    logic [2:0]  out_q;                         // 已收未出的片段数（最多 5）
+    logic [4:0]  out_q;                         // 已收未出的片段数（最多 16）
     logic [2:0]  lvl_q;                         // 这一片的颜色等级（有效等级）
 
     frag_t       pl_in;
@@ -315,13 +316,13 @@ module sru_frag_color #(
             stale_q    <= 1'b0;
             st_loads_q <= 16'd0;
             st_wait_q  <= 32'd0;
-            out_q      <= 3'd0;
+            out_q      <= 5'd0;
             lvl_q      <= 3'd0;
         end else begin
             // 出队的片段数（与后面状态机无关，单独更新）。
             case ({out_inc, out_dec})
-                2'b10:   out_q <= out_q + 3'd1;
-                2'b01:   out_q <= out_q - 3'd1;
+                2'b10:   out_q <= out_q + 5'd1;
+                2'b01:   out_q <= out_q - 5'd1;
                 default: out_q <= out_q;
             endcase
 
@@ -351,7 +352,7 @@ module sru_frag_color #(
                     if (frame_start) begin
                         // 帧边界：丢弃这次还没发出的请求，回空闲等新片段。
                         state_q <= ST_RUN;
-                    end else if ((out_q == 3'd0) && !ld_busy_q && !ldr_busy) begin
+                    end else if ((out_q == 5'd0) && !ld_busy_q && !ldr_busy) begin
                         state_q <= ST_REQ;
                     end
                 end
