@@ -88,6 +88,39 @@ def _key_min(addr, depth, payload, num_pixels: int):
     return out_d, out_p
 
 
+def _check_key_premise(depth, payload, label: str,
+                       allow_empty: bool = False) -> None:
+    """核对拆分单元的前提：载荷 [63:48] = clip(depth >> 4, 0, 65535)。
+
+    `allow_empty=True` 时 depth == -1 的空像素跳过（它的载荷必须是 0）。
+    深度相等的两个片段，[63:48] 相等，所以片上 8 位并列键就是裁决时最先比的那 8 位。
+    """
+    depth = np.asarray(depth, dtype=np.int64)
+    payload = np.asarray(payload, dtype=np.uint64)
+    if depth.shape != payload.shape:
+        raise ValueError(f"{label}：深度与载荷条数不同 {depth.shape} / {payload.shape}")
+    if allow_empty:
+        sel = depth != -1
+        if np.any(payload[~sel] != 0):
+            raise ValueError(f"{label}：空像素的载荷不是 0")
+    else:
+        sel = np.ones(depth.shape, dtype=bool)
+        if np.any(depth < 0):
+            raise ValueError(f"{label}：写入里有负深度")
+    d = depth[sel]
+    p = payload[sel]
+    if d.size == 0:
+        return
+    want = np.clip(d >> 4, 0, (1 << 16) - 1).astype(np.uint64)
+    got = (p >> np.uint64(48)) & np.uint64(0xFFFF)
+    if not np.array_equal(got, want):
+        bad = np.flatnonzero(got != want)
+        i = int(bad[0])
+        raise ValueError(
+            f"{label}：载荷 [63:48] 不是深度的截短副本（第 {i} 条："
+            f"depth={int(d[i])}，载荷顶 16 位 {int(got[i])}，应为 {int(want[i])}）")
+
+
 def _out_stream(mem_depth, mem_payload, num_pixels: int, source: str) -> Stream:
     """把每像素的 (深度, 载荷) 变成一条输出记录：空像素 filled=0、其余为 0。
 
@@ -323,15 +356,16 @@ def _scene(scene_name: str):
     return _SCENE_FN[scene_name]()
 
 
-def _frame_export(params: dict, scene_name: str, eye, target):
-    """整帧写入：in = 每条填充写入（随机顺序），out = 每像素的 depth + gbuffer。"""
+def _frame_data(scene_name: str, eye, target):
+    """整帧用例的数据：填充写入（未打乱）与期望帧。
+
+    返回 dict：pixel / depth / word（每条写入的像素、深度、64 位字）、
+    fdepth / fgbuf（整帧期望）、m（写入条数）。裁决与顺序无关的断言也在这里做。
+    `_frame_export` 与 `zbuf_split_*` 共用，免得复制场景、填充、打包那一段。
+    """
     from sru.core import fill, golden, quantize
     from sru.scene.raster import Camera, look_at
 
-    n = int(params["n"])
-    seed = int(params["seed"])
-    if n > 0:
-        raise ValueError("整帧用例不使用 n（0 = 全部写入）")
     if NPIX_FRAME != WIDTH * HEIGHT:
         raise ValueError(f"NPIX_FRAME={NPIX_FRAME} 与 {WIDTH}x{HEIGHT} 不符")
     if NPIX_FRAME > (1 << AW_FRAME):
@@ -390,13 +424,48 @@ def _frame_export(params: dict, scene_name: str, eye, target):
     # 裁决与顺序无关：render_prepared 的结果必须就是全部写入的字典序最小值。
     _check_order_free(pixel, depth, word, fdepth, list(fgbuf))
 
+    return {
+        "pixel": pixel,
+        "depth": depth,
+        "word": word,
+        "fdepth": fdepth,
+        "fgbuf": fgbuf,
+        "m": m,
+    }
+
+
+def _frame_export(params: dict, scene_name: str, eye, target, *,
+                  check_key: bool = False, label: str | None = None):
+    """整帧写入：in = 每条填充写入（随机顺序），out = 每像素的 depth + gbuffer。
+
+    `check_key=True` 时核对拆分单元的前提：每条写入（以及期望帧的每个覆盖像素）
+    的载荷 [63:48] = clip(depth >> 4, 0, 65535)。
+    """
+    n = int(params["n"])
+    seed = int(params["seed"])
+    if n > 0:
+        raise ValueError("整帧用例不使用 n（0 = 全部写入）")
+
+    data = _frame_data(scene_name, eye, target)
+    pixel = data["pixel"]
+    depth = data["depth"]
+    word = data["word"]
+    fdepth = data["fdepth"]
+    fgbuf = data["fgbuf"]
+    m = data["m"]
+
+    if check_key:
+        _check_key_premise(depth, word, f"{scene_name} 的写入")
+        _check_key_premise(fdepth, fgbuf, f"{scene_name} 的期望帧", allow_empty=True)
+
     # 输入顺序随机打乱（裁决不变，正是要验证的）。
     perm = np.random.default_rng(seed).permutation(m)
     addr_in = pixel[perm]
     depth_in = depth[perm]
     payload_in = word[perm]
 
-    print(f"zbuf_{scene_name} 向量：写入 {m} 条（随机打乱，seed={seed}），"
+    name = f"zbuf_{scene_name}" if label is None else label
+    print(f"{name} 向量：写入 {m} 条（随机打乱，seed={seed}），"
           f"覆盖像素 {int(np.unique(pixel).size)} / {NPIX_FRAME}；"
           f"填充率 {100.0 * int((fdepth != -1).sum()) / NPIX_FRAME:.2f}%",
           flush=True)
@@ -408,6 +477,13 @@ def _frame_export(params: dict, scene_name: str, eye, target):
 def _export_for(scene_name: str, eye, target):
     def _run(params: dict):
         return _frame_export(params, scene_name, eye, target)
+    return _run
+
+
+def _export_for_split(scene_name: str, eye, target):
+    def _run(params: dict):
+        return _frame_export(params, scene_name, eye, target, check_key=True,
+                             label=f"zbuf_split_{scene_name}")
     return _run
 
 
