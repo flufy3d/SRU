@@ -23,7 +23,9 @@
 //   sru_quad_interp    NCH = 6（深度、u、v、nx、ny、nz）
 //   sru_normalize_q14  插值后的法线归一化
 //   sru_gbuf_pack      u8 / v8 + 八面体编码 → (深度, 64 位字)
-//   sru_zbuf           字地址 = py * cam_width + px，深度取插值深度的低 28 位，载荷 = 64 位字
+//   sru_zbuf_split     字地址 = py * cam_width + px，深度取插值深度的低 28 位，载荷 = 64 位字；
+//                      片上只留有效位 / 深度 / 8 位并列键，64 位字经 G-buffer 的 DDR 命令口
+//                      （gd_*，基址 cfg_gbuf_base）写到 DDR。
 //
 // 缝合（cfg_stitch_en = 1 时）：
 //   根面片流多带邻接表的三个字段 s_eid / s_flip / s_count，与根面片进 sru_quad_front
@@ -104,6 +106,17 @@ module sru_gbuf_pipe
     output logic                    rd_dat_ready,
     input  wire logic [511:0]       rd_dat_data,
     input  wire logic               rd_dat_last,
+    // G-buffer 的 DDR 命令口（z-buffer 拆分单元的 512 位载荷区，与贴图读口分开）。
+    // 本顶层只有一路填充，直接通到 sru_fill_lane 的 gd_*。
+    input  wire logic [25:0]        cfg_gbuf_base,   // 本路载荷区第一个 DDR 字地址
+    output logic                    gd_valid,
+    input  wire logic               gd_ready,
+    output logic                    gd_write,
+    output logic [25:0]             gd_addr,
+    output logic [511:0]            gd_wdata,
+    output logic [63:0]             gd_be,
+    input  wire logic               gd_rvalid,
+    input  wire logic [511:0]       gd_rdata,
     output logic                    err_disp,        // 位移级的越界 / 步长超宽（粘滞）
     // 位移后公共边的属主复制（sru_quad_front 里的 sru_owner_buf 向 sru_stitch 查边）；
     // 只在 cfg_stitch_en = 1 且 cfg_disp_en = 1 时有意义，cfg_owner_en = 0 时旁路
@@ -127,6 +140,7 @@ module sru_gbuf_pipe
     output logic [31:0]             stat_quads,      // 进到 Hi-Z 这一级的四边形数（keep = 1）
     output logic [31:0]             stat_hiz_culled, // 被 Hi-Z 剔掉的四边形数（cfg_hiz_en = 1 时）
     output logic [31:0]             stat_seam_quads, // 送进填充的缝合三角形数
+    output logic [31:0]             st_tie_reads,    // z-buffer 并列回读次数
     // 上游：每个根面片一条（s_eid / s_flip / s_count 是邻接表，随面片一起送）
     input  wire logic               s_valid,
     output logic                    s_ready,
@@ -625,7 +639,7 @@ module sru_gbuf_pipe
     logic                    hz_m_cull;
     logic [HZ_TAG_W-1:0]     hz_m_tag;
     logic                    hz_busy;
-    logic                    hz_upd_idle;          // 没用到：zbuf 的 busy 已覆盖在途写入
+    logic                    hz_upd_idle;          // Hi-Z 更新全部落盘；与 busy 一起进 idle
 
     // z-buffer 的写入被接受事件（acc_*），来自填充路。
     logic             zb_acc_valid;
@@ -686,6 +700,7 @@ module sru_gbuf_pipe
         .cfg_tex_base (cfg_tex_base),
         .cfg_dir_words(cfg_dir_words),
         .cfg_bnd_base (cfg_bnd_base),
+        .cfg_gbuf_base(cfg_gbuf_base),
         .rd_cmd_valid (ln_rd_cmd_valid),
         .rd_cmd_ready (ln_rd_cmd_ready),
         .rd_cmd_addr  (ln_rd_cmd_addr),
@@ -714,6 +729,15 @@ module sru_gbuf_pipe
         .busy        (lane_busy),
         .zbuf_busy   (lane_zbuf_busy),
         .stat_frags  (lane_stat_frags),
+        .st_tie_reads(st_tie_reads),
+        .gd_valid    (gd_valid),
+        .gd_ready    (gd_ready),
+        .gd_write    (gd_write),
+        .gd_addr     (gd_addr),
+        .gd_wdata    (gd_wdata),
+        .gd_be       (gd_be),
+        .gd_rvalid   (gd_rvalid),
+        .gd_rdata    (gd_rdata),
         .acc_valid   (zb_acc_valid),
         .acc_first   (zb_acc_first),
         .acc_depth   (zb_acc_depth),
@@ -727,6 +751,7 @@ module sru_gbuf_pipe
         .m_word      (m_word),
         .m_last      (m_last),
         .rd_valid    (1'b0),
+        .rd_ready    (),
         .rd_addr     ('0),
         .rd_ack      (),
         .rd_filled   (),
@@ -788,13 +813,14 @@ module sru_gbuf_pipe
     // synthesis translate_on
 
     // ---------------------------------------------------------------- idle
-    // 前端 busy + 填充路 busy + Hi-Z 的在途输出 / 清空 / 查询状态。
-    // 填充路的 busy 含它自己的 z-buffer，Hi-Z 的 busy 单独加在这里。
+    // 前端 busy + 填充路 busy + Hi-Z 的在途输出 / 清空 / 查询 / 更新落盘状态。
+    // 填充路的 busy 含它自己的 z-buffer（含 DDR 写 FIFO 未排空与并列回读），
+    // Hi-Z 的 busy 与在途更新（upd_idle）单独加在这里。
     // 缝合打开时还算上缝合单元的 busy，并要求 frame_flush 已收到、flush 已发出。
     wire logic stitch_wait = cfg_stitch_en && (!flush_recv || !flush_sent || st_busy);
     wire logic pipe_busy = front_busy | lane_busy
                          | hz_m_valid | !hz_s_ready
-                         | hz_busy | stitch_wait;
+                         | hz_busy | !hz_upd_idle | stitch_wait;
 
     logic [5:0] idle_cnt;
 

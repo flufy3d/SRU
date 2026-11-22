@@ -8,7 +8,8 @@
 //   sru_quad_interp    NCH = 6（深度、u、v、nx、ny、nz）
 //   sru_normalize_q14  插值后的法线归一化
 //   sru_gbuf_pack      u8 / v8 + 八面体编码 → (深度, 64 位字)
-//   sru_zbuf           深度取插值深度的低 28 位，载荷 = 64 位字
+//   sru_zbuf_split     深度取插值深度的低 28 位，载荷 = 64 位字；片上只留有效位 /
+//                      深度 / 8 位并列键，64 位字经 DDR 口存到 cfg_gbuf_base 起
 //
 // LANES = 1（generate 的单路分支）：z-buffer 的地址 = py * cam_width + px，项数 W * H，
 //   与拆分前完全一样（逐拍行为不变）。start_dump 的整帧读出流 m_* 给上层用。
@@ -28,12 +29,19 @@
 // 时序对齐：插值之后每个像素还要过 sru_normalize_q14（17 级）和 sru_gbuf_pack（11 级），
 //   像素地址与像素号放进这两级的 tag 里带过去，不再另加延迟线。
 //
+// z-buffer 的 DDR 口（gd_*）：直通 sru_zbuf_split 的 d_*，本路的 DDR 字基址由上层
+//   算好从 cfg_gbuf_base 给进来（多路时每路一段不重叠的字区间）。新单元的 s_ready
+//   会因 DDR 反压、并列回读而拉低，本文件里所有向 z-buffer 送片段的路径都按
+//   frag_valid / zb_s_ready 握手，不假定每拍都收。
+//
 // busy：光栅化、插值、归一化、打包、z-buffer 的 valid / 状态全部或起来（含覆盖单元
 //   没有 valid 输出的空档：它的 s_ready 为低表示在忙）。上层用它和前端、Hi-Z 的 busy
-//   一起判 idle。zbuf_busy 只反映 z-buffer 自己（清空 / 读出 / 写入在途），给上一级
-//   组合 zbuf_busy 用。
+//   一起判 idle。zbuf_busy 只反映 z-buffer 自己（清空 / 读出 / 并列回读 / 写入在途，
+//   新单元的 busy 已包含 DDR 写 FIFO 未排空），给上一级组合 zbuf_busy 用。
 //
 // stat_frags：本帧送进 z-buffer 的片段数（s_valid && s_ready 的握手数），清空时归零。
+// st_tie_reads：本帧并列回读的次数（z-buffer 在空闲、非读出、非随机读时发出的
+//   DDR 读命令数），清空时归零。
 //
 // 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；不用除法器。
 
@@ -61,6 +69,7 @@ module sru_fill_lane #(
     input  wire logic [24:0]        cfg_tex_base,
     input  wire logic [24:0]        cfg_dir_words,
     input  wire logic [24:0]        cfg_bnd_base,
+    input  wire logic [25:0]        cfg_gbuf_base,   // z-buffer 载荷区第一个 DDR 字地址
     output logic                    rd_cmd_valid,    // DDR 读口（核心侧）
     input  wire logic               rd_cmd_ready,
     output logic [24:0]             rd_cmd_addr,
@@ -93,6 +102,16 @@ module sru_fill_lane #(
     output logic                    busy,            // 这一段里还有数据
     output logic                    zbuf_busy,      // z-buffer 本身在忙（不含上面的流水线）
     output logic [31:0]             stat_frags,      // 本帧送进 z-buffer 的片段数
+    output logic [31:0]             st_tie_reads,    // 本帧并列回读次数
+    // G-buffer 的 DDR 命令口（直通 sru_zbuf_split 的 d_*）
+    output logic                    gd_valid,
+    input  wire logic               gd_ready,
+    output logic                    gd_write,
+    output logic [25:0]             gd_addr,
+    output logic [511:0]            gd_wdata,
+    output logic [63:0]             gd_be,
+    input  wire logic               gd_rvalid,
+    input  wire logic [511:0]       gd_rdata,
     // z-buffer 的写入被接受事件（给 Hi-Z 块表）
     output logic                    acc_valid,
     output logic                    acc_first,
@@ -107,8 +126,10 @@ module sru_fill_lane #(
     output logic [27:0]             m_depth,
     output logic [63:0]             m_word,
     output logic                    m_last,
-    // 随机读口（直通 sru_zbuf；多路读出用）
+    // 随机读口（直通 sru_zbuf_split；多路读出用）：握手请求，rd_ready 为高时
+    // 那一拍才收下请求，延迟不固定，rd_ack 单拍应答。
     input  wire logic               rd_valid,
+    output logic                    rd_ready,
     input  wire logic [sru_pkg::lane_law(W, H, TLOG, LANES)-1:0] rd_addr,
     output logic                    rd_ack,
     output logic                    rd_filled,
@@ -491,7 +512,8 @@ module sru_fill_lane #(
     // z-buffer 的写入被接受事件送进 Hi-Z 块表；s_user 带像素的 (x, y)（各 10 位）。
     wire logic [19:0] acc_user;
 
-    sru_zbuf #(.AW(LAW), .NPIX(NPIX), .DW(DW), .PW(64), .UW(20)) u_zbuf (
+    sru_zbuf_split #(.AW(LAW), .NPIX(NPIX), .DW(DW), .PW(64), .UW(20),
+                     .KW(8), .KMSB(47), .DAW(26), .WQ(16)) u_zbuf (
         .clk         (clk),
         .rst         (rst),
         .start_clear (start_clear),
@@ -515,11 +537,21 @@ module sru_fill_lane #(
         .m_payload   (m_word),
         .m_last      (m_last),
         .rd_valid    (rd_valid),
+        .rd_ready    (rd_ready),
         .rd_addr     (rd_addr),
         .rd_ack      (rd_ack),
         .rd_filled   (rd_filled),
         .rd_depth    (rd_depth),
-        .rd_payload  (rd_payload)
+        .rd_payload  (rd_payload),
+        .cfg_base    (cfg_gbuf_base),
+        .d_valid     (gd_valid),
+        .d_ready     (gd_ready),
+        .d_write     (gd_write),
+        .d_addr      (gd_addr),
+        .d_wdata     (gd_wdata),
+        .d_be        (gd_be),
+        .d_rvalid    (gd_rvalid),
+        .d_rdata     (gd_rdata)
     );
 
     assign acc_x = acc_user[9:0];
@@ -532,6 +564,38 @@ module sru_fill_lane #(
             stat_frags <= 32'd0;
         end else if (frag_valid && zb_s_ready) begin
             stat_frags <= stat_frags + 32'd1;
+        end
+    end
+
+    // 并列回读：z-buffer 发出的 DDR 读命令分三类——整帧读出（start_dump 之后到
+    // zbuf_busy 落下）、随机读（rd 请求握手到 rd_ack 之间）与并列回读（其余）。
+    // 三类互不重叠：读出期间 random 读口被挡；并列只在空闲收片段时发生，那时
+    // rd 口已经答完。所以「既不在读出、也没有随机读在途」时发出的读命令就是并列回读。
+    logic dump_phase;
+    logic rf_pending;
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            dump_phase   <= 1'b0;
+            rf_pending   <= 1'b0;
+            st_tie_reads <= 32'd0;
+        end else begin
+            if (start_dump) begin
+                dump_phase <= 1'b1;
+            end else if (dump_phase && !zbuf_busy) begin
+                dump_phase <= 1'b0;
+            end
+
+            if (rd_valid && rd_ready) begin
+                rf_pending <= 1'b1;
+            end
+            if (rd_ack) begin
+                rf_pending <= 1'b0;
+            end
+
+            if (gd_valid && gd_ready && !gd_write && !dump_phase && !rf_pending) begin
+                st_tie_reads <= st_tie_reads + 32'd1;
+            end
         end
     end
 

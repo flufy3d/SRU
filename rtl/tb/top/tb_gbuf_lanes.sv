@@ -25,6 +25,10 @@
 // 钉死、行为与接入位移之前逐拍相同。时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；
 // 清空 4 路 z-buffer、渲染、再按行读出 480000 个像素，看门狗放宽到 30,000,000 拍
 // （DISP_EN = 1 时 200,000,000 拍）。记录格式见 tools/rtl/vec.py，*_vec.svh 由仿真入口生成。
+//
+// G-buffer 的 DDR 口：DUT 的 gd_* 接到 tb_zbuf_split_ddr（随机命令反压、读数据
+// 1–8 拍随机延迟、没写过的字节读出哈希），基址 GBUF_BASE = 4096。结束时多打印
+// TB_STAT gd_wr_cmds=<n> gd_rd_cmds=<n> gd_tie_reads=<n>（并列回读为各路之和）。
 
 `include "lut_vec.svh"
 `include "rlut_vec.svh"
@@ -53,6 +57,9 @@ module tb_gbuf_lanes #(
     localparam int RST_CYCLES = 8;
     localparam longint unsigned TIMEOUT = (DISP_EN != 0) ? 64'd200_000_000
                                                          : 64'd30_000_000;
+    // G-buffer 载荷区的 DDR 字基址（非 0）；每一路的字区间由 DUT 用移位算。
+    localparam logic [25:0] GBUF_BASE  = 26'd4096;
+    localparam int          GBUF_WORDS = 1 << 17;
 
     logic              clk;
     logic              rst;
@@ -116,6 +123,16 @@ module tb_gbuf_lanes #(
     logic [31:0]       stat_lane_quads [LANES];
     logic [31:0]       stat_lane_frags [LANES];
     logic [31:0]       stat_upd_dropped;
+    logic [31:0]       st_tie_reads;
+
+    // G-buffer 的 DDR 口（各路 z-buffer 载荷经 DUT 里的 sru_ddr_arb）与统计
+    logic              gd_valid, gd_ready, gd_write;
+    logic [25:0]       gd_addr;
+    logic [511:0]      gd_wdata;
+    logic [63:0]       gd_be;
+    logic              gd_rvalid;
+    logic [511:0]      gd_rdata;
+    logic [31:0]       gd_wr_cmds, gd_rd_cmds;
 
     localparam logic   CFG_HIZ_EN    = (HIZ_EN != 0);
     localparam logic   CFG_STITCH_EN = (STITCH_EN != 0);
@@ -418,6 +435,7 @@ module tb_gbuf_lanes #(
         .cfg_tex_base    (cfg_tex_base),
         .cfg_dir_words   (cfg_dir_words),
         .cfg_bnd_base    (cfg_bnd_base),
+        .cfg_gbuf_base   (GBUF_BASE),
         .rd_cmd_valid    (rd_cmd_valid),
         .rd_cmd_ready    (rd_cmd_ready),
         .rd_cmd_addr     (rd_cmd_addr),
@@ -426,6 +444,14 @@ module tb_gbuf_lanes #(
         .rd_dat_ready    (rd_dat_ready),
         .rd_dat_data     (rd_dat_data),
         .rd_dat_last     (rd_dat_last),
+        .gd_valid        (gd_valid),
+        .gd_ready        (gd_ready),
+        .gd_write        (gd_write),
+        .gd_addr         (gd_addr),
+        .gd_wdata        (gd_wdata),
+        .gd_be           (gd_be),
+        .gd_rvalid       (gd_rvalid),
+        .gd_rdata        (gd_rdata),
         .err_disp        (err_disp),
         .cfg_owner_en    (cfg_owner_en),
         .cfg_color_en    (cfg_color_en),
@@ -447,6 +473,7 @@ module tb_gbuf_lanes #(
         .stat_lane_quads (stat_lane_quads),
         .stat_lane_frags (stat_lane_frags),
         .stat_upd_dropped(stat_upd_dropped),
+        .st_tie_reads    (st_tie_reads),
         .s_valid         (s_valid),
         .s_ready         (s_ready),
         .s_pid           (s_pid),
@@ -493,6 +520,22 @@ module tb_gbuf_lanes #(
             assign img_read_done = 1'b1;
         end
     endgenerate
+
+    // ---- G-buffer 的 DDR 口模型（复用 z-buffer 拆分单元的 DDR 模型）----
+    tb_zbuf_split_ddr #(.MEM_WORDS(GBUF_WORDS), .DAW(26)) u_gbuf_ddr (
+        .clk     (clk),
+        .rst     (rst),
+        .d_valid (gd_valid),
+        .d_ready (gd_ready),
+        .d_write (gd_write),
+        .d_addr  (gd_addr),
+        .d_wdata (gd_wdata),
+        .d_be    (gd_be),
+        .d_rvalid(gd_rvalid),
+        .d_rdata (gd_rdata),
+        .wr_cmds (gd_wr_cmds),
+        .rd_cmds (gd_rd_cmds)
+    );
 
     // ---- 输出记录：addr(32 无符号) filled(1) depth(28) word(64) ----
     // 不足一字节的字段在字节槽里右对齐（与 tb_gbuf_pipe 相同）。
@@ -598,6 +641,8 @@ module tb_gbuf_lanes #(
         if (CFG_DISP_EN && cfg_owner_en)
             $display("TB_STAT owner_queries=%0d owner_edge_hits=%0d owner_corner_changed=%0d owner_wait_cycles=%0d",
                      st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);
+        $display("TB_STAT gd_wr_cmds=%0d gd_rd_cmds=%0d gd_tie_reads=%0d",
+                 gd_wr_cmds, gd_rd_cmds, st_tie_reads);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end
