@@ -723,6 +723,26 @@ rtl\syn\syn.ps1 <顶层模块名> [syn|fit] [时钟周期 ns]      # PowerShell�
   还有 4 649 个终点不达标，最差 2.8 ns：光栅化单元内部（`cy → 状态机`、`e_cur → e_row / e_cur / px_cur / py_cur`、包围盒）、z-buffer 剩下的几条（读数据 → `c3_d` 仍有两级选择、读出缓冲、`wf_count` 到存储器地址）、
   法线核（乘法器输出直接舍入）、颜色采样（纹素 → 乘法器）、打包。法线核与贴图采样和前端共用，放在下一个任务里；光栅化、z-buffer、打包另开一个任务。
 
+**2026-11-22 续：贴图采样、顶点、法线、面片设置重新分级，前端单独布局 56 → 144.5 MHz。** 子代理做（按同一条规则），输出逐位不变，只有延迟变长：
+
+| 单元 | 流水级数（改前 → 改后） | 主要改动 |
+|---|---|---|
+| `sru_tex_sample` | 5 → 16 | 地址拆成乘 63/64、稠密下标、块内下标、v 方向移位、线性下标、读口选择；读字后字节选择与选口分拍；混合的乘与加各占一级 |
+| `sru_disp_select` / `sru_displace` | 3 → 13 / 3 → 7 | 同上；采样、选择、位移之间插 `sru_stream_reg` |
+| `sru_vertex_q16` | 除法每拍一位（64 级） | h 与 \|h\|、半到偶舍入分拍 |
+| `sru_block_float` / `sru_rsqrt` / `sru_normalize_core` | 2 → 5 / 11 → 18 / 15 → 28 | 乘法器输入输出都有寄存器，舍入单独一级 |
+| `sru_normal_tan` / `sru_normalize_q14` | 19 → 35 / 17 → 33 | 跟着共用单元变深 |
+| `sru_recip` / `sru_project` | 7 → 13 / 14 → 26 | 输入寄存、深度判据、加法与移位拆拍 |
+| `sru_patch_setup` | 4 → 14 | 一维变换改用相邻差，乘常数与加法各占一级 |
+
+- `sru_gbuf_pack`（11 → 17 级）、`sru_shade`、`sru_k_select`（36 → 48 拍）只是跟着共用单元变深；`sru_vertex_disp`、`sru_frag_color` 的「已收未出」计数器按新延迟加宽。
+- 我重跑（换种子、不同反压）29 个用例全部逐位一致：`recip`、`project`、`rsqrt`、`normal_tan`、`normalize_q14`、`patch_setup`、`k_select`、`disp_select_*`、`displace_*`、`vertex_disp_*`、`frag_color_*`、`gbuf_pack`、`shade_random`、`dice_front_*`、`depth_pipe_torus`、`quad_fill_teapot`、
+  整帧 `gbuf_stitch_teapot`、`gbuf_hiz_torus_inside_on`、`gbuf_lanes4_teapot_close_on`、`gbuf_color_upper`（4 415 654 拍）、`gbuf_lanes4_color_face_on`（5 555 798 拍）、`frame_e2e_full`（5 092 858 拍）。
+  我的破坏实验：贴图采样的 v 方向混合系数错一拍 → `vertex_disp_small`（位移分支）、`frag_color_small` 与 `frag_color_asset`（颜色分支）失败；倒数单元移位量错一拍 → `recip`、`gbuf_pack` 失败。
+  子代理的回复文本这次没拿到（等回复的调用到了 2 小时上限），以提交和上面的重跑为准。
+- `rtl\syn\syn.ps1 sru_quad_front fit`：**144.5 MHz**（改前 56 MHz）；70 610 ALM、134 412 个寄存器、443 个 M20K、61 DSP。只剩 117 个终点不达标（最差 0.25 ns），全部是属主复制的 `usr_mem` 读数据直接进组装单元的 `row_q`——在下一个任务（切分、组装、属主复制、缝合截取、Hi-Z）里。
+- `rtl\syn\syn.ps1 sru_fill_lane fit`：105.9 → **110.0 MHz**，不达标终点 4 649 → 3 855，最差 2.4 ns。法线核、贴图采样的路径没有了；剩下光栅化单元内部（约 2 700 个）、z-buffer（约 1 000 个：`wf_count` → 存储器写口、读数据 → 读出缓冲 / 比较级）、打包第 2 → 3 级、颜色级旁路、插值单元的冻结信号，另开一个任务。
+
 ### 4.10 z-buffer 存储划分（M5R.3，进行中；2026-11-22 实测）
 
 **结论：新单元 `sru_zbuf_split` 单独对拍通过，800×600 时布局布线实测 1 098 个 M20K（器件的 40%，旧单元要 2 790 个）、3 028 ALM、121.8 MHz；已接进填充路与两个顶层，现有整帧用例全部逐位不变。**
