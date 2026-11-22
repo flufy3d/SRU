@@ -24,35 +24,51 @@
 // 拆分一律走 `sru_bezier_split`（de Casteljau，t = 1/2），两个方向都拆时先 u、再对 L、R
 // 各拆 v，与 `patch.split_bezier_ctrl` 的取法一致。
 //
-// 结构（一次一个工作项的简单状态机，先求对，不求快）：
+// 结构（一次一个工作项的状态机）。每一处「宽运算」单独占一拍，寄存器之间最多一层加法 /
+// 比较；判定结果先寄存一拍，下一拍才用它装 48 位的输出寄存器：
 //   ST_IDLE   等上游根面片，收下后 busy 置位
 //   ST_FEED   把当前工作项的控制点送进 sru_k_select（它占 16 拍），等最后一点握手
-//   ST_KWAIT  等 sru_k_select 的结果
-//   ST_EVAL   判定（丢弃 / 接受 / 拆 u / 拆 v / 都拆），接受的项把输出寄存器装好
-//   ST_DEC    按判定分支
+//   ST_KWAIT  等 sru_k_select 的结果；同时把 clamp 后的 ku / kv 与「位宽超限」寄存下来
+//             （位宽阈值是查表 + 一层 50 位比较，这一拍做完）
+//   ST_EVAL   判定：只剩几层与 / 或，把 dec_accept / dec_su / dec_sv 三个判定位寄存下来
+//   ST_LOAD   用上一拍寄存的判定装输出寄存器（m_rel 的 48 位减法在这一拍，使能已寄存）
+//             或按判定进拆分 / 丢弃；栈的预读也在这里（丢弃分支）与 ST_OUT 发起
 //   ST_OUT    等下游 ready
-//   ST_NEXT   栈空就结束这个根面片（busy 清零），否则弹栈
-//   ST_POPW   栈的同步读出在上一拍，这里把读出的工作项装进当前项
+//   ST_NEXT   栈空就结束这个根面片（busy 清零），否则弹栈：上一拍已经预读过栈顶，
+//             这一拍直接把读出的工作项装进当前项并回 ST_FEED
 //   ST_SPL_A/AW   第 1 次拆分（都拆时沿 u，只拆一个方向时沿那个方向）
 //   ST_SPL_B/BW   都拆时沿 v 拆 L
-//   ST_SPL_C/CW   都拆时沿 v 拆 R（顺手压 R0）
-//   ST_PUSH_R1    压 R1
-// 一个工作项的拍数：FEED 16 + 投影流水线约 16 + KWAIT/EVAL/DEC 3 + 分支
-// （接受 ~2、丢弃 ~0、拆分 ~10）。实测（2026-11-20，Questa 2024.1）：
-// 茶壶 162 个工作项 7140 拍（约 44 拍/项），圆环 1152 个 45632 拍（约 40 拍/项）。
+//   ST_SPL_C/CW   都拆时沿 v 拆 R（顺手押 R0）
+//   ST_PUSH_R1    押 R1
+// 一个工作项的拍数：FEED 16 + 投影与选幂次流水线 20 + EVAL/LOAD 2 + 分支
+// （接受 ~3、丢弃 ~2、拆分 ~13）。实测数字见 docs/rtl.md。
 //
-// origin / max_abs_rel 用 7 级寄存器算：每分量 min/max（两级）-> origin（一级）->
-// 48 个 |pc - origin|（一级）-> 最大值（三级，4 个一组的平衡比较树）。每级之间最多两层比较。
-// 本模块自己没有乘法器，也没有除法器（只有 >> 1 和 bw_thresh 的查表）。
+// origin / max|pc-origin| 用 12 级寄存器算，每级之间只有一层 48–50 位比较或加法：
+//   P1  每分量 16 个控制点两两取 min / max           -> mn2_r / mx2_r
+//   P2  4 个一组再取一次                             -> mn4_r / mx4_r
+//   P3  2 个一组                                     -> mn8_r / mx8_r
+//   P4  合到 1 个                                     -> mn_r / mx_r
+//   P5  origin = (min + max) >>> 1                   -> org_r
+//   P6  48 个 |pc - origin|                          -> abs_r
+//   P7  48 -> 24                                     -> am24_r
+//   P8  24 -> 12                                     -> am12_r
+//   P9  12 -> 6                                      -> am6_r
+//   P10  6 -> 3                                      -> am3_r
+//   P11  3 -> 2                                      -> am2_r
+//   P12  2 -> 1                                      -> max_abs_r
+// cur_ctrl 变化到 ST_EVAL 至少隔 16（ST_FEED）拍以上，12 级在 ST_EVAL 之前早就稳定，
+// 所以多出来的级数不改变任何一拍的行为。本模块自己没有乘法器，也没有除法器（只有 >> 1
+// 和 bw_thresh 的查表）。
 //
 // 栈：STACK_DEPTH 项，每项 = 控制点（48*CW 位）+ {su, sv, iu, iv}（24 位）。
 // 深度优先时每拆一次最多把 3 个兄弟留在栈里、自己带着 1 个继续往下；拆分最多 16 层
 // （u、v 各 8 层，每次至少加深一个方向），所以栈里最多 3*16 = 48 项，加上手上正在处理的
 // 那一项共 49 < STACK_DEPTH = 64。压栈时栈已满说明设计有错：置 err_overflow（粘滞到复位）。
 //
-// 栈存储按 Intel 的简单双口推断模板写：一个写口（push_en 时写 st_word[sp]）、同步读
-// （rd_word <= st_word[sp-1]，在 ST_NEXT 这一拍发起、下一拍 ST_POPW 用），读改写的前递
-// 不需要（读只发生在不写的拍上）。
+// 栈存储按 Intel 的简单双口推断模板写：一个写口、同步读。写口的数据与使能都是寄存器
+// （push_fire / push_word_r，比 push_req / push_word_w 晚一拍），所以「判定 -> 写口」
+// 这一段只有一层寄存器的连线。预读在 ST_OUT / 丢弃前的 ST_LOAD 这一拍发起（地址 sp-1），
+// 下一拍 ST_NEXT 直接用，不再单独占一拍。读改写的前递不需要（读只发生在不写的拍上）。
 //
 // 握手：s_ready 只在 ST_IDLE（栈空、没有工作项在途）为高，所以同一个根面片的子片一定在
 // 收下一个根面片之前处理完。m_valid 是寄存器，不组合依赖 m_ready；valid 拉高后保持到
@@ -134,17 +150,16 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
         ST_FEED    = 4'd1,
         ST_KWAIT   = 4'd2,
         ST_EVAL    = 4'd3,
-        ST_DEC     = 4'd4,
+        ST_LOAD    = 4'd4,
         ST_OUT     = 4'd5,
         ST_NEXT    = 4'd6,
-        ST_POPW    = 4'd7,
-        ST_SPL_A   = 4'd8,
-        ST_SPL_AW  = 4'd9,
-        ST_SPL_B   = 4'd10,
-        ST_SPL_BW  = 4'd11,
-        ST_SPL_C   = 4'd12,
-        ST_SPL_CW  = 4'd13,
-        ST_PUSH_R1 = 4'd14;
+        ST_SPL_A   = 4'd7,
+        ST_SPL_AW  = 4'd8,
+        ST_SPL_B   = 4'd9,
+        ST_SPL_BW  = 4'd10,
+        ST_SPL_C   = 4'd11,
+        ST_SPL_CW  = 4'd12,
+        ST_PUSH_R1 = 4'd13;
 
     logic [3:0] state;
 
@@ -160,26 +175,38 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
     wire logic [7:0] iu_p2 = {cur_iu[6:0], 1'b0};
     wire logic [7:0] iv_p2 = {cur_iv[6:0], 1'b0};
 
+    // 判定结果（ST_EVAL 寄存，ST_LOAD 用）。声明放在栈之前：栈的预读条件要用到它们。
+    logic       dec_accept;
+    logic       dec_su;
+    logic       dec_sv;
+
     // ---------------------------------------------------------------- 栈
-    // 每项 {su, sv, iu, iv, 控制点}。一个写口、同步读。
+    // 每项 {su, sv, iu, iv, 控制点}。一个写口（数据和使能都是寄存器）、同步读。
     logic [WORD_W-1:0] st_word [STACK_DEPTH];
     logic [SPW-1:0]    sp;            // 栈里的项数（0..STACK_DEPTH）
 
-    logic                  push_en;    // 本拍压一项
-    logic [WORD_W-1:0]     push_word;
+    logic                  push_req;     // 本拍算出的「下一拍写栈」
+    logic [WORD_W-1:0]     push_word_w;
+    logic                  push_fire;    // 这一拍写栈
+    logic [WORD_W-1:0]     push_word_r;
 
     logic [WORD_W-1:0] rd_word;
 
     always_ff @(posedge clk) begin
         // 栈满时由主状态机置 err_overflow；这里连写口都不碰（越界写是设计错误）。
-        if (push_en && sp < SPW'(STACK_DEPTH)) begin
-            st_word[sp] <= push_word;
+        if (push_fire && sp < SPW'(STACK_DEPTH)) begin
+            st_word[sp] <= push_word_r;
         end
     end
 
-    // 同步读：在 ST_NEXT 这一拍读出栈顶（地址组合给出），下一拍 ST_POPW 用读出数据。
+    // 同步读（预读）：弹栈前的 ST_OUT / 丢弃前的 ST_LOAD 这一拍发起，下一拍 ST_NEXT 用。
+    // 这两个状态都不写栈、也不改 sp，所以地址 sp-1 稳定。
+    wire logic pop_pref;
+    assign pop_pref = (state == ST_OUT)
+                   || (state == ST_LOAD && !dec_accept && !dec_su && !dec_sv);
+
     always_ff @(posedge clk) begin
-        if (state == ST_NEXT && sp != '0) begin
+        if (pop_pref && sp != '0) begin
             rd_word <= st_word[sp - 1'b1];
         end
     end
@@ -221,23 +248,17 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
     );
 
     // 选切分幂次的结果，锁存到判定用
+    // ST_KWAIT 那一拍同时把「clamp 后的 ku/kv」与「位宽超限」算好寄存（位宽阈值表 + 一层
+    // 50 位比较），ST_EVAL 只剩几层与 / 或，判定结果再寄存一拍给 ST_LOAD 用。
     logic       k_visible_r;
     logic       k_crossing_r;
     logic [4:0] k_need_u;
     logic [4:0] k_need_v;
+    logic [2:0] ku_sub_r;          // clamp(ku_need, 1, KC)
+    logic [2:0] kv_sub_r;
+    logic       bw_exceed_r;       // max_abs_r >= bw_thresh(ku_sub, kv_sub)
 
     // ---------------------------------------------------------------- origin / max|pc-origin|
-    // 全部是对 cur_ctrl 的自由运行流水线，每级寄存器之间最多两层「比较 + 二选一」：
-    //   1  每分量 16 个控制点按 4 个一组取 min / max        -> mn4_r / mx4_r
-    //   2  4 组再取一次                                      -> mn_r / mx_r
-    //   3  origin = (min + max) >>> 1                        -> org_r
-    //   4  48 个 |pc - origin|                               -> abs_r
-    //   5  48 -> 12（4 个一组取 max）                        -> am12_r
-    //   6  12 -> 3                                           -> am3_r
-    //   7  3 -> 1                                            -> max_abs_r
-    // cur_ctrl 变化后第 7 拍 max_abs_r 有效、第 3 拍 org_r 有效。使用它们的最早时刻是
-    // ST_EVAL：cur_ctrl 只在 ST_IDLE / ST_POPW / ST_SPL_*W 改，之后至少隔 ST_FEED 的 16 拍
-    // 才到 ST_EVAL，所以多出来的级数不改变任何一拍的行为。
     function automatic logic signed [CW-1:0] min2s(input logic signed [CW-1:0] x,
                                                    input logic signed [CW-1:0] y);
         return (y < x) ? y : x;
@@ -255,15 +276,22 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
         return {{(SUM_W-CW){v[CW-1]}}, v};
     endfunction
 
-    logic signed [CW-1:0] mn4_r [3][4];
+    logic signed [CW-1:0] mn2_r [3][4][2];  // P1：每行的 (2k, 2k+1)
+    logic signed [CW-1:0] mx2_r [3][4][2];
+    logic signed [CW-1:0] mn4_r [3][4];     // P2：4 个一组
     logic signed [CW-1:0] mx4_r [3][4];
-    logic signed [CW-1:0] mn_r [3];
-    logic signed [CW-1:0] mx_r [3];
-    logic signed [CW-1:0] org_r [3];        // origin[c] = (min + max) >>> 1（向下取整）
-    logic        [SUM_W-1:0] abs_r  [48];   // |pc - origin|，无符号
-    logic        [SUM_W-1:0] am12_r [12];
-    logic        [SUM_W-1:0] am3_r  [3];
-    logic        [SUM_W-1:0] max_abs_r;     // max_48 |pc - origin|，无符号
+    logic signed [CW-1:0] mn8_r [3][2];     // P3：8 个一组
+    logic signed [CW-1:0] mx8_r [3][2];
+    logic signed [CW-1:0] mn_r  [3];        // P4：16 个
+    logic signed [CW-1:0] mx_r  [3];
+    logic signed [CW-1:0] org_r [3];        // P5：origin[c] = (min + max) >>> 1（向下取整）
+    logic        [SUM_W-1:0] abs_r  [48];   // P6：|pc - origin|，无符号
+    logic        [SUM_W-1:0] am24_r [24];   // P7
+    logic        [SUM_W-1:0] am12_r [12];   // P8
+    logic        [SUM_W-1:0] am6_r  [6];    // P9
+    logic        [SUM_W-1:0] am3_r  [3];    // P10
+    logic        [SUM_W-1:0] am2_r  [2];    // P11
+    logic        [SUM_W-1:0] max_abs_r;     // P12：max_48 |pc - origin|，无符号
 
     // origin（min + max 会超 CW 位，先扩到 SUM_W 位再算术右移一位）。
     wire logic signed [SUM_W-1:0] org_w [3];
@@ -289,27 +317,39 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
     always_ff @(posedge clk) begin
         for (int c = 0; c < 3; c++) begin
             for (int a = 0; a < 4; a++) begin
-                mn4_r[c][a] <= min2s(min2s(cur_pc[a][0][c], cur_pc[a][1][c]),
-                                     min2s(cur_pc[a][2][c], cur_pc[a][3][c]));
-                mx4_r[c][a] <= max2s(max2s(cur_pc[a][0][c], cur_pc[a][1][c]),
-                                     max2s(cur_pc[a][2][c], cur_pc[a][3][c]));
+                for (int k = 0; k < 2; k++) begin
+                    mn2_r[c][a][k] <= min2s(cur_pc[a][2*k][c], cur_pc[a][2*k + 1][c]);
+                    mx2_r[c][a][k] <= max2s(cur_pc[a][2*k][c], cur_pc[a][2*k + 1][c]);
+                end
+                mn4_r[c][a] <= min2s(mn2_r[c][a][0], mn2_r[c][a][1]);
+                mx4_r[c][a] <= max2s(mx2_r[c][a][0], mx2_r[c][a][1]);
             end
-            mn_r[c]  <= min2s(min2s(mn4_r[c][0], mn4_r[c][1]), min2s(mn4_r[c][2], mn4_r[c][3]));
-            mx_r[c]  <= max2s(max2s(mx4_r[c][0], mx4_r[c][1]), max2s(mx4_r[c][2], mx4_r[c][3]));
+            mn8_r[c][0] <= min2s(mn4_r[c][0], mn4_r[c][1]);
+            mn8_r[c][1] <= min2s(mn4_r[c][2], mn4_r[c][3]);
+            mx8_r[c][0] <= max2s(mx4_r[c][0], mx4_r[c][1]);
+            mx8_r[c][1] <= max2s(mx4_r[c][2], mx4_r[c][3]);
+            mn_r[c] <= min2s(mn8_r[c][0], mn8_r[c][1]);
+            mx_r[c] <= max2s(mx8_r[c][0], mx8_r[c][1]);
             org_r[c] <= org_w[c][CW-1:0];
         end
         for (int i = 0; i < 48; i++) begin
             abs_r[i] <= abs_w[i];
         end
+        for (int i = 0; i < 24; i++) begin
+            am24_r[i] <= max2u(abs_r[i*2], abs_r[i*2 + 1]);
+        end
         for (int i = 0; i < 12; i++) begin
-            am12_r[i] <= max2u(max2u(abs_r[i*4], abs_r[i*4 + 1]),
-                               max2u(abs_r[i*4 + 2], abs_r[i*4 + 3]));
+            am12_r[i] <= max2u(am24_r[i*2], am24_r[i*2 + 1]);
+        end
+        for (int i = 0; i < 6; i++) begin
+            am6_r[i] <= max2u(am12_r[i*2], am12_r[i*2 + 1]);
         end
         for (int i = 0; i < 3; i++) begin
-            am3_r[i] <= max2u(max2u(am12_r[i*4], am12_r[i*4 + 1]),
-                              max2u(am12_r[i*4 + 2], am12_r[i*4 + 3]));
+            am3_r[i] <= max2u(am6_r[i*2], am6_r[i*2 + 1]);
         end
-        max_abs_r <= max2u(max2u(am3_r[0], am3_r[1]), am3_r[2]);
+        am2_r[0] <= max2u(am3_r[0], am3_r[1]);
+        am2_r[1] <= am3_r[2];
+        max_abs_r <= max2u(am2_r[0], am2_r[1]);
     end
 
     // 仿真自检：ST_EVAL 那一拍，流水线给出的 origin / max_abs 必须等于对当前控制点直接
@@ -358,12 +398,8 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
         return k[2:0];
     endfunction
 
-    wire logic [2:0] ku_sub_w = clamp_k(k_need_u);
-    wire logic [2:0] kv_sub_w = clamp_k(k_need_v);
-
-    wire logic bw_exceed_w;
-    assign bw_exceed_w = (max_abs_r >= {2'b00, bw_thresh(ku_sub_w, kv_sub_w)});
-
+    // 位宽判据 bw_exceed_r 与 clamp 后的 ku_sub_r / kv_sub_r 都是 ST_KWAIT 寄存的
+    // （阈值查表 + 一层 50 位比较在那一拍做完），ST_EVAL 这里只剩几层与 / 或。
     wire logic ku_gt_w = (k_need_u > 5'(KC));    // k_need > KC
     wire logic kv_gt_w = (k_need_v > 5'(KC));
     wire logic su_ok_w = (cur_su < 4'(SMD));
@@ -371,12 +407,12 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
 
     wire logic su_d_w = ku_gt_w && su_ok_w;      // 密度不足 -> 拆 u
     wire logic sv_d_w = kv_gt_w && sv_ok_w;      // 密度不足 -> 拆 v
-    wire logic extra_bw_w = bw_exceed_w && !(ku_gt_w || kv_gt_w);
+    wire logic extra_bw_w = bw_exceed_r && !(ku_gt_w || kv_gt_w);
 
     wire logic su_bw_w = (extra_bw_w && su_ok_w)
-                       || (bw_exceed_w && sv_d_w && !su_d_w && su_ok_w);
+                       || (bw_exceed_r && sv_d_w && !su_d_w && su_ok_w);
     wire logic sv_bw_w = (extra_bw_w && !su_ok_w && sv_ok_w)
-                       || (bw_exceed_w && su_d_w && !sv_d_w && sv_ok_w);
+                       || (bw_exceed_r && su_d_w && !sv_d_w && sv_ok_w);
 
     // 不可见或跨近平面的工作项直接丢弃（金模型的 keep = visible & ~crossing）
     wire logic live_w = k_visible_r && !k_crossing_r;
@@ -384,10 +420,6 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
     wire logic split_u_w = live_w && (su_d_w || su_bw_w);
     wire logic split_v_w = live_w && (sv_d_w || sv_bw_w);
     wire logic accept_w  = live_w && !(su_d_w || su_bw_w || sv_d_w || sv_bw_w);
-
-    logic       dec_accept;
-    logic       dec_su;
-    logic       dec_sv;
 
     // ---------------------------------------------------------------- 拆分单元
     logic              spl_s_ready;
@@ -397,9 +429,9 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
 
     wire logic spl_s_valid = (state == ST_SPL_A) || (state == ST_SPL_B) || (state == ST_SPL_C);
     // 第 1 次拆分：只拆一个方向时沿那个方向；两个方向都拆时先沿 u（金模型同序）。
+    // sru_bezier_split 的入口有寄存器，所以这里的选择 mux 只到它的 I0。
     wire logic spl_s_axis  = (state == ST_SPL_A) ? (dec_sv && !dec_su) : 1'b1;
-    wire logic [CTRL_W-1:0] spl_s_ctrl = (state == ST_SPL_B) ? cur_ctrl :
-                                         (state == ST_SPL_C) ? hold_ctrl : cur_ctrl;
+    wire logic [CTRL_W-1:0] spl_s_ctrl = (state == ST_SPL_C) ? hold_ctrl : cur_ctrl;
 
     sru_bezier_split #(.TW(1), .CW(CW)) u_split (
         .clk     (clk),
@@ -418,31 +450,32 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
 
     // ---------------------------------------------------------------- 压栈数据
     // 压栈一律「留一个在手上、把其余兄弟压栈」：一次拆分最多压 3 项。
+    // 写口的使能与数据都先寄存一拍（push_fire / push_word_r），判定位不直接到存储器。
     always_comb begin
-        push_en   = 1'b0;
-        push_word = '0;
+        push_req    = 1'b0;
+        push_word_w = '0;
         if (state == ST_SPL_AW && spl_m_valid) begin
             if (!(dec_su && dec_sv)) begin
-                push_en = 1'b1;
+                push_req = 1'b1;
                 if (dec_su) begin
                     // 只拆 u：压右半
-                    push_word = {su_p1, cur_sv, iu_p2 + 8'd1, cur_iv, spl_m_right};
+                    push_word_w = {su_p1, cur_sv, iu_p2 + 8'd1, cur_iv, spl_m_right};
                 end else begin
                     // 只拆 v：压右半
-                    push_word = {cur_su, sv_p1, cur_iu, iv_p2 + 8'd1, spl_m_right};
+                    push_word_w = {cur_su, sv_p1, cur_iu, iv_p2 + 8'd1, spl_m_right};
                 end
             end
         end else if (state == ST_SPL_BW && spl_m_valid) begin
             // 都拆：L 沿 v 拆完，压 L1，L0 留在手上
-            push_en   = 1'b1;
-            push_word = {cur_su, sv_p1, cur_iu, cur_iv + 8'd1, spl_m_right};
+            push_req    = 1'b1;
+            push_word_w = {cur_su, sv_p1, cur_iu, cur_iv + 8'd1, spl_m_right};
         end else if (state == ST_SPL_CW && spl_m_valid) begin
             // 都拆：R 沿 v 拆完，压 R0（iu = 2*iu + 1）
-            push_en   = 1'b1;
-            push_word = {cur_su, cur_sv, cur_iu + 8'd1, cur_iv, spl_m_left};
+            push_req    = 1'b1;
+            push_word_w = {cur_su, cur_sv, cur_iu + 8'd1, cur_iv, spl_m_left};
         end else if (state == ST_PUSH_R1) begin
-            push_en   = 1'b1;
-            push_word = {hold_meta, hold_ctrl};
+            push_req    = 1'b1;
+            push_word_w = {hold_meta, hold_ctrl};
         end
     end
 
@@ -465,10 +498,18 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
             k_crossing_r <= 1'b0;
             k_need_u     <= '0;
             k_need_v     <= '0;
+            ku_sub_r     <= 3'd1;
+            kv_sub_r     <= 3'd1;
+            bw_exceed_r  <= 1'b0;
             dec_accept   <= 1'b0;
             dec_su       <= 1'b0;
             dec_sv       <= 1'b0;
+            push_fire    <= 1'b0;
+            push_word_r  <= '0;
         end else begin
+            push_fire   <= push_req;
+            push_word_r <= push_word_w;
+
             case (state)
                 ST_IDLE: begin
                     if (s_valid) begin
@@ -491,32 +532,35 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
                         k_crossing_r <= k_crossing;
                         k_need_u     <= k_ku_need;
                         k_need_v     <= k_kv_need;
+                        ku_sub_r     <= clamp_k(k_ku_need);
+                        kv_sub_r     <= clamp_k(k_kv_need);
+                        bw_exceed_r  <= (max_abs_r >=
+                                         {2'b00, bw_thresh(clamp_k(k_ku_need), clamp_k(k_kv_need))});
                         state        <= ST_EVAL;
                     end
                 end
 
                 ST_EVAL: begin
+                    // 只寄存判定；输出寄存器与拆分分支都在下一拍（ST_LOAD）用寄存的判定。
                     dec_accept <= accept_w;
                     dec_su     <= split_u_w;
                     dec_sv     <= split_v_w;
-                    if (accept_w) begin
+                    state      <= ST_LOAD;
+                end
+
+                ST_LOAD: begin
+                    if (dec_accept) begin
                         m_pid    <= pid_r;
                         m_su     <= cur_su;
                         m_sv     <= cur_sv;
                         m_iu     <= cur_iu;
                         m_iv     <= cur_iv;
-                        m_ku     <= ku_sub_w;
-                        m_kv     <= kv_sub_w;
+                        m_ku     <= ku_sub_r;
+                        m_kv     <= kv_sub_r;
                         m_origin <= {org_r[2], org_r[1], org_r[0]};
                         for (int i = 0; i < 48; i++) begin
                             m_rel[i*CW +: CW] <= $signed(cur_ctrl[i*CW +: CW]) - org_r[i % 3];
                         end
-                    end
-                    state <= ST_DEC;
-                end
-
-                ST_DEC: begin
-                    if (dec_accept) begin
                         m_valid_r <= 1'b1;
                         state     <= ST_OUT;
                     end else if (dec_su || dec_sv) begin
@@ -539,17 +583,13 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
                         busy  <= 1'b0;
                         state <= ST_IDLE;
                     end else begin
-                        // 弹栈：栈顶的读出在上一段 always_ff 里发起（地址 sp-1），
-                        // 下一拍 ST_POPW 拿到数据
-                        sp    <= sp - 1'b1;
-                        state <= ST_POPW;
+                        // 弹栈：栈顶的读出在 ST_OUT（或丢弃前的 ST_LOAD）那一拍已经发起，
+                        // 这一拍直接把读出的工作项装进当前项
+                        sp       <= sp - 1'b1;
+                        cur_ctrl <= rd_word[CTRL_W-1:0];
+                        cur_meta <= rd_word[CTRL_W +: META_W];
+                        state    <= ST_FEED;
                     end
-                end
-
-                ST_POPW: begin
-                    cur_ctrl <= rd_word[CTRL_W-1:0];
-                    cur_meta <= rd_word[CTRL_W +: META_W];
-                    state    <= ST_FEED;
                 end
 
                 ST_SPL_A: begin
@@ -598,7 +638,7 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
 
                 ST_SPL_CW: begin
                     if (spl_m_valid) begin
-                        // R 沿 v 拆成 R0、R1：R0 压栈（在 push_word 里），R1 下一拍压
+                        // R 沿 v 拆成 R0、R1：R0 压栈（在 push_word_w 里），R1 下一拍压
                         hold_ctrl <= spl_m_right;
                         hold_meta <= {cur_su, cur_sv, cur_iu + 8'd1, cur_iv + 8'd1};
                         state     <= ST_PUSH_R1;
@@ -608,10 +648,12 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
                 ST_PUSH_R1: begin
                     state <= ST_FEED;
                 end
+
+                default: state <= ST_IDLE;
             endcase
 
-            // 压栈（在拆分那几个状态里由 push_en 拉起）；满了就是设计错误。
-            if (push_en) begin
+            // 写栈（push_fire 比 push_req 晚一拍）；满了就是设计错误。
+            if (push_fire) begin
                 if (sp == SPW'(STACK_DEPTH)) begin
                     err_overflow <= 1'b1;
                 end else begin
