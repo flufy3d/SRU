@@ -34,6 +34,9 @@ module tb_zbuf_split_core #(
     parameter int AW   = 6
 ) ();
 
+    // 统计流的记录格式（只有这个顶层用，放在模块里，别的顶层不需要这个头文件）。
+    `include "stat_vec.svh"
+
     localparam int DW       = 28;
     localparam int PW       = 64;
     localparam int UW       = 1;
@@ -128,6 +131,16 @@ module tb_zbuf_split_core #(
     logic              snk_valid;
     logic              snk_ready;
     logic [OUT_RW-1:0] snk_data;
+
+    // ---- 统计流（一条）：写命令数 / 并列回读次数 / 首次写入像素数 ----
+    // 输出帧本身对片段顺序不敏感（z-buffer 是取最小），重放队列少放一项、顺序颠倒
+    // 这类错误只能从这三个计数上看出来，所以单独做一条期望流。
+    logic              stat_valid;
+    logic              stat_ready;
+    logic [STAT_RW-1:0] stat_data;
+    logic              stat_done;
+    longint unsigned   stat_count;
+    int                wr_base;
     logic              snk_done;
     longint unsigned   sink_count;
 
@@ -141,6 +154,16 @@ module tb_zbuf_split_core #(
 
     assign snk_valid = m_valid;
     assign m_ready   = snk_ready;
+
+    vec_sink #(.RB(STAT_RB), .ARG("stat"), .SALT(2)) stat_sink (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (stat_valid),
+        .ready (stat_ready),
+        .data  (stat_data),
+        .done  (stat_done),
+        .count (stat_count)
+    );
 
     vec_sink #(.RB(OUT_RB), .ARG("out"), .SALT(1)) sink (
         .clk   (clk),
@@ -380,6 +403,9 @@ module tb_zbuf_split_core #(
         start_clear   = 1'b0;
         start_dump    = 1'b0;
         t_end         = 64'd0;
+        stat_valid    = 1'b0;
+        stat_data     = '0;
+        wr_base       = 0;
 
         wait (rst == 1'b0);
         repeat (2) @(posedge clk);
@@ -408,7 +434,9 @@ module tb_zbuf_split_core #(
         wait_busy_high();
         wait_busy_low();
 
-        // 3) 片段流：直到向量读完、流水线也排空。
+        // 3) 片段流：直到向量读完、流水线也排空。垃圾段的写命令已经全部握手，
+        //    这里记下基数，统计流只报片段流的写命令数。
+        wr_base   = int'(wr_cmds);
         drive_src = 1'b1;
         run       = 1'b1;
         do @(posedge clk); while (!(src_done && !busy));
@@ -426,6 +454,17 @@ module tb_zbuf_split_core #(
 
         repeat (200) @(posedge clk);
         sink.close();
+
+        // 5) 统计流：写命令数（去掉垃圾段）/ 并列回读 / 首次写入像素数。
+        stat_data = '0;
+        stat_data[STAT_WRITES_LSB +: STAT_WRITES_W] = 32'(wr_cmds - wr_base);
+        stat_data[STAT_TIES_LSB   +: STAT_TIES_W]   = 32'(tie_reads);
+        stat_data[STAT_FIRSTS_LSB +: STAT_FIRSTS_W] = 32'(first_events);
+        stat_valid = 1'b1;
+        do @(posedge clk); while (!stat_ready);
+        stat_valid = 1'b0;
+        wait (stat_done);
+        stat_sink.close();
         if (first_events != filled_out) begin
             $display("TB_ZBUF_SPLIT_FIRST first_events=%0d filled=%0d",
                      first_events, filled_out);
@@ -454,6 +493,9 @@ endmodule
 // 随机读口顶层：写入流程与 small 相同，收完后用握手随机读口把 0..63 按打乱的
 // 顺序全部读一遍（连续的地址之间随机插 0..2 个空拍）。输出流的比较按 addr 排序。
 module tb_zbuf_split_rd ();
+
+    // 统计流的记录格式（与 tb_zbuf_split_core 相同）。
+    `include "stat_vec.svh"
 
     localparam int NPIX = 64;
     localparam int AW   = 6;
@@ -656,6 +698,36 @@ module tb_zbuf_split_rd ();
         .count (sink_count)
     );
 
+    // ---- 统计流（一条）：写命令数（去掉垃圾段）/ 并列回读次数 / 首次写入像素数 ----
+    logic              stat_valid;
+    logic              stat_ready;
+    logic [STAT_RW-1:0] stat_data;
+    logic              stat_done;
+    longint unsigned   stat_count;
+    int                wr_base;
+
+    vec_sink #(.RB(STAT_RB), .ARG("stat"), .SALT(2)) stat_sink (
+        .clk   (clk),
+        .rst   (rst),
+        .valid (stat_valid),
+        .ready (stat_ready),
+        .data  (stat_data),
+        .done  (stat_done),
+        .count (stat_count)
+    );
+
+    // acc_first 计数：垃圾段也发，统计流报的是片段流的部分（减 first_base）。
+    longint unsigned first_events;
+    int              first_base;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            first_events <= 64'd0;
+        end else if (acc_valid && acc_first) begin
+            first_events <= first_events + 64'd1;
+        end
+    end
+
     // 一次一个请求：请求握手时记下地址，ack 时用它组记录。
     logic [AW-1:0] pending_addr;
     logic          req_pending;
@@ -768,6 +840,10 @@ module tb_zbuf_split_rd ();
         rd_valid      = 1'b0;
         rd_addr       = '0;
         t_end         = 64'd0;
+        stat_valid    = 1'b0;
+        stat_data     = '0;
+        wr_base       = 0;
+        first_base    = 0;
         seed_arg      = 1;
 
         void'($value$plusargs("seed=%d", seed_arg));
@@ -809,8 +885,10 @@ module tb_zbuf_split_rd ();
         wait_busy_high();
         wait_busy_low();
 
-        // 4) 片段流
-        drive_src = 1'b1;
+        // 4) 片段流（垃圾段的写命令已经全部握手，记下基数）
+        wr_base    = int'(wr_cmds);
+        first_base = int'(first_events);
+        drive_src  = 1'b1;
         run       = 1'b1;
         do @(posedge clk); while (!(src_done && !busy));
         run = 1'b0;
@@ -840,6 +918,15 @@ module tb_zbuf_split_rd ();
                      ack_count, sink_count);
             $fatal(1);
         end
+        stat_data = '0;
+        stat_data[STAT_WRITES_LSB +: STAT_WRITES_W] = 32'(wr_cmds - wr_base);
+        stat_data[STAT_TIES_LSB   +: STAT_TIES_W]   = 32'(tie_reads);
+        stat_data[STAT_FIRSTS_LSB +: STAT_FIRSTS_W] = 32'(first_events - first_base);
+        stat_valid = 1'b1;
+        do @(posedge clk); while (!stat_ready);
+        stat_valid = 1'b0;
+        wait (stat_done);
+        stat_sink.close();
         $display("TB_STAT wr_cmds=%0d rd_cmds=%0d tie_reads=%0d cycles=%0d",
                  wr_cmds, rd_cmds, tie_reads, t_end - t_first);
         $display("TB_DONE records=%0d reads=%0d cycles=%0d", sink_count,

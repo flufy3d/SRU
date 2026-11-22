@@ -12,9 +12,9 @@
 // 每个被覆盖像素，到插值单元再拆出来，通道 0/1/2 = depth/u/v，角点 i 在
 // [(ch*4 + i)*32 +: 32]。tag = {local, sub, seam, 属性}，共 12 + 20 + 1 + 384 = 417 位。
 //
-// py / px 是覆盖单元逐像素产生的、不经过 tag，所以这里用一条 24 拍的延迟线跟着插值
+// py / px 是覆盖单元逐像素产生的、不经过 tag，所以这里用一条 72 拍的延迟线跟着插值
 // 流水线走：延迟级数 = sru_quad_interp 的固定延迟（R1..R6 六拍 + sru_div_floor 的
-// 18 拍）。延迟线与流水线用同一个使能（插值单元的 s_ready）前进，和 m_valid 对齐；
+// 66 拍）。延迟线与流水线用同一个使能（插值单元的 s_ready）前进，和 m_valid 对齐；
 // 两者不一致的拍数记在 TB_STAT align=。延迟线里的像素在复位时清 0，避免未初始化值。
 //
 // 时钟、复位、周期计数和超时看门狗与 tb_quad_raster 相同（10 ns、rst 高 8 拍后在
@@ -42,8 +42,8 @@ module tb_quad_fill;
     localparam int TAG_LOCAL_LSB = ATTR_W + 21;    // 405
 
     // sru_quad_interp 的固定延迟：R1..R6 六拍（权重、部分积、三层加法树）
-    // + sru_div_floor 的 18 拍（输入捕获 1 + 长除法 16 + 输出 1）。
-    localparam int LAT = 24;
+    // + sru_div_floor 的 66 拍（输入捕获 1 + 长除法 64 + 输出 1）。
+    localparam int LAT = 72;
 
     localparam int HALF_NS    = 5;
     localparam int RST_CYCLES = 8;
