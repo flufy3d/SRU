@@ -48,14 +48,21 @@
 //
 // 实测分布（同上 61319 对）：E 在 1..7（理论到 12），|Ea-Eb| 0..5，q1-q0 1..16，
 // rail_len 最大 17，一对的三角形数最多 31；93% 的配对没有三角形，平均 0.29 个。
-// 存储器读口：每个地址在 vm_re 那拍给出，vm_rdata 在 2 拍后有效（与 sru_zbuf 的读
-// 延迟一致），所以一次读占 3 拍（发出、等 1 拍、取数）。每段读 rail_len + 2 次：
-// 粗侧 apex 一次、细侧 F_j0..F_jlast 各一次（F_{k+1} 下一个三角形当 F_k 复用，
-// 不重复读）、段末 C_{q+1} 一次。rail_len < 2 的段一次都不读。
+//
+// 流水线（每级寄存器的数据路径最多一层 14 位加 / 减 / 比较或一次桶形移位）：
+//   C1A / C1B / C1C  公共分辨率 D、每片的 step / n0 / hi：D 与移位量、各量的移位、
+//                    最后 n0 与 hi（flip 时 hi = 2^D - strt，见下面的推导）各占一级。
+//   C2A / C2B / C2C / C2D / C2E  细侧 / 粗侧参数互换、lo / hi、q0 / q1 的减法与移位、
+//                    段循环的第一个 Nq。q0 / q1 的比较单独一级。
+//   SEG / SEG2 / SEG3      每一段：Nq 是累加器（每段 +nsc，不再每段移位），
+//                    j0 / j1 的减法、两个移位、jlast / rail 与地址各占一级。
+//                    这样 shc / shf 这些寄存器不再穿过「移位 + 加减 + 比较」的长链。
+//   顶点存储器读口：每个地址在 vm_re 那拍给出，vm_rdata 在 2 拍后有效（与 sru_zbuf 的读
+//   延迟一致），所以一次读占 3 拍（发出、等 1 拍、取数）。
 //
 // 拍数：每个扇形三角形 5 拍（读、等、取数、乘、判决），角落三角形 5 拍；每段固定
-// 3 + 3 = 6 拍（apex 与 F_j0 两次读）。每对的固定开销 4 拍（握手、两级参数计算、
-// 结束记录）；有段循环时每对再多 1 拍。没有 II = 1 的要求，一个三角形一条。
+// 3（SEG..SEG3 的非空段）+ 6（apex 与 F_j0 两次读）拍。每对的固定开销 10 拍
+// （握手、C1A..C1C、C2A..C2E）；有段循环时每对再多 1 拍。没有 II = 1 的要求，一个三角形一条。
 //
 // 乘法器：4 个 21x21 有符号（扇形的 4 个乘积与角落的 2 个乘积共用，操作数按状态选）。
 // 没有除法器（除以 2 的幂一律移位）。
@@ -103,30 +110,38 @@ module sru_stitch_pair #(
     localparam int PW = 2 * DW;         // 42：21x21 有符号乘积
     localparam int SW = PW + 1;         // 43：叉积（两个乘积的差）
 
-    localparam logic [4:0]
-        ST_IDLE    = 5'd0,
-        ST_CONF1   = 5'd1,
-        ST_CONF2   = 5'd2,
-        ST_SEG     = 5'd3,
-        ST_APEX_RD = 5'd4,
-        ST_APEX_W1 = 5'd5,
-        ST_APEX_W2 = 5'd6,
-        ST_F0_RD   = 5'd7,
-        ST_F0_W1   = 5'd8,
-        ST_F0_W2   = 5'd9,
-        ST_FAN_RD  = 5'd10,
-        ST_FAN_W1  = 5'd11,
-        ST_FAN_W2  = 5'd12,
-        ST_FAN_MUL = 5'd13,
-        ST_FAN_DEC = 5'd14,
-        ST_C_RD    = 5'd15,
-        ST_C_W1    = 5'd16,
-        ST_C_W2    = 5'd17,
-        ST_C_MUL   = 5'd18,
-        ST_C_DEC   = 5'd19,
-        ST_TERM    = 5'd20;
+    localparam logic [5:0]
+        ST_IDLE    = 6'd0,
+        ST_C1A     = 6'd1,
+        ST_C1B     = 6'd2,
+        ST_C1C     = 6'd3,
+        ST_C2A     = 6'd4,
+        ST_C2B     = 6'd5,
+        ST_C2C     = 6'd6,
+        ST_C2D     = 6'd7,
+        ST_C2E     = 6'd28,
+        ST_SEG     = 6'd8,
+        ST_SEG2    = 6'd9,
+        ST_SEG3    = 6'd10,
+        ST_APEX_RD = 6'd11,
+        ST_APEX_W1 = 6'd12,
+        ST_APEX_W2 = 6'd13,
+        ST_F0_RD   = 6'd14,
+        ST_F0_W1   = 6'd15,
+        ST_F0_W2   = 6'd16,
+        ST_FAN_RD  = 6'd17,
+        ST_FAN_W1  = 6'd18,
+        ST_FAN_W2  = 6'd19,
+        ST_FAN_MUL = 6'd20,
+        ST_FAN_DEC = 6'd21,
+        ST_C_RD    = 6'd22,
+        ST_C_W1    = 6'd23,
+        ST_C_W2    = 6'd24,
+        ST_C_MUL   = 6'd25,
+        ST_C_DEC   = 6'd26,
+        ST_TERM    = 6'd27;
 
-    logic [4:0] state;
+    logic [5:0] state;
 
     // ---------------------------------------------------------------- 输入描述符
     logic [TW-1:0]   tag_r;
@@ -136,14 +151,34 @@ module sru_stitch_pair #(
     logic [EW-1:0]   a_e_r, b_e_r;
     logic            a_flip_r, b_flip_r, a_first_r;
 
-    // ---------------------------------------------------------------- CONF1 / CONF2
-    logic [EW-1:0] d_r, step_a_r, step_b_r, n0a_r, n0b_r, hi_a_r, hi_b_r;
+    // ---------------------------------------------------------------- C1
+    logic [EW-1:0] d_r;
     logic          fine_is_a_r;         // 细侧是 a
-    logic [EW-1:0] n0c_r, nsc_r, n0f_r, nsf_r, shc_r, shf_r, nf_r;
-    logic [EW-1:0] q1_r, q_r;
+    logic [EW-1:0] sha_r, shb_r;
+    logic [EW-1:0] suma_r, sumb_r;
+    logic [EW-1:0] step_a_r, step_b_r;
+    logic [EW-1:0] strt_a_r, strt_b_r;
+    logic [EW-1:0] span_a_r, span_b_r;
+    logic [EW-1:0] nstep_a_r, nstep_b_r;
+    logic [EW-1:0] two_d_r;
+    logic [EW-1:0] n0a_r, n0b_r, hi_a_r, hi_b_r;
+
+    // ---------------------------------------------------------------- C2
+    logic [EW-1:0] lo_r, hi_r;
+    logic [EW-1:0] n0c_r, nsc_r, n0f_r, nsf_r, nf_r;
     logic [AW-1:0] base_c_r, base_f_r;
+    logic [EW-1:0] adj_c_r, adj_f_r, adj2_f_r;
+    logic [EW-1:0] ec_sel_r, ef_sel_r;  // 粗侧 / 细侧的 E（算 shc / shf 用）
+    logic [EW-1:0] shc_r, shf_r;
+    logic [EW-1:0] t0_r, t1_r;
+    logic [EW-1:0] q0_r, q1_r;
+    logic          work_r;
+    logic [EW-1:0] nq_r;                // 段循环的 Nq 累加器
+    logic [EW-1:0] q_r;
 
     // ---------------------------------------------------------------- 段
+    logic [EW-1:0] f0s_r, f1s_r;        // Nq - adj_f / Nq - adj2_f
+    logic [EW-1:0] j0_r, j1_r;
     logic [AW-1:0] c_addr_r;            // 粗侧第 q 个顶点的地址（apex）
     logic [AW-1:0] f_addr_r;            // 细侧第 j0 个顶点的地址
     logic [EW-1:0] jlast_r;
@@ -160,58 +195,65 @@ module sru_stitch_pair #(
 
     assign s_ready = !rst && (state == ST_IDLE);
 
-    // ---------------------------------------------------------------- CONF1 组合
-    // 公共分辨率、细侧、每片的 step / n0 / hi。所有量都是 2 的幂倍的整数，用移位。
-    wire logic [EW-1:0] d_w        = (a_e_r > b_e_r) ? a_e_r : b_e_r;
-    wire logic          fine_w     = (a_e_r > b_e_r) ||
-                                     ((a_e_r == b_e_r) && a_first_r);
-    wire logic [EW-1:0] two_d_w    = {{(EW-1){1'b0}}, 1'b1} << d_w;
-    wire logic [EW-1:0] sha_w      = d_w - a_e_r;
-    wire logic [EW-1:0] shb_w      = d_w - b_e_r;
-    wire logic [EW-1:0] na_w       = {{(EW-NW){1'b0}}, a_n_r};
-    wire logic [EW-1:0] nb_w       = {{(EW-NW){1'b0}}, b_n_r};
-    wire logic [EW-1:0] num0a_w    = {{(EW-NUMW){1'b0}}, a_num0_r};
-    wire logic [EW-1:0] num0b_w    = {{(EW-NUMW){1'b0}}, b_num0_r};
-    wire logic [EW-1:0] suma_w     = num0a_w + na_w;
-    wire logic [EW-1:0] sumb_w     = num0b_w + nb_w;
-    wire logic [EW-1:0] span_a_w   = suma_w << sha_w;       // (num0 + n) * step：反向时的末端
-    wire logic [EW-1:0] span_b_w   = sumb_w << shb_w;
-    wire logic [EW-1:0] strt_a_w   = num0a_w << sha_w;      // num0 * step：正向时的起点
-    wire logic [EW-1:0] strt_b_w   = num0b_w << shb_w;
-    wire logic [EW-1:0] nstep_a_w  = na_w << sha_w;         // n * step
-    wire logic [EW-1:0] nstep_b_w  = nb_w << shb_w;
-    wire logic [EW-1:0] step_a_w   = {{(EW-1){1'b0}}, 1'b1} << sha_w;
-    wire logic [EW-1:0] step_b_w   = {{(EW-1){1'b0}}, 1'b1} << shb_w;
-    wire logic [EW-1:0] n0a_w      = a_flip_r ? (two_d_w - span_a_w) : strt_a_w;
-    wire logic [EW-1:0] n0b_w      = b_flip_r ? (two_d_w - span_b_w) : strt_b_w;
-    wire logic [EW-1:0] hi_a_w     = n0a_w + nstep_a_w;
-    wire logic [EW-1:0] hi_b_w     = n0b_w + nstep_b_w;
+    // ---------------------------------------------------------------- C1A：公共分辨率
+    wire logic [EW-1:0] d_w     = (a_e_r > b_e_r) ? a_e_r : b_e_r;
+    wire logic          fine_w  = (a_e_r > b_e_r) ||
+                                  ((a_e_r == b_e_r) && a_first_r);
+    wire logic [EW-1:0] na_w    = {{(EW-NW){1'b0}}, a_n_r};
+    wire logic [EW-1:0] nb_w    = {{(EW-NW){1'b0}}, b_n_r};
+    wire logic [EW-1:0] num0a_w = {{(EW-NUMW){1'b0}}, a_num0_r};
+    wire logic [EW-1:0] num0b_w = {{(EW-NUMW){1'b0}}, b_num0_r};
 
-    // ---------------------------------------------------------------- CONF2 组合
-    // 两侧互换：细侧的 n0 / step / n / base，粗侧的同样几个，以及 q0 / q1。
-    wire logic [EW-1:0] n0c_w      = fine_is_a_r ? n0b_r : n0a_r;
-    wire logic [EW-1:0] n0f_w      = fine_is_a_r ? n0a_r : n0b_r;
-    wire logic [EW-1:0] nsc_w      = fine_is_a_r ? step_b_r : step_a_r;
-    wire logic [EW-1:0] nsf_w      = fine_is_a_r ? step_a_r : step_b_r;
-    wire logic [EW-1:0] shc_w      = d_r - (fine_is_a_r ? b_e_r : a_e_r);
-    wire logic [EW-1:0] shf_w      = d_r - (fine_is_a_r ? a_e_r : b_e_r);
-    wire logic [EW-1:0] nf_w       = fine_is_a_r ? {{(EW-NW){1'b0}}, a_n_r}
-                                                 : {{(EW-NW){1'b0}}, b_n_r};
-    wire logic [AW-1:0] bc_w       = fine_is_a_r ? b_base_r : a_base_r;
-    wire logic [AW-1:0] bf_w       = fine_is_a_r ? a_base_r : b_base_r;
-    wire logic [EW-1:0] lo_w       = (n0a_r > n0b_r) ? n0a_r : n0b_r;
-    wire logic [EW-1:0] hi_w       = (hi_a_r < hi_b_r) ? hi_a_r : hi_b_r;
-    wire logic [EW-1:0] q0_w       = (lo_w - n0c_w + nsc_w - 1'b1) >> shc_w;
-    wire logic [EW-1:0] q1_w       = (hi_w - n0c_w + nsc_w - 1'b1) >> shc_w;
-    wire logic          work_w     = (lo_w < hi_w) && (q1_w > q0_w);
+    // ---------------------------------------------------------------- C1B / C1C：移位与 n0
+    wire logic [EW-1:0] two_d_w    = {{(EW-1){1'b0}}, 1'b1} << d_r;
+    wire logic [EW-1:0] step_a_w   = {{(EW-1){1'b0}}, 1'b1} << sha_r;
+    wire logic [EW-1:0] step_b_w   = {{(EW-1){1'b0}}, 1'b1} << shb_r;
+    wire logic [EW-1:0] strt_a_w   = num0a_w << sha_r;
+    wire logic [EW-1:0] strt_b_w   = num0b_w << shb_r;
+    wire logic [EW-1:0] span_a_w   = suma_r << sha_r;
+    wire logic [EW-1:0] span_b_w   = sumb_r << shb_r;
+    wire logic [EW-1:0] nstep_a_w  = na_w << sha_r;
+    wire logic [EW-1:0] nstep_b_w  = nb_w << shb_r;
+
+    // flip 时 hi = n0 + n*step = 2^D - span + nstep = 2^D - strt（span = strt + nstep），
+    // 所以 n0 与 hi 各只需要一次减 / 加，不用两级。
+    wire logic [EW-1:0] n0a_w  = a_flip_r ? (two_d_r - span_a_r) : strt_a_r;
+    wire logic [EW-1:0] n0b_w  = b_flip_r ? (two_d_r - span_b_r) : strt_b_r;
+    wire logic [EW-1:0] hi_a_w = a_flip_r ? (two_d_r - strt_a_r)
+                                          : (strt_a_r + nstep_a_r);
+    wire logic [EW-1:0] hi_b_w = b_flip_r ? (two_d_r - strt_b_r)
+                                          : (strt_b_r + nstep_b_r);
+
+    // ---------------------------------------------------------------- C2A / C2B：两侧互换
+    wire logic [EW-1:0] n0c_w    = fine_is_a_r ? n0b_r : n0a_r;
+    wire logic [EW-1:0] n0f_w    = fine_is_a_r ? n0a_r : n0b_r;
+    wire logic [EW-1:0] nsc_w    = fine_is_a_r ? step_b_r : step_a_r;
+    wire logic [EW-1:0] nsf_w    = fine_is_a_r ? step_a_r : step_b_r;
+    wire logic [EW-1:0] nf_w     = fine_is_a_r ? {{(EW-NW){1'b0}}, a_n_r}
+                                               : {{(EW-NW){1'b0}}, b_n_r};
+    wire logic [AW-1:0] bc_w     = fine_is_a_r ? b_base_r : a_base_r;
+    wire logic [AW-1:0] bf_w     = fine_is_a_r ? a_base_r : b_base_r;
+    wire logic [EW-1:0] ec_sel_w = fine_is_a_r ? b_e_r : a_e_r;
+    wire logic [EW-1:0] ef_sel_w = fine_is_a_r ? a_e_r : b_e_r;
+    wire logic [EW-1:0] lo_w     = (n0a_r > n0b_r) ? n0a_r : n0b_r;
+    wire logic [EW-1:0] hi_w     = (hi_a_r < hi_b_r) ? hi_a_r : hi_b_r;
+    wire logic [EW-1:0] adj_c_w  = n0c_w - nsc_w + 1'b1;
+    wire logic [EW-1:0] adj_f_w  = n0f_w - nsf_w + 1'b1;
+    wire logic [EW-1:0] shc_w    = d_r - ec_sel_w;
+    wire logic [EW-1:0] shf_w    = d_r - ef_sel_w;
+    wire logic [EW-1:0] t0_w     = lo_r - adj_c_r;
+    wire logic [EW-1:0] t1_w     = hi_r - adj_c_r;
+    wire logic [EW-1:0] q0_w     = t0_r >> shc_r;
+    wire logic [EW-1:0] q1_w     = t1_r >> shc_r;
+    wire logic          work_w   = (lo_r < hi_r) && (q1_w > q0_w);
 
     // ---------------------------------------------------------------- 段循环组合
-    wire logic [EW-1:0] nq_w       = n0c_r + (q_r << shc_r);
-    wire logic [EW-1:0] nq1_w      = nq_w + nsc_r;
-    wire logic [EW-1:0] j0_w       = (nq_w - n0f_r + nsf_r - 1'b1) >> shf_r;
-    wire logic [EW-1:0] j1_w       = (nq1_w - n0f_r + nsf_r - 1'b1) >> shf_r;
-    wire logic [EW-1:0] jlast_w    = (j1_w < nf_r) ? j1_w : nf_r;
-    wire logic [EW-1:0] rail_w     = jlast_w - j0_w + 1'b1;
+    wire logic [EW-1:0] f0s_w     = nq_r - adj_f_r;
+    wire logic [EW-1:0] f1s_w     = nq_r - adj2_f_r;
+    wire logic [EW-1:0] j0_w      = f0s_r >> shf_r;
+    wire logic [EW-1:0] j1_w      = f1s_r >> shf_r;
+    wire logic [EW-1:0] jl_w      = (j1_r < nf_r) ? j1_r : nf_r;
+    wire logic [EW-1:0] delta_w   = jl_w - j0_r;         // rail_len - 1
 
     // ---------------------------------------------------------------- 判决
     // 叉积 = 两个 42 位乘积的差，符号扩展到 43 位再减（43 位装得下）。
@@ -226,6 +268,7 @@ module sru_stitch_pair #(
     wire logic                 swap_w    = (s_tri_w > 0) != (s_fine_w > 0);
     wire logic                 emit_f_w  = (state == ST_FAN_DEC) && !deg_f_w;
     wire logic                 emit_c_w  = (state == ST_C_DEC) && !deg_c_w;
+    wire logic                 work_seg  = (delta_w != '0);   // rail_len >= 2
 
     // 地址：粗侧 base_c + q；细侧 base_f + j0 + k / +1；角落 C 是 base_c + q + 1。
     wire logic [AW-1:0] k_aw       = {{(AW-NW){1'b0}}, k_r};
@@ -307,11 +350,17 @@ module sru_stitch_pair #(
     // ---------------------------------------------------------------- 状态机
     always_ff @(posedge clk) begin
         if (rst) begin
-            state      <= ST_IDLE;
+            state       <= ST_IDLE;
             fine_is_a_r <= 1'b0;
-            q_r        <= '0;
-            k_r        <= '0;
-            cnt_r      <= '0;
+            q_r         <= '0;
+            k_r         <= '0;
+            cnt_r       <= '0;
+            nq_r        <= '0;
+            t0_r        <= '0;
+            t1_r        <= '0;
+            q0_r        <= '0;
+            q1_r        <= '0;
+            work_r      <= 1'b0;
         end else begin
             case (state)
                 ST_IDLE: begin
@@ -328,48 +377,111 @@ module sru_stitch_pair #(
                         a_flip_r  <= s_a_flip;
                         b_flip_r  <= s_b_flip;
                         a_first_r <= s_a_first;
-                        state     <= ST_CONF1;
+                        state     <= ST_C1A;
                     end
                 end
 
-                ST_CONF1: begin
+                ST_C1A: begin
                     d_r         <= d_w;
                     fine_is_a_r <= fine_w;
-                    step_a_r    <= step_a_w;
-                    step_b_r    <= step_b_w;
-                    n0a_r       <= n0a_w;
-                    n0b_r       <= n0b_w;
-                    hi_a_r      <= hi_a_w;
-                    hi_b_r      <= hi_b_w;
-                    state       <= ST_CONF2;
+                    sha_r       <= d_w - a_e_r;
+                    shb_r       <= d_w - b_e_r;
+                    suma_r      <= num0a_w + na_w;
+                    sumb_r      <= num0b_w + nb_w;
+                    state       <= ST_C1B;
                 end
 
-                ST_CONF2: begin
+                ST_C1B: begin
+                    step_a_r  <= step_a_w;
+                    step_b_r  <= step_b_w;
+                    strt_a_r  <= strt_a_w;
+                    strt_b_r  <= strt_b_w;
+                    span_a_r  <= span_a_w;
+                    span_b_r  <= span_b_w;
+                    nstep_a_r <= nstep_a_w;
+                    nstep_b_r <= nstep_b_w;
+                    two_d_r   <= two_d_w;
+                    state     <= ST_C1C;
+                end
+
+                ST_C1C: begin
+                    n0a_r  <= n0a_w;
+                    n0b_r  <= n0b_w;
+                    hi_a_r <= hi_a_w;
+                    hi_b_r <= hi_b_w;
+                    state  <= ST_C2A;
+                end
+
+                ST_C2A: begin
+                    lo_r     <= lo_w;
+                    hi_r     <= hi_w;
+                    adj_c_r  <= adj_c_w;
+                    adj_f_r  <= adj_f_w;
+                    state    <= ST_C2B;
+                end
+
+                ST_C2B: begin
+                    adj2_f_r <= adj_f_r - nsc_w;
                     n0c_r    <= n0c_w;
                     n0f_r    <= n0f_w;
                     nsc_r    <= nsc_w;
                     nsf_r    <= nsf_w;
-                    shc_r    <= shc_w;
-                    shf_r    <= shf_w;
                     nf_r     <= nf_w;
                     base_c_r <= bc_w;
                     base_f_r <= bf_w;
-                    q1_r     <= q1_w;
-                    q_r      <= q0_w;
-                    state    <= work_w ? ST_SEG : ST_TERM;
+                    ec_sel_r <= ec_sel_w;
+                    ef_sel_r <= ef_sel_w;
+                    shc_r    <= shc_w;
+                    shf_r    <= shf_w;
+                    state    <= ST_C2C;
+                end
+
+                ST_C2C: begin
+                    t0_r   <= t0_w;
+                    t1_r   <= t1_w;
+                    state  <= ST_C2D;
+                end
+
+                ST_C2D: begin
+                    q0_r   <= q0_w;
+                    q1_r   <= q1_w;
+                    work_r <= work_w;
+                    state  <= ST_C2E;
+                end
+
+                ST_C2E: begin
+                    q_r   <= q0_r;
+                    nq_r  <= n0c_r + (q0_r << shc_r);
+                    state <= work_r ? ST_SEG : ST_TERM;
                 end
 
                 ST_SEG: begin
                     if (q_r >= q1_r) begin
                         state <= ST_TERM;
-                    end else if (rail_w < 2) begin
-                        q_r   <= q_r + 1'b1;          // 这一段没有扇形，不读存储器
+                    end else begin
+                        f0s_r <= f0s_w;
+                        f1s_r <= f1s_w;
+                        state <= ST_SEG2;
+                    end
+                end
+
+                ST_SEG2: begin
+                    j0_r  <= j0_w;
+                    j1_r  <= j1_w;
+                    state <= ST_SEG3;
+                end
+
+                ST_SEG3: begin
+                    // 段的第一个 Nq 已经由 nq_r 给出；每段结束把它推进 nsc
+                    nq_r <= nq_r + nsc_r;
+                    if (!work_seg) begin
+                        q_r   <= q_r + 1'b1;      // 这一段没有扇形，不读存储器
                         state <= ST_SEG;
                     end else begin
                         c_addr_r <= base_c_r + AW'(q_r);
-                        f_addr_r <= base_f_r + AW'(j0_w);
-                        jlast_r  <= jlast_w;
-                        cnt_r    <= rail_w[NW-1:0] - 1'b1;
+                        f_addr_r <= base_f_r + AW'(j0_r);
+                        jlast_r  <= jl_w;
+                        cnt_r    <= delta_w[NW-1:0];
                         k_r      <= '0;
                         state    <= ST_APEX_RD;
                     end

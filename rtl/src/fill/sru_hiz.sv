@@ -49,9 +49,11 @@
 //         写回级（上一拍的结果）与影子（再上一拍的结果）按地址前递过来，覆盖
 //         了全部还没落盘的写入（更早的已经在读数据里）。影子只在有前一条更新
 //         时有效，所以不会把已经落盘的结果重复累加（cnt 的加法不幂等）。
-//   查询：一条查询占 7 拍（II = 7）：接受那一拍发出第 1 个块地址，随后 4 拍
-//         顺序读 4 个块（每拍一个地址，读延迟 2 拍与地址发射重叠），最后一拍
-//         出结果。m_valid 比接受晚 6 拍，之后按 valid/ready 送出。
+//   查询：一条查询一次做完（II 约 11 拍）：接受 → 夹取 / 块坐标 → 4 个块地址与
+//         画面内像素数 → 4 拍顺序读（读延迟 1 拍）→ 4 拍捕获（比较 + 取大）→
+//         4 个最大值合成 → 与 dmin 比较 → 输出。每级寄存器之间只有一层 20–28 位
+//         比较或加法，地址计算（原来 clip + row_base 在一拍）拆成两级。
+//         下游是填充路，每拍四边形之间的间隔远大于 11 拍，查询不成为吞吐瓶颈。
 //   清空：start_clear 后逐项写 0，NB 拍，期间 busy = 1、s_ready = 0；上游保证
 //         清空期间不来更新、也没有查询在途（流水线排空后才开始写 0）。
 //
@@ -277,92 +279,74 @@ module sru_hiz #(
     assign upd_idle = (inflight == 3'd0);
 
     // ---------------------------------------------------------------- 查询通路
-    // 接受时把夹取、块坐标、4 个块地址、每块的画面内像素数、tag、dmin、wide
-    // 一起锁存；随后 4 拍读表（q_ra_q 每拍换一个地址），4 次捕获把「有效」
-    // 与「mx 取大」累加进 acc_valid / acc_max，最后一拍出结果。
-    int            qcx0, qcx1, qcy0, qcy1;
-    logic [9:0]    qbx0, qbx1;
-    logic [9:0]    qby0, qby1;
-    logic [AW-1:0] qa0, qa1, qa2, qa3;
-    logic [CW-1:0] qf0, qf1, qf2, qf3;
-    logic          qwide;
+    // 一次处理一条查询：地址计算两级、4 次读与 4 次捕获、4 个最大值合成、与 dmin
+    // 比较各占一级。每级之间只有一层 20–28 位运算。
+    typedef enum logic [3:0] {
+        Q_IDLE = 4'd0,
+        Q_CLIP = 4'd1,      // 外扩 2 像素、夹取、块坐标
+        Q_ADDR = 4'd2,      // 4 个块地址与画面内像素数
+        Q_RD0  = 4'd3,
+        Q_RD1  = 4'd4,
+        Q_RD2  = 4'd5,
+        Q_RD3  = 4'd6,
+        Q_CAP3 = 4'd7,      // 等第 4 个读数据
+        Q_COMB = 4'd8,      // 4 个最大值合成
+        Q_CULL = 4'd9,      // 与 dmin 比较
+        Q_OUT  = 4'd10
+    } qstate_e;
 
-    always_comb begin
-        // 外扩 2 像素后夹进块表覆盖的范围
-        qcx0 = int'(s_xmin) - 2;
-        qcx1 = int'(s_xmax) + 2;
-        qcy0 = int'(s_ymin) - 2;
-        qcy1 = int'(s_ymax) + 2;
-        if (qcx0 < 0) qcx0 = 0;
-        if (qcx0 > XMAX) qcx0 = XMAX;
-        if (qcx1 < 0) qcx1 = 0;
-        if (qcx1 > XMAX) qcx1 = XMAX;
-        if (qcy0 < 0) qcy0 = 0;
-        if (qcy0 > YMAX) qcy0 = YMAX;
-        if (qcy1 < 0) qcy1 = 0;
-        if (qcy1 > YMAX) qcy1 = YMAX;
+    qstate_e qst;
 
-        qbx0 = 10'(qcx0 >> 3);
-        qbx1 = 10'(qcx1 >> 3);
-        qby0 = 10'(qcy0 >> 3);
-        qby1 = 10'(qcy1 >> 3);
-        // 有符号比较：xmin > xmax 这种非法输入也按「不宽」处理，与模型一致
-        qwide = ((int'(qbx1) - int'(qbx0)) > 1) || ((int'(qby1) - int'(qby0)) > 1);
+    // 接受时锁存
+    logic signed [19:0] q_xmin, q_xmax, q_ymin, q_ymax;
+    logic [DW-1:0]      q_dmin;
+    logic [TW-1:0]      q_tag;
 
-        qa0 = row_base(qby0) + AW'(qbx0);
-        qa1 = row_base(qby0) + AW'(qbx1);
-        qa2 = row_base(qby1) + AW'(qbx0);
-        qa3 = row_base(qby1) + AW'(qbx1);
+    // CLIP 级
+    logic [9:0]    q_bx0, q_bx1, q_by0, q_by1;
+    logic          q_wide;
 
-        qf0 = blk_pixels(qbx0, qby0);
-        qf1 = blk_pixels(qbx1, qby0);
-        qf2 = blk_pixels(qbx0, qby1);
-        qf3 = blk_pixels(qbx1, qby1);
-    end
+    // ADDR 级：4 个块地址由寄存器 q_bx* / q_by* 组合算（row_base 是常数乘法 + 加法），
+    // 直接进读口地址寄存器；画面内像素数打进寄存器给捕获级用。
+    wire logic [AW-1:0] q_qa0 = row_base(q_by0) + AW'(q_bx0);
+    wire logic [AW-1:0] q_qa1 = row_base(q_by0) + AW'(q_bx1);
+    wire logic [AW-1:0] q_qa2 = row_base(q_by1) + AW'(q_bx0);
+    wire logic [AW-1:0] q_qa3 = row_base(q_by1) + AW'(q_bx1);
+    logic [CW-1:0] q_qf0, q_qf1, q_qf2, q_qf3;
 
-    logic [AW-1:0] q_ra_d;                  // 查询读口的下一地址
+    // 4 个块的捕获（下面各一项：cnt 是否等于画面内像素数、mx）
+    logic          c_ok0, c_ok1, c_ok2, c_ok3;
+    logic [DW-1:0] c_mx0, c_mx1, c_mx2, c_mx3;
+
+    // 合成
+    logic          comb_ok;
+    logic [DW-1:0] comb_mx;
+
+    logic [AW-1:0] q_ra_d;
     logic [AW-1:0] q_ra_q;
     logic [EW-1:0] q_rd_q;
 
-    logic          q_accept;
-    logic          qv;                      // 查询在读表 / 累加中
-    logic [2:0]    qc;                      // 接受后第几拍（0..5）
+    assign s_ready = (qst == Q_IDLE) && (!m_valid || m_ready);
 
-    logic [AW-1:0] qa0_r, qa1_r, qa2_r, qa3_r;
-    logic [CW-1:0] qf0_r, qf1_r, qf2_r, qf3_r;
-    logic [TW-1:0] q_tag;
-    logic [DW-1:0] q_dmin;
-    logic          q_wide_r;
+    // 外扩 2 像素、夹进块表覆盖的范围（组合，只在 Q_CLIP 前的接受级用一次）
+    function automatic logic [9:0] clip10(input int v, input int hi);
+        int w;
+        w = v;
+        if (w < 0) w = 0;
+        if (w > hi) w = hi;
+        return 10'(w);
+    endfunction
 
-    logic          acc_valid;               // 4 个块都有效
-    logic [DW-1:0] acc_max;                 // 4 个块 mx 的最大值
-
-    logic [CW-1:0] cap_full;                // 本拍捕获的那一项的「画面内像素数」
-
-    always_comb begin
-        case (qc)
-            3'd1:    cap_full = qf0_r;
-            3'd2:    cap_full = qf1_r;
-            3'd3:    cap_full = qf2_r;
-            default: cap_full = qf3_r;
-        endcase
-    end
-
-    assign q_accept = s_valid && s_ready;
-    assign s_ready  = (state == ST_IDLE) && !qv && (!m_valid || m_ready);
-
+    // 读口地址：4 次读依次发射
     always_comb begin
         q_ra_d = q_ra_q;
-        if (q_accept) begin
-            q_ra_d = qa0;
-        end else if (qv) begin
-            case (qc)
-                3'd0:    q_ra_d = qa1_r;
-                3'd1:    q_ra_d = qa2_r;
-                3'd2:    q_ra_d = qa3_r;
-                default: q_ra_d = q_ra_q;
-            endcase
-        end
+        case (qst)
+            Q_ADDR:  q_ra_d = q_qa0;
+            Q_RD0:   q_ra_d = q_qa1;
+            Q_RD1:   q_ra_d = q_qa2;
+            Q_RD2:   q_ra_d = q_qa3;
+            default: ;
+        endcase
     end
 
     always_ff @(posedge clk) begin
@@ -379,51 +363,89 @@ module sru_hiz #(
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            qv        <= 1'b0;
-            qc        <= 3'd0;
-            acc_valid <= 1'b0;
-            acc_max   <= '0;
-            m_valid   <= 1'b0;
-            m_tag     <= '0;
-            m_cull    <= 1'b0;
+            qst     <= Q_IDLE;
+            m_valid <= 1'b0;
+            m_tag   <= '0;
+            m_cull  <= 1'b0;
         end else begin
-            if (m_valid && m_ready) begin
-                m_valid <= 1'b0;
-            end
-            if (q_accept) begin
-                qv       <= 1'b1;
-                qc       <= 3'd0;
-                q_tag    <= s_tag;
-                q_dmin   <= s_dmin;
-                q_wide_r <= qwide;
-                qa0_r    <= qa0;
-                qa1_r    <= qa1;
-                qa2_r    <= qa2;
-                qa3_r    <= qa3;
-                qf0_r    <= qf0;
-                qf1_r    <= qf1;
-                qf2_r    <= qf2;
-                qf3_r    <= qf3;
-                acc_valid <= 1'b1;
-                acc_max   <= '0;
-            end else if (qv) begin
-                qc <= qc + 3'd1;
-                if ((qc >= 3'd1) && (qc <= 3'd4)) begin
-                    // 捕获第 qc-1 项：cnt 不等于画面内像素数就整条查询不剔除
-                    if (q_rd_q[EW-1 -: CW] != cap_full) begin
-                        acc_valid <= 1'b0;
+            if (m_valid && m_ready) m_valid <= 1'b0;
+
+            case (qst)
+                Q_IDLE: begin
+                    if (s_valid && s_ready) begin
+                        q_xmin <= s_xmin;
+                        q_xmax <= s_xmax;
+                        q_ymin <= s_ymin;
+                        q_ymax <= s_ymax;
+                        q_dmin <= s_dmin;
+                        q_tag  <= s_tag;
+                        qst    <= Q_CLIP;
                     end
-                    if (q_rd_q[DW-1:0] > acc_max) begin
-                        acc_max <= q_rd_q[DW-1:0];
-                    end
-                end else if (qc == 3'd5) begin
+                end
+
+                Q_CLIP: begin
+                    // 外扩 2 像素后夹到块表范围，换成块坐标
+                    q_bx0  <= clip10(int'(q_xmin) - 2, XMAX) >> 3;
+                    q_bx1  <= clip10(int'(q_xmax) + 2, XMAX) >> 3;
+                    q_by0  <= clip10(int'(q_ymin) - 2, YMAX) >> 3;
+                    q_by1  <= clip10(int'(q_ymax) + 2, YMAX) >> 3;
+                    qst <= Q_ADDR;
+                end
+
+                Q_ADDR: begin
+                    // 有符号比较：xmin > xmax 这种非法输入也按「不宽」处理，与模型一致
+                    q_wide <= ((int'(q_bx1) - int'(q_bx0)) > 1) ||
+                              ((int'(q_by1) - int'(q_by0)) > 1);
+                    q_qf0 <= blk_pixels(q_bx0, q_by0);
+                    q_qf1 <= blk_pixels(q_bx1, q_by0);
+                    q_qf2 <= blk_pixels(q_bx0, q_by1);
+                    q_qf3 <= blk_pixels(q_bx1, q_by1);
+                    qst   <= Q_RD0;
+                end
+
+                Q_RD0: qst <= Q_RD1;     // q_ra_d 已发 read0
+                Q_RD1: begin
+                    // read0 的数据这一拍在 q_rd_q
+                    c_ok0 <= (q_rd_q[EW-1 -: CW] == q_qf0);
+                    c_mx0 <= q_rd_q[DW-1:0];
+                    qst   <= Q_RD2;
+                end
+                Q_RD2: begin
+                    c_ok1 <= (q_rd_q[EW-1 -: CW] == q_qf1);
+                    c_mx1 <= q_rd_q[DW-1:0];
+                    qst   <= Q_RD3;
+                end
+                Q_RD3: begin
+                    c_ok2 <= (q_rd_q[EW-1 -: CW] == q_qf2);
+                    c_mx2 <= q_rd_q[DW-1:0];
+                    qst   <= Q_CAP3;
+                end
+                Q_CAP3: begin
+                    c_ok3 <= (q_rd_q[EW-1 -: CW] == q_qf3);
+                    c_mx3 <= q_rd_q[DW-1:0];
+                    qst   <= Q_COMB;
+                end
+
+                Q_COMB: begin
+                    comb_ok <= c_ok0 && c_ok1 && c_ok2 && c_ok3;
+                    comb_mx <= (c_mx0 > c_mx1 ? c_mx0 : c_mx1) >
+                               (c_mx2 > c_mx3 ? c_mx2 : c_mx3)
+                               ? (c_mx0 > c_mx1 ? c_mx0 : c_mx1)
+                               : (c_mx2 > c_mx3 ? c_mx2 : c_mx3);
+                    qst <= Q_CULL;
+                end
+
+                Q_CULL: begin
                     m_valid <= 1'b1;
                     m_tag   <= q_tag;
-                    m_cull  <= acc_valid && (acc_max < q_dmin) && !q_wide_r;
-                    qv      <= 1'b0;
-                    qc      <= 3'd0;
+                    m_cull  <= comb_ok && (comb_mx < q_dmin) && !q_wide;
+                    qst     <= Q_OUT;
                 end
-            end
+
+                default: begin      // Q_OUT
+                    if (m_ready) qst <= Q_IDLE;
+                end
+            endcase
         end
     end
 

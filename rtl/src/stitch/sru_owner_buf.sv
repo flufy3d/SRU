@@ -8,11 +8,12 @@
 //   1. 收顶点（S_FILL）：一个子片的顶点按行优先顺序写进缓冲（最多 17 × 17 个）。
 //      带 s_cvalid 的顶点是笼顶点（面片的角点，面片不是退化面片）：用笼顶点号 s_cvid 查
 //      角点表，表里有就把这个顶点的 x / y / d 换成表里的，没有就把自己的登记进去。
-//      每个角点顶点多占 1 拍。
-//   2. 查边（S_QWAIT / S_QREQ / S_QRSP）：子片落在面片边界上、且这条边被两个及以上面片
-//      用到（pe_count >= 2）的每条边，等缝合单元空闲后发一条查询（oq_*，描述符与缝合的
-//      PIECE 事件相同），收 n + 1 条应答；命中的把缓冲里对应顶点的 x / y / d 换掉。
-//      四条边按 0..3 的顺序查；查询期间这个子片还没交给缝合单元，所以同一个子片的边不互相查。
+//      每个角点顶点多占 3 拍（读角点表、判表项与写回、差异计数）。
+//   2. 查边（S_PE / S_PE2 / S_QSEL / S_QWAIT / S_QREQ / S_QRSP）：子片落在面片边界上、且这条边被
+//      两个及以上面片用到（pe_count >= 2）的每条边，等缝合单元空闲后发一条查询（oq_*，
+//      描述符与缝合的 PIECE 事件相同），收 n + 1 条应答；命中的把缓冲里对应顶点的
+//      x / y / d 换掉。四条边按 0..3 的顺序查；查询期间这个子片还没交给缝合单元，
+//      所以同一个子片的边不互相查。
 //   3. 回放（S_PLAY）：整个子片按原顺序放给下游（组装单元与缝合单元的旁听口）。
 //      回放完才收下一个子片。
 //
@@ -44,7 +45,15 @@
 //   pe_mem   2^PIDW × 80    面片边信息 {count(12), flip(4), eid(64)}
 // 默认 VIDW = 15：2 293 760 位；pe_mem 1 310 720 位。
 //
-// 拍数：收顶点 1 拍一个（角点 2 拍），回放 1 拍一个另加 2 拍启动；查边取决于缝合单元。
+// 流水线（每级寄存器的数据路径最多一层窄运算，宽寄存器 / 存储器的装载口都只看寄存器）：
+//   - pe_mem 的写口先打一拍（pw_v_q / pw_*_q）：上游寄存器片的 s_ready 不再组合地扇到写使能。
+//   - pe_mem 读出（pe_q）先扇到 S_PE2，把四条边的 need / eid / flip / n / e / num0 全部算好
+//     存进小寄存器组；S_QSEL 只看这组寄存器，oq_* 也是寄存器输出。
+//   - 角点表读出（ct_q）先打一拍到 ct_v，比较与写回在下一拍（S_CORN2），计数在再下一拍
+//     （S_CORN3）加：读出 → 比较 → 写回 / 计数不再挤在一拍。
+//   - 回放的 m_* 直接来自 pos_q / usr_q（存储器输出寄存器），下游组装单元先入寄存器。
+//
+// 拍数：收顶点 1 拍一个（角点 4 拍），回放 1 拍一个另加 2 拍启动；查边取决于缝合单元。
 // 同步高有效复位；valid 不组合依赖同一通道的 ready；没有乘法器、除法器。
 
 module sru_owner_buf #(
@@ -118,14 +127,17 @@ module sru_owner_buf #(
     typedef enum logic [3:0] {
         S_CLEAR = 4'd0,
         S_FILL  = 4'd1,
-        S_CORN  = 4'd2,
-        S_PE    = 4'd3,     // 面片边信息读出
-        S_QSEL  = 4'd4,     // 选下一条要查的边
-        S_QWAIT = 4'd5,
-        S_QREQ  = 4'd6,
-        S_QRSP  = 4'd7,
-        S_PLAY0 = 4'd8,
-        S_PLAY  = 4'd9
+        S_CORN  = 4'd2,     // 角点表读出
+        S_CORN2 = 4'd3,     // 判表项、写回缓冲 / 角点表
+        S_CORN3 = 4'd4,     // 角点表差异计数
+        S_PE    = 4'd5,     // 面片边信息读出
+        S_PE2   = 4'd6,     // 四条边的描述符预计算
+        S_QSEL  = 4'd7,     // 选下一条要查的边
+        S_QWAIT = 4'd8,
+        S_QREQ  = 4'd9,
+        S_QRSP  = 4'd10,
+        S_PLAY0 = 4'd11,
+        S_PLAY  = 4'd12
     } state_t;
 
     state_t state;
@@ -161,6 +173,7 @@ module sru_owner_buf #(
     logic [CTW-1:0]   ct_wdata;
     logic [VIDW-1:0]  ct_raddr;
     logic [CTW-1:0]   ct_q;
+    logic [CTW-1:0]   ct_v;             // 角点表读出打一拍
 
     always_ff @(posedge clk) begin
         if (ct_we) ct_mem[ct_waddr] <= ct_wdata;
@@ -170,8 +183,23 @@ module sru_owner_buf #(
     logic [PIDW-1:0]  pe_raddr;
     logic [PEW-1:0]   pe_q;
 
+    // 面片边信息的写口先打一拍
+    logic            pw_v_q;
+    logic [PIDW-1:0] pw_pid_q;
+    logic [4*16-1:0] pw_eid_q;
+    logic [3:0]      pw_flip_q;
+    logic [4*3-1:0]  pw_count_q;
+
     always_ff @(posedge clk) begin
-        if (pw_valid) pe_mem[pw_pid] <= {pw_count, pw_flip, pw_eid};
+        pw_v_q     <= pw_valid;
+        pw_pid_q   <= pw_pid;
+        pw_eid_q   <= pw_eid;
+        pw_flip_q  <= pw_flip;
+        pw_count_q <= pw_count;
+    end
+
+    always_ff @(posedge clk) begin
+        if (pw_v_q) pe_mem[pw_pid_q] <= {pw_count_q, pw_flip_q, pw_eid_q};
         pe_q <= pe_mem[pe_raddr];
     end
 
@@ -196,6 +224,7 @@ module sru_owner_buf #(
     logic [UW-1:0]      h_user;
     logic [15:0]        h_cvid;
     logic               h_last;
+    logic               ct_diff;        // 自己的 x / y / d 与角点表不同
 
     logic [2:0]       qside;            // 下一条要考察的边 0..3，4 = 查完
     logic             q_flip_r;
@@ -207,67 +236,65 @@ module sru_owner_buf #(
     logic             err_r;
     logic [31:0]      st_q_r, st_e_r, st_c_r, st_w_r;
 
+    // 四条边的描述符（S_PE2 从 pe_q 算好存寄存器，S_QSEL / 查询口只用这些寄存器）
+    wire logic        dw_need [4];
+    wire logic [15:0] dw_eid  [4];
+    wire logic        dw_flip [4];
+    wire logic [5:0]  dw_n    [4];
+    wire logic [4:0]  dw_e    [4];
+    wire logic [12:0] dw_num0 [4];
+    logic             d_need [4];
+    logic [15:0]      d_eid  [4];
+    logic             d_flip [4];
+    logic [5:0]       d_n    [4];
+    logic [4:0]       d_e    [4];
+    logic [12:0]      d_num0 [4];
+
+    // 查询口输出寄存器
+    logic [15:0]      oq_eid_q;
+    logic [4:0]       oq_e_q;
+    logic [12:0]      oq_num0_q;
+    logic             oq_flip_q;
+    logic [5:0]       oq_n_q;
+
     // ---------------------------------------------------------------- 组合量
 
-    wire logic [4:0] nu = 5'd1 << sub_ku;           // 2^ku（<= 16）
-    wire logic [4:0] nv = 5'd1 << sub_kv;
+    wire logic [4:0] nv = 5'd1 << sub_kv;            // 2^kv（<= 16）
 
     wire logic s_last = (s_ju == (5'd1 << s_ku)) && (s_jv == (5'd1 << s_kv));
 
-    // 当前考察的边
-    wire logic [1:0] sd      = qside[1:0];
-    wire logic       sd_is_u = !sd[1];
-    wire logic [8:0] iu_p1   = {1'b0, sub_iu} + 9'd1;
-    wire logic [8:0] iv_p1   = {1'b0, sub_iv} + 9'd1;
-    logic            sd_border;
-    always_comb begin
-        unique case (sd)
-            2'd0:    sd_border = (sub_iu == 8'd0);
-            2'd1:    sd_border = (iu_p1 == (9'd1 << sub_su));
-            2'd2:    sd_border = (sub_iv == 8'd0);
-            default: sd_border = (iv_p1 == (9'd1 << sub_sv));
-        endcase
-    end
-    wire logic [15:0] sd_eid   = pe_q[sd * 16 +: 16];
-    wire logic        sd_flip  = pe_q[64 + sd];
-    wire logic [2:0]  sd_count = pe_q[68 + sd * 3 +: 3];
-    wire logic        sd_need  = sd_border && (sd_count >= 3'd2);
+    // 角点表读出（ct_v 是打一拍的副本）
+    wire logic        ct_hit    = ct_v[CTW-1];
+    wire logic        ct_dvalid = ct_v[CTW-2];
+    wire logic [27:0] ct_d      = ct_v[40 +: 28];
+    wire logic signed [19:0] ct_y = ct_v[20 +: 20];
+    wire logic signed [19:0] ct_x = ct_v[0 +: 20];
 
-    wire logic [5:0]  sd_n    = sd_is_u ? {1'b0, nv} : {1'b0, nu};
-    wire logic [4:0]  sd_e    = sd_is_u ? (5'(sub_sv) + 5'(sub_kv)) : (5'(sub_su) + 5'(sub_ku));
-    wire logic [12:0] sd_num0 = sd_is_u ? (13'(sub_iv) << sub_kv) : (13'(sub_iu) << sub_ku);
+    wire logic vid_ovf = (16'(h_cvid[VIDW-1:0]) != h_cvid);
 
     // 应答 t 对应的缓冲地址
-    wire logic [5:0]  rs_i   = q_flip_r ? (q_n_r - {1'b0, or_t}) : {1'b0, or_t};
-    wire logic [AW:0] nu1    = {5'd0, nu} + 10'd1;                  // 一行的顶点数
-    wire logic [AW:0] rs_row = (10'(rs_i) << sub_ku) + 10'(rs_i);   // rs_i * nu1
+    wire logic [1:0]  sd        = qside[1:0];
+    wire logic [5:0]  rs_i      = q_flip_r ? (q_n_r - {1'b0, or_t}) : {1'b0, or_t};
+    wire logic [AW:0] rs_row    = (10'(rs_i) << sub_ku) + 10'(rs_i);
     logic [AW:0]      rs_addr;
     always_comb begin
         unique case (q_side_r)
             2'd0:    rs_addr = rs_row;
-            2'd1:    rs_addr = rs_row + {5'd0, nu};
+            2'd1:    rs_addr = rs_row + {5'd0, 5'd1 << sub_ku};
             2'd2:    rs_addr = 10'(rs_i);
             default: rs_addr = ((10'(nv) << sub_ku) + 10'(nv)) + 10'(rs_i);
         endcase
     end
 
-    wire logic        ct_hit    = ct_q[CTW-1];
-    wire logic        ct_dvalid = ct_q[CTW-2];
-    wire logic [27:0] ct_d      = ct_q[40 +: 28];
-    wire logic signed [19:0] ct_y = ct_q[20 +: 20];
-    wire logic signed [19:0] ct_x = ct_q[0 +: 20];
-
-    wire logic vid_ovf = (16'(h_cvid[VIDW-1:0]) != h_cvid);
-
     // ---------------------------------------------------------------- 握手
 
     assign s_ready  = (state == S_FILL);
     assign oq_valid = (state == S_QREQ);
-    assign oq_eid   = sd_eid;
-    assign oq_e     = sd_e;
-    assign oq_num0  = sd_num0;
-    assign oq_flip  = sd_flip;
-    assign oq_n     = sd_n;
+    assign oq_eid   = oq_eid_q;
+    assign oq_e     = oq_e_q;
+    assign oq_num0  = oq_num0_q;
+    assign oq_flip  = oq_flip_q;
+    assign oq_n     = oq_n_q;
     assign or_ready = (state == S_QRSP);
 
     assign m_valid  = q_valid;
@@ -302,7 +329,7 @@ module sru_owner_buf #(
                     usr_we = 1'b1;
                 end
             end
-            S_CORN: begin
+            S_CORN2: begin
                 pos_we    = 1'b1;
                 usr_we    = 1'b1;
                 usr_wdata = {h_dvalid, h_user};
@@ -331,6 +358,33 @@ module sru_owner_buf #(
     // 改写边上顶点时要知道它自己的 dvalid 才能判错；为了不加读口，这一项检查只对角点做
     //（角点顶点的 dvalid 在暂存里）。边上的检查由整帧对拍覆盖。
 
+    // ---------------------------------------------------------------- 四条边的描述符
+
+    // 在 S_PE2 这一拍从 pe_q 与子片参数算好，四个槽位各一套，后面只看寄存器。
+    wire logic [8:0] iu_p1 = {1'b0, sub_iu} + 9'd1;
+    wire logic [8:0] iv_p1 = {1'b0, sub_iv} + 9'd1;
+    wire logic [4:0] nu_w  = 5'd1 << sub_ku;
+
+    genvar gs;
+    generate
+        for (gs = 0; gs < 4; gs++) begin : g_sd
+            wire logic       is_u   = (gs < 2);
+            wire logic       at_lo = (gs == 0) ? (sub_iu == 8'd0) :
+                                     (gs == 2) ? (sub_iv == 8'd0) : 1'b0;
+            wire logic       at_hi = (gs == 1) ? (iu_p1 == (9'd1 << sub_su)) :
+                                     (gs == 3) ? (iv_p1 == (9'd1 << sub_sv)) : 1'b0;
+            wire logic [2:0] cnt_s  = pe_q[68 + gs*3 +: 3];
+            assign dw_need [gs] = (at_lo || at_hi) && (cnt_s >= 3'd2);
+            assign dw_eid  [gs] = pe_q[gs*16 +: 16];
+            assign dw_flip [gs] = pe_q[64 + gs];
+            assign dw_n    [gs] = is_u ? {1'b0, nv} : {1'b0, nu_w};
+            assign dw_e    [gs] = is_u ? (5'(sub_sv) + 5'(sub_kv))
+                                       : (5'(sub_su) + 5'(sub_ku));
+            assign dw_num0 [gs] = is_u ? (13'(sub_iv) << sub_kv)
+                                       : (13'(sub_iu) << sub_ku);
+        end
+    endgenerate
+
     // ---------------------------------------------------------------- 状态机
 
     always_ff @(posedge clk) begin
@@ -349,6 +403,13 @@ module sru_owner_buf #(
             st_e_r  <= 32'd0;
             st_c_r  <= 32'd0;
             st_w_r  <= 32'd0;
+            oq_eid_q  <= '0;
+            oq_e_q    <= '0;
+            oq_num0_q <= '0;
+            oq_flip_q <= 1'b0;
+            oq_n_q    <= '0;
+            ct_v      <= '0;
+            ct_diff   <= 1'b0;
         end else begin
             // 缝合单元空闲的连续拍数；回放的顶点被收走时清零
             if (!oq_ready || (m_valid && m_ready))
@@ -393,54 +454,83 @@ module sru_owner_buf #(
                     end
                 end
 
-                S_CORN: begin
+                S_CORN: begin             // ct_q 这一拍有效，打一拍给下一级
+                    ct_v   <= ct_q;
+                    state  <= S_CORN2;
+                end
+
+                S_CORN2: begin
+                    // 比较放到下一拍（S_CORN3）计数；这里只判错误标志与写回
                     if (vid_ovf)
                         err_r <= 1'b1;
-                    else if (ct_hit) begin
-                        if (h_dvalid && !ct_dvalid)
-                            err_r <= 1'b1;
-                        if ((h_x[19:0] != ct_x) || (h_y[19:0] != ct_y) || (h_d[27:0] != ct_d))
-                            st_c_r <= st_c_r + 32'd1;
-                    end
+                    else if (ct_hit && h_dvalid && !ct_dvalid)
+                        err_r <= 1'b1;
+                    ct_diff <= ct_hit && !vid_ovf &&
+                               ((h_x[19:0] != ct_x) || (h_y[19:0] != ct_y) ||
+                                (h_d[27:0] != ct_d));
                     wp <= wp + AW'(1);
-                    if (h_last) begin
-                        cnt   <= wp + AW'(1);
-                        state <= S_PE;
-                    end else
-                        state <= S_FILL;
+                    if (h_last) cnt <= wp + AW'(1);
+                    state <= S_CORN3;
+                end
+
+                S_CORN3: begin
+                    if (ct_diff) st_c_r <= st_c_r + 32'd1;
+                    state <= h_last ? S_PE : S_FILL;
                 end
 
                 S_PE: begin                 // pe_raddr = sub_pid 这一拍送进去，下一拍 pe_q 有效
                     qside  <= 3'd0;
                     waited <= 1'b0;
-                    state  <= S_QSEL;
+                    state  <= S_PE2;
+                end
+
+                S_PE2: begin                // pe_q 有效：四条边的描述符进寄存器
+                    for (int g = 0; g < 4; g++) begin
+                        d_need[g] <= dw_need[g];
+                        d_eid[g]  <= dw_eid[g];
+                        d_flip[g] <= dw_flip[g];
+                        d_n[g]    <= dw_n[g];
+                        d_e[g]    <= dw_e[g];
+                        d_num0[g] <= dw_num0[g];
+                    end
+                    state <= S_QSEL;
                 end
 
                 S_QSEL: begin
                     if (qside[2]) begin
                         rp    <= '0;
                         state <= S_PLAY0;
-                    end else if (sd_need)
-                        state <= waited ? S_QREQ : S_QWAIT;
-                    else
+                    end else if (d_need[sd]) begin
+                        if (waited) begin
+                            oq_eid_q  <= d_eid[sd];
+                            oq_e_q    <= d_e[sd];
+                            oq_num0_q <= d_num0[sd];
+                            oq_flip_q <= d_flip[sd];
+                            oq_n_q    <= d_n[sd];
+                            q_flip_r  <= d_flip[sd];
+                            q_n_r     <= d_n[sd];
+                            q_side_r  <= sd;
+                            state     <= S_QREQ;
+                        end else begin
+                            state <= S_QWAIT;
+                        end
+                    end else begin
                         qside <= qside + 3'd1;
+                    end
                 end
 
                 S_QWAIT: begin
                     st_w_r <= st_w_r + 32'd1;
                     if (oq_ready && (guard == GW'(IDLE_GUARD))) begin
                         waited <= 1'b1;
-                        state  <= S_QREQ;
+                        state  <= S_QSEL;
                     end
                 end
 
                 S_QREQ: begin
                     if (oq_ready) begin
-                        q_flip_r <= sd_flip;
-                        q_n_r    <= sd_n;
-                        q_side_r <= sd;
-                        st_q_r   <= st_q_r + 32'd1;
-                        state    <= S_QRSP;
+                        st_q_r <= st_q_r + 32'd1;
+                        state  <= S_QRSP;
                     end
                 end
 
