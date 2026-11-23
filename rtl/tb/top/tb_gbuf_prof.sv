@@ -10,6 +10,8 @@
 //   - 流：每个口统计 valid&&ready（正在送）、valid&&!ready（有数据但被下游挡住）、
 //     !valid（没有数据）三类，三类互斥。
 //   - 状态机：每个状态一档，按拍计；几档合并后的语义在 report 里注明。
+//   - Hi-Z 查询口单独一组：输入口（四边形进 Hi-Z）与输出口（查询结果出来）的
+//     握手 / 被挡 / 没数据拍数。cfg_hiz_en = 0 时输入口是直通寄存器那一级。
 //   - 缝合单元的后台配对链（FIFO → 配对单元 → 输出级）单独一组：空 / 非空在算 /
 //     非空但输出被下游挡住，三档互斥。
 //   - 属主复制的「等缝合单元空闲」与缝合单元状态的交叉表：只在属主复制处于
@@ -86,6 +88,12 @@ module tb_gbuf_prof #(
     input  wire logic [31:0]      ln_color_wait  [LANES],
     input  wire logic          dp_valid,    // Hi-Z 输出 → 分发器
     input  wire logic          dp_ready,
+
+    // 8. Hi-Z 查询口（sru_hiz 的 s_* / m_*；cfg_hiz_en = 0 时是直通寄存器那一级）
+    input  wire logic          hz_s_valid,
+    input  wire logic          hz_s_ready,
+    input  wire logic          hz_m_valid,
+    input  wire logic          hz_m_ready,
 
     // 7. DDR 读口（测试平台的模型一侧）
     input  wire logic          m_cmd_valid,
@@ -192,6 +200,10 @@ module tb_gbuf_prof #(
     logic [31:0] ln_full  [LANES];
     logic [31:0] dp_fire, dp_stall, dp_idle;
 
+    // 8. Hi-Z 查询口
+    logic [31:0] hz_fire, hz_stall, hz_idle;
+    logic [31:0] hzm_fire, hzm_stall, hzm_idle;
+
     // 7. DDR 读口
     logic [31:0] ddr_cmds, ddr_words, ddr_cmd_stall;
     logic [31:0] ddr_lat_sum, ddr_lat_max;
@@ -270,6 +282,8 @@ module tb_gbuf_prof #(
                 ln_full[i]  <= '0;
             end
             dp_fire <= '0; dp_stall <= '0; dp_idle <= '0;
+            hz_fire <= '0; hz_stall <= '0; hz_idle <= '0;
+            hzm_fire <= '0; hzm_stall <= '0; hzm_idle <= '0;
 
             ddr_cmds <= '0; ddr_words <= '0; ddr_cmd_stall <= '0;
             ddr_lat_sum <= '0; ddr_lat_max <= '0;
@@ -404,6 +418,14 @@ module tb_gbuf_prof #(
                 if (dp_valid && dp_ready)      dp_fire  <= dp_fire  + 32'd1;
                 else if (dp_valid)             dp_stall <= dp_stall + 32'd1;
                 else                           dp_idle  <= dp_idle  + 32'd1;
+
+                // ---- 8：Hi-Z 查询口（输入 = 四边形进 Hi-Z，输出 = 查询结果出来）----
+                if (hz_s_valid && hz_s_ready)   hz_fire  <= hz_fire  + 32'd1;
+                else if (hz_s_valid)            hz_stall <= hz_stall + 32'd1;
+                else                            hz_idle  <= hz_idle  + 32'd1;
+                if (hz_m_valid && hz_m_ready)   hzm_fire  <= hzm_fire  + 32'd1;
+                else if (hz_m_valid)            hzm_stall <= hzm_stall + 32'd1;
+                else                            hzm_idle  <= hzm_idle  + 32'd1;
 
                 // ---- 7：DDR 读口 ----
                 if (m_cmd_valid && !m_cmd_ready)
@@ -545,6 +567,8 @@ module tb_gbuf_prof #(
             end
             $display("TB_STAT prof_dispatch fire=%0d stall=%0d idle=%0d",
                      dp_fire, dp_stall, dp_idle);
+            $display("TB_STAT prof_hiz in_fire=%0d in_stall=%0d in_idle=%0d out_fire=%0d out_stall=%0d out_idle=%0d",
+                     hz_fire, hz_stall, hz_idle, hzm_fire, hzm_stall, hzm_idle);
 
             // 7. DDR 读口
             $display("TB_STAT prof_ddr cmd=%0d words=%0d cmd_stall=%0d lat_sum=%0d lat_max=%0d lat_avg=%0d",

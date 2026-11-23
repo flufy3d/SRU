@@ -510,6 +510,19 @@ def _edges_export(params: dict):
     seq.q(404, 405, 406, 407, 1200, expect=False)   # 纵向外扩进 (50,51)
     seq.q(404, 405, 406, 407, 1501, expect=True)
 
+    # 2c) 四个角块都有效、只有右下角的块 (by1, bx1) 最深；另有一条右下角块无效。
+    # 漏读第 4 个块（恒当作有效且 0）时这两条的判据都会反。
+    fill_block(60, 60, 1000)
+    fill_block(61, 60, 1000)
+    fill_block(60, 61, 1000)
+    fill_block(61, 61, 5000)                        # (x 480..495, y 480..495)
+    seq.q(484, 491, 484, 491, 2000, expect=False)   # 四块取大 5000，不剔
+    seq.q(484, 491, 484, 491, 5001, expect=True)    # 5000 < 5001 → 剔
+    fill_block(70, 70, 1000)                        # 右下角 (71, 71) 不写
+    fill_block(71, 70, 1000)
+    fill_block(70, 71, 1000)
+    seq.q(564, 571, 564, 571, 2000, expect=False)   # (71, 71) 无效 → 不剔
+
     # 3) 跨 3 个块 → wide，一律不剔
     seq.q(164, 179, 164, 165, DEPTH_MAX, expect=False)   # bx 20..22
     seq.q(164, 165, 164, 179, DEPTH_MAX, expect=False)   # by 20..22
