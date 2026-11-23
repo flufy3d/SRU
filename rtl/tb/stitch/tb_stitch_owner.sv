@@ -103,7 +103,8 @@ module tb_owner_source #(parameter int RB = 4, parameter string ARG = "in") (
 endmodule
 
 module tb_stitch_owner_core #(
-    parameter int SLOTS = 2048
+    parameter int SLOTS = 2048,
+    parameter int REUSE_GUARD = 256
 ) ();
 
     // 目录能寻址的槽数：sru_stitch_dir 的基地址是 15 位（槽号 × 17 ≤ 32767）
@@ -206,7 +207,7 @@ module tb_stitch_owner_core #(
     logic              or_dvalid;
     logic              or_last;
 
-    sru_stitch #(.SLOTS(SLOTS)) dut (
+    sru_stitch #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD)) dut (
         .clk        (clk),
         .rst        (rst),
         .pi_valid   (pi_valid),
@@ -519,6 +520,9 @@ module tb_stitch_owner_core #(
     longint unsigned n_keep0;
     longint unsigned v_low_cycles;
     longint unsigned v_win_cycles;
+    longint unsigned guard_cycles;      // 借位保护生效（T_GUARD）的拍数
+    longint unsigned guard_enters;      // 进 T_GUARD 的次数
+    logic [2:0]      t_prev;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -527,6 +531,9 @@ module tb_stitch_owner_core #(
             n_keep0      <= 0;
             v_low_cycles <= 0;
             v_win_cycles <= 0;
+            guard_cycles <= 0;
+            guard_enters <= 0;
+            t_prev       <= 3'd0;
         end else begin
             if (v_enable && !src_done) begin
                 v_win_cycles <= v_win_cycles + 1;
@@ -537,6 +544,10 @@ module tb_stitch_owner_core #(
                 if (m_corner) n_corner <= n_corner + 1;
                 if (!m_keep)  n_keep0  <= n_keep0 + 1;
             end
+            // T_GUARD = 3'd4（借位保护），层次引用只观察
+            if (dut.t_state == 3'd4) guard_cycles <= guard_cycles + 1;
+            if ((dut.t_state == 3'd4) && (t_prev != 3'd4)) guard_enters <= guard_enters + 1;
+            t_prev <= dut.t_state;
         end
     end
 
@@ -583,6 +594,7 @@ module tb_stitch_owner_core #(
                  (v_win_cycles == 0) ? 0 : (100 * v_low_cycles / v_win_cycles));
         $display("TB_SLOTS peak=%0d dir_slots=%0d mem_slots=%0d pairs=%0d",
                  st_slots, DIR_SLOTS, SLOTS, st_pairs);
+        $display("TB_GUARD cycles=%0d enters=%0d", guard_cycles, guard_enters);
         $display("TB_STAT queries=%0d lookups=%0d hits=%0d query_cycles=%0d responses=%0d",
                  n_queries, n_lookups, n_hits, query_cycles, n_responses);
         $display("TB_DONE tris=%0d corners=%0d keep0=%0d pairs=%0d peak_slots=%0d cycles=%0d vlow_pct=%0d",
@@ -593,6 +605,9 @@ module tb_stitch_owner_core #(
 
     // synthesis translate_off
     // 查询口的握手规则：valid 拉高后数据不变、直到握手；应答必须是 t = 0..n 连续。
+    // 另外两条设计约定的定向检查（破坏实验靠它们抓）：
+    //  (1) frame_start 要等后台配对链空再发给目录（上一帧的配对不能丢）；
+    //  (2) oq_ready 要等最后一条顶点记录写进存储器（vtx_wr_pend）。
     always_ff @(posedge clk) begin
         if (!rst) begin
             if (oq_valid && oq_ready && !q_valid) begin
@@ -603,15 +618,32 @@ module tb_stitch_owner_core #(
                 $display("TB_OWNER_OR_T t=%0d n=%0d", or_t, qi_n);
                 $fatal(1);
             end
+            if (dut.dir_s_valid && dut.dir_s_ready && (dut.dir_s_ev == 2'd2) &&
+                !dut.bg_empty) begin
+                $display("TB_STITCH_FRAME_EARLY");
+                $fatal(1);
+            end
+            if (oq_ready && dut.vtx_wr_pend) begin
+                $display("TB_STITCH_OQ_EARLY");
+                $fatal(1);
+            end
         end
     end
     // synthesis translate_on
 
 endmodule
 
-// 默认尺寸：SLOTS = 2048（顶点存储器 2048 × 17 项）。
-module tb_stitch_owner ();
-    tb_stitch_owner_core #(.SLOTS(2048)) u_core ();
+// 默认尺寸：SLOTS = 2048（顶点存储器 2048 × 17 项），REUSE_GUARD = 256。
+module tb_stitch_owner #(parameter int SLOTS = 2048,
+                         parameter int REUSE_GUARD = 256) ();
+    tb_stitch_owner_core #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD)) u_core ();
+endmodule
+
+// 借位保护的专门用例：槽数取小（刚好够峰值）、门限取小，让保护规则频繁生效。
+// 输出（三角形与查询应答）必须与同一场景的普通用例逐位相同。
+module tb_stitch_owner_tight #(parameter int SLOTS = 120,
+                               parameter int REUSE_GUARD = 2) ();
+    tb_stitch_owner_core #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD)) u_core ();
 endmodule
 
 `default_nettype wire

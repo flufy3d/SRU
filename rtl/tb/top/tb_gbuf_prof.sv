@@ -10,8 +10,11 @@
 //   - 流：每个口统计 valid&&ready（正在送）、valid&&!ready（有数据但被下游挡住）、
 //     !valid（没有数据）三类，三类互斥。
 //   - 状态机：每个状态一档，按拍计；几档合并后的语义在 report 里注明。
+//   - 缝合单元的后台配对链（FIFO → 配对单元 → 输出级）单独一组：空 / 非空在算 /
+//     非空但输出被下游挡住，三档互斥。
 //   - 属主复制的「等缝合单元空闲」与缝合单元状态的交叉表：只在属主复制处于
-//     S_QWAIT 的那些拍里数缝合单元的 t_state，和 = S_QWAIT 的拍数。
+//     S_QWAIT 的那些拍里数缝合单元的 t_state，和 = S_QWAIT 的拍数；另外数这段时间里
+//     后台配对链在算 / 输出被挡的拍数。
 //
 // 层次引用对状态的编号：sru_owner_buf / sru_stitch / sru_tex_loader 的枚举在各自文件里，
 // 这里按代码里的顺序写成常数（模块头与状态机一一对应），DUT 改动时要同步。
@@ -71,6 +74,7 @@ module tb_gbuf_prof #(
     input  wire logic [2:0]    st_state,    // t_state
     input  wire logic          st_cap_take, // sru_stitch.cap_take
     input  wire logic [1:0]    st_cap_rec,  // 0 = PIECE / 顶点记录 / PATCH_DONE
+    input  wire logic          st_bg_empty, // sru_stitch.bg_empty（后台配对链空）
     input  wire logic [31:0]   st_pairs,    // sru_stitch.st_pairs_r（一帧一个仿真）
 
     // 6. 每一路填充：输入口 / 颜色级 / z-buffer / 路间 FIFO
@@ -120,7 +124,7 @@ module tb_gbuf_prof #(
     localparam int ST_FRAME = 1;
     localparam int ST_EV    = 2;
     localparam int ST_VERT  = 3;
-    localparam int ST_PAIR  = 4;
+    localparam int ST_GUARD = 4;        // 借位保护：等后台配对链空
     localparam int ST_QEV   = 5;
     localparam int ST_QCOLL = 6;
     localparam int ST_QSCAN = 7;
@@ -156,8 +160,9 @@ module tb_gbuf_prof #(
     // 3. 缝合单元
     logic [31:0] st_hist [8];
     logic [31:0] wait_hist [8];         // 属主复制 S_QWAIT 期间缝合单元的状态
-    logic [31:0] wait_pair_calc;        // 其中 T_PAIR 且输出没被挡（配对计算 / 出三角形）
-    logic [31:0] wait_pair_out;         // 其中 T_PAIR 且输出被下游挡住
+    logic [31:0] wait_bg_calc;          // 其中后台配对链在算
+    logic [31:0] wait_bg_out;           // 其中后台配对链非空、输出被下游挡住
+    logic [31:0] bg_calc, bg_out, bg_idle;
     logic [31:0] st_pieces;
 
     // 4. 位移级
@@ -232,8 +237,11 @@ module tb_gbuf_prof #(
                 st_hist[i]   <= '0;
                 wait_hist[i] <= '0;
             end
-            wait_pair_calc <= '0;
-            wait_pair_out  <= '0;
+            wait_bg_calc <= '0;
+            wait_bg_out  <= '0;
+            bg_calc      <= '0;
+            bg_out       <= '0;
+            bg_idle      <= '0;
             st_pieces <= '0;
 
             vd_loads_seen <= '0;
@@ -325,12 +333,16 @@ module tb_gbuf_prof #(
 
                 // ---- 3：缝合单元 ----
                 st_hist[st_state] <= st_hist[st_state] + 32'd1;
+                // 后台配对链：空 / 非空且输出被挡 / 非空在算（三档互斥，和 = render 拍数）
+                if (st_bg_empty)                  bg_idle <= bg_idle + 32'd1;
+                else if (stm_valid && !stm_ready)  bg_out  <= bg_out  + 32'd1;
+                else                               bg_calc <= bg_calc + 32'd1;
                 if (ow_state == 4'(OW_QWAIT)) begin
                     wait_hist[st_state] <= wait_hist[st_state] + 32'd1;
-                    if (st_state == 3'(ST_PAIR)) begin
-                        if (stm_valid && !stm_ready) wait_pair_out  <= wait_pair_out  + 32'd1;
-                        else                         wait_pair_calc <= wait_pair_calc + 32'd1;
-                    end
+                    if (!st_bg_empty && stm_valid && !stm_ready)
+                        wait_bg_out  <= wait_bg_out  + 32'd1;
+                    else if (!st_bg_empty)
+                        wait_bg_calc <= wait_bg_calc + 32'd1;
                 end
                 if ((st_state == 3'(ST_IDLE)) && st_cap_take && (st_cap_rec == 2'd0))
                     st_pieces <= st_pieces + 32'd1;
@@ -495,21 +507,25 @@ module tb_gbuf_prof #(
             $display("TB_STAT prof_owner_count subs=%0d subs_query=%0d queries=%0d edge_hits=%0d corner_changed=%0d",
                      ow_hist[OW_PE], ow_subs_q, ow_queries, ow_edge, ow_corner);
 
-            // 3. 缝合单元：8 个顶层状态，和 = render 拍数
-            $display("TB_STAT prof_stitch idle=%0d frame=%0d dir=%0d vert=%0d pair=%0d qev=%0d qcoll=%0d qscan=%0d sum=%0d",
+            // 3. 缝合单元：8 个顶层状态，和 = render 拍数（guard = 借位保护等待）
+            $display("TB_STAT prof_stitch idle=%0d frame=%0d dir=%0d vert=%0d guard=%0d qev=%0d qcoll=%0d qscan=%0d sum=%0d",
                      st_hist[ST_IDLE], st_hist[ST_FRAME], st_hist[ST_EV],
-                     st_hist[ST_VERT], st_hist[ST_PAIR], st_hist[ST_QEV],
+                     st_hist[ST_VERT], st_hist[ST_GUARD], st_hist[ST_QEV],
                      st_hist[ST_QCOLL], st_hist[ST_QSCAN],
                      st_hist[ST_IDLE] + st_hist[ST_FRAME] + st_hist[ST_EV] +
-                     st_hist[ST_VERT] + st_hist[ST_PAIR] + st_hist[ST_QEV] +
+                     st_hist[ST_VERT] + st_hist[ST_GUARD] + st_hist[ST_QEV] +
                      st_hist[ST_QCOLL] + st_hist[ST_QSCAN]);
+            // 3. 后台配对链：在算 / 输出被挡 / 空（三档互斥，和 = render 拍数）
+            $display("TB_STAT prof_stitch_bg calc=%0d out=%0d empty=%0d sum=%0d",
+                     bg_calc, bg_out, bg_idle,
+                     bg_calc + bg_out + bg_idle);
             $display("TB_STAT prof_stitch_out fire=%0d stall=%0d pieces=%0d pairs=%0d tris=%0d",
                      stm_fire, stm_stall, st_pieces, st_pairs, stm_fire);
-            $display("TB_STAT prof_owner_wait idle=%0d frame=%0d dir=%0d vert=%0d pair=%0d qev=%0d qcoll=%0d qscan=%0d sum=%0d pair_calc=%0d pair_out=%0d",
+            $display("TB_STAT prof_owner_wait idle=%0d frame=%0d dir=%0d vert=%0d guard=%0d qev=%0d qcoll=%0d qscan=%0d sum=%0d bg_calc=%0d bg_out=%0d",
                      wait_hist[ST_IDLE], wait_hist[ST_FRAME], wait_hist[ST_EV],
-                     wait_hist[ST_VERT], wait_hist[ST_PAIR], wait_hist[ST_QEV],
+                     wait_hist[ST_VERT], wait_hist[ST_GUARD], wait_hist[ST_QEV],
                      wait_hist[ST_QCOLL], wait_hist[ST_QSCAN], wait_sum,
-                     wait_pair_calc, wait_pair_out);
+                     wait_bg_calc, wait_bg_out);
 
             // 4. 位移级
             $display("TB_STAT prof_disp loads=%0d dut_loads=%0d busy=%0d drain=%0d req=%0d load=%0d block_all=%0d block_load=%0d block_down=%0d load_total=%0d load_max=%0d",

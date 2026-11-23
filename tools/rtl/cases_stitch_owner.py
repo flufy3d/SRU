@@ -291,3 +291,14 @@ for _name, _scene, _eye, _target in _SCENES:
         export=_export_for(_scene, _eye, _target, f"stitch_owner_{_name}"),
         default_n=0,
     )
+
+# 借位保护（槽重用）的专门用例：同一个圆环机位，槽数 120（峰值 94 的 1.27 倍）、
+# 门限 REUSE_GUARD = 8。三角形与查询应答都必须与 stitch_owner_torus 逐位相同。
+CASES["stitch_owner_torus_tight"] = Case(
+    name="stitch_owner_torus_tight",
+    top="tb_stitch_owner_tight",
+    sources=list(_SOURCES),
+    export=_export_for("torus", (0.0, 2.2, 4.0), (0.0, 0.0, 0.0),
+                       "stitch_owner_torus_tight"),
+    default_n=0,
+)

@@ -14,7 +14,11 @@
 //
 // 结束时打印三角形数、其中 corner 的个数、keep = 0 的个数、配对数、目录的峰值
 // 占用槽数（DUT 的 st_slots，就是应答里 SLOTS - 最小 nfree）、总拍数、v_ready 为低
-// 的拍数占比。
+// 的拍数占比，以及借位保护（T_GUARD）的拍数与进入次数（TB_GUARD 行）。
+//
+// 参数化变体（同一个 core）：`tb_stitch_top_tight`（槽数 / REUSE_GUARD 取小）、
+// `tb_stitch_top_reframe`（顶点流结束后再补一拍 frame_start）、`tb_stitch_top_slow`
+// （每收一个三角形压 m_ready 1000 拍、FIFO 深度取 24）。
 //
 // 顶点存储器没有上电初值（可综合代码里也没有）：没写过的项在仿真里是 X，读到它的
 // 三角形叉积为 X、配对单元不发射，所以「读在写之前」一类的错误表现为记录数变少。
@@ -101,7 +105,11 @@ module tb_stitch_pi_source #(parameter int RB = 4, parameter string ARG = "pi") 
 endmodule
 
 module tb_stitch_top_core #(
-    parameter int SLOTS = 2048          // 顶点存储器槽数（破坏实验把它改成 64）
+    parameter int SLOTS = 2048,         // 顶点存储器槽数（破坏实验把它改成 64）
+    parameter int REUSE_GUARD = 256,    // 槽重用保护的分配次数门限
+    parameter int PDEPTH = 64,          // 配对 FIFO 深度
+    parameter int EARLY_FRAME = 0,      // 1 = 顶点流结束后再给一拍 frame_start（测等待判据）
+    parameter int SLOW_SINK = 0         // > 0 = 每收一个三角形把 m_ready 压住这么多拍
 ) ();
 
     // 目录能寻址的槽数：sru_stitch_dir 的基地址是 15 位（槽号 × 17 ≤ 32767）
@@ -174,7 +182,7 @@ module tb_stitch_top_core #(
     logic              flush;
     logic              frame_start;
 
-    sru_stitch #(.SLOTS(SLOTS)) dut (
+    sru_stitch #(.SLOTS(SLOTS), .PDEPTH(PDEPTH), .REUSE_GUARD(REUSE_GUARD)) dut (
         .clk        (clk),
         .rst        (rst),
         .pi_valid   (pi_valid),
@@ -300,8 +308,20 @@ module tb_stitch_top_core #(
         snk_data[OUT_PAD_LSB    +: OUT_PAD_W]    = m_pad;
     end
 
-    assign snk_valid = m_valid;
-    assign m_ready   = snk_ready;
+    // 慢接收端（破坏实验 / 填 FIFO 用）：收一个三角形后压住 m_ready 若干拍
+    logic [15:0] stall_cnt;
+    assign snk_valid = m_valid && (stall_cnt == '0);
+    assign m_ready   = (stall_cnt == '0) && snk_ready;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            stall_cnt <= '0;
+        end else if (m_valid && m_ready && (SLOW_SINK != 0)) begin
+            stall_cnt <= 16'(SLOW_SINK);
+        end else if (stall_cnt != '0) begin
+            stall_cnt <= stall_cnt - 16'(1);
+        end
+    end
 
     vec_sink #(.RB(OUT_RB), .ARG("out"), .SALT(1)) sink (
         .clk   (clk),
@@ -320,6 +340,9 @@ module tb_stitch_top_core #(
     longint unsigned n_keep0;
     longint unsigned v_low_cycles;
     longint unsigned v_win_cycles;
+    longint unsigned guard_cycles;      // 借位保护生效（T_GUARD）的拍数
+    longint unsigned guard_enters;      // 进 T_GUARD 的次数
+    logic [2:0]      t_prev;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -328,6 +351,9 @@ module tb_stitch_top_core #(
             n_keep0      <= 0;
             v_low_cycles <= 0;
             v_win_cycles <= 0;
+            guard_cycles <= 0;
+            guard_enters <= 0;
+            t_prev       <= 3'd0;
         end else begin
             if (v_enable && !src_done) begin
                 v_win_cycles <= v_win_cycles + 1;
@@ -338,6 +364,10 @@ module tb_stitch_top_core #(
                 if (m_corner) n_corner <= n_corner + 1;
                 if (!m_keep)  n_keep0  <= n_keep0 + 1;
             end
+            // T_GUARD = 3'd4（借位保护），层次引用只观察
+            if (dut.t_state == 3'd4) guard_cycles <= guard_cycles + 1;
+            if ((dut.t_state == 3'd4) && (t_prev != 3'd4)) guard_enters <= guard_enters + 1;
+            t_prev <= dut.t_state;
         end
     end
 
@@ -367,6 +397,15 @@ module tb_stitch_top_core #(
             flush <= 1'b1;
             @(posedge clk);
             flush <= 1'b0;
+            // 这一帧的事件都送进目录了、配对可能还在后台做：再给一拍 frame_start，
+            // DUT 必须等后台配对链空才把 FRAME_START 发给目录（见 tb 的性质检查）。
+            if (EARLY_FRAME != 0) begin
+                wait (dut.cap_quiet);
+                @(posedge clk);
+                frame_start <= 1'b1;
+                @(posedge clk);
+                frame_start <= 1'b0;
+            end
         end
         repeat (4) @(posedge clk);
 
@@ -383,17 +422,57 @@ module tb_stitch_top_core #(
                  (v_win_cycles == 0) ? 0 : (100 * v_low_cycles / v_win_cycles));
         $display("TB_SLOTS peak=%0d dir_slots=%0d mem_slots=%0d pairs=%0d",
                  st_slots, DIR_SLOTS, SLOTS, st_pairs);
+        $display("TB_GUARD cycles=%0d enters=%0d", guard_cycles, guard_enters);
         $display("TB_DONE tris=%0d corners=%0d keep0=%0d pairs=%0d peak_slots=%0d cycles=%0d vlow_pct=%0d",
                  n_tri, n_corner, n_keep0, st_pairs, st_slots, cycle,
                  (v_win_cycles == 0) ? 0 : (100 * v_low_cycles / v_win_cycles));
         $finish;
     end
 
+    // synthesis translate_off
+    // 定向检查：frame_start 要等后台配对链空再发给目录（上一帧的配对不能丢）。
+    always_ff @(posedge clk) begin
+        if (!rst) begin
+            if (dut.dir_s_valid && dut.dir_s_ready && (dut.dir_s_ev == 2'd2) &&
+                !dut.bg_empty) begin
+                $display("TB_STITCH_FRAME_EARLY");
+                $fatal(1);
+            end
+        end
+    end
+    // synthesis translate_on
+
 endmodule
 
-// 默认尺寸：SLOTS = 2048（顶点存储器 2048 × 17 项）。破坏实验把它改成 64。
-module tb_stitch_top #(parameter int SLOTS = 2048) ();
-    tb_stitch_top_core #(.SLOTS(SLOTS)) u_core ();
+// 默认尺寸：SLOTS = 2048（顶点存储器 2048 × 17 项），REUSE_GUARD = 256。破坏实验把 SLOTS
+// 改成 64。
+module tb_stitch_top #(parameter int SLOTS = 2048,
+                       parameter int REUSE_GUARD = 256) ();
+    tb_stitch_top_core #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD)) u_core ();
+endmodule
+
+// 借位保护的专门用例：槽数取小（刚好够峰值）、门限取小，让保护规则频繁生效。
+// 输出必须与同一场景的普通用例逐位相同。
+module tb_stitch_top_tight #(parameter int SLOTS = 120,
+                             parameter int REUSE_GUARD = 8) ();
+    tb_stitch_top_core #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD)) u_core ();
+endmodule
+
+// frame_start 等待判据的专门用例：顶点流结束后再给一拍 frame_start（这时后台配对链
+// 可能还没空）。DUT 必须等链空才发给目录，三角形流与普通用例相同。
+module tb_stitch_top_reframe #(parameter int SLOTS = 2048,
+                               parameter int REUSE_GUARD = 256) ();
+    tb_stitch_top_core #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD),
+                         .EARLY_FRAME(1)) u_core ();
+endmodule
+
+// 慢接收端用例：每收一个三角形把 m_ready 压住 1000 拍，配对 FIFO 会积压（深度取 24 =
+// 12 个预留空位 + 一条事件最多 12 条配对）。收 PIECE 前的空位检查靠它验证。
+module tb_stitch_top_slow #(parameter int SLOTS = 2048,
+                            parameter int REUSE_GUARD = 256,
+                            parameter int PDEPTH = 24) ();
+    tb_stitch_top_core #(.SLOTS(SLOTS), .REUSE_GUARD(REUSE_GUARD),
+                         .PDEPTH(PDEPTH), .SLOW_SINK(1000)) u_core ();
 endmodule
 
 `default_nettype wire
