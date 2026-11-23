@@ -119,13 +119,12 @@ module tb_gbuf_prof #(
     localparam int OW_CORN3  = 4;
     localparam int OW_PE     = 5;
     localparam int OW_PE2    = 6;
-    localparam int OW_QSEL   = 7;
-    localparam int OW_QWAIT  = 8;
-    localparam int OW_QREQ   = 9;
-    localparam int OW_QRSP   = 10;
-    localparam int OW_PLAY0  = 11;
-    localparam int OW_PLAY   = 12;
-    localparam int OW_NSTATE = 13;
+    localparam int OW_QWAIT  = 7;
+    localparam int OW_QREQ   = 8;
+    localparam int OW_QRSP   = 9;
+    localparam int OW_PLAY0  = 10;
+    localparam int OW_PLAY   = 11;
+    localparam int OW_NSTATE = 12;
 
     // sru_stitch 顶层状态机（3 位）
     localparam int ST_IDLE  = 0;
@@ -507,11 +506,11 @@ module tb_gbuf_prof #(
             $display("TB_STAT prof_stage project_fire=%0d project_stall=%0d project_idle=%0d assemble_fire=%0d assemble_stall=%0d assemble_idle=%0d",
                      pj_fire, pj_stall, pj_idle, as_fire, as_stall, as_idle);
 
-            // 2. 属主复制：13 个状态，和 = render 拍数
-            $display("TB_STAT prof_owner_states clear=%0d fill=%0d corn=%0d corn2=%0d corn3=%0d pe=%0d pe2=%0d qsel=%0d qwait=%0d qreq=%0d qrsp=%0d play0=%0d play=%0d sum=%0d",
+            // 2. 属主复制：12 个状态，和 = render 拍数
+            $display("TB_STAT prof_owner_states clear=%0d fill=%0d corn=%0d corn2=%0d corn3=%0d pe=%0d pe2=%0d qwait=%0d qreq=%0d qrsp=%0d play0=%0d play=%0d sum=%0d",
                      ow_hist[OW_CLEAR], ow_hist[OW_FILL], ow_hist[OW_CORN],
                      ow_hist[OW_CORN2], ow_hist[OW_CORN3], ow_hist[OW_PE],
-                     ow_hist[OW_PE2], ow_hist[OW_QSEL], ow_hist[OW_QWAIT],
+                     ow_hist[OW_PE2], ow_hist[OW_QWAIT],
                      ow_hist[OW_QREQ], ow_hist[OW_QRSP], ow_hist[OW_PLAY0],
                      ow_hist[OW_PLAY], ow_sum);
             // 2. 属主复制：按用途合并（互斥，和 = render 拍数）
@@ -524,7 +523,7 @@ module tb_gbuf_prof #(
                      ow_play_hs,
                      ow_hist[OW_PLAY] - ow_play_hs,
                      ow_hist[OW_CLEAR] + ow_hist[OW_PE] + ow_hist[OW_PE2] +
-                     ow_hist[OW_QSEL] + ow_hist[OW_PLAY0],
+                     ow_hist[OW_PLAY0],
                      ow_sum);
             $display("TB_STAT prof_owner_count subs=%0d subs_query=%0d queries=%0d edge_hits=%0d corner_changed=%0d",
                      ow_hist[OW_PE], ow_subs_q, ow_queries, ow_edge, ow_corner);
