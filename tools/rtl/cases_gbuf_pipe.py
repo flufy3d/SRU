@@ -345,6 +345,7 @@ _SOURCES = [
     "rtl/src/top/sru_gbuf_pipe.sv",
     "rtl/tb/fill/tb_zbuf_split_ddr.sv",
     "rtl/tb/top/tb_gbuf_pipe_ddr.sv",
+    "rtl/tb/top/tb_gbuf_prof.sv",
     "rtl/tb/top/tb_gbuf_pipe.sv",
 ]
 
