@@ -28,13 +28,18 @@
 //   ax / ay 原始值（未夹）实测最大 255 / 255（真实 251 / 248）；
 //   夹到 [-255, 255] 后正好占 9 位。
 //
-// 流水线 17 级、II = 1：内部倒数单元 sru_recip 原样实例化（13 级），
+// 流水线 20 级、II = 1：内部倒数单元 sru_recip 原样实例化（13 级），
 //   前面的组合逻辑算 |n|、l1 与 |n|*255，连同 depth / patch / low16 / 用户 tag /
-//   符号位一起放进 sru_recip 的 tag 带过 13 级；之后 4 级：
+//   符号位一起放进 sru_recip 的 tag 带过 13 级；之后 7 级（每级之间最多一层宽运算）：
 //     M1 乘法：p = (|n| * 255) * r（两路，各 24x25 -> 48 位）；
 //     M2 舍入与右移：a = (p + 2^(s-1)) >> s；
-//     M3 符号、下半球折叠与夹到 [-255, 255]；
-//     M4 拼 64 位字（同时把 Q16 深度原样带出）并寄存输出。
+//     M3a 按 nx / ny 的符号取正负：tx = ±a；
+//     M3b |tx| / |ty|（再一层取反加一）；
+//     M3c d = 255 - |另一半|（一层减）；
+//     M3d 下半球折叠：f = 折叠 ? (sign(tx) ? -d : d) : tx（一层取反加选择）；
+//     M3e 夹到 [-255, 255] 并拼 64 位字（同时把 Q16 深度原样带出）并寄存输出。
+//   M3a..M3d 原来挤在一级（取反 -> 取绝对值 -> 减 -> 折叠 -> 夹取，四层宽运算），
+//   单独布局时差 0.85 ns，现在一层一级，延迟多 3 拍。
 //   整条流水线共用一个全局使能 en = !m_valid || m_ready（s_ready = en）。
 //   同步高有效复位；没有上电初值；valid 拉高后保持到握手、数据不变；valid 不组合依赖 ready。
 //
@@ -222,28 +227,107 @@ module sru_gbuf_pack #(parameter int TW = 32) (
         end
     end
 
-    // ---- M3：符号、下半球折叠、夹到 [-255, 255] ----
+    // ---- M3a：符号，tx = ngx ? -a : a（一层取反加选择）----
     // tx / ty 先按 nx / ny 的符号取正负；折叠用折叠前的数值符号（tx >= 0 视为正）。
-    wire logic signed [25:0] txs3;
-    wire logic signed [25:0] tys3;
-    assign txs3 = ngx2 ? -$signed({1'b0, ax2}) : $signed({1'b0, ax2});
-    assign tys3 = ngy2 ? -$signed({1'b0, ay2}) : $signed({1'b0, ay2});
+    logic             v3;
+    logic [TW-1:0]    tag3;
+    logic [27:0]      dep3;
+    logic [13:0]      pat3;
+    logic [15:0]      low3;
+    logic             ngz3;
+    logic signed [25:0] txs3, tys3;
 
-    wire logic [25:0] absx3;                   // |tx|、|ty|（折叠要用另一半的模）
-    wire logic [25:0] absy3;
-    assign absx3 = txs3[25] ? 26'(26'sd0 - txs3) : 26'(txs3);
-    assign absy3 = tys3[25] ? 26'(26'sd0 - tys3) : 26'(tys3);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            v3 <= 1'b0;
+        end else if (en) begin
+            v3   <= v2;
+            tag3 <= tag2;
+            dep3 <= dep2;
+            pat3 <= pat2;
+            low3 <= low2;
+            ngz3 <= ngz2;
+            txs3 <= ngx2 ? -$signed({1'b0, ax2}) : $signed({1'b0, ax2});
+            tys3 <= ngy2 ? -$signed({1'b0, ay2}) : $signed({1'b0, ay2});
+        end
+    end
 
-    // d = 255 - |另一半|，可负（原始 a 可能到 256，此时 d = -1）；折叠结果 = sign(t) * d。
-    wire logic signed [26:0] dx3;
-    wire logic signed [26:0] dy3;
-    assign dx3 = 27'sd255 - $signed({1'b0, absy3});
-    assign dy3 = 27'sd255 - $signed({1'b0, absx3});
+    // ---- M3b：|tx| / |ty|（折叠要用另一半的模）----
+    logic             v4;
+    logic [TW-1:0]    tag4;
+    logic [27:0]      dep4;
+    logic [13:0]      pat4;
+    logic [15:0]      low4;
+    logic             ngz4;
+    logic signed [25:0] txs4, tys4;
+    logic [25:0]      absx4, absy4;
 
-    wire logic signed [26:0] fx3;
-    wire logic signed [26:0] fy3;
-    assign fx3 = ngz2 ? (txs3[25] ? -dx3 : dx3) : $signed(txs3);
-    assign fy3 = ngz2 ? (tys3[25] ? -dy3 : dy3) : $signed(tys3);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            v4 <= 1'b0;
+        end else if (en) begin
+            v4   <= v3;
+            tag4 <= tag3;
+            dep4 <= dep3;
+            pat4 <= pat3;
+            low4 <= low3;
+            ngz4 <= ngz3;
+            txs4 <= txs3;
+            tys4 <= tys3;
+            absx4 <= txs3[25] ? 26'(26'sd0 - txs3) : 26'(txs3);
+            absy4 <= tys3[25] ? 26'(26'sd0 - tys3) : 26'(tys3);
+        end
+    end
+
+    // ---- M3c：d = 255 - |另一半| ----
+    // 可负（原始 a 可能到 256，此时 d = -1）；折叠结果 = sign(t) * d。
+    logic             v5;
+    logic [TW-1:0]    tag5;
+    logic [27:0]      dep5;
+    logic [13:0]      pat5;
+    logic [15:0]      low5;
+    logic             ngz5;
+    logic signed [25:0] txs5, tys5;
+    logic signed [26:0] dx5, dy5;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            v5 <= 1'b0;
+        end else if (en) begin
+            v5   <= v4;
+            tag5 <= tag4;
+            dep5 <= dep4;
+            pat5 <= pat4;
+            low5 <= low4;
+            ngz5 <= ngz4;
+            txs5 <= txs4;
+            tys5 <= tys4;
+            dx5  <= 27'sd255 - $signed({1'b0, absy4});
+            dy5  <= 27'sd255 - $signed({1'b0, absx4});
+        end
+    end
+
+    // ---- M3d：下半球折叠（一层取反加选择）----
+    logic             v6;
+    logic [TW-1:0]    tag6;
+    logic [27:0]      dep6;
+    logic [13:0]      pat6;
+    logic [15:0]      low6;
+    logic signed [26:0] fx6, fy6;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            v6 <= 1'b0;
+        end else if (en) begin
+            v6   <= v5;
+            tag6 <= tag5;
+            dep6 <= dep5;
+            pat6 <= pat5;
+            low6 <= low5;
+            fx6  <= ngz5 ? (txs5[25] ? -dx5 : dx5) : $signed(txs5);
+            fy6  <= ngz5 ? (tys5[25] ? -dy5 : dy5) : $signed(tys5);
+        end
+    end
 
     // 夹到 [-255, 255]，结果正好是有符号 9 位能表示的范围。
     function automatic logic signed [9:0] clip255(input logic signed [26:0] v);
@@ -256,57 +340,36 @@ module sru_gbuf_pack #(parameter int TW = 32) (
         end
     endfunction
 
-    wire logic signed [9:0] tx3;
-    wire logic signed [9:0] ty3;
-    assign tx3 = clip255(fx3);
-    assign ty3 = clip255(fy3);
-
-    logic             v3;
-    logic [TW-1:0]    tag3;
-    logic [27:0]      dep3;
-    logic [13:0]      pat3;
-    logic [15:0]      low3;
-    logic signed [9:0] txq3, tyq3;
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            v3 <= 1'b0;
-        end else if (en) begin
-            v3   <= v2;
-            tag3 <= tag2;
-            dep3 <= dep2;
-            pat3 <= pat2;
-            low3 <= low2;
-            txq3 <= tx3;
-            tyq3 <= ty3;
-        end
-    end
-
-    // ---- M4：拼 64 位字并寄存输出 ----
+    // ---- M3e/M4：夹取、拼 64 位字并寄存输出 ----
     // gdepth：depth >> 4 超过 65535 时饱和到 0xFFFF，等价于 depth >= 2^20。
+    wire logic signed [9:0] tx6;
+    wire logic signed [9:0] ty6;
+    assign tx6 = clip255(fx6);
+    assign ty6 = clip255(fy6);
+
     wire logic [15:0] gdepth;
-    assign gdepth = (dep3[27:20] != 8'd0) ? 16'hFFFF : dep3[19:4];
+    assign gdepth = (dep6[27:20] != 8'd0) ? 16'hFFFF : dep6[19:4];
 
     wire logic [17:0] nfield;
-    assign nfield = {tyq3[8:0], txq3[8:0]};
+    assign nfield = {ty6[8:0], tx6[8:0]};
 
-    wire logic [63:0] word3;
-    assign word3 = {gdepth, nfield, pat3, low3};
+    wire logic [63:0] word6;
+    assign word6 = {gdepth, nfield, pat6, low6};
 
-    logic v4;
+    logic v7;
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            v4 <= 1'b0;
+            v7 <= 1'b0;
         end else if (en) begin
-            v4      <= v3;
-            m_tag   <= tag3;
-            m_depth <= dep3;
-            m_word  <= word3;
+            v7      <= v6;
+            m_tag   <= tag6;
+            m_depth <= dep6;
+            m_word  <= word6;
         end
     end
 
-    assign m_valid = v4;
+    assign m_valid = v7;
 
 endmodule
 `default_nettype wire

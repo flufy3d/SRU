@@ -46,9 +46,12 @@
 //
 // 三、旁路
 //
-//   cfg_color_en = 0：输入经一级寄存器直接到输出（高 48 位与 user 都不变），
-//   不发装载请求、不发 DDR 读命令；采样单元收不到 valid，不动作。此时
-//   st_loads / st_wait 恒 0、busy 恒 0。
+//   cfg_color_en = 0：输入经两项深度的 skid（与 sru_stream_reg 同一结构）到输出，
+//   高 48 位与 user 都不变，不发装载请求、不发 DDR 读命令；采样单元收不到 valid，
+//   不动作。此时 st_loads / st_wait 恒 0、busy 恒 0。
+//   旁路也用 skid 而不是一级寄存器：m_ready 只到 skid 自己的使能（1 位寄存器），
+//   不组合地进上游寄存器片的使能，也不直接进 m_* 的负载。
+//   旁路的数据带 tag / user 一起走，延迟是 1 或 2 拍都不影响下游（下游按 valid 收）。
 //
 // 四、统计
 //
@@ -222,9 +225,6 @@ module sru_frag_color #(
     logic gate_same;
     logic norm_s_ready;
     logic accept_norm;
-    logic bp_accept;
-    logic [63:0] bp_word;
-    logic [UW-1:0] bp_user;
 
     assign gate_same    = loaded_q && (s_pid == cur_pid_q);
     assign norm_s_ready = !rst && (state_q == ST_RUN) && gate_same && smp_s_ready;
@@ -238,30 +238,50 @@ module sru_frag_color #(
 
     assign smp_m_ready = m_ready;
 
-    // 旁路：一级寄存器，valid 不组合依赖 m_ready。
-    assign bp_accept = !cfg_color_en && s_valid && s_ready;
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            bp_word <= '0;
-            bp_user <= '0;
-        end else if (bp_accept) begin
-            bp_word <= s_word;
-            bp_user <= s_user;
-        end
-    end
+    // 旁路：两项深度的 skid（结构照 sru_stream_reg）。s_ready 是寄存器输出，
+    // m_valid 是输出寄存器的 valid，两边都不组合依赖 m_ready。
+    logic          bp_s_ready;
+    logic          bp_m_valid;
+    logic [63:0]   bp_m_word;
+    logic [UW-1:0] bp_m_user;
+    logic [63:0]   bp_skid_word;
+    logic [UW-1:0] bp_skid_user;
 
-    // 旁路 valid 单独一个寄存器（与数据同一个使能）。
-    logic bp_valid_q;
+    wire logic bp_accept = !cfg_color_en && s_valid && bp_s_ready;
+
     always_ff @(posedge clk) begin
         if (rst) begin
-            bp_valid_q <= 1'b0;
-        end else if (!bp_valid_q || m_ready) begin
-            bp_valid_q <= bp_accept;
+            bp_s_ready   <= 1'b1;
+            bp_m_valid   <= 1'b0;
+            bp_m_word    <= '0;
+            bp_m_user    <= '0;
+            bp_skid_word <= '0;
+            bp_skid_user <= '0;
+        end else if (bp_s_ready) begin
+            // 输入级可以接收：skid 一定是空的。
+            if (bp_accept) begin
+                if (!bp_m_valid || m_ready) begin
+                    bp_m_valid <= 1'b1;
+                    bp_m_word  <= s_word;
+                    bp_m_user  <= s_user;
+                end else begin
+                    bp_skid_word <= s_word;
+                    bp_skid_user <= s_user;
+                    bp_s_ready   <= 1'b0;
+                end
+            end else if (m_ready) begin
+                bp_m_valid <= 1'b0;
+            end
+        end else if (m_ready) begin
+            bp_m_valid <= 1'b1;
+            bp_m_word  <= bp_skid_word;
+            bp_m_user  <= bp_skid_user;
+            bp_s_ready <= 1'b1;
         end
     end
 
     assign s_ready = cfg_color_en ? norm_s_ready
-                                  : (!rst && (!bp_valid_q || m_ready));
+                                  : (!rst && bp_s_ready);
 
     always_comb begin
         if (cfg_color_en) begin
@@ -269,9 +289,9 @@ module sru_frag_color #(
             m_word  = {smp_pay.hi, smp_m_data};
             m_user  = smp_pay.user;
         end else begin
-            m_valid = bp_valid_q;
-            m_word  = bp_word;
-            m_user  = bp_user;
+            m_valid = bp_m_valid;
+            m_word  = bp_m_word;
+            m_user  = bp_m_user;
         end
     end
 

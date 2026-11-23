@@ -12,10 +12,10 @@
 // 每个被覆盖像素，到插值单元再拆出来，通道 0/1/2 = depth/u/v，角点 i 在
 // [(ch*4 + i)*32 +: 32]。tag = {local, sub, seam, 属性}，共 12 + 20 + 1 + 384 = 417 位。
 //
-// py / px 是覆盖单元逐像素产生的、不经过 tag，所以这里用一条 72 拍的延迟线跟着插值
-// 流水线走：延迟级数 = sru_quad_interp 的固定延迟（R1..R6 六拍 + sru_div_floor 的
-// 66 拍）。延迟线与流水线用同一个使能（插值单元的 s_ready）前进，和 m_valid 对齐；
-// 两者不一致的拍数记在 TB_STAT align=。延迟线里的像素在复位时清 0，避免未初始化值。
+// py / px 是覆盖单元逐像素产生的、不经过输入 tag。插值单元的输出不再有固定延迟
+// （输出端是两项深度的缓冲，按 valid 握手），所以这里把 py / px 接在插值单元 tag 的
+// 高 24 位（[417 +: 12] = px、[429 +: 12] = py），跟插值结果一起出来，不再用延迟线。
+// TB_STAT 里的 align= 因此恒为 0（保留字样只为与以前的日志对照）。
 //
 // 时钟、复位、周期计数和超时看门狗与 tb_quad_raster 相同（10 ns、rst 高 8 拍后在
 // negedge 释放、默认 1000 万拍上限，可用 +timeout=<拍数> 覆盖），本用例扫过的候选
@@ -30,6 +30,7 @@
 module tb_quad_fill;
 
     localparam int TW     = 417;
+    localparam int TW_IP  = TW + 24;               // 插值单元的 tag：属性 / 缝合信息 + px / py
     localparam int XW     = 20;
     localparam int EW     = 44;
     localparam int AW     = 32;
@@ -40,10 +41,6 @@ module tb_quad_fill;
     localparam int TAG_SEAM_LSB  = ATTR_W;         // 384
     localparam int TAG_SUB_LSB   = ATTR_W + 1;     // 385
     localparam int TAG_LOCAL_LSB = ATTR_W + 21;    // 405
-
-    // sru_quad_interp 的固定延迟：R1..R6 六拍（权重、部分积、三层加法树）
-    // + sru_div_floor 的 66 拍（输入捕获 1 + 长除法 64 + 输出 1）。
-    localparam int LAT = 72;
 
     localparam int HALF_NS    = 5;
     localparam int RST_CYCLES = 8;
@@ -72,7 +69,7 @@ module tb_quad_fill;
     logic              snk_done;
     longint unsigned   sink_count;
     longint unsigned   qlast_count;
-    longint unsigned   align_err;
+    localparam longint unsigned align_err = 0;   // 延迟线已去掉，恒 0
 
     // 覆盖单元端口
     logic [11:0]       cam_width;
@@ -104,7 +101,7 @@ module tb_quad_fill;
     // 插值单元端口
     logic              ip_s_valid;
     logic              ip_s_ready;
-    logic [TW-1:0]     ip_s_tag;
+    logic [TW_IP-1:0]  ip_s_tag;
     logic              ip_s_t1;
     logic signed [1:0] ip_s_s1;
     logic signed [1:0] ip_s_s2;
@@ -117,7 +114,7 @@ module tb_quad_fill;
 
     logic              ip_m_valid;
     logic              ip_m_ready;
-    logic [TW-1:0]     ip_m_tag;
+    logic [TW_IP-1:0]  ip_m_tag;
     logic [NCH*AW-1:0] ip_m_val;
 
     // 输入属性（按角点）与打好的 tag
@@ -125,11 +122,6 @@ module tb_quad_fill;
     logic [AW-1:0]     u_in [4];
     logic [AW-1:0]     v_in [4];
     logic [TW-1:0]     src_tag;
-
-    // px / py 延迟线
-    logic              dly_valid [LAT];
-    logic [11:0]       dly_px [LAT];
-    logic [11:0]       dly_py [LAT];
 
     logic              run;      // cam 到了之后才放行 in 流
 
@@ -276,7 +268,7 @@ module tb_quad_fill;
     assign ip_s_valid = rst_m_valid;
     assign rst_m_ready = ip_s_ready;
 
-    assign ip_s_tag  = rst_m_tag;
+    assign ip_s_tag  = {rst_m_py, rst_m_px, rst_m_tag};
     assign ip_s_t1   = rst_m_t1;
     assign ip_s_s1   = rst_m_s1;
     assign ip_s_s2   = rst_m_s2;
@@ -287,7 +279,7 @@ module tb_quad_fill;
     assign ip_s_ed   = rst_m_ed;
     assign ip_s_attr = rst_m_tag[ATTR_W-1:0];
 
-    sru_quad_interp #(.TW(TW), .EW(EW), .NCH(NCH), .AW(AW)) u_interp (
+    sru_quad_interp #(.TW(TW_IP), .EW(EW), .NCH(NCH), .AW(AW)) u_interp (
         .clk     (clk),
         .rst     (rst),
         .s_valid (ip_s_valid),
@@ -308,34 +300,7 @@ module tb_quad_fill;
         .m_val   (ip_m_val)
     );
 
-    // ---- px / py 延迟线（与插值流水线同一个使能）----
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            for (int i = 0; i < LAT; i++) begin
-                dly_valid[i] <= 1'b0;
-                dly_px[i]    <= 12'd0;
-                dly_py[i]    <= 12'd0;
-            end
-        end else if (ip_s_ready) begin
-            dly_valid[0] <= rst_m_valid;
-            dly_px[0]    <= rst_m_px;
-            dly_py[0]    <= rst_m_py;
-            for (int i = 1; i < LAT; i++) begin
-                dly_valid[i] <= dly_valid[i-1];
-                dly_px[i]    <= dly_px[i-1];
-                dly_py[i]    <= dly_py[i-1];
-            end
-        end
-    end
-
-    // 延迟线与插值输出必须逐拍对齐（只管统计，比较由接收端报）
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            align_err <= 0;
-        end else if (ip_m_valid !== dly_valid[LAT-1]) begin
-            align_err <= align_err + 1;
-        end
-    end
+    // px / py 跟着插值单元的 tag 走（高 24 位），不需要延迟线。
 
     // ---- 输出记录：seam(1) sub(20) local(12) py(12) px(12) depth(32) u(32) v(32) ----
     // 不足一字节的字段在字节槽里右对齐；32 位字段按位原样写（有符号由比较器解释）。
@@ -344,8 +309,8 @@ module tb_quad_fill;
         snk_data[OUT_SEAM_LSB  +: 8]  = {7'd0, ip_m_tag[TAG_SEAM_LSB +: 1]};
         snk_data[OUT_SUB_LSB   +: 24] = {4'd0, ip_m_tag[TAG_SUB_LSB +: 20]};
         snk_data[OUT_LOCAL_LSB +: 16] = {4'd0, ip_m_tag[TAG_LOCAL_LSB +: 12]};
-        snk_data[OUT_PY_LSB    +: 16] = {4'd0, dly_py[LAT-1]};
-        snk_data[OUT_PX_LSB    +: 16] = {4'd0, dly_px[LAT-1]};
+        snk_data[OUT_PY_LSB    +: 16] = {4'd0, ip_m_tag[TW + 12 +: 12]};
+        snk_data[OUT_PX_LSB    +: 16] = {4'd0, ip_m_tag[TW + 0  +: 12]};
         snk_data[OUT_DEPTH_LSB +: 32] = ip_m_val[0*AW +: AW];
         snk_data[OUT_U_LSB     +: 32] = ip_m_val[1*AW +: AW];
         snk_data[OUT_V_LSB     +: 32] = ip_m_val[2*AW +: AW];

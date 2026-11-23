@@ -89,7 +89,14 @@ module sru_depth_pipe
     localparam int TAG_RW   = ATTR_W + 14;          // 398
 
     localparam int DW       = 28;                   // z-buffer 深度位宽
-    localparam int LAT      = 72;                   // sru_quad_interp 的固定延迟（R1..R6 + div 66）
+
+    // sru_quad_interp 的 tag（38 位，LSB 起）：px(12) py(12) pid(14)。
+    // 插值单元的输出端是两项深度的缓冲（没有固定延迟），所以 px / py 跟着它的 tag
+    // 走，不再用延迟线。
+    localparam int IP_PX_LSB  = 0;
+    localparam int IP_PY_LSB  = 12;
+    localparam int IP_PID_LSB = 24;
+    localparam int IP_TAG_W   = 38;
 
     // ---------------------------------------------------------------- 第 1 级：切分前端
 
@@ -375,15 +382,18 @@ module sru_depth_pipe
     logic                    ip_s_ready;
     logic                    ip_valid, ip_ready;
     logic [3*AW32-1:0]       ip_val;
+    logic [IP_TAG_W-1:0]     ip_tag;
 
     assign rt_ready = ip_s_ready;
 
-    sru_quad_interp #(.TW(TAG_RW), .EW(44), .NCH(3), .AW(AW32)) u_interp (
+    wire logic [IP_TAG_W-1:0] ip_s_tag = {rt_tag[ATTR_W +: 14], rt_py, rt_px};
+
+    sru_quad_interp #(.TW(IP_TAG_W), .EW(44), .NCH(3), .AW(AW32)) u_interp (
         .clk     (clk),
         .rst     (rst),
         .s_valid (rt_valid),
         .s_ready (ip_s_ready),
-        .s_tag   (rt_tag),
+        .s_tag   (ip_s_tag),
         .s_t1    (rt_t1),
         .s_s1    (rt_s1),
         .s_s2    (rt_s2),
@@ -395,51 +405,18 @@ module sru_depth_pipe
         .s_attr  (rt_tag[ATTR_W-1:0]),
         .m_valid (ip_valid),
         .m_ready (ip_ready),
-        .m_tag   (),
+        .m_tag   (ip_tag),
         .m_val   (ip_val)
     );
 
-    // px / py 延迟线：与插值流水线同一个使能（插值单元的 s_ready = 全局 adv），
-    // 第 LAT 级与 m_valid 同拍。
-    logic                    dly_valid [LAT];
-    logic [11:0]             dly_px    [LAT];
-    logic [11:0]             dly_py    [LAT];
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            for (int i = 0; i < LAT; i++) begin
-                dly_valid[i] <= 1'b0;
-                dly_px[i]    <= 12'd0;
-                dly_py[i]    <= 12'd0;
-            end
-        end else if (ip_s_ready) begin
-            dly_valid[0] <= rt_valid;
-            dly_px[0]    <= rt_px;
-            dly_py[0]    <= rt_py;
-            for (int i = 1; i < LAT; i++) begin
-                dly_valid[i] <= dly_valid[i-1];
-                dly_px[i]    <= dly_px[i-1];
-                dly_py[i]    <= dly_py[i-1];
-            end
-        end
-    end
-
-    // 延迟线与插值输出必须逐拍对齐（LAT 不对或使能接错时立刻报出来）。
-    // synthesis translate_off
-    always_ff @(posedge clk) begin
-        if (!rst && (ip_valid !== dly_valid[LAT-1])) begin
-            $display("DEPTH_PIPE_ALIGN valid=%b dly=%b", ip_valid, dly_valid[LAT-1]);
-            $fatal(1);
-        end
-    end
-    // synthesis translate_on
+    // px / py 跟着插值单元的 tag（ip_tag）走，不需要延迟线。
 
     // ---------------------------------------------------------------- 第 7 级：字地址与 z-buffer
 
     // addr = py * cam_width + px（12x12 乘法，结果不超过 2^20）。乘法与它前面那一级
     // 寄存器（延迟线）之间只有这一个乘法，乘法结果和插值深度一起打一拍。
-    wire logic [23:0] frag_addr_w = 24'(dly_py[LAT-1]) * 24'(cam_width)
-                                  + 24'(dly_px[LAT-1]);
+    wire logic [23:0] frag_addr_w = 24'(ip_tag[IP_PY_LSB +: 12]) * 24'(cam_width)
+                                  + 24'(ip_tag[IP_PX_LSB +: 12]);
 
     logic             zb_s_ready;
     logic             frag_valid;
