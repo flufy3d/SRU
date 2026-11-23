@@ -18,6 +18,9 @@
 // 打印 TB_STAT render_cycles=<放行输入到 idle 的拍数>，以及
 // TB_STAT quads=<进到 Hi-Z 这一级的四边形数> hiz_culled=<被剔掉的四边形数>，
 // TB_STAT seam_quads=<送进填充的缝合三角形数>。
+// 帧时间分解：`tb_gbuf_prof` 只在 render 区间里统计前端各级、属主复制、缝合单元、位移级、
+// 填充路与 DDR 读口的拍数，帧末打印若干以 `TB_STAT prof_` 开头的行；只观察、不驱动 DUT，
+// 不影响上面这些行与 TB_DONE。
 //
 // 参数 HIZ_EN（默认 0）：是否打开 DUT 的 cfg_hiz_en。顶层 `tb_gbuf_pipe_hiz` 用
 // HIZ_EN = 1 再包一层，用例 gbuf_hiz_*_on 用它；原有 gbuf_pipe_* 用例仍用默认值。
@@ -222,6 +225,8 @@ module tb_gbuf_pipe #(
     logic              run;           // 两组查找表、相机参数与清空都就绪后才放行 in 流
     longint unsigned   render_start;
     longint unsigned   render_cycles;
+    logic              prof_run;      // render 区间（与 render_cycles 同一段）：帧时间分解用
+    logic [31:0]       prof_cycles;
 
     // ---- 时钟 / 复位 / 周期 / 看门狗 ----
     initial begin
@@ -530,6 +535,74 @@ module tb_gbuf_pipe #(
         end
     endgenerate
 
+    // ---- 帧时间分解（只观察 DUT，不驱动任何信号；新行以 TB_STAT prof_ 开头）----
+    // 单路没有路间 FIFO（`ln_lq_full` 恒 0），_lane 的输入口就是填充路的入口。
+    logic [15:0] prof_color_loads [1];
+    logic [31:0] prof_color_wait  [1];
+
+    assign prof_color_loads[0] = st_color_loads;
+    assign prof_color_wait[0]  = st_color_wait;
+
+    tb_gbuf_prof #(.LANES(1), .NM(2)) u_prof (
+        .clk           (clk),
+        .rst           (rst),
+        .en            (prof_run),
+        .q_valid       (dut.q_valid),
+        .q_ready       (dut.q_ready),
+        .stm_valid     (dut.st_m_valid),
+        .stm_ready     (dut.st_m_ready),
+        .sp_valid      (dut.u_front.u_front.u_split.m_valid),
+        .sp_ready      (dut.u_front.u_front.u_split.m_ready),
+        .dc_valid      (dut.u_front.u_front.u_dicer.m_valid),
+        .dc_ready      (dut.u_front.u_front.u_dicer.m_ready),
+        .vx_valid      (dut.u_front.u_vertex.m_valid),
+        .vx_ready      (dut.u_front.u_vertex.m_ready),
+        .nt_valid      (dut.u_front.u_normal.m_valid),
+        .nt_ready      (dut.u_front.u_normal.m_ready),
+        .pj_valid      (dut.u_front.u_project.m_valid),
+        .pj_ready      (dut.u_front.u_project.m_ready),
+        .as_valid      (dut.u_front.u_assemble.m_valid),
+        .as_ready      (dut.u_front.u_assemble.m_ready),
+        .ow_state      (dut.u_front.u_owner.state),
+        .ow_s_valid    (dut.u_front.u_owner.s_valid),
+        .ow_s_ready    (dut.u_front.u_owner.s_ready),
+        .ow_m_valid    (dut.u_front.u_owner.m_valid),
+        .ow_m_ready    (dut.u_front.u_owner.m_ready),
+        .ow_queries    (st_owner_queries),
+        .ow_edge       (st_owner_edge),
+        .ow_corner     (st_owner_corner),
+        .vd_state      (dut.u_front.u_vdisp.state_q),
+        .vd_s_valid    (dut.u_front.jr_valid),
+        .vd_s_ready    (dut.u_front.vdi_ready),
+        .vd_loads      (dut.u_front.u_vdisp.st_loads),
+        .ldr_state     (dut.u_front.u_vdisp.u_loader.state_q),
+        .ldr_cmd_valid (dut.u_front.u_vdisp.u_loader.rd_cmd_valid),
+        .ldr_cmd_ready (dut.u_front.u_vdisp.u_loader.rd_cmd_ready),
+        .ldr_dat_valid (dut.u_front.u_vdisp.u_loader.rd_dat_valid),
+        .st_state      (dut.u_stitch.t_state),
+        .st_cap_take   (dut.u_stitch.cap_take),
+        .st_cap_rec    (dut.u_stitch.cap_m_rec),
+        .st_pairs      (dut.u_stitch.st_pairs_r),
+        .ln_valid      (dut.hz_m_valid && !dut.hz_drop),
+        .ln_ready      (dut.lane_s_ready),
+        .ln_zb_ready   (dut.u_lane.zb_s_ready),
+        .ln_lq_full    (1'b0),
+        .ln_color_loads(prof_color_loads),
+        .ln_color_wait (prof_color_wait),
+        .dp_valid      (dut.hz_m_valid),
+        .dp_ready      (dut.hz_m_ready),
+        .m_cmd_valid   (rd_cmd_valid),
+        .m_cmd_ready   (rd_cmd_ready),
+        .m_dat_valid   (rd_dat_valid),
+        .m_dat_ready   (rd_dat_ready),
+        .m_dat_last    (rd_dat_last),
+        .s_cmd_valid   ({dut.ln_rd_cmd_valid, dut.fr_rd_cmd_valid}),
+        .s_cmd_ready   ({dut.ln_rd_cmd_ready, dut.fr_rd_cmd_ready}),
+        .s_dat_valid   ({dut.ln_rd_dat_valid, dut.fr_rd_dat_valid}),
+        .s_dat_ready   ({dut.ln_rd_dat_ready, dut.fr_rd_dat_ready}),
+        .cycles        (prof_cycles)
+    );
+
     // ---- G-buffer 的 DDR 口模型（复用 z-buffer 拆分单元的 DDR 模型：随机命令反压、
     //      读数据 1–8 拍随机延迟、没写过的字节读出来是地址哈希）----
     tb_zbuf_split_ddr #(.MEM_WORDS(GBUF_WORDS), .DAW(26)) u_gbuf_ddr (
@@ -586,6 +659,7 @@ module tb_gbuf_pipe #(
         frame_flush   = 1'b0;
         render_start  = 0;
         render_cycles = 0;
+        prof_run      = 1'b0;
 
         wait (rst == 1'b0);
         repeat (2) @(posedge clk);
@@ -601,6 +675,7 @@ module tb_gbuf_pipe #(
         wait (lut_done && rlut_done && cam_done && cfg_ok && img_read_done);
         render_start = cycle;
         run = 1'b1;
+        prof_run = 1'b1;
 
         // 3) in 送完，给一拍 frame_flush（这一帧的根面片都送完了）
         wait (src_done);
@@ -612,6 +687,7 @@ module tb_gbuf_pipe #(
         // 4) 等整条通路排空（idle 连续 64 拍）
         wait (idle);
         render_cycles = cycle - render_start;
+        prof_run = 1'b0;
 
         // 5) 读出深度图与 G-buffer
         start_dump = 1'b1;
@@ -638,6 +714,7 @@ module tb_gbuf_pipe #(
                      st_owner_queries, st_owner_edge, st_owner_corner, st_owner_wait);
         $display("TB_STAT gd_wr_cmds=%0d gd_rd_cmds=%0d gd_tie_reads=%0d",
                  gd_wr_cmds, gd_rd_cmds, st_tie_reads);
+        u_prof.report(render_cycles);
         $display("TB_DONE records=%0d cycles=%0d", sink_count, cycle);
         $finish;
     end
