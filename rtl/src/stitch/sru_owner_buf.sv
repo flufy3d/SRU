@@ -9,11 +9,14 @@
 //      带 s_cvalid 的顶点是笼顶点（面片的角点，面片不是退化面片）：用笼顶点号 s_cvid 查
 //      角点表，表里有就把这个顶点的 x / y / d 换成表里的，没有就把自己的登记进去。
 //      每个角点顶点多占 3 拍（读角点表、判表项与写回、差异计数）。
-//   2. 查边（S_PE / S_PE2 / S_QSEL / S_QWAIT / S_QREQ / S_QRSP）：子片落在面片边界上、且这条边被
-//      两个及以上面片用到（pe_count >= 2）的每条边，等缝合单元空闲后发一条查询（oq_*，
+//   2. 查边（S_PE / S_PE2 / S_QWAIT / S_QREQ / S_QRSP）：子片落在面片边界上、且这条边被
+//      两个及以上面片用到（pe_count >= 2）的每条边，向缝合单元发一条查询（oq_*，
 //      描述符与缝合的 PIECE 事件相同），收 n + 1 条应答；命中的把缓冲里对应顶点的
 //      x / y / d 换掉。四条边按 0..3 的顺序查；查询期间这个子片还没交给缝合单元，
-//      所以同一个子片的边不互相查。
+//      所以同一个子片的边不互相查。S_PE2 一次把四条边的描述符算好存进寄存器并选出
+//      第一条要查的边；一条边的最后一条应答收下后直接从这组寄存器取下一条边的描述符、
+//      下一拍发请求，不再单独花拍子选边。缝合单元的应答是每拍一条的流水，S_QRSP
+//      每拍收一条并改写缓冲，所以响应之间没有空拍。
 //   3. 回放（S_PLAY）：整个子片按原顺序放给下游（组装单元与缝合单元的旁听口）。
 //      回放完才收下一个子片。
 //
@@ -31,9 +34,12 @@
 // 面片的边信息（4 个槽位的边号、方向位、使用计数）在根面片提交时由 pw_* 写进一块按面片号
 // 寻址的存储器，收到子片的最后一个顶点时按它的面片号读出。
 //
-// 等缝合单元空闲：上一个子片回放出去的顶点要先被缝合单元登记完，这个子片才能查。
-// 判据是缝合单元的 oq_ready（它没有待处理的接口片时才为高）连续 IDLE_GUARD 拍为高，且距离
-// 最后一个回放顶点被收走也已过 IDLE_GUARD 拍。没有边要查的子片不等。
+// 等缝合单元空闲：上一个子片回放出去的顶点要先被缝合单元登记完，这个子片的**第一条**
+// 查询才能查。判据是缝合单元的 oq_ready（它没有待处理的接口片时才为高）连续 IDLE_GUARD
+// 拍为高，且距离最后一个回放顶点被收走也已过 IDLE_GUARD 拍。同一个子片的后续查询之间
+// 不需要再等：这个子片的顶点还没回放（S_PLAY 在查完之后），前端按子片串行，这段时间
+// 不会再有新的接口片登记进缝合单元，边缓冲的内容不会变；oq_ready 本身也仍然在请求
+// 握手前检查。没有边要查的子片不等。
 //
 // frame_start（单拍）：角点表全部清成无效（2^VIDW 拍，期间不收顶点、busy 为高）。
 // cfg_en = 0 时上层把本单元旁路（不给 s_valid），本单元不动作。
@@ -48,12 +54,14 @@
 // 流水线（每级寄存器的数据路径最多一层窄运算，宽寄存器 / 存储器的装载口都只看寄存器）：
 //   - pe_mem 的写口先打一拍（pw_v_q / pw_*_q）：上游寄存器片的 s_ready 不再组合地扇到写使能。
 //   - pe_mem 读出（pe_q）先扇到 S_PE2，把四条边的 need / eid / flip / n / e / num0 全部算好
-//     存进小寄存器组；S_QSEL 只看这组寄存器，oq_* 也是寄存器输出。
+//     存进小寄存器组；S_PE2 同时选出第一条要查的边，S_QWAIT / S_QREQ 只看这组寄存器，
+//     oq_* 也是寄存器输出。
 //   - 角点表读出（ct_q）先打一拍到 ct_v，比较与写回在下一拍（S_CORN2），计数在再下一拍
 //     （S_CORN3）加：读出 → 比较 → 写回 / 计数不再挤在一拍。
 //   - 回放的 m_* 直接来自 pos_q / usr_q（存储器输出寄存器），下游组装单元先入寄存器。
 //
-// 拍数：收顶点 1 拍一个（角点 4 拍），回放 1 拍一个另加 2 拍启动；查边取决于缝合单元。
+// 拍数：收顶点 1 拍一个（角点 4 拍），回放 1 拍一个另加 2 拍启动；查边取决于缝合单元，
+// 每条查询的固定开销是发请求 1 拍 + 握手 1 拍 + 应答部分（缝合单元每拍一条）。
 // 同步高有效复位；valid 不组合依赖同一通道的 ready；没有乘法器、除法器。
 
 module sru_owner_buf #(
@@ -131,13 +139,12 @@ module sru_owner_buf #(
         S_CORN2 = 4'd3,     // 判表项、写回缓冲 / 角点表
         S_CORN3 = 4'd4,     // 角点表差异计数
         S_PE    = 4'd5,     // 面片边信息读出
-        S_PE2   = 4'd6,     // 四条边的描述符预计算
-        S_QSEL  = 4'd7,     // 选下一条要查的边
-        S_QWAIT = 4'd8,
-        S_QREQ  = 4'd9,
-        S_QRSP  = 4'd10,
-        S_PLAY0 = 4'd11,
-        S_PLAY  = 4'd12
+        S_PE2   = 4'd6,     // 四条边的描述符预计算 + 选第一条要查的边
+        S_QWAIT = 4'd7,     // 只有每个子片的第一条查询之前等缝合单元空闲
+        S_QREQ  = 4'd8,
+        S_QRSP  = 4'd9,     // 每拍收一条应答并改写缓冲
+        S_PLAY0 = 4'd10,
+        S_PLAY  = 4'd11
     } state_t;
 
     state_t state;
@@ -226,17 +233,16 @@ module sru_owner_buf #(
     logic               h_last;
     logic               ct_diff;        // 自己的 x / y / d 与角点表不同
 
-    logic [2:0]       qside;            // 下一条要考察的边 0..3，4 = 查完
+    logic [2:0]       qside;            // 当前这条要查的边 0..3
     logic             q_flip_r;
     logic [5:0]       q_n_r;
     logic [1:0]       q_side_r;
-    logic             waited;           // 这个子片已经等过缝合单元空闲
     logic [GW-1:0]    guard;            // oq_ready 连续为高的拍数（饱和）
 
     logic             err_r;
     logic [31:0]      st_q_r, st_e_r, st_c_r, st_w_r;
 
-    // 四条边的描述符（S_PE2 从 pe_q 算好存寄存器，S_QSEL / 查询口只用这些寄存器）
+    // 四条边的描述符（S_PE2 从 pe_q 算好存寄存器，选边与查询口只用这些寄存器）
     wire logic        dw_need [4];
     wire logic [15:0] dw_eid  [4];
     wire logic        dw_flip [4];
@@ -273,7 +279,6 @@ module sru_owner_buf #(
     wire logic vid_ovf = (16'(h_cvid[VIDW-1:0]) != h_cvid);
 
     // 应答 t 对应的缓冲地址
-    wire logic [1:0]  sd        = qside[1:0];
     wire logic [5:0]  rs_i      = q_flip_r ? (q_n_r - {1'b0, or_t}) : {1'b0, or_t};
     wire logic [AW:0] rs_row    = (10'(rs_i) << sub_ku) + 10'(rs_i);
     logic [AW:0]      rs_addr;
@@ -385,6 +390,24 @@ module sru_owner_buf #(
         end
     endgenerate
 
+    // 选边：S_PE2 这一拍从 dw_need 里选第一条要查的边（4 = 没有）；
+    // 一条边查完后从 d_need 里选当前边之后的下一条（4 = 查完）。
+    // 描述符在 S_PE2 已经进了 d_* 寄存器，选边只做 4 项优先，不再单独占状态。
+    logic [2:0] w_first;
+    logic [2:0] d_next;
+    always_comb begin
+        w_first = 3'd4;
+        for (int g = 3; g >= 0; g--) begin
+            if (dw_need[g]) w_first = 3'(g);
+        end
+    end
+    always_comb begin
+        d_next = 3'd4;
+        for (int g = 3; g >= 0; g--) begin
+            if ((3'(g) > qside) && d_need[g]) d_next = 3'(g);
+        end
+    end
+
     // ---------------------------------------------------------------- 状态机
 
     always_ff @(posedge clk) begin
@@ -396,7 +419,6 @@ module sru_owner_buf #(
             rp      <= '0;
             q_valid <= 1'b0;
             qside   <= 3'd0;
-            waited  <= 1'b0;
             guard   <= '0;
             err_r   <= 1'b0;
             st_q_r  <= 32'd0;
@@ -480,11 +502,10 @@ module sru_owner_buf #(
 
                 S_PE: begin                 // pe_raddr = sub_pid 这一拍送进去，下一拍 pe_q 有效
                     qside  <= 3'd0;
-                    waited <= 1'b0;
                     state  <= S_PE2;
                 end
 
-                S_PE2: begin                // pe_q 有效：四条边的描述符进寄存器
+                S_PE2: begin                // pe_q 有效：四条边的描述符进寄存器，同时选第一条边
                     for (int g = 0; g < 4; g++) begin
                         d_need[g] <= dw_need[g];
                         d_eid[g]  <= dw_eid[g];
@@ -493,37 +514,28 @@ module sru_owner_buf #(
                         d_e[g]    <= dw_e[g];
                         d_num0[g] <= dw_num0[g];
                     end
-                    state <= S_QSEL;
-                end
-
-                S_QSEL: begin
-                    if (qside[2]) begin
+                    if (w_first == 3'd4) begin
                         rp    <= '0;
                         state <= S_PLAY0;
-                    end else if (d_need[sd]) begin
-                        if (waited) begin
-                            oq_eid_q  <= d_eid[sd];
-                            oq_e_q    <= d_e[sd];
-                            oq_num0_q <= d_num0[sd];
-                            oq_flip_q <= d_flip[sd];
-                            oq_n_q    <= d_n[sd];
-                            q_flip_r  <= d_flip[sd];
-                            q_n_r     <= d_n[sd];
-                            q_side_r  <= sd;
-                            state     <= S_QREQ;
-                        end else begin
-                            state <= S_QWAIT;
-                        end
                     end else begin
-                        qside <= qside + 3'd1;
+                        // 第一条要查的边：描述符直接进查询口寄存器，下一拍发请求
+                        qside     <= w_first;
+                        oq_eid_q  <= dw_eid[w_first];
+                        oq_e_q    <= dw_e[w_first];
+                        oq_num0_q <= dw_num0[w_first];
+                        oq_flip_q <= dw_flip[w_first];
+                        oq_n_q    <= dw_n[w_first];
+                        q_flip_r  <= dw_flip[w_first];
+                        q_n_r     <= dw_n[w_first];
+                        q_side_r  <= w_first[1:0];
+                        state     <= S_QWAIT;
                     end
                 end
 
-                S_QWAIT: begin
+                S_QWAIT: begin              // 只有每个子片的第一条查询之前等：等缝合单元空闲
                     st_w_r <= st_w_r + 32'd1;
                     if (oq_ready && (guard == GW'(IDLE_GUARD))) begin
-                        waited <= 1'b1;
-                        state  <= S_QSEL;
+                        state <= S_QREQ;
                     end
                 end
 
@@ -534,13 +546,27 @@ module sru_owner_buf #(
                     end
                 end
 
-                S_QRSP: begin
+                S_QRSP: begin               // 每拍收一条应答并改写缓冲
                     if (or_valid) begin
                         if (or_hit)
                             st_e_r <= st_e_r + 32'd1;
                         if (or_last) begin
-                            qside <= qside + 3'd1;
-                            state <= S_QSEL;
+                            if (d_next == 3'd4) begin
+                                rp    <= '0;
+                                state <= S_PLAY0;
+                            end else begin
+                                // 下一条边的描述符已经在 S_PE2 算好，直接发请求
+                                qside     <= d_next;
+                                oq_eid_q  <= d_eid[d_next];
+                                oq_e_q    <= d_e[d_next];
+                                oq_num0_q <= d_num0[d_next];
+                                oq_flip_q <= d_flip[d_next];
+                                oq_n_q    <= d_n[d_next];
+                                q_flip_r  <= d_flip[d_next];
+                                q_n_r     <= d_n[d_next];
+                                q_side_r  <= d_next[1:0];
+                                state     <= S_QREQ;
+                            end
                         end
                     end
                 end
@@ -582,6 +608,27 @@ module sru_owner_buf #(
     assign st_edge_fixed   = st_e_r;
     assign st_corner_fixed = st_c_r;
     assign st_wait_cycles  = st_w_r;
+
+    // synthesis translate_off
+    // 每个子片的第一条查询之前必须进过 S_QWAIT（等缝合单元空闲）。同一个子片的后续
+    // 查询之间不会有新的接口片进来（这个子片还没回放），所以不需要再等；但第一条不能省。
+    // 破坏实验「去掉第一条查询前的等待」会被这里抓到。
+    logic qwaited_mon;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            qwaited_mon <= 1'b0;
+        end else begin
+            if (state == S_PE)
+                qwaited_mon <= 1'b0;
+            else if (state == S_QWAIT)
+                qwaited_mon <= 1'b1;
+            if (oq_valid && oq_ready && !qwaited_mon) begin
+                $display("OWNER_FIRST_QUERY_NO_WAIT");
+                $error("OWNER_FIRST_QUERY_NO_WAIT");
+            end
+        end
+    end
+    // synthesis translate_on
 
 endmodule
 `default_nettype wire

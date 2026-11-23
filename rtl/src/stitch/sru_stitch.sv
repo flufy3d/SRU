@@ -82,10 +82,14 @@
 //       e_q >= E：lo = n0_q，hi = n0_q + n_q，掩码 0，下标 = (num - lo) << (e_q - E)
 //       e_q <  E：lo = n0_q << sh，hi = (n0_q + n_q) << sh，掩码 2^sh - 1，
 //                 下标 = (num - lo) >> sh，sh = E - e_q
-//     扫到第一条 lo <= num <= hi 且 (num & 掩码) == 0 的即命中，读属性存储器，
-//     输出那条记录的 x / y / d / dvalid，hit = 1，不再看后面的 q。
-//   小表的每条在读扫描时先整条打进 e_* 寄存器，扫描那一拍只做 20 位比较；
-//   命中后的减、移位、加基地址各占一拍。
+//     收列表时就把每条化成 num 空间里的一个闭区间与一个对齐掩码（与原来的 off 判据
+//     逐位等价）；16 项里第一条 lo <= num <= hi 且 (num & 掩码) == 0 的即命中，读属性
+//     存储器，输出那条记录的 x / y / d / dvalid，hit = 1，不再看后面的 q。
+//   应答是一条每拍一条的流水：对 t = 0, 1, …, n 每拍推进一个，各拍依次过
+//   算 num 与笼顶点判断 → 16 项并行比较 → 优先编码取到达顺序最靠前的命中项 →
+//   16 选 1 取它的参数（并换到片的参数空间）→ 减起点 → 移位 → 加基地址 →
+//   读属性存储器 → 输出寄存器；相邻的 t 在这些级里重叠。命中 / 未命中 / 笼顶点
+//   走同一条流水，只有读不读存储器不同。从推进 t 那一拍到 or_valid 共 9 拍。
 //   响应口 or_* 一条应答一拍（valid 拉高后保持到握手、数据不变；valid 不组合依赖 ready）。
 //   or_last 在 t = n 那条上为高。没有命中时 or_x / or_y / or_d / or_dvalid 全 0。
 //   oq_ready 只在「这个子片可以查」时为高：顶层状态机 IDLE、没有待处理的 frame_start、
@@ -100,29 +104,23 @@
 //   查询只用移位、加法、减法、按位与：没有除法器，也没有乘法器。
 //   一条边上最多同时挂 12 片，小表按 16 项建（QDEPTH，多出的部分是设计错误，断言会抓）。
 //
-// 属性存储器读口的仲裁（输出级与查询现在会同时要读）：**输出级优先，查询让一拍**。
+// 属性存储器读口的仲裁（输出级与查询会同时要读）：**输出级优先，查询让一拍**。
 //   理由：(1) 输出级每个三角形固定读三个顶点（O_RD0 / O_RD1 / O_RD2 各一拍），是给填充路
-//   供三角形的连续流，让它保持原来的 3 拍节奏，不增状态、不增数据通路；(2) 查询一次命中
-//   只读一个顶点，本来一条就要 20 拍上下，被挡一拍可以忽略；(3) 查询发读只有 QS_ADDR 一
-//   个状态，被挡住时就地重发同一个地址（q_ra_w 来自寄存器），不会取错拍。
+//   供三角形的连续流，让它保持原来的 3 拍节奏，不增状态、不增数据通路；(2) 查询的读
+//   只占流水一级，被挡一拍就让整条流水停一拍，下一拍用同一个寄存器地址重发，不会取错拍、
+//   不会乱序；(3) 查询是每拍一条，让的那一拍只是延迟，不减少吞吐。
 //   输出级每一对还要读两次 b 片的头两个顶点（见下面输出记录一段），这两次读优先级更高
 //   （它们发生在配对单元出第一个三角形之前，不会挡三角形）。
 //   coord_mem 只有配对单元读，不参与仲裁。
 //
-// 拍数（无下游反压；k = 这条边上已缓冲的接口片数，s_t = 第 t 条扫过的片数）：
+// 拍数（无下游反压；k = 这条边上已缓冲的接口片数）：
 //   收查询 1 + QUERY 事件握手 1 + 目录处理（4 + 2k，见 sru_stitch_dir.sv）
-//   + Σ_{t=0..n}（s_t + 1 + 2*hit_t） + 最后一条应答的握手 1
-//   其中 s_t <= k，hit_t 是命中时多出的 2 拍（下标与读地址）。一次查询固定部分约
-//   6 + 2k + (n+1) 拍（第一条的 e_* 装载多 1 拍）。
-//   查询的小表项先打进 e_* 寄存器（每条应答 1 拍），命中后再分三级算下标
-//   （换参数空间 / 减起点 / 移位），比原来的一级多 3 拍。
+//   + 9（流水充满）+ n（其余应答，每拍一条；最后一条的握手在同一拍里完成）。
+//   即一次查询固定部分约 15 + 2k + n 拍（旧实现是 6 + 2k + Σ(s_t + 1 + 2*hit_t)）。
 //   查询命中要读属性存储器的那一拍如果碰上输出级的读（三角形三顶点或 b 片头两个顶点），
-//   让一拍（QS_ADDR 重发）。
-// 实测（2026-11-21，Questa 2024.1，bp = 50，800x600，三个 `stitch_owner_*` 用例）：
-//   茶壶 219 条查询 / 2 185 条应答（1 961 次非笼顶点查询、1 007 次命中）、查询占 10 816 拍；
-//   圆环 4 608 / 17 332（8 116 / 3 890）、查询占 88 582 拍；
-//   近景茶壶 254 / 2 698（2 490 / 1 232）、查询占 14 564 拍（一条边上最多 11 片；
-//   同一面片第二个及以后子片的查询 188 条，被剔除面片 2 个夹在提交顺序中间）。
+//   整条流水停一拍再重发同一个地址。
+// 实测（2026-11-23，Questa 2024.1，bp = 50，800x600）：单路胸像整帧 46 528 条查询，
+//   每条 19.26 拍（旧实现 20.72 拍）；整帧拍数与各段数字见本次提交说明。
 //
 // 输出记录（与 sru_quad_front 的微四边形流同格式，角点 k 在 [k*W +: W]）：
 //   角点顺序 {apex, a, b, apex}；keep = 三个顶点的 dvalid 都为真；
@@ -375,30 +373,17 @@ module sru_stitch #(
     // 一条边上最多同时挂 12 片；小表按 16 项建。
     localparam int QDEPTH = 16;
     localparam int QW     = $clog2(QDEPTH);
-    localparam logic [2:0]
-        QS_LD   = 3'd0,     // 把当前片整条打进 e_* 寄存器
-        QS_SCAN = 3'd1,     // 20 位比较（只看寄存器）
-        QS_HIT  = 3'd2,     // num 换到片的参数空间
-        QS_HIT2 = 3'd3,     // 减去片的起点
-        QS_IDX  = 3'd4,     // 右移成片内下标
-        QS_ADDR = 3'd5,     // 加槽基地址，发起属性存储器读
-        QS_READ = 3'd6,     // 读数据回来，装应答寄存器
-        QS_OUT  = 3'd7;     // 等 or_ready
 
-    logic [15:0]      q_eid_r;
     logic [4:0]       q_e_r;
-    logic [12:0]      q_num0_r;
-    logic             q_flip_r;
     logic [5:0]       q_n_r;
     logic [14:0]      q_n0_r;       // 规范方向上的起点（同 _pair_stats 的 n0）
-    logic [5:0]       q_t_r;        // 当前应答的 t = 0..n
-    logic [5:0]       q_idx_r;      // 当前扫到小表的第几片
+    logic [5:0]       q_t_r;        // 下一拍推进的 t
     logic [5:0]       q_num_r;      // 目录给出的片数 k
     logic [QW-1:0]    q_wp;         // 小表写指针
-    logic [2:0]       q_sub;        // QS_LD / QS_SCAN / QS_HIT / QS_HIT2 / QS_IDX / QS_ADDR / QS_READ / QS_OUT
+    logic             q_issue_done; // t = n 已经推进去了
 
-    // 小表：每片存的是收列表时就算好的量（q_e_r 在一次查询里不变）：num 空间里的闭区间、
-    // 对齐掩码、下标用到的起点 / 两个移位量与槽基地址。扫描那一拍只做 20 位比较。
+    // 小表：每片存收列表时就算好的量（q_e_r 在一次查询里不变）：num 空间里的闭区间、
+    // 对齐掩码、下标用到的起点 / 两个移位量与槽基地址。比较级只做 16 项 20 位比较。
     // 下标 = ((e_up ? num << ish : num) - n0) >> post。
     logic [14:0]      q_base_mem [0:QDEPTH-1];
     logic [19:0]      q_lo_mem   [0:QDEPTH-1];      // num 的下界
@@ -419,28 +404,68 @@ module sru_stitch #(
     logic [4:0]       qw_e;
     logic             qw_flip;
 
-    // 当前扫描片的整条（QS_LD / 未命中时装载）
-    logic [14:0]      e_base;
-    logic [19:0]      e_lo, e_hi, e_msk, e_n0;
-    logic [4:0]       e_ish, e_post;
-    logic             e_up;
-    // 装载时的下一个下标：QS_LD 装当前（0），未命中装 q_idx_r + 1
-    wire logic [QW-1:0] q_ld = (q_sub == QS_LD) ? q_idx_r[QW-1:0]
-                                                : (q_idx_r[QW-1:0] + QW'(1));
-    // 小表的异步读（只到上面的寄存器）
-    wire logic [14:0] tr_base = q_base_mem[q_ld];
-    wire logic [19:0] tr_lo   = q_lo_mem[q_ld];
-    wire logic [19:0] tr_hi   = q_hi_mem[q_ld];
-    wire logic [19:0] tr_msk  = q_msk_mem[q_ld];
-    wire logic [19:0] tr_n0   = q_n0_mem[q_ld];
-    wire logic [4:0]  tr_ish  = q_ish_mem[q_ld];
-    wire logic [4:0]  tr_post = q_post_mem[q_ld];
-    wire logic        tr_up   = q_up_mem[q_ld];
+    // 应答流水（每拍一条）：t = 0..n 每拍推进一个，已推进的 t 在流水里重叠。
+    //   级 1  算 num 与笼顶点判断
+    //   级 2  16 项并行比较（lo <= num <= hi 且 (num & 掩码) == 0）
+    //   级 3  优先编码取到达顺序最靠前的命中项（小表下标最小）
+    //   级 4  16 选 1 取它的参数，并把 num 换到片的参数空间（左移）
+    //   级 5  减起点
+    //   级 6  右移成片内下标
+    //   级 7  加槽基地址（属性存储器的读地址来自这个寄存器）
+    //   级 8  属性存储器读回来的那一拍
+    //   下一拍进输出寄存器。从推进 t 那一拍到 or_valid 共 9 拍。
+    logic             p1_v;
+    logic [5:0]       p1_t;
+    logic [19:0]      p1_num;
+    logic             p1_cage, p1_last;
 
-    // 命中后算片内下标用
-    logic [19:0]      q_nsh_r;
-    logic [19:0]      q_off_r;
-    logic [19:0]      q_hidx_r;
+    logic             p2_v;
+    logic [5:0]       p2_t;
+    logic [19:0]      p2_num;
+    logic             p2_last;
+    logic [QDEPTH-1:0] p2_m;
+
+    logic             p3_v;
+    logic [5:0]       p3_t;
+    logic [19:0]      p3_num;
+    logic             p3_last, p3_hit;
+    logic [3:0]       p3_sel;
+
+    logic             p4_v;
+    logic [5:0]       p4_t;
+    logic             p4_last, p4_hit;
+    logic [19:0]      p4_nsh;
+    logic [19:0]      p4_n0;
+    logic [4:0]       p4_post;
+    logic [14:0]      p4_base;
+
+    logic             p5_v;
+    logic [5:0]       p5_t;
+    logic             p5_last, p5_hit;
+    logic [19:0]      p5_off;
+    logic [4:0]       p5_post;
+    logic [14:0]      p5_base;
+
+    logic             p6_v;
+    logic [5:0]       p6_t;
+    logic             p6_last, p6_hit;
+    logic [19:0]      p6_idx;
+    logic [14:0]      p6_base;
+
+    logic             p7_v;
+    logic [5:0]       p7_t;
+    logic             p7_last, p7_hit;
+    logic [AW-1:0]    p7_ra;
+
+    logic             p8_v;
+    logic [5:0]       p8_t;
+    logic             p8_last, p8_hit;
+    // p8 这一拍的读数据备份：流水停住时 attr_q 可能被输出级的读覆盖，
+    // 停的第一拍把数据抄到这几个寄存器，之后用备份，不重抄。
+    logic             p8_data_v;
+    logic [19:0]      p8_x, p8_y;
+    logic [27:0]      p8_d;
+    logic             p8_dvalid;
 
     logic             or_valid_r, or_hit_r, or_dvalid_r, or_last_r;
     logic [4:0]       or_t_r;
@@ -804,19 +829,9 @@ module sru_stitch #(
 
     assign pair_vm_rdata = coord_d2;
 
-    // ---------------------------------------------------------------- 查询：扫描与命中
+    // ---------------------------------------------------------------- 查询：收列表的预计算
     // 每片的判据化成 num 空间里的闭区间 + 对齐掩码（与 owner_stream.edge_lookups 的
-    // off 判据逐位等价，见模块头）。扫描只看 e_* 寄存器。
-    wire logic [14:0] q_two_e   = 15'd1 << q_e_r;
-    wire logic [14:0] q_num_w   = q_n0_r + {9'b0, q_t_r};
-    wire logic        q_cage_w  = (q_num_w == '0) || (q_num_w == q_two_e);
-
-    wire logic [19:0] q_num20   = {5'b0, q_num_w};
-    wire logic q_scan_en = (q_idx_r < q_num_r);
-    wire logic q_lo_ok   = (q_num20 >= e_lo);
-    wire logic q_hi_ok   = (q_num20 <= e_hi);
-    wire logic q_msk_ok  = ((q_num20 & e_msk) == '0);
-    wire logic q_match_w = q_scan_en && !q_cage_w && q_lo_ok && q_hi_ok && q_msk_ok;
+    // off 判据逐位等价，见模块头）。比较级只看寄存器。
 
     // 收列表时的预计算（qw_* 是上一拍锁下的原始字段）：
     //   D = max(E, E_q)；e_q >= E 时区间在 num 空间，下标左移 (e_q - E)；
@@ -862,24 +877,190 @@ module sru_stitch #(
     end
 
 
-    // 命中的片内下标：QS_HIT 把 num 换成片的参数空间，QS_HIT2 减去片的起点，
-    // QS_IDX 右移，QS_ADDR 加槽基地址。
-    wire logic [19:0] q_nsh_w  = e_up ? (q_num20 << e_ish) : q_num20;
-    wire logic [19:0] q_hidx_w = q_off_r >> e_post;
-    wire logic [AW-1:0] q_ra_w = AW'(e_base) + AW'(q_hidx_r);
+    // ---------------------------------------------------------------- 查询：应答流水
+    // 一条边上最多 16 片；收列表时已经化成 num 空间里的闭区间 / 对齐掩码 / 起点 /
+    // 两个移位量与槽基地址（与 owner_stream.edge_lookups 的 off 判据逐位等价，见模块头）。
+    // 应答按 t = 0..n 每拍推进一个，级与级重叠；命中 / 未命中 / 笼顶点走同一条流水，
+    // 只有读不读属性存储器不同。
+    wire logic [14:0] q_num_w  = q_n0_r + {9'b0, q_t_r};
+    wire logic [14:0] q_two_e  = 15'd1 << q_e_r;
+    wire logic        q_cage_w = (q_num_w == '0) || (q_num_w == q_two_e);
+    wire logic        q_cage0_w = (q_n0_r == '0) || (q_n0_r == q_two_e);
 
-    // QS_ADDR 这一拍发起属性存储器读（数据下一拍到 attr_q）；输出级正在读三顶点时让一拍，
-    // 下一拍重发同一个地址（q_ra_w 来自寄存器）。仲裁理由见模块头。
-    wire logic q_take_read = (t_state == T_QSCAN) && (q_sub == QS_ADDR);
-    wire logic o_rd_req    = (o_state == O_RD0) || (o_state == O_RD1) ||
-                             (o_state == O_RD2);        // 输出级三次读，优先级高
-    // 每取一对，从属性存储器读 b 片槽里的头两个顶点（u、v）：u 相同 -> u 边（u 固定），
-    // 否则 v 边（v 固定）。配对在后台做，不能再用"正在处理的接口片"的寄存器。
-    // 提交指针保证取这一对时 b 的顶点已经写进存储器。
+    // 级 2：16 项并行比较，每项一层 20 位比较。
+    logic [QDEPTH-1:0] q_cmp_w;
+    always_comb begin
+        for (int i = 0; i < QDEPTH; i++) begin
+            q_cmp_w[i] = !p1_cage && (i < int'(q_num_r)) &&
+                         (p1_num >= q_lo_mem[i]) && (p1_num <= q_hi_mem[i]) &&
+                         ((p1_num & q_msk_mem[i]) == 20'd0);
+        end
+    end
+
+    // 级 3：优先编码。到达顺序 = 小表下标顺序，从高往低写，最后的赋值留下最小的命中。
+    logic        q_hit_w;
+    logic [3:0]  q_sel_w;
+    always_comb begin
+        q_hit_w = 1'b0;
+        q_sel_w = '0;
+        for (int i = QDEPTH - 1; i >= 0; i--) begin
+            if (p2_m[i]) begin
+                q_hit_w = 1'b1;
+                q_sel_w = 4'(i);
+            end
+        end
+    end
+
+    // 级 4：16 选 1 取命中项的参数，并把 num 换到它的参数空间。
+    logic [14:0] q_sel_base;
+    logic [19:0] q_sel_n0;
+    logic [4:0]  q_sel_ish, q_sel_post;
+    logic        q_sel_up;
+    always_comb begin
+        q_sel_base = q_base_mem[p3_sel];
+        q_sel_n0   = q_n0_mem[p3_sel];
+        q_sel_ish  = q_ish_mem[p3_sel];
+        q_sel_post = q_post_mem[p3_sel];
+        q_sel_up   = q_up_mem[p3_sel];
+    end
+    wire logic [19:0] q_nsh_w = q_sel_up ? (p3_num << q_sel_ish) : p3_num;
+
+    // 属性存储器读口的仲裁：输出级三次读优先；每取一对时 b 片头两个顶点的读也优先。
+    // 查询的读那一拍碰上它们就让一拍，整条流水停一拍，下一拍用同一个寄存器地址重发。
+    wire logic o_rd_req = (o_state == O_RD0) || (o_state == O_RD1) ||
+                          (o_state == O_RD2);
     wire logic          bside_rd   = pairq_pop || (bside_v && !bside_cnt);
     wire logic [AW-1:0] bside_addr = pairq_pop ? AW'(pair_head.b_base)
                                                : (AW'(cur_b_base) + AW'(1));
-    wire logic q_rd_gnt    = q_take_read && !o_rd_req && !bside_rd;
+
+    // 流水停住：输出没被收走，或这一拍要读属性存储器但读口被输出级占着。
+    wire logic q_rd_need  = p7_v && p7_hit;
+    wire logic q_out_hold = or_valid_r && !or_ready;
+    wire logic q_rd_gnt   = q_rd_need && !o_rd_req && !bside_rd && !q_out_hold;
+    wire logic q_freeze   = q_out_hold || (q_rd_need && !q_rd_gnt);
+    wire logic q_issue_en = (t_state == T_QSCAN) && !q_issue_done;
+    // 收完列表的应答那一拍：t = 0 直接进流水（小表最后一项在上一拍已经写入）。
+    wire logic q_ack_w    = (t_state == T_QCOLL) && dir_m_valid && dir_m_ready &&
+                            dir_m_rec;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            p1_v <= 1'b0;
+            p2_v <= 1'b0;
+            p3_v <= 1'b0;
+            p4_v <= 1'b0;
+            p5_v <= 1'b0;
+            p6_v <= 1'b0;
+            p7_v <= 1'b0;
+            p8_v <= 1'b0;
+            p8_data_v <= 1'b0;
+            q_t_r <= '0;
+            q_issue_done <= 1'b0;
+            or_valid_r  <= 1'b0;
+            or_t_r      <= '0;
+            or_hit_r    <= 1'b0;
+            or_x_r      <= '0;
+            or_y_r      <= '0;
+            or_d_r      <= '0;
+            or_dvalid_r <= 1'b0;
+            or_last_r   <= 1'b0;
+        end else begin
+            if (!q_freeze) begin
+                // 级 1 → 2
+                p2_v    <= p1_v;
+                p2_t    <= p1_t;
+                p2_num  <= p1_num;
+                p2_last <= p1_last;
+                p2_m    <= q_cmp_w;
+                // 级 2 → 3
+                p3_v    <= p2_v;
+                p3_t    <= p2_t;
+                p3_num  <= p2_num;
+                p3_last <= p2_last;
+                p3_hit  <= q_hit_w;
+                p3_sel  <= q_sel_w;
+                // 级 3 → 4
+                p4_v    <= p3_v;
+                p4_t    <= p3_t;
+                p4_last <= p3_last;
+                p4_hit  <= p3_hit;
+                p4_nsh  <= q_nsh_w;
+                p4_n0   <= q_sel_n0;
+                p4_post <= q_sel_post;
+                p4_base <= q_sel_base;
+                // 级 4 → 5（减起点）
+                p5_v    <= p4_v;
+                p5_t    <= p4_t;
+                p5_last <= p4_last;
+                p5_hit  <= p4_hit;
+                p5_off  <= p4_nsh - p4_n0;
+                p5_post <= p4_post;
+                p5_base <= p4_base;
+                // 级 5 → 6（右移成片内下标）
+                p6_v    <= p5_v;
+                p6_t    <= p5_t;
+                p6_last <= p5_last;
+                p6_hit  <= p5_hit;
+                p6_idx  <= p5_off >> p5_post;
+                p6_base <= p5_base;
+                // 级 6 → 7（加槽基地址）
+                p7_v    <= p6_v;
+                p7_t    <= p6_t;
+                p7_last <= p6_last;
+                p7_hit  <= p6_hit;
+                p7_ra   <= AW'(p6_base) + AW'(p6_idx);
+                // 级 7 → 8（属性存储器在这一拍读，数据下一拍在 attr_q 上）
+                p8_v    <= p7_v;
+                p8_t    <= p7_t;
+                p8_last <= p7_last;
+                p8_hit  <= p7_hit;
+                p8_data_v <= 1'b0;
+                // 推进下一条 t
+                p1_v    <= q_issue_en;
+                if (q_issue_en) begin
+                    p1_t    <= q_t_r;
+                    p1_num  <= {5'b0, q_num_w};
+                    p1_cage <= q_cage_w;
+                    p1_last <= (q_t_r == q_n_r);
+                    q_t_r   <= q_t_r + 6'd1;
+                    if (q_t_r == q_n_r) q_issue_done <= 1'b1;
+                end
+            end
+            // p8 的读数据备份：流水停住的第一拍抄下 attr_q，之后一直用它。
+            if (q_freeze && p8_v && !p8_data_v) begin
+                p8_x      <= attr_q[VX_X_LSB +: 20];
+                p8_y      <= attr_q[VX_Y_LSB +: 20];
+                p8_d      <= attr_q[VX_D_LSB +: 28];
+                p8_dvalid <= attr_q[VX_DVALID_LSB];
+                p8_data_v <= 1'b1;
+            end
+            // 输出寄存器与流水推进分开：握手那一拍即使流水因读口让拍而停住也要撤 valid，
+            // 但这一拍不能再从 p8 装同一条（p8 没有前进）；下一拍再从 p8 装。
+            if (or_valid_r && or_ready) begin
+                or_valid_r <= 1'b0;
+            end
+            if (!q_freeze && p8_v) begin
+                or_valid_r  <= 1'b1;
+                or_t_r      <= p8_t[4:0];
+                or_hit_r    <= p8_hit;
+                or_last_r   <= p8_last;
+                or_x_r      <= p8_hit ? (p8_data_v ? p8_x : attr_q[VX_X_LSB +: 20]) : '0;
+                or_y_r      <= p8_hit ? (p8_data_v ? p8_y : attr_q[VX_Y_LSB +: 20]) : '0;
+                or_d_r      <= p8_hit ? (p8_data_v ? p8_d : attr_q[VX_D_LSB +: 28]) : '0;
+                or_dvalid_r <= p8_hit && (p8_data_v ? p8_dvalid : attr_q[VX_DVALID_LSB]);
+            end
+            // 列表收完那一拍：t = 0 进级 1（不受 q_freeze 影响；此时流水是空的）
+            if (q_ack_w) begin
+                p1_v    <= 1'b1;
+                p1_t    <= '0;
+                p1_num  <= {5'b0, q_n0_r};
+                p1_cage <= q_cage0_w;
+                p1_last <= (q_n_r == '0);
+                q_t_r   <= 6'd1;
+                q_issue_done <= (q_n_r == '0);
+            end
+        end
+    end
 
     // 查询口只在「这个子片可以查」时为高：顶层 IDLE、没有待处理的 frame_start、
     // 目录不忙、截取单元没有待出的东西（quiet：两套边缓冲空闲、工作队列 / 记录 FIFO 空、
@@ -1005,7 +1186,7 @@ module sru_stitch #(
             endcase
             if (q_rd_gnt) begin
                 attr_re = 1'b1;
-                attr_ra = q_ra_w;
+                attr_ra = p7_ra;
             end
         end
     end
@@ -1175,32 +1356,16 @@ module sru_stitch #(
             min_nfree_r <= (DIRW+1)'(DIR_SLOTS);
             alloc_since_empty <= '0;
             last_nfree_r      <= (DIRW+1)'(DIR_SLOTS);
-            q_eid_r     <= '0;
             q_e_r       <= '0;
-            q_num0_r    <= '0;
-            q_flip_r    <= 1'b0;
             q_n_r       <= '0;
             q_n0_r      <= '0;
-            q_t_r       <= '0;
-            q_idx_r     <= '0;
             q_num_r     <= '0;
             q_wp        <= '0;
-            q_sub       <= QS_LD;
             qw_v        <= 1'b0;
-            or_valid_r  <= 1'b0;
-            or_t_r      <= '0;
-            or_hit_r    <= 1'b0;
-            or_x_r      <= '0;
-            or_y_r      <= '0;
-            or_d_r      <= '0;
-            or_dvalid_r <= 1'b0;
-            or_last_r   <= 1'b0;
         end else begin
             // 事件只发一拍：握手后撤掉 valid
             if (dir_s_valid && dir_s_ready) dir_valid_r <= 1'b0;
             qw_v <= 1'b0;       // 小表的延迟写只持续一拍；收到新的一片时下面覆盖
-            // 应答握手后撤 valid；同一拍装入新应答时后面的赋值覆盖它
-            if (or_valid_r && or_ready) or_valid_r <= 1'b0;
             st_frame_r <= 1'b0;
             if (frame_start) frame_req <= 1'b1;
 
@@ -1256,19 +1421,13 @@ module sru_stitch #(
                         t_state     <= T_EV;
                     end else if (oq_valid && oq_ready) begin
                         // 查询：描述符只用来算 n0 和应答；事件只带边号
-                        q_eid_r  <= oq_eid;
                         q_e_r    <= oq_e;
-                        q_num0_r <= oq_num0;
-                        q_flip_r <= oq_flip;
                         q_n_r    <= oq_n;
                         q_n0_r   <= oq_flip
                                   ? ((15'd1 << oq_e) - ({2'b0, oq_num0} + {9'b0, oq_n}))
                                   : {2'b0, oq_num0};
-                        q_t_r    <= '0;
-                        q_idx_r  <= '0;
                         q_num_r  <= '0;
                         q_wp     <= '0;
-                        q_sub    <= QS_LD;
                         dir_ev_r <= '0;
                         dir_ev_r[EV_EV_LSB  +: 2]  <= EV_QUERY;
                         dir_ev_r[EV_KEY_LSB +: 16] <= oq_eid;
@@ -1284,10 +1443,7 @@ module sru_stitch #(
                 T_QCOLL: begin
                     if (dir_m_valid && dir_m_ready) begin
                         if (dir_m_rec) begin
-                            // 应答：列表收完，开始逐条算
-                            q_t_r   <= '0;
-                            q_idx_r <= '0;
-                            q_sub   <= QS_LD;
+                            // 应答：列表收完；t = 0 由下面的查询流水在下一拍推进
                             t_state <= T_QSCAN;
                         end else begin
                             qw_v    <= 1'b1;
@@ -1304,102 +1460,8 @@ module sru_stitch #(
                 end
 
                 T_QSCAN: begin
-                    case (q_sub)
-                        QS_LD: begin
-                            // 把第 0 条整条打进寄存器
-                            e_base <= tr_base;
-                            e_lo   <= tr_lo;
-                            e_hi   <= tr_hi;
-                            e_msk  <= tr_msk;
-                            e_n0   <= tr_n0;
-                            e_ish  <= tr_ish;
-                            e_post <= tr_post;
-                            e_up   <= tr_up;
-                            q_sub  <= QS_SCAN;
-                        end
-
-                        QS_SCAN: begin
-                            if (q_cage_w) begin
-                                // 笼顶点：不查，直接回 0
-                                or_t_r      <= q_t_r;
-                                or_hit_r    <= 1'b0;
-                                or_x_r      <= '0;
-                                or_y_r      <= '0;
-                                or_d_r      <= '0;
-                                or_dvalid_r <= 1'b0;
-                                or_last_r   <= (q_t_r == q_n_r);
-                                or_valid_r  <= 1'b1;
-                                q_sub       <= QS_OUT;
-                            end else if (!q_scan_en) begin
-                                // 扫完都不命中
-                                or_t_r      <= q_t_r;
-                                or_hit_r    <= 1'b0;
-                                or_x_r      <= '0;
-                                or_y_r      <= '0;
-                                or_d_r      <= '0;
-                                or_dvalid_r <= 1'b0;
-                                or_last_r   <= (q_t_r == q_n_r);
-                                or_valid_r  <= 1'b1;
-                                q_sub       <= QS_OUT;
-                            end else if (q_match_w) begin
-                                q_nsh_r <= q_nsh_w;
-                                q_sub   <= QS_HIT;
-                            end else begin
-                                q_idx_r <= q_idx_r + 6'd1;
-                                e_base  <= tr_base;
-                                e_lo    <= tr_lo;
-                                e_hi    <= tr_hi;
-                                e_msk   <= tr_msk;
-                                e_n0    <= tr_n0;
-                                e_ish   <= tr_ish;
-                                e_post  <= tr_post;
-                                e_up    <= tr_up;
-                            end
-                        end
-
-                        QS_HIT: begin
-                            q_off_r <= q_nsh_r - e_n0;
-                            q_sub   <= QS_HIT2;
-                        end
-
-                        QS_HIT2: begin
-                            q_hidx_r <= q_hidx_w;
-                            q_sub    <= QS_IDX;
-                        end
-
-                        QS_IDX: begin
-                            q_sub <= QS_ADDR;
-                        end
-
-                        QS_ADDR: begin
-                            // 输出级 / b 片顶点在读时让一拍，下一拍重发同一个地址
-                            if (!o_rd_req && !bside_rd) q_sub <= QS_READ;
-                        end
-
-                        QS_READ: begin
-                            or_t_r      <= q_t_r;
-                            or_hit_r    <= 1'b1;
-                            or_x_r      <= attr_q[VX_X_LSB +: 20];
-                            or_y_r      <= attr_q[VX_Y_LSB +: 20];
-                            or_d_r      <= attr_q[VX_D_LSB +: 28];
-                            or_dvalid_r <= attr_q[VX_DVALID_LSB];
-                            or_last_r   <= (q_t_r == q_n_r);
-                            or_valid_r  <= 1'b1;
-                            q_sub       <= QS_OUT;
-                        end
-
-                        default: begin      // QS_OUT
-                            if (or_ready) begin
-                                if (q_t_r == q_n_r) begin
-                                    t_state <= T_IDLE;
-                                end else begin
-                                    q_t_r   <= q_t_r + 6'd1;
-                                    q_idx_r <= '0;
-                                    q_sub   <= QS_LD;
-                                end
-                            end
-                        end
-                    endcase
+                    // 流水自己推进（级 1 到输出重叠）；最后一条应答握手后回空闲
+                    if (or_valid_r && or_ready && or_last_r) t_state <= T_IDLE;
                 end
 
                 T_FRAME: begin
