@@ -4,7 +4,7 @@
 // 逐位对齐 `sru/core/fill.py::_fill_quads` 的 exact_interp 属性段（四角点各一组属性
 // a0..a3，每个通道分开算）：
 //   w01 = max(s1 *  e12, 0)   w11 = max(s1 * (-ed), 0)   w21 = max(s1 * e01, 0)
-//   w02 = max(s2 *  e23, 0)   w22 = max(s2 *  e30, 0)   w32 = max(s2 *  ed, 0)
+//   w02 = max(s2 *  e23, 0)   w22 = max(s2 * e30, 0)   w32 = max(s2 * ed, 0)
 //   den1 = max(w01 + w11 + w21, 1)      den2 = max(w02 + w22 + w32, 1)
 //   one  = (w01*a0 + w11*a1 + w21*a2 + den1//2) // den1     （t1 为真的像素）
 //   two  = (w02*a0 + w22*a2 + w32*a3 + den2//2) // den2     （t2 为真的像素）
@@ -28,7 +28,7 @@
 //   三个通道共 36 个。每个乘积先零/符号扩展到 64 位再按常数移位（移位只是连线），
 //   然后和 den//2 一起进 13 项（12 个部分积 + den//2）加法树。
 //
-// 流水线（II = 1，共 72 拍）：
+// 流水线（II = 1）：算术段 R1..R6 共 6 拍，再接 sru_div_floor（每级一位，66 拍）：
 //   R1 六个权重 + 按 t1 选三角形与三个角点属性
 //   R2 12 个部分积；同时 wA+wB
 //   R3 部分积两两相加（6 项）；den = max(wA+wB+wC, 1)
@@ -37,8 +37,17 @@
 //   R6 2 项 -> 被除数
 //   DIV sru_div_floor（每级一位长除法，66 拍）-> 商的低 32 位
 // 每级寄存器之间最多一层乘法或一层（两输入）加法。
-// 反压：所有通道的除法器同时进、同时出，共用第 0 个通道的 valid/ready；全局使能
-//   adv = !m_valid || m_ready 让整条流水线一起前进（除法器内部也是这个语义）。
+//
+// 输出缓冲与冻结（2026-11-23）：算术段与除法器都由使能 en 一起前进，en 是输出端
+// skid 缓冲的 s_ready 寄存器。原来 en = !div_valid[0] || m_ready 是组合的，m_ready
+// 要穿过一层选择再扇出到全部流水线寄存器（单独布局时差 0.39 ns、110 个终点）；
+// 现在 m_ready 只到 skid 自己的使能（1 位寄存器），en 是寄存器输出，另外复制 ENC 份
+// 分别驱动几个通道 / 共享链，把扇出摊开。skid 与 sru_stream_reg 同一结构（两项深度，
+// 输出级 + 一级 skid），所以 latency 不是固定值：调用方必须按 valid 握手，不能按固定
+// 拍数对齐（sru_fill_lane 已把像素坐标放进本单元的 tag，不再用延迟线）。
+// 除法器（sru_div_floor）自己的使能是 !m_valid || m_ready，这里 m_ready = en，
+// 并把它的 s_valid 也按 en 门控，所以冻结时除法器不会把同一笔输入收两遍。
+//
 // 同步、高有效复位；valid 链在复位里清零，数据寄存器不复位；没有上电初值。
 
 module sru_quad_interp #(
@@ -80,6 +89,7 @@ module sru_quad_interp #(
     localparam int P10 = WH + AL;     // 38：whi*alo
     localparam int P11 = WH + AH;     // 38：whi*ahi
     localparam int NWD = 64;          // 乘积 / 被除数的位宽
+    localparam int ENC = 8;           // 使能寄存器的份数（摊扇出）
 
     // ---------------------------------------------------------------- 组合：权重与三角形选择
     function automatic logic signed [EW-1:0] sscale(input logic signed [1:0] s,
@@ -159,14 +169,60 @@ module sru_quad_interp #(
     wire logic [DW-1:0] den_w = {1'b0, r2_sab} + {{(DW-EW){1'b0}}, r2_wC};
     wire logic [DW-1:0] den_v = (den_w == {DW{1'b0}}) ? {{(DW-1){1'b0}}, 1'b1} : den_w;
 
-    // ---------------------------------------------------------------- 握手
+    // ---------------------------------------------------------------- 握手与使能
     logic              div_valid [NCH];
     logic [TW-1:0]     div_tag   [NCH];
     logic signed [NWD-1:0] div_quo [NCH];
-    wire logic         adv;
 
-    assign adv     = !div_valid[0] || m_ready;
-    assign s_ready = !rst && adv;
+    // 输出缓冲的两个槽（out 就是 m_*）
+    logic              out_valid;
+    logic [TW-1:0]     out_tag;
+    logic [NCH*AW-1:0] out_val;
+    logic              skid_valid;
+    logic [TW-1:0]     skid_tag;
+    logic [NCH*AW-1:0] skid_val;
+
+    // 输出缓冲的输入（除法器通道 0 的输出）。
+    logic              sk_valid;
+    logic [TW-1:0]     sk_tag;
+    logic [NCH*AW-1:0] sk_val;
+    logic              take;            // 出口这一拍取走一条
+    logic [1:0]        occ_now;         // 两个槽里现有的条数
+    logic [1:0]        occ_next;        // 下一拍的条数
+    logic              room_w;          // 下一拍还放得下一条
+    logic              en_now;          // 本拍收不收（= en[] 的值，由当前占用数直接算）
+
+    assign take    = out_valid && m_ready;
+    assign occ_now = 2'(out_valid) + 2'(skid_valid);
+    assign en_now  = (occ_now < 2'd2);
+
+    always_comb begin
+        occ_next = occ_now;
+        if (en_now && sk_valid && !take) occ_next = occ_now + 2'd1;
+        if (take && !(en_now && sk_valid)) occ_next = occ_now - 2'd1;
+    end
+
+    // 使能：这一拍流水线前进 / 输出缓冲收一条。取「下一拍的占用数 < 2」，
+    // 所以它恰好等于 (occ < 2)，既不丢数据也不多停一拍。
+    // 复制 ENC 份（同一个 D 输入、同一个时钟，值必然相同），每份驱动一组寄存器，
+    // 把扇出摊开：EN_SH 驱动共享链，EN_DIV 驱动除法器的 m_ready，
+    // ENC-2 份分别驱动各通道的算术寄存器，最后一份就是 s_ready。
+    logic              en [ENC];
+    genvar ge;
+    generate
+        for (ge = 0; ge < ENC; ge++) begin : g_en
+            always_ff @(posedge clk) begin
+                if (rst) en[ge] <= 1'b0;
+                else     en[ge] <= room_w;
+            end
+        end
+    endgenerate
+
+    localparam int EN_SH    = 6;      // 共享链（valid / tag / 权重 / den）
+    localparam int EN_DIV   = 7;      // 除法器的 m_ready 与输入门控
+
+    assign s_ready = en[0];
+    assign room_w  = (occ_next < 2'd2);
 
     // ---------------------------------------------------------------- 各通道（电路完全相同）
     genvar gch;
@@ -201,7 +257,7 @@ module sru_quad_interp #(
                 $signed({{(NWD-DW){1'b0}}, r3_den}) >>> 1;
 
             always_ff @(posedge clk) begin
-                if (adv) begin
+                if (en[gch]) begin
                     r1_a[0] <= aA_w;
                     r1_a[1] <= aB_w;
                     r1_a[2] <= aC_w;
@@ -215,7 +271,7 @@ module sru_quad_interp #(
             assign wsel[2] = r1_wC;
 
             always_ff @(posedge clk) begin
-                if (adv) begin
+                if (en[gch]) begin
                     for (int k = 0; k < 3; k++) begin
                         r2_p00[k] <= mul_uu00(wsel[k][SW-1:0], r1_a[k][AL-1:0]);
                         r2_p01[k] <= mul_us01(wsel[k][SW-1:0], $signed(r1_a[k][AW-1:AL]));
@@ -226,7 +282,7 @@ module sru_quad_interp #(
             end
 
             always_ff @(posedge clk) begin
-                if (adv) begin
+                if (en[gch]) begin
                     r3_s[0] <= $signed({{(NWD-P00){1'b0}}, r2_p00[0]})
                              + ($signed({{(NWD-P01){r2_p01[0][P01-1]}}, r2_p01[0]}) <<< AL);
                     r3_s[1] <= $signed({{(NWD-P10){1'b0}}, r2_p10[0]})
@@ -243,7 +299,7 @@ module sru_quad_interp #(
             end
 
             always_ff @(posedge clk) begin
-                if (adv) begin
+                if (en[gch]) begin
                     r4_s[0] <= r3_s[0] + r3_s[1];
                     r4_s[1] <= r3_s[2] + r3_s[3];
                     r4_s[2] <= r3_s[4] + r3_s[5];
@@ -257,13 +313,13 @@ module sru_quad_interp #(
             sru_div_floor #(.NW(NWD), .DW(DW), .TW(TW), .BITS_PER_STAGE(1)) u_div (
                 .clk     (clk),
                 .rst     (rst),
-                .s_valid (r6_valid),
+                .s_valid (r6_valid && en[EN_DIV]),
                 .s_ready (),
                 .s_tag   (r6_tag),
                 .s_num   (r6_num),
                 .s_den   (r6_den),
                 .m_valid (div_valid[gch]),
-                .m_ready (m_ready),
+                .m_ready (en[EN_DIV]),
                 .m_tag   (div_tag[gch]),
                 .m_quo   (div_quo[gch])
             );
@@ -279,7 +335,7 @@ module sru_quad_interp #(
             r4_valid <= 1'b0;
             r5_valid <= 1'b0;
             r6_valid <= 1'b0;
-        end else if (adv) begin
+        end else if (en[EN_SH]) begin
             r1_valid <= s_valid;
             r1_tag   <= s_tag;
             r1_wA    <= wA_w;
@@ -309,26 +365,89 @@ module sru_quad_interp #(
         end
     end
 
-    // ---------------------------------------------------------------- 输出
-    assign m_valid = div_valid[0];
-    assign m_tag   = div_tag[0];
-
-    genvar gv;
-    generate
-        for (gv = 0; gv < NCH; gv++) begin : g_out
-            assign m_val[gv*AW +: AW] = div_quo[gv][AW-1:0];
+    // ---------------------------------------------------------------- 输出缓冲（两项深度）
+    // 两个槽：out（就是 m_*）与 skid，出口取 out、入口先补 out 再补 skid。
+    always_comb begin
+        sk_valid = div_valid[0];
+        sk_tag   = div_tag[0];
+        for (int c = 0; c < NCH; c++) begin
+            sk_val[c*AW +: AW] = div_quo[c][AW-1:0];
         end
-    endgenerate
+    end
+
+    logic        accept;
+
+    assign accept = en[0] && sk_valid;
+
+    logic            n_out_valid;
+    logic [TW-1:0]   n_out_tag;
+    logic [NCH*AW-1:0] n_out_val;
+    logic            n_skid_valid;
+    logic [TW-1:0]   n_skid_tag;
+    logic [NCH*AW-1:0] n_skid_val;
+
+    always_comb begin
+        n_out_valid  = out_valid;
+        n_out_tag    = out_tag;
+        n_out_val    = out_val;
+        n_skid_valid = skid_valid;
+        n_skid_tag   = skid_tag;
+        n_skid_val   = skid_val;
+        // 出口
+        if (take) n_out_valid = 1'b0;
+        // skid 搬进 out
+        if (skid_valid && (!out_valid || take)) begin
+            n_out_valid  = 1'b1;
+            n_out_tag    = skid_tag;
+            n_out_val    = skid_val;
+            n_skid_valid = 1'b0;
+        end
+        // 入口：先放 out，其次 skid
+        if (accept) begin
+            if (!n_out_valid) begin
+                n_out_valid = 1'b1;
+                n_out_tag   = sk_tag;
+                n_out_val   = sk_val;
+            end else begin
+                n_skid_valid = 1'b1;
+                n_skid_tag   = sk_tag;
+                n_skid_val   = sk_val;
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            out_valid  <= 1'b0;
+            out_tag    <= '0;
+            out_val    <= '0;
+            skid_valid <= 1'b0;
+            skid_tag   <= '0;
+            skid_val   <= '0;
+        end else begin
+            out_valid  <= n_out_valid;
+            out_tag    <= n_out_tag;
+            out_val    <= n_out_val;
+            skid_valid <= n_skid_valid;
+            skid_tag   <= n_skid_tag;
+            skid_val   <= n_skid_val;
+        end
+    end
+
+    // ---------------------------------------------------------------- 输出
+    assign m_valid = out_valid;
+    assign m_tag   = out_tag;
+    assign m_val   = out_val;
 
     // ---------------------------------------------------------------- 断言（仿真）
     // 各通道的除法器由同样的输入驱动，握手必须逐拍一致；不一致说明接线错了。
     // synthesis translate_off
     generate
-        for (gv = 0; gv < NCH; gv++) begin : g_chk
+        for (gch = 0; gch < NCH; gch++) begin : g_chk
             always_ff @(posedge clk) begin
-                if (!rst && (div_valid[gv] !== div_valid[0])) begin
-                    $display("QUAD_INTERP_HANDSHAKE valid ch=%0d %b != %b", gv,
-                             div_valid[gv], div_valid[0]);
+                if (!rst && (div_valid[gch] !== div_valid[0])) begin
+                    $display("QUAD_INTERP_HANDSHAKE valid ch=%0d %b != %b", gch,
+                             div_valid[gch], div_valid[0]);
                     $fatal(1);
                 end
             end

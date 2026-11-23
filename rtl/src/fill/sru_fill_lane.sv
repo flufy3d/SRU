@@ -8,7 +8,7 @@
 //   （LANES > 1 时在这里按 sru_lane_map 的 lane 丢弃别的路的片段，见下）
 //   sr1                valid/ready 寄存器片
 //   sru_quad_interp    NCH = 6（深度、u、v、nx、ny、nz）
-//   sr2                valid/ready 寄存器片（带 px / py）
+//   sr2                valid/ready 寄存器片（插值结果 + 插值单元 tag 里的 px / py / pid）
 //   sru_normalize_q14  插值后的法线归一化
 //   sr3                valid/ready 寄存器片
 //   sru_gbuf_pack      u8 / v8 + 八面体编码 → (深度, 64 位字)
@@ -20,10 +20,9 @@
 //
 // 时序切分（每个 ready 到上一级寄存器使能之间最多跨一个模块）：
 //   z-buffer 的 s_ready → sr5（寄存器）→ 颜色级 → sr4 → 打包 → sr3 → 归一化 → sr2 →
-//   插值 → sr1 → 光栅化。插值 / 归一化 / 打包 / 颜色内部都是「下游 ready 组合地
-//   冻结整条内部流水线」的写法，这里不改内部，只在输出端加寄存器片，所以冻结信号
-//   最多经过一个模块的组合逻辑。颜色级 cfg_color_en = 0 时走它自己的旁路寄存器，
-//   仍然前进经过 sr4 → 颜色 → sr5 这两个寄存器片，拍数与打开颜色时一样。
+//   插值 → sr1 → 光栅化。颜色级 / 打包 / 归一化的内部流水线由寄存器化的使能冻结
+//   （插值单元的冻结信号在它自己内部，见那个文件的头），这里各级之间仍有寄存器片。
+//   颜色级 cfg_color_en = 0 时走它自己的两项 skid，仍然经过 sr4 → 颜色 → sr5 这几级，拍数与打开颜色时一样。
 //
 // LANES = 1（generate 的单路分支）：z-buffer 的地址 = py * cam_width + px，项数 W * H，
 //   与拆分前完全一样（逐拍行为不变）。start_dump 的整帧读出流 m_* 给上层用。
@@ -35,12 +34,13 @@
 // 丢弃点：在 sru_quad_raster 之后、sr1 之前。光栅化仍然对每个微四边形做
 //   完整的覆盖判定（四个角点都在，不能提前按包围盒丢，否则会改变覆盖结果），逐片段
 //   用 sru_lane_map 算出 (lane, addr)，lane != LANE 的片段在这一级吃掉：rt_ready = 1，
-//   但不送进插值。插值后的固定延迟（LAT = 72）靠一条与插值同一个使能 ip_s_ready 的
-//   px / py 延迟线对齐；延迟线的输入 valid 用过滤后的 flt_valid（而不是 rt_valid），
-//   被吃掉的片段只让 rt_ready 有效、不推动延迟线，所以插值的输入与延迟线始终同拍。
+//   但不送进插值。
 //
-// 延迟对齐：插值出来之后 px / py 随 sr2 与插值结果一起走，后续每级都从标签里取，
-//   不再加延迟线。sr2 之前插值内部 66 拍除法器的冻结只由 sr2 的 s_ready（寄存器）给。
+// px / py 怎么跟着插值走：插值单元的输出端是两项深度的缓冲（按 valid 握手，没有固定
+//   延迟），所以不能用延迟线。这里把 (pid, px, py) 打成 38 位的 tag 从插值单元带过去，
+//   它与插值结果逐拍对齐，出来之后随 sr2 一起走，后续每级都从数据里取，不再有延迟线。
+//   插值单元的 tag 只带这三样（原来是把 782 位的属性 tag 原样穿过去，属性在那之后
+//   已经没人用）。
 //
 // z-buffer 的 DDR 口（gd_*）：直通 sru_zbuf_split 的 d_*，本路的 DDR 字基址由上层
 //   算好从 cfg_gbuf_base 给进来（多路时每路一段不重叠的字区间）。新单元的 s_ready
@@ -166,7 +166,12 @@ module sru_fill_lane #(
     localparam int EW       = 44;                   // 边函数位宽（sru_quad_raster 的输出）
 
     localparam int DW       = 28;                   // z-buffer 深度位宽
-    localparam int LAT      = 72;                   // sru_quad_interp 的固定延迟（R1..R6 + div 66）
+
+    // sru_quad_interp 的 tag（38 位，LSB 起）：px(12) py(12) pid(14)
+    localparam int IP_PX_LSB  = 0;
+    localparam int IP_PY_LSB  = 12;
+    localparam int IP_PID_LSB = 24;
+    localparam int IP_TAG_W   = 38;
 
     // sru_normalize_q14 的标签（82 位，LSB 起）：low16(16) depth(28) pid(14) px(12) py(12)
     localparam int NZ_LOW16_LSB = 0;
@@ -197,12 +202,10 @@ module sru_fill_lane #(
     localparam int S1_TAG = S1_PY + 12;
     localparam int SR1_W  = S1_TAG + TAG_RW;
 
-    // sr2：插值结果（NCH x AW32）| px(12) | py(12) | tag
+    // sr2：插值结果（NCH x AW32）| 插值单元的 tag（px / py / pid，38 位）
     localparam int S2_VAL = 0;
-    localparam int S2_PX  = NCH * AW32;
-    localparam int S2_PY  = S2_PX + 12;
-    localparam int S2_TAG = S2_PY + 12;
-    localparam int SR2_W  = S2_TAG + TAG_RW;
+    localparam int S2_TAG = NCH * AW32;
+    localparam int SR2_W  = S2_TAG + IP_TAG_W;
 
     // sr3：法线（3 x 16）| 归一化标签
     localparam int S3_N   = 0;
@@ -371,14 +374,16 @@ module sru_fill_lane #(
     logic                    ip_s_ready;
     logic                    ip_valid, ip_ready;
     logic [NCH*AW32-1:0]     ip_val;
-    logic [TAG_RW-1:0]       ip_tag;
+    logic [IP_TAG_W-1:0]     ip_tag;
 
-    sru_quad_interp #(.TW(TAG_RW), .EW(EW), .NCH(NCH), .AW(AW32)) u_interp (
+    wire logic [IP_TAG_W-1:0] ip_s_tag = {s1_tag[ATTR_W +: 14], s1_py, s1_px};
+
+    sru_quad_interp #(.TW(IP_TAG_W), .EW(EW), .NCH(NCH), .AW(AW32)) u_interp (
         .clk     (clk),
         .rst     (rst),
         .s_valid (sr1_m_valid),
         .s_ready (ip_s_ready),
-        .s_tag   (s1_tag),
+        .s_tag   (ip_s_tag),
         .s_t1    (sr1_m_data[S1_T1]),
         .s_s1    (s1_s1),
         .s_s2    (s1_s2),
@@ -396,47 +401,12 @@ module sru_fill_lane #(
 
     assign sr1_m_ready = ip_s_ready;
 
-    // px / py 延迟线：与插值流水线同一个使能（插值单元的 s_ready），第 LAT 级与 m_valid
-    // 同拍。输入来自 sr1 的输出（多路过滤之后），被吃掉的片段不推动延迟线。
-    logic                    dly_valid [LAT];
-    logic [11:0]             dly_px    [LAT];
-    logic [11:0]             dly_py    [LAT];
-
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            for (int i = 0; i < LAT; i++) begin
-                dly_valid[i] <= 1'b0;
-                dly_px[i]    <= 12'd0;
-                dly_py[i]    <= 12'd0;
-            end
-        end else if (ip_s_ready) begin
-            dly_valid[0] <= sr1_m_valid;
-            dly_px[0]    <= s1_px;
-            dly_py[0]    <= s1_py;
-            for (int i = 1; i < LAT; i++) begin
-                dly_valid[i] <= dly_valid[i-1];
-                dly_px[i]    <= dly_px[i-1];
-                dly_py[i]    <= dly_py[i-1];
-            end
-        end
-    end
-
-    // synthesis translate_off
-    // 延迟线与插值输出必须逐拍对齐（LAT 不对或使能接错时立刻报出来）。
-    always_ff @(posedge clk) begin
-        if (!rst && (ip_valid !== dly_valid[LAT-1])) begin
-            $display("FILL_LANE_ALIGN valid=%b dly=%b", ip_valid, dly_valid[LAT-1]);
-            $fatal(1);
-        end
-    end
-    // synthesis translate_on
+    // px / py 跟着插值单元的 tag 走（ip_s_tag），不需要延迟线。
 
     // ---------------------------------------------------------------- sr2：插值输出
 
     assign sr2_s_data[S2_VAL +: NCH*AW32] = ip_val;
-    assign sr2_s_data[S2_PX  +: 12]       = dly_px[LAT-1];
-    assign sr2_s_data[S2_PY  +: 12]       = dly_py[LAT-1];
-    assign sr2_s_data[S2_TAG +: TAG_RW]   = ip_tag;
+    assign sr2_s_data[S2_TAG +: IP_TAG_W] = ip_tag;
 
     sru_stream_reg #(.W(SR2_W)) u_sr2 (
         .clk     (clk),
@@ -452,9 +422,9 @@ module sru_fill_lane #(
     assign ip_ready = sr2_s_ready;
 
     wire logic [NCH*AW32-1:0]  q2_val = sr2_m_data[S2_VAL +: NCH*AW32];
-    wire logic [11:0]          q2_px  = sr2_m_data[S2_PX +: 12];
-    wire logic [11:0]          q2_py  = sr2_m_data[S2_PY +: 12];
-    wire logic [TAG_RW-1:0]    q2_tag = sr2_m_data[S2_TAG +: TAG_RW];
+    wire logic [IP_TAG_W-1:0]  q2_tag = sr2_m_data[S2_TAG +: IP_TAG_W];
+    wire logic [11:0]          q2_px  = q2_tag[IP_PX_LSB +: 12];
+    wire logic [11:0]          q2_py  = q2_tag[IP_PY_LSB +: 12];
 
     // ---------------------------------------------------------------- 片段后处理：u8 / v8
     // 金模型 `fill._pack_frame`：u8 = clip((u * 256 + 2^15) >> 16, 0, 255)，v8 同理。
@@ -481,7 +451,7 @@ module sru_fill_lane #(
 
     wire logic [15:0] ip_low16  = {ip_u8, ip_v8};
     wire logic [27:0] ip_depth  = q2_val[DW-1:0];
-    wire logic [13:0] ip_pid    = q2_tag[ATTR_W +: 14];
+    wire logic [13:0] ip_pid    = q2_tag[IP_PID_LSB +: 14];
 
     wire logic signed [31:0] ip_nx = $signed(q2_val[3*AW32 +: AW32]);
     wire logic signed [31:0] ip_ny = $signed(q2_val[4*AW32 +: AW32]);
