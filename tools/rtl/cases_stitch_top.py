@@ -263,3 +263,34 @@ for _name, _eye, _target in _scenes():
         export=_export_for(_name, _eye, _target, f"stitch_top_{_name}"),
         default_n=0,
     )
+
+# 借位保护（槽重用）的专门用例：同一个圆环机位，槽数 120（峰值 94 的 1.27 倍）、
+# 门限 REUSE_GUARD = 8，保护规则会频繁生效。期望输出与 stitch_top_torus 逐位相同。
+CASES["stitch_top_torus_tight"] = Case(
+    name="stitch_top_torus_tight",
+    top="tb_stitch_top_tight",
+    sources=list(_SOURCES),
+    export=_export_for("torus", (0.0, 2.2, 4.0), (0.0, 0.0, 0.0), "stitch_top_torus_tight"),
+    default_n=0,
+)
+
+# frame_start 等待判据的专门用例：顶点流结束后再补一拍 frame_start（配对可能还没做完），
+# 期望输出与 stitch_top_teapot 逐位相同。
+CASES["stitch_top_teapot_reframe"] = Case(
+    name="stitch_top_teapot_reframe",
+    top="tb_stitch_top_reframe",
+    sources=list(_SOURCES),
+    export=_export_for("teapot", (0.0, 2.2, 4.0), (0.0, 0.0, 0.0), "stitch_top_teapot_reframe"),
+    default_n=0,
+)
+
+# 慢接收端用例：每收一个三角形压 100 拍，配对 FIFO 会积压；验证「收 PIECE 前先留 12 个
+# 空位」。期望输出与 stitch_top_teapot_close 逐位相同。
+CASES["stitch_top_teapot_close_slow"] = Case(
+    name="stitch_top_teapot_close_slow",
+    top="tb_stitch_top_slow",
+    sources=list(_SOURCES),
+    export=_export_for("teapot_close", (0.0, 1.2, 2.0), (0.0, 0.0, 0.0),
+                       "stitch_top_teapot_close_slow"),
+    default_n=0,
+)

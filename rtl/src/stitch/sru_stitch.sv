@@ -8,25 +8,55 @@
 //                                                        ▲
 //                                                        └──80 位坐标读口── sru_stitch_pair
 //
-// 一个接口片的处理顺序（顶层状态机，逐条处理 sru_edge_capture 的输出）：
-//   1. PIECE 事件送 sru_stitch_dir；
-//   2. 收它的输出：配对记录先压进配对 FIFO（深度 PDEPTH，默认 32；一条边上同时最多挂
-//      12 片，一个事件最多 12 条配对），直到收到应答；
-//   3. 应答 stored = 1：把紧跟的 n + 1 条顶点记录写进两块存储器的 slot × 17 + t；
-//      stored = 0：这些顶点记录读掉不存；
-//   4. 把配对 FIFO 里的配对逐个交给 sru_stitch_pair，等它出完（m_last）；每个三角形
-//      （三个地址）依次读属性存储器的三个顶点，拼成一条输出；
-//   5. 然后才处理下一条事件。PATCH_DONE 事件送给目录、等应答（它释放槽；第 4 步已经
-//      做完，被释放的槽里的顶点不会再被读）。所以写顶点一定先于读它。
+// 两件事分开做（2026-11-23）：登记与配对不再互相阻塞。
 //
-// 因为每一步都等上一件做完，这里没有「事件流水」：一个接口片从进到出要
-//   1（收事件）+ 目录处理（2..6 + 2k，k = 边上已挂的片数）+ 1（应答）
-//   + n + 1（顶点记录，一拍一条；写口再打一拍）+ 配对阶段（每对约 10 拍固定 +
-//   每个三角形约 6 拍）拍。见 rtl/src/stitch/sru_stitch_dir.sv 与
-//   sru_stitch_pair.sv 各自的拍数说明。本层的固定开销只有每对 1 拍（从 FIFO 取出）、
-//   每个三角形 4 拍（三次属性读 + 拼装，另加输出握手那 1 拍）与每条事件 1 拍的状态切换。
-//   顶点记录先打进 cap_wr_* 寄存器，下一拍才写两块存储器（记录 FIFO 的读出不再直接
-//   当存储器的写地址 / 写数据）。不追求快，先把顺序做对。
+//   登记（顶层状态机，逐条处理 sru_edge_capture 的输出）：
+//     1. PIECE 事件送 sru_stitch_dir；
+//     2. 收它的输出：配对记录压进配对 FIFO（深度 PDEPTH，默认 64；一条边上同时最多挂
+//        12 片，一个事件最多 12 条配对），直到收到应答；
+//     3. 应答 stored = 1：把紧跟的 n + 1 条顶点记录写进两块存储器的 slot × 17 + t；
+//        stored = 0：这些顶点记录读掉不存；
+//     4. 最后一条顶点记录收进 cap_wr_* 寄存器、状态机就回 IDLE 取下一条事件（存储器在
+//        下一拍写）。PATCH_DONE 事件送给目录、等应答就把槽放回空闲表。
+//
+//   配对（后台，由下面的「后台配对链」一段驱动）：配对 FIFO → sru_stitch_pair → 输出级
+//     一直做到 FIFO 里没有已提交的配对为止，和下面的事件登记、查询并行。每个三角形
+//     （三个地址）依次读属性存储器的三个顶点，拼成一条输出。配对出三角形的顺序仍是
+//     FIFO 顺序（= 事件顺序、事件内配对顺序），所以三角形流的顺序不变。
+//
+// 提交指针（pairq_cmt）：一条 PIECE 事件的配对在 T_EV 时就进了 FIFO，但它的 b 侧顶点要到
+//   T_VERT 才写进存储器。FIFO 记「已提交条数」：一条事件的配对要等它的顶点记录全部写完
+//   （最后一条记录打进 cap_wr_* 寄存器的下一拍 = cap_wr_v，存储器在这一拍写）才计入，
+//   之前配对单元取不走。所以配对单元读到的每个顶点都已经在存储器里，写顶点一定先于读它。
+//
+// 借位保护（槽被重用）：
+//   后台还没做完的配对引用着两个槽的顶点；PATCH_DONE 会把槽放回空闲表，之后的 PIECE 可能
+//   分到同一个槽并覆盖顶点。利用空闲表是先进先出（分配取表头、释放追加到表尾）：一个槽在
+//   时刻 T 被释放后，要先经过 nfree(T) 次分配（T 时刻空闲表里的槽数）才会被重新分到——
+//   释放只追加到这个槽后面，不插队。
+//   参数 REUSE_GUARD（默认 256），维护 alloc_since_empty：后台配对链完全空（FIFO 空、没有
+//   一对在出、输出级空）时清 0，每次目录应答 stored = 1 加 1。当
+//   alloc_since_empty >= REUSE_GUARD，或者最近一次应答的 m_nfree < REUSE_GUARD 时，**不取**
+//   下一条 PIECE / PATCH_DONE 事件，等后台配对链完全空（退回原来的串行行为）。顶层的
+//   T_GUARD 就是这段等待。
+//   为什么严格成立：
+//     (a) 放进 FIFO 的配对在它引用的两个槽被释放之前就已经全部产生（目录要等这条边上
+//         count 个面片都 PATCH_DONE 才释放槽，而配对只在边还没释放、下一个 PIECE 到达时
+//         产生），所以「引用了这个槽的配对」都在释放之前进了 FIFO；
+//     (b) 规则在取**每一条**事件（PIECE 与 PATCH_DONE）之前都检查：上一条应答的 m_nfree
+//         >= REUSE_GUARD 才继续，而两次事件之间 nfree 不变，所以一个「窗口」（两次链空之间）
+//         里每条事件开始时 nfree >= REUSE_GUARD；PATCH_DONE 只增加 nfree，所以它释放的
+//         第一个槽的复用距离 nfree(T) >= REUSE_GUARD + 1；
+//     (c) 同一个窗口里分配次数到 REUSE_GUARD 就停、等链空（分配让 nfree 减 1，减到
+//         REUSE_GUARD 以下的那一次之后立刻停），所以释放之后最多还剩 REUSE_GUARD 次分配，
+//         小于复用距离：这个槽在链空之前不会被重新分到；
+//     (d) 链空意味着之前进 FIFO 的配对（含引用这个槽的）都做完了，之后重用才安全。
+//     若链空时 nfree 已经 < REUSE_GUARD（槽快用光），规则让每条事件都等一次链空，回到完全
+//     串行的行为，这时更不会重叠。
+//   仿真断言（synthesis translate_off）：写顶点记录那一拍，目标槽不在任何**已提交**、
+//   还没做完的配对（FIFO 里的、正在配对的）的 a / b 槽里，也不在输出级正在拼的那个三角形
+//   的三个地址所在槽（= 正在配对的 a / b 槽）里，违反就 $error。当前事件自己的配对在 FIFO
+//   里但还没提交（它们的 b 槽就是这个槽），按定义还没被取走，断言跳过它们。
 //
 // 顶点存储器（同步读、单写口、无初值；两块在同一个写口同时写）：
 //   坐标存储器 coord_mem  SLOTS*17 × 80   位 {iy, ix, y, x}，给 sru_stitch_pair 的 vm_* 读口，
@@ -58,15 +88,26 @@
 //   命中后的减、移位、加基地址各占一拍。
 //   响应口 or_* 一条应答一拍（valid 拉高后保持到握手、数据不变；valid 不组合依赖 ready）。
 //   or_last 在 t = n 那条上为高。没有命中时 or_x / or_y / or_d / or_dvalid 全 0。
-//   oq_ready 只在没有待处理的接口片工作时为高：顶层状态机 IDLE、没有待处理的
-//   frame_start、目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有
-//   待出的东西（sru_edge_capture 的 quiet：两套边缓冲都空闲、工作队列空、记录 FIFO
-//   空、生成器空闲、m_valid = 0）。**不看**截取单元的 busy（它包含 cap_open 与面片
-//   信息 FIFO 非空，帧中间几乎不会落下，那样第二个子片就永远查不了）。
+//   oq_ready 只在「这个子片可以查」时为高：顶层状态机 IDLE、没有待处理的 frame_start、
+//   目录不忙、截取单元没有待出的东西（sru_edge_capture 的 quiet：两套边缓冲都空闲、工作
+//   队列空、记录 FIFO 空、生成器空闲、m_valid = 0），并且最后一条顶点记录已经真正写进
+//   存储器（vtx_wr_pend：cap_wr_v 那一拍已过）。**不看**配对 FIFO、配对单元、输出级：
+//   之前到达的接口片只要登记进目录、顶点写进存储器就可以查，配对还在后台做不妨碍。
+//   **不看**截取单元的 busy（它包含 cap_open 与面片信息 FIFO 非空，帧中间几乎不会落下，
+//   那样第二个子片就永远查不了）。
 //   收下查询后 busy 一直为高，直到最后一条应答被收走；查询期间不取截取单元的记录
 //   （cap_m_ready 压住），被剔除面片自己生成的 PATCH_DONE 会等到查询结束再送出。
 //   查询只用移位、加法、减法、按位与：没有除法器，也没有乘法器。
 //   一条边上最多同时挂 12 片，小表按 16 项建（QDEPTH，多出的部分是设计错误，断言会抓）。
+//
+// 属性存储器读口的仲裁（输出级与查询现在会同时要读）：**输出级优先，查询让一拍**。
+//   理由：(1) 输出级每个三角形固定读三个顶点（O_RD0 / O_RD1 / O_RD2 各一拍），是给填充路
+//   供三角形的连续流，让它保持原来的 3 拍节奏，不增状态、不增数据通路；(2) 查询一次命中
+//   只读一个顶点，本来一条就要 20 拍上下，被挡一拍可以忽略；(3) 查询发读只有 QS_ADDR 一
+//   个状态，被挡住时就地重发同一个地址（q_ra_w 来自寄存器），不会取错拍。
+//   输出级每一对还要读两次 b 片的头两个顶点（见下面输出记录一段），这两次读优先级更高
+//   （它们发生在配对单元出第一个三角形之前，不会挡三角形）。
+//   coord_mem 只有配对单元读，不参与仲裁。
 //
 // 拍数（无下游反压；k = 这条边上已缓冲的接口片数，s_t = 第 t 条扫过的片数）：
 //   收查询 1 + QUERY 事件握手 1 + 目录处理（4 + 2k，见 sru_stitch_dir.sv）
@@ -75,6 +116,8 @@
 //   6 + 2k + (n+1) 拍（第一条的 e_* 装载多 1 拍）。
 //   查询的小表项先打进 e_* 寄存器（每条应答 1 拍），命中后再分三级算下标
 //   （换参数空间 / 减起点 / 移位），比原来的一级多 3 拍。
+//   查询命中要读属性存储器的那一拍如果碰上输出级的读（三角形三顶点或 b 片头两个顶点），
+//   让一拍（QS_ADDR 重发）。
 // 实测（2026-11-21，Questa 2024.1，bp = 50，800x600，三个 `stitch_owner_*` 用例）：
 //   茶壶 219 条查询 / 2 185 条应答（1 961 次非笼顶点查询、1 007 次命中）、查询占 10 816 拍；
 //   圆环 4 608 / 17 332（8 116 / 3 890）、查询占 88 582 拍；
@@ -93,28 +136,33 @@
 //     own   = b_flip ? 65536 - canon : canon                  b 自己方向上的沿边参数
 //     b 是 u 边：(u, v) = (b 的固定坐标, own)；v 边：(u, v) = (own, b 的固定坐标)
 //   b 是哪种边、固定坐标是多少，从 b 自己的头两个顶点看：u 相同就是 u 边，固定坐标就是
-//   这个 u（0 或 65536）；否则是 v 边，固定坐标是 v。片内拆分线的配对两侧同属一个面片，不换算。
+//   这个 u（0 或 65536）；否则是 v 边，固定坐标是 v。配对在后台做，"正在处理的接口片"
+//   的寄存器早被后面的事件覆盖了，所以**每取一对时**从属性存储器读 b 片槽里的头两个
+//   顶点锁存（提交指针保证它们已经写进去；这两拍被 pair_m_ready 挡住，配对单元还没出
+//   三角形）。片内拆分线的配对两侧同属一个面片，不换算。
 //   E 相等时哪一侧算细侧（只影响三角形怎么连，不影响 pid）：边目录（kind 0）按先到
 //   （a_first=1），线目录（kind 1）按 a 的 hi 为真。
 //   local = 配对的 local；corner / pad 单独给端口（pad 恒 1）。
 //
-// frame_start（单拍）：给目录发 FRAME_START 事件并等它完成；期间不收别的。
+// frame_start（单拍）：给目录发 FRAME_START 事件并等它完成；期间不收别的。上一帧的配对
+// 不能丢，所以**后台配对链空了才发**（frame_req 一直压着 cap_m_ready，等 bg_empty）。
 // 状态输出（给测试平台统计用，不参与数据通路）：
 //   st_pairs  从应答累计的配对数；st_slots  应答里见过的最小空闲槽数对应的占用峰值；
 //   st_frame  FRAME_START 应答那一拍。
 //
-// busy：截取单元 busy、目录 busy、本层状态机非 IDLE、配对 FIFO 非空、有一对在出、
-//   输出级有记录，全部或起来。
+// busy：截取单元 busy、目录 busy、本层状态机非 IDLE、frame_req、后台配对链非空（配对
+//   FIFO 非空、有一对在出、输出级有记录），全部或起来。帧结束的判断靠它。
 // 错误标志（粘滞）：目录的 err_full / err_lines（来自应答）、截取单元的 err_pi、
-//   配对 FIFO 溢出 err_pairq。err_pairq 置位时那一条配对不存（设计错误，容量参数
-//   应覆盖最坏情况；默认 32 > 一条边最多 12 片）。
+//   配对 FIFO 溢出 err_pairq。err_pairq 置位时那一条配对不存（设计错误：收 PIECE 之前
+//   先预留 12 个空位，PDEPTH 默认 64 覆盖最坏情况）。
 //
 // 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；没有除法器；
 // 本层没有乘法器（槽号乘 17 用移位加）。
 
 module sru_stitch #(
-    parameter int SLOTS  = 2048,    // 顶点存储器槽数（每槽 17 项）
-    parameter int PDEPTH = 32,      // 配对 FIFO 深度（一条边最多同时 12 片）
+    parameter int SLOTS       = 2048,   // 顶点存储器槽数（每槽 17 项）
+    parameter int PDEPTH      = 64,     // 配对 FIFO 深度（收 PIECE 前预留 12 个空位）
+    parameter int REUSE_GUARD = 256,    // 槽重用保护的分配次数门限（见模块头）
     parameter int PIQ    = 64,      // sru_edge_capture 的面片信息 FIFO 深度
     parameter int EIDW   = 16,      // sru_stitch_dir 的边号位宽
     parameter int LINES  = 16,      // sru_stitch_dir 的线目录项数
@@ -248,7 +296,7 @@ module sru_stitch #(
         T_FRAME = 3'd1,     // 给目录发 FRAME_START，等应答
         T_EV   = 3'd2,      // 给目录发当前事件，收配对 + 应答
         T_VERT = 3'd3,      // 收 n + 1 条顶点记录（写或丢）
-        T_PAIR = 3'd4,      // 把配对 FIFO 里的配对逐个交给配对单元
+        T_GUARD= 3'd4,      // 借位保护：等后台配对链空（退回串行），见模块头
         T_QEV  = 3'd5,      // 给目录发 QUERY 事件
         T_QCOLL= 3'd6,      // 收 QUERY 的接口片列表 + 应答
         T_QSCAN= 3'd7;      // 逐条算应答（扫表 + 命中时读属性存储器）
@@ -264,16 +312,30 @@ module sru_stitch #(
     logic             stored_r;
     logic [DIRW-1:0]  slot_r;
     logic             pair_active;      // 已取出一对，结束记录还没收到
+    logic             cap_wr_last;      // 最后一条顶点记录这一拍写进存储器（与 cap_wr_v 同拍）
     logic [13:0]      cur_a_orig, cur_b_orig;
     // 当前这一对里 a（先到一侧）的描述符与 b 的方向位：换算 a 侧顶点的 u、v 用
     logic [14:0]      cur_a_base;
+    logic [14:0]      cur_b_base;       // b 的槽基地址（仿真断言用）
     logic [NW-1:0]    cur_a_n;
     logic [NUMW-1:0]  cur_a_num0;
     logic [4:0]       cur_a_e;
     logic             cur_a_flip, cur_b_flip;
-    // 正在处理的接口片（b）是哪种边、固定坐标：从它的头两个顶点得到
-    logic [31:0]      piece_u0, piece_v0;
-    logic             piece_is_u;
+    // 正在处理的接口片（b）是哪种边、固定坐标：从 b 自己的头两个顶点得到。
+    // 配对在后台做，b 片的"当前事件"寄存器早被后面的事件覆盖了，所以每取一对时从属性
+    // 存储器读 b 片槽里的头两个顶点（提交指针保证它们已经写进去了），锁存在下面两个寄存器。
+    logic [31:0]      cur_b_fix;
+    logic             cur_b_is_u;
+    logic             bside_v;          // 正在取 b 片的头两个顶点
+    logic             bside_cnt;
+
+    // 借位保护（见模块头）：alloc_since_empty 与最近一次应答的 nfree
+    localparam int AGW = $clog2(REUSE_GUARD + 1) + 1;
+    // REUSE_GUARD 超过目录槽数时，nfree 永远小于门限（退化成完全串行），用常数代替比较
+    localparam bit GUARD_FITS = (REUSE_GUARD <= DIR_SLOTS);
+    logic [AGW-1:0]   alloc_since_empty;
+    logic [DIRW:0]    last_nfree_r;
+    logic             vtx_wr_pend;      // 最后一条顶点记录还没写进存储器
 
     // 输出级
     localparam logic [2:0]
@@ -562,12 +624,23 @@ module sru_stitch #(
 
     pair_t            pairq_mem [PDEPTH];
     logic [PQW-1:0]   pairq_wp, pairq_rp;
-    logic [PQW:0]     pairq_cnt;
+    logic [PQW:0]     pairq_cnt;        // 占用条数
+    logic [PQW:0]     pairq_cmt;        // 已提交、还没被取走的条数（提交指针 = rp + cmt）
     logic             pairq_full;
     logic             pairq_push;
     logic             pairq_pop;
+    // 一条事件最多 12 条配对：收下一条 PIECE 之前先预留这么多空位
+    localparam int    PAIR_MAX  = 12;
+    localparam int    PAIR_ROOM = PDEPTH - PAIR_MAX;
+    logic [PQW:0]     ev_pairs;         // 正在处理的这条事件已经压进 FIFO 的配对数
+    logic [PQW:0]     ev_pairs_r;       // 这条事件最终的配对数（应答时锁下）
+    logic             pairq_room;
 
-    assign pairq_full = (pairq_cnt == (PQW+1)'(PDEPTH));
+    assign pairq_full  = (pairq_cnt == (PQW+1)'(PDEPTH));
+    assign pairq_room  = (pairq_cnt <= (PQW+1)'(PAIR_ROOM));
+
+    // 后台配对链的状态：完全空 = FIFO 空、没有一对在出、输出级空（busy 与借位保护用）
+    wire logic bg_empty = (pairq_cnt == '0) && !pair_active && (o_state == O_IDLE);
 
     // 目录的输出只有当配对 FIFO 有位置时才收；应答（rec = 1）永远能收。
     // 查询期间（T_QEV / T_QCOLL）目录的配对记录是查询列表，全部收进本层的小表。
@@ -608,18 +681,34 @@ module sru_stitch #(
             pairq_wp    <= '0;
             pairq_rp    <= '0;
             pairq_cnt   <= '0;
+            pairq_cmt   <= '0;
+            ev_pairs    <= '0;
+            ev_pairs_r  <= '0;
             err_pairq_r <= 1'b0;
         end else begin
             if (pairq_push) begin
                 pairq_mem[pairq_wp] <= pair_in;
-                pairq_wp <= pairq_wp + PQW'(1);
+                // 深度不必是 2 的幂：显式在 PDEPTH-1 处回绕
+                pairq_wp <= (pairq_wp == PQW'(PDEPTH - 1)) ? '0
+                                                          : pairq_wp + PQW'(1);
             end
             if (pairq_pop) begin
-                pairq_rp <= pairq_rp + PQW'(1);
+                pairq_rp <= (pairq_rp == PQW'(PDEPTH - 1)) ? '0
+                                                           : pairq_rp + PQW'(1);
             end
             pairq_cnt <= pairq_cnt
                        + (pairq_push ? (PQW+1)'(1) : '0)
                        - (pairq_pop  ? (PQW+1)'(1) : '0);
+            // 提交指针：一条事件的配对等它的顶点记录全部写完（cap_wr_last 那一拍）才计入
+            pairq_cmt <= pairq_cmt
+                       + (cap_wr_last ? ev_pairs_r : '0)
+                       - (pairq_pop   ? (PQW+1)'(1) : '0);
+            if (pairq_push) ev_pairs <= ev_pairs + (PQW+1)'(1);
+            // 应答时锁下这条事件的配对数并清零（下一条事件从 0 开始；查询不经过这里）
+            if (dir_ack && !dir_q_mode) begin
+                ev_pairs_r <= ev_pairs;
+                ev_pairs   <= '0;
+            end
             if (pairq_err) err_pairq_r <= 1'b1;
         end
     end
@@ -642,7 +731,9 @@ module sru_stitch #(
     logic [AW-1:0]    pair_vm_addr;
     logic [79:0]      pair_vm_rdata;
 
-    assign pair_s_valid = (t_state == T_PAIR) && (pairq_cnt != '0);
+    // 后台配对链：FIFO 里有已提交的配对就一直做，与顶层状态机无关。
+    // 未提交的（当前事件顶点还没写完）取不走，见模块头。
+    assign pair_s_valid = (pairq_cmt != '0);
 
     sru_stitch_pair #(.AW(AW), .TW(1)) u_pair (
         .clk         (clk),
@@ -677,7 +768,7 @@ module sru_stitch #(
         .m_fine_is_a (pair_m_fine_is_a)
     );
 
-    assign pairq_pop = (t_state == T_PAIR) && (pairq_cnt != '0) && pair_s_ready;
+    assign pairq_pop = (pairq_cmt != '0) && pair_s_ready;
 
     // ---------------------------------------------------------------- 顶点存储器
 
@@ -777,16 +868,26 @@ module sru_stitch #(
     wire logic [19:0] q_hidx_w = q_off_r >> e_post;
     wire logic [AW-1:0] q_ra_w = AW'(e_base) + AW'(q_hidx_r);
 
-    // QS_ADDR 这一拍发起属性存储器读（数据下一拍到 attr_q）。
+    // QS_ADDR 这一拍发起属性存储器读（数据下一拍到 attr_q）；输出级正在读三顶点时让一拍，
+    // 下一拍重发同一个地址（q_ra_w 来自寄存器）。仲裁理由见模块头。
     wire logic q_take_read = (t_state == T_QSCAN) && (q_sub == QS_ADDR);
+    wire logic o_rd_req    = (o_state == O_RD0) || (o_state == O_RD1) ||
+                             (o_state == O_RD2);        // 输出级三次读，优先级高
+    // 每取一对，从属性存储器读 b 片槽里的头两个顶点（u、v）：u 相同 -> u 边（u 固定），
+    // 否则 v 边（v 固定）。配对在后台做，不能再用"正在处理的接口片"的寄存器。
+    // 提交指针保证取这一对时 b 的顶点已经写进存储器。
+    wire logic          bside_rd   = pairq_pop || (bside_v && !bside_cnt);
+    wire logic [AW-1:0] bside_addr = pairq_pop ? AW'(pair_head.b_base)
+                                               : (AW'(cur_b_base) + AW'(1));
+    wire logic q_rd_gnt    = q_take_read && !o_rd_req && !bside_rd;
 
-    // 查询口只在没有待处理的接口片工作收：顶层 IDLE、没有待处理的 frame_start、
-    // 目录不忙、配对 FIFO 空、没有一对在出、输出级空，并且截取单元没有待出的东西
-    // （quiet：两套边缓冲空闲、工作队列 / 记录 FIFO 空、生成器空闲、m_valid = 0）。
+    // 查询口只在「这个子片可以查」时为高：顶层 IDLE、没有待处理的 frame_start、
+    // 目录不忙、截取单元没有待出的东西（quiet：两套边缓冲空闲、工作队列 / 记录 FIFO 空、
+    // 生成器空闲、m_valid = 0），并且最后一条顶点记录已经写进存储器。
+    // 不看配对 FIFO / 配对单元 / 输出级：之前到达的接口片只要登记完就可以查。
     // 不看截取单元的 busy（它包含 cap_open 与面片信息 FIFO 非空，帧中间几乎不会落下）。
     assign oq_ready = (t_state == T_IDLE) && !frame_req && !dir_busy
-                    && (pairq_cnt == '0) && !pair_active && (o_state == O_IDLE)
-                    && cap_quiet && !or_valid_r;
+                    && cap_quiet && !or_valid_r && !vtx_wr_pend;
 
     assign or_valid  = or_valid_r;
     assign or_t      = or_t_r;
@@ -799,10 +900,18 @@ module sru_stitch #(
 
     // ---------------------------------------------------------------- 截取单元握手 / 顶点写入
 
-    // T_IDLE 只在不处理 frame_start 时收记录；T_VERT 一直在收顶点记录。
-    // 查询期间（T_QEV / T_QCOLL / T_QSCAN）不取截取单元的记录，两者不交错。
-    assign cap_m_ready = ((t_state == T_VERT) ||
-                          ((t_state == T_IDLE) && !frame_req)) && !q_active;
+    // 借位保护：链非空时按门限拦住下一条 PIECE / PATCH_DONE（见模块头）
+    wire logic guard_alloc = (alloc_since_empty >= AGW'(REUSE_GUARD));
+    wire logic guard_nfree = GUARD_FITS ? (last_nfree_r < (DIRW+1)'(REUSE_GUARD)) : 1'b1;
+    wire logic guard_stop  = guard_alloc || guard_nfree;
+    wire logic guard_block = guard_stop && !bg_empty;
+
+    // T_IDLE 只在不处理 frame_start、不撞借位保护、配对 FIFO 留够 12 个空位时收记录；
+    // T_VERT 一直在收顶点记录。查询期间（T_QEV / T_QCOLL / T_QSCAN）不取截取单元的记录。
+    wire logic cap_is_piece = (cap_m_rec == REC_PIECE);
+    assign cap_m_ready = (((t_state == T_VERT) ||
+                           ((t_state == T_IDLE) && !frame_req && !guard_block &&
+                            (!cap_is_piece || pairq_room)))) && !q_active;
 
     wire logic cap_take = cap_m_valid && cap_m_ready;
 
@@ -810,20 +919,31 @@ module sru_stitch #(
     wire logic [AW-1:0] vert_base = (AW'(slot_r) << 4) + AW'(slot_r);
 
     // 顶点记录先打一拍再写两块存储器：记录 FIFO 的读出只到这一级寄存器，
-    // 不再直接当存储器的写地址 / 写数据。
+    // 不再直接当存储器的写地址 / 写数据。cap_wr_last 与 cap_wr_v 同拍：这条事件的最后
+    // 一条记录这一拍写进存储器，下一拍它的配对才算提交（见模块头）。
     logic             cap_wr_v;
     logic [AW-1:0]    cap_wr_a;
     logic [VW-1:0]    cap_wr_d;
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            cap_wr_v <= 1'b0;
+            cap_wr_v    <= 1'b0;
+            cap_wr_last <= 1'b0;
+            vtx_wr_pend <= 1'b0;
         end else begin
-            cap_wr_v <= cap_take && (t_state == T_VERT) && stored_r;
+            cap_wr_v    <= cap_take && (t_state == T_VERT) && stored_r;
+            cap_wr_last <= cap_take && (t_state == T_VERT) && stored_r &&
+                           ((vert_cnt + 7'd1) == vert_need);
             if (cap_take && (t_state == T_VERT)) begin
                 cap_wr_a <= vert_base + AW'(cap_m_t);
                 cap_wr_d <= cap_m_vtx;
             end
+            // 最后一条记录写进存储器之前 oq_ready 不放开
+            if (cap_take && (t_state == T_VERT) && stored_r &&
+                ((vert_cnt + 7'd1) == vert_need))
+                vtx_wr_pend <= 1'b1;
+            else if (cap_wr_last)
+                vtx_wr_pend <= 1'b0;
         end
     end
 
@@ -836,22 +956,57 @@ module sru_stitch #(
 
     // ---------------------------------------------------------------- 输出级
 
-    assign pair_m_ready = (o_state == O_IDLE);
+    logic [31:0]        bside_u0, bside_v0;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            bside_v    <= 1'b0;
+            bside_cnt  <= 1'b0;
+            bside_u0   <= '0;
+            bside_v0   <= '0;
+            cur_b_is_u <= 1'b0;
+            cur_b_fix  <= '0;
+        end else begin
+            if (pairq_pop) begin
+                bside_v   <= 1'b1;
+                bside_cnt <= 1'b0;
+            end else if (bside_v) begin
+                if (!bside_cnt) begin
+                    bside_u0  <= attr_q[VX_U_LSB +: 32];
+                    bside_v0  <= attr_q[VX_V_LSB +: 32];
+                    bside_cnt <= 1'b1;
+                end else begin
+                    cur_b_is_u <= (attr_q[VX_U_LSB +: 32] == bside_u0);
+                    cur_b_fix  <= (attr_q[VX_U_LSB +: 32] == bside_u0)
+                                  ? bside_u0 : bside_v0;
+                    bside_v    <= 1'b0;
+                end
+            end
+        end
+    end
+
+    assign pair_m_ready = (o_state == O_IDLE) && !bside_v;
 
     wire logic tri_take = pair_m_valid && pair_m_ready;
 
     always_comb begin
+        // b 片的两个顶点优先，然后输出级的三个读，最后查询的读（见模块头）
         attr_re = 1'b0;
         attr_ra = '0;
-        case (o_state)
-            O_RD0: begin attr_re = 1'b1; attr_ra = tri_apex_r; end
-            O_RD1: begin attr_re = 1'b1; attr_ra = tri_a_r;    end
-            O_RD2: begin attr_re = 1'b1; attr_ra = tri_b_r;    end
-            default: ;
-        endcase
-        if (q_take_read) begin
+        if (bside_rd) begin
             attr_re = 1'b1;
-            attr_ra = q_ra_w;
+            attr_ra = bside_addr;
+        end else begin
+            case (o_state)
+                O_RD0: begin attr_re = 1'b1; attr_ra = tri_apex_r; end
+                O_RD1: begin attr_re = 1'b1; attr_ra = tri_a_r;    end
+                O_RD2: begin attr_re = 1'b1; attr_ra = tri_b_r;    end
+                default: ;
+            endcase
+            if (q_rd_gnt) begin
+                attr_re = 1'b1;
+                attr_ra = q_ra_w;
+            end
         end
     end
 
@@ -875,14 +1030,14 @@ module sru_stitch #(
     wire logic [AW:0] off_b    = {1'b0, tri_b_r}    - {1'b0, AW'(cur_a_base)};
 
     // 换算后的 u、v（32 位字段，高位补 0）
-    wire logic [31:0] fix_w = piece_is_u ? piece_u0 : piece_v0;
+    wire logic [31:0] fix_w = cur_b_fix;
     function automatic logic [31:0] pick_u(input logic on_a, input logic [16:0] own,
                                            input logic [31:0] old);
-        pick_u = !on_a ? old : (piece_is_u ? fix_w : {15'd0, own});
+        pick_u = !on_a ? old : (cur_b_is_u ? fix_w : {15'd0, own});
     endfunction
     function automatic logic [31:0] pick_v(input logic on_a, input logic [16:0] own,
                                            input logic [31:0] old);
-        pick_v = !on_a ? old : (piece_is_u ? {15'd0, own} : fix_w);
+        pick_v = !on_a ? old : (cur_b_is_u ? {15'd0, own} : fix_w);
     endfunction
 
     // 角点顺序 {apex, a, b, apex}：corner 3 = apex，2 = b，1 = a，0 = apex。
@@ -1008,18 +1163,18 @@ module sru_stitch #(
             cur_a_orig  <= '0;
             cur_b_orig  <= '0;
             cur_a_base  <= '0;
+            cur_b_base  <= '0;
             cur_a_n     <= '0;
             cur_a_num0  <= '0;
             cur_a_e     <= '0;
             cur_a_flip  <= 1'b0;
             cur_b_flip  <= 1'b0;
-            piece_u0    <= '0;
-            piece_v0    <= '0;
-            piece_is_u  <= 1'b0;
             err_full_r  <= 1'b0;
             err_lines_r <= 1'b0;
             st_pairs_r  <= '0;
             min_nfree_r <= (DIRW+1)'(DIR_SLOTS);
+            alloc_since_empty <= '0;
+            last_nfree_r      <= (DIRW+1)'(DIR_SLOTS);
             q_eid_r     <= '0;
             q_e_r       <= '0;
             q_num0_r    <= '0;
@@ -1055,6 +1210,7 @@ module sru_stitch #(
                 cur_a_orig  <= pair_head.a_orig;
                 cur_b_orig  <= pair_head.b_orig;
                 cur_a_base  <= pair_head.a_base;
+                cur_b_base  <= pair_head.b_base;
                 cur_a_n     <= pair_head.a_n;
                 cur_a_num0  <= pair_head.a_num0;
                 cur_a_e     <= pair_head.a_e[4:0];
@@ -1064,22 +1220,32 @@ module sru_stitch #(
             // 一对的结束记录（m_last）收下后这一对才算完
             if (tri_take && pair_m_last) pair_active <= 1'b0;
 
-            // 目录应答：粘滞错误、配对计数、峰值槽数（查询的应答不算配对）
+            // 目录应答：粘滞错误、配对计数、峰值槽数、借位保护的两个量（查询的应答不算）
             if (dir_ack && !dir_q_mode) begin
                 if (dir_m_err_full)  err_full_r  <= 1'b1;
                 if (dir_m_err_lines) err_lines_r <= 1'b1;
                 st_pairs_r <= st_pairs_r + 32'(dir_m_npairs);
                 if (dir_m_nfree < min_nfree_r) min_nfree_r <= dir_m_nfree;
+                last_nfree_r <= dir_m_nfree;
             end
+            // 分配次数：链空时清 0，每次 stored = 1 的应答加 1（饱和到门限）
+            if (bg_empty)
+                alloc_since_empty <= '0;
+            else if (dir_ack && !dir_q_mode && dir_m_stored &&
+                     (alloc_since_empty != AGW'(REUSE_GUARD)))
+                alloc_since_empty <= alloc_since_empty + AGW'(1);
 
             case (t_state)
                 T_IDLE: begin
-                    if (frame_req) begin
-                        // FRAME_START 事件：其余字段全 0
+                    if (frame_req && bg_empty) begin
+                        // FRAME_START 事件：其余字段全 0。上一帧的配对不能丢，链空了才发。
                         dir_ev_r <= '0;
                         dir_ev_r[EV_EV_LSB +: 2] <= EV_FRAME;
                         dir_valid_r <= 1'b1;
                         t_state     <= T_FRAME;
+                    end else if (cap_m_valid && guard_block && !frame_req) begin
+                        // 借位保护：下一条 PIECE / PATCH_DONE 等后台配对链空再取
+                        t_state <= T_GUARD;
                     end else if (cap_take) begin
                         dir_ev_r    <= cap_m_event;
                         dir_valid_r <= 1'b1;
@@ -1206,7 +1372,8 @@ module sru_stitch #(
                         end
 
                         QS_ADDR: begin
-                            q_sub <= QS_READ;       // 本拍 attr_re 已发出
+                            // 输出级 / b 片顶点在读时让一拍，下一拍重发同一个地址
+                            if (!o_rd_req && !bside_rd) q_sub <= QS_READ;
                         end
 
                         QS_READ: begin
@@ -1258,23 +1425,15 @@ module sru_stitch #(
 
                 T_VERT: begin
                     if (cap_take) begin
-                        // 正在处理的接口片的头两个顶点：u 相同 -> u 边，固定坐标是 u；否则是 v
-                        if (vert_cnt == 7'd0) begin
-                            piece_u0 <= cap_m_vtx[VX_U_LSB +: 32];
-                            piece_v0 <= cap_m_vtx[VX_V_LSB +: 32];
-                        end
-                        if (vert_cnt == 7'd1) begin
-                            piece_is_u <= (cap_m_vtx[VX_U_LSB +: 32] == piece_u0);
-                        end
                         vert_cnt <= vert_cnt + 7'd1;
-                        if (vert_cnt + 7'd1 == vert_need) t_state <= T_PAIR;
+                        // 登记完就回 IDLE：配对交给后台，不再等三角形出完
+                        if (vert_cnt + 7'd1 == vert_need) t_state <= T_IDLE;
                     end
                 end
 
-                T_PAIR: begin
-                    if (!pair_active && (pairq_cnt == '0) && (o_state == O_IDLE)) begin
-                        t_state <= T_IDLE;
-                    end
+                T_GUARD: begin
+                    // 借位保护：等后台配对链空（分配计数在这里被清 0）
+                    if (bg_empty) t_state <= T_IDLE;
                 end
 
                 default: t_state <= T_IDLE;
@@ -1284,7 +1443,7 @@ module sru_stitch #(
 
     // 状态输出
     assign busy      = cap_busy | dir_busy | (t_state != T_IDLE) | frame_req
-                     | (pairq_cnt != '0) | pair_active | (o_state != O_IDLE);
+                     | !bg_empty;
     assign err_full  = err_full_r;
     assign err_lines = err_lines_r;
     assign err_pi    = cap_err_pi;
@@ -1311,9 +1470,42 @@ module sru_stitch #(
                 $display("STITCH_VERT_T t=%0d cnt=%0d", cap_m_t, vert_cnt);
                 $fatal(2);
             end
+            // 收 PIECE 前预留 12 个空位的效果：一条事件的配对（≤ 12）在 FIFO 里一定有位置，
+            // 目录不会因为 FIFO 满而在事件中间停住。（去掉预留之后这条会抓。）
+            if ((t_state == T_EV) && dir_m_valid && !dir_m_ready) begin
+                $error("STITCH_PAIRQ_STALL cnt=%0d", pairq_cnt);
+            end
             if (dir_ack && dir_m_stored && (dir_m_ev == EV_PATCH_DONE)) begin
                 $display("STITCH_BAD_ACK stored_patch_done");
                 $fatal(2);
+            end
+            // 一条事件最多 12 条配对；压进 FIFO 的条数与目录说的一致
+            if (dir_ack && !dir_q_mode && (6'(dir_m_npairs) != 6'(ev_pairs))) begin
+                $display("STITCH_PAIR_COUNT dir=%0d fifo=%0d", dir_m_npairs, ev_pairs);
+                $error("STITCH_PAIR_COUNT");
+            end
+            if (dir_ack && !dir_q_mode && !dir_m_rec && (dir_m_npairs > 6'd12)) begin
+                $error("STITCH_PAIR_OVER12 n=%0d", dir_m_npairs);
+            end
+            if (pairq_cmt > pairq_cnt) begin
+                $error("STITCH_PAIRQ_CMT cnt=%0d cmt=%0d", pairq_cnt, pairq_cmt);
+            end
+            // 槽重用保护：写顶点记录那一拍，目标槽不能在已提交、还没做完的配对里
+            // （FIFO 的已提交部分 + 正在配对 / 输出级的那一对；输出级的三个地址所属的槽
+            // 就是这一对的 a / b 槽）。当前事件自己的配对还没提交，跳过。
+            if (cap_wr_v) begin
+                for (int i = 0; i < PDEPTH; i++) begin
+                    if ((PQW+1)'(i) < pairq_cmt) begin
+                        if ((AW'(pairq_mem[(int'(pairq_rp) + i) % PDEPTH].a_base) == vert_base) ||
+                            (AW'(pairq_mem[(int'(pairq_rp) + i) % PDEPTH].b_base) == vert_base)) begin
+                            $error("STITCH_SLOT_REUSE slot_base=%0d fifo_i=%0d", vert_base, i);
+                        end
+                    end
+                end
+                if (pair_active && ((AW'(cur_a_base) == vert_base) ||
+                                    (AW'(cur_b_base) == vert_base))) begin
+                    $error("STITCH_SLOT_REUSE slot_base=%0d active", vert_base);
+                end
             end
             // 查询：目录给的片数不能超过小表；应答里的片数必须与收到的一致。
             if ((t_state == T_QCOLL) && dir_m_valid && dir_m_ready && !dir_m_rec &&

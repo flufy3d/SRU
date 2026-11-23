@@ -582,6 +582,7 @@ module tb_gbuf_pipe #(
         .st_state      (dut.u_stitch.t_state),
         .st_cap_take   (dut.u_stitch.cap_take),
         .st_cap_rec    (dut.u_stitch.cap_m_rec),
+        .st_bg_empty   (dut.u_stitch.bg_empty),
         .st_pairs      (dut.u_stitch.st_pairs_r),
         .ln_valid      (dut.hz_m_valid && !dut.hz_drop),
         .ln_ready      (dut.lane_s_ready),
