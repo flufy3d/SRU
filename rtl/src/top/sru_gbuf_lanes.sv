@@ -13,7 +13,8 @@
 //                    G-buffer DDR 命令口（gd_*）；第 i 路基址 = cfg_gbuf_base + i*2^(LAW-3)
 //   ── 合并（本文件）──
 //   普通微四边形与缝合三角形轮流进 Hi-Z（与 `sru_gbuf_pipe` 相同）
-//   sru_hiz          四边形级 Hi-Z 查询（7 拍），cfg_hiz_en = 1 且 m_cull = 1 的丢掉
+//   sru_hiz          四边形级 Hi-Z 查询（重叠流水，稳定时每 4 拍收一条），
+//                    cfg_hiz_en = 1 且 m_cull = 1 的丢掉
 //   ── 分发（本文件）──
 //   每一路前面一个同步 FIFO（深 QDEPTH 条四边形）；一个四边形的掩码里所有路的 FIFO
 //   都有空位时，才把它同时压进这些 FIFO。空位按「当前占用 < QDEPTH」判，压缩与弹出
@@ -136,7 +137,7 @@ module sru_gbuf_lanes
     input  wire logic [11:0]        cam_height,
     input  wire logic [7:0]         cfg_g_q4,
     input  wire logic               cfg_bspline,
-    input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效
+    input  wire logic               cfg_hiz_en,      // 一帧内保持不变：1 = Hi-Z 剔除生效，0 = 一级直通（cull = 0）
     input  wire logic               cfg_stitch_en,   // 一帧内保持不变：1 = 缝合三角形也进填充
     // 顶点位移（直通 sru_quad_front 里的 sru_vertex_disp）；cfg_disp_en = 0 时旁路，DDR 读口不动
     input  wire logic               cfg_disp_en,
@@ -663,7 +664,8 @@ module sru_gbuf_lanes
     assign err_stitch = st_err_full | st_err_lines | st_err_pi | st_err_pairq;
 
     // ---------------------------------------------------------------- 第 4.5 级：两路合并 + 四边形级 Hi-Z
-    // 四边形全部字段压进 sru_hiz 的 tag（TW = 764），随查询流水线一起走 7 拍。
+    // 四边形全部字段压进 sru_hiz 的 tag（TW = 764），由 sru_hiz 内部的小 FIFO 按顺序
+// 存到输出那一拍；cfg_hiz_en = 0 时走一级寄存器直通。
     // 最后一组 4 位是 pad（普通四边形 0、缝合三角形 1），带到填充路的 s_pad。
     // 角点坐标是 20 位有符号 Q4；包围盒按算术右移 4 位换成像素坐标（负数也是向下取整）。
     // dmin 取四个角点深度的最小值，再按 z-buffer 的 28 位截短（keep = 1 时角点深度都在
@@ -786,6 +788,7 @@ module sru_gbuf_lanes
     sru_hiz #(.W(W), .H(H), .DW(DW), .TW(HZ_TAG_W)) u_hiz (
         .clk         (clk),
         .rst         (rst),
+        .cfg_en      (cfg_hiz_en),
         .start_clear (start_clear),
         .busy        (hz_busy),
         .upd_idle    (hz_upd_idle),

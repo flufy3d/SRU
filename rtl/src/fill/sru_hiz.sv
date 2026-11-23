@@ -23,18 +23,25 @@
 // 为什么保守（不会剔错）：
 //   z-buffer 只接受让它变近（或相等）的写入，所以一个块写满（cnt 达到画面内像素
 //   数）以后，被接受的写入只会让像素变近或不变，mx 写满那一刻已经 >= 块内每个
-//   像素的深度，之后不会再增大：mx >= 块内每个像素的当前深度。查询因为这四条
-//   原因读到的值只会偏大、不会偏小，于是只会「少剔」：
-//     1. 没写满的块一律当无效（那里 mx 只是下界都算不上，因为还有空像素）；
+//   像素的深度，之后不会再增大：mx >= 块内每个像素的当前深度。查询读到的是一个
+//   块在某一拍的表项，导致它只会偏大、不会偏小，于是只会「少剔」：
+//     1. 没写满的块一律当无效（那里 mx 只是「被接受过的写入的最大值」，还有空
+//        像素，连上界都不是）；
 //     2. 写满的那一次更新里 cnt 与 mx 在同一个时钟沿一起落盘，不会出现「cnt 说
 //        满了、mx 还是旧的」的中间状态；
-//     3. 与更新并发的查询可能读到旧若干拍的表（更新最多 3 条在途），旧表里
-//        cnt 只会更小（更可能无效）、mx 只会更小？——不，mx 也是「写满那一刻的
-//        最大值」的旧值，同样只可能比现在的小或相等，所以任何旧值都 >= 写满时
-//        的真实最大深度 >= 当时每个像素的深度；而像素在变近，块内深度上界不会
-//        变大，mx 便一直 >= 当前每个像素的深度。upd_idle = 1 时表里是全部更新
-//        之后的值，不旧。
-//     4. 它比金模型「按真实深度重建的块最大值」大或相等（金模型每桶扫整帧，
+//     3. 与更新并发的查询可能读到旧若干拍的表（更新最多 3 条在途，查询读口比
+//        写口晚 2 拍看到写入）。任何一个旧表项都是某次写入后的完整 (cnt, mx) 对：
+//        cnt 只会更小（更可能无效），而当 cnt == 画面内像素数时，那个旧的 mx 也
+//        是「写满那一刻」或之后的值，同样 >= 当时块内每个像素的深度，而像素在
+//        变近，块内深度上界不会变大，所以 mx 便一直 >= 当前每个像素的深度。
+//        更新永远不会让 mx 变小，所以旧值不会比现在的值更「危险」。
+//     4. 一条查询的 4 次读分布在 4 拍里（不是同一拍），而且与更早 / 更晚的查询
+//        交替进行：4 个块可能取自 4 个不同的时刻。逐块看，每个读到的表项都满足
+//        上面第 3 条（mx >= 该块当时所有像素的深度 >= 该块现在的所有像素的深度），
+//        判据（四个块都有效、取最大值、与 dmin 比较）都只依赖「每块的 mx 是
+//        当前深度的上界」这一点，块与块之间取自不同时刻不影响结论。所以仍然只会
+//        少剔、不会剔错。upd_idle = 1 时表里是全部更新之后的值，不旧。
+//     5. 它比金模型「按真实深度重建的块最大值」大或相等（金模型每桶扫整帧，
 //        硬件不做），所以本单元的剔除集合是金模型剔除集合的子集。
 //
 // 存储器：两份同样的表 qmem / umem，各 NB 项 x (CW + DW) 位，共用一个写口；
@@ -49,25 +56,47 @@
 //         写回级（上一拍的结果）与影子（再上一拍的结果）按地址前递过来，覆盖
 //         了全部还没落盘的写入（更早的已经在读数据里）。影子只在有前一条更新
 //         时有效，所以不会把已经落盘的结果重复累加（cnt 的加法不幂等）。
-//   查询：一条查询一次做完（II 约 11 拍）：接受 → 夹取 / 块坐标 → 4 个块地址与
-//         画面内像素数 → 4 拍顺序读（读延迟 1 拍）→ 4 拍捕获（比较 + 取大）→
-//         4 个最大值合成 → 与 dmin 比较 → 输出。每级寄存器之间只有一层 20–28 位
-//         比较或加法，地址计算（原来 clip + row_base 在一拍）拆成两级。
-//         下游是填充路，每拍四边形之间的间隔远大于 11 拍，查询不成为吞吐瓶颈。
+//   查询（cfg_en = 1）：重叠的流水，稳定时每 4 拍收一条（查询存储器只有一个读
+//         口，一条查询读 4 个块，4 拍一条是这个结构的上限）。各级：
+//           A    接受（锁存四个坐标与 dmin，tag 压进 tag FIFO）
+//           CLIP 外扩 2 像素、夹取（一拍）
+//           BLK  块坐标、wide、4 个块的画面内像素数（一拍）
+//           ADDR 4 个块地址（一拍）
+//           RD   4 拍顺序读，每拍发一个块地址（地址寄存器 + 数据寄存器共两拍）；
+//                捕获时比 cnt、取 mx 的最大值（每拍一层 7 位比较 + 一层 28 位取大）
+//           CMP  四块都有效判断、最大值与 dmin 比较、wide（一拍）
+//           OUT  输出寄存器，等 m_ready
+//         前 4 级用一条整体推进使能 adv：读级正在读（ph = 0..2）或输出端没空时
+//         停住，读级空出来那一拍（ph = 3）整条一起前进。所以前一条在捕获 / 合成
+//         / 比较 / 输出时，后一条已经在读。m_ready = 0 时整条流水停住，不丢不重
+//         复；tag 不跟着每一级走，按接受顺序存进 tag FIFO，输出那一拍取出，
+//         所以输出顺序 = 输入顺序。中止（清空）前上游保证没有查询在途。
+//         每级寄存器之间只有一层 20–28 位比较或加法（地址计算拆成 BLK / ADDR
+//         两级）。
+//   查询（cfg_en = 0）：不读块表，四边形经一级寄存器直通，每拍一个，cull 恒 0。
+//         cfg_en 只在帧之间变化（帧中途变会把直通寄存器里那一条丢掉）。
+//         更新事件照旧处理（与 cfg_en = 1 时相同）。
 //   清空：start_clear 后逐项写 0，NB 拍，期间 busy = 1、s_ready = 0；上游保证
-//         清空期间不来更新、也没有查询在途（流水线排空后才开始写 0）。
+//         清空开始时流水线已经空了（没有查询在途），清空期间也不来更新。
+//
+// tag FIFO：深度 TDEPTH = 16。在途的查询最多 8 条（A / CLIP / BLK / ADDR 各一条、
+//   读级一条、CMP 前的 fin 一条、结果 FIFO 两条），所以 8 项就够，留一倍余量；
+//   仿真里有溢出断言。按 Intel 简单双口模板推断成浅存储器（TDEPTH x TW 位），
+//   输出先进一级寄存器再用。
 //
 // 同步高有效复位；没有上电初值；valid 拉高后保持到握手、数据不变；valid 不
 // 组合依赖 ready；没有除法、取模。
 
 module sru_hiz #(
-    parameter int W  = 800,          // 画面宽（像素）
-    parameter int H  = 600,          // 画面高（像素）
-    parameter int DW = 28,           // 深度位宽（无符号 Q16）
-    parameter int TW = 32            // 查询 tag 位宽
+    parameter int W       = 800,     // 画面宽（像素）
+    parameter int H       = 600,     // 画面高（像素）
+    parameter int DW      = 28,      // 深度位宽（无符号 Q16）
+    parameter int TW      = 32,      // 查询 tag 位宽
+    parameter int TDEPTH  = 16       // tag FIFO 深度（在途查询最多 8 条；16 是 2 的幂，留一倍余量）
 ) (
     input  wire logic                 clk,
     input  wire logic                 rst,
+    input  wire logic                 cfg_en,        // 1 = 查询流水线；0 = 一级寄存器直通（cull = 0）
     input  wire logic                 start_clear,   // 单拍脉冲：清空块表（每帧开始一次）
     output logic                      busy,          // 正在清空；期间 s_ready = 0，更新事件不许来
     output logic                      upd_idle,      // 没有在途的更新（全部已落盘，查询能读到）
@@ -103,6 +132,8 @@ module sru_hiz #(
     localparam int YMAX = BH * 8 - 1;                   // 块表覆盖的行范围
     // 一个整块（8x8）的像素数；cnt 的饱和上界（防止上游重复报 first 时计满后回绕）
     localparam logic [CW-1:0] CNT_MAX = CW'(64);
+    // tag FIFO 的指针 / 计数位宽
+    localparam int TAW = (TDEPTH > 1) ? $clog2(TDEPTH) : 1;
 
     localparam logic ST_IDLE  = 1'b0;
     localparam logic ST_CLEAR = 1'b1;
@@ -132,6 +163,15 @@ module sru_hiz #(
         nx = (remx >= 8) ? 8 : remx;
         ny = (remy >= 8) ? 8 : remy;
         return CW'(nx * ny);
+    endfunction
+
+    // 外扩 / 夹取到块表覆盖的范围，返回 10 位无符号像素坐标（0..BW*8-1）。
+    function automatic logic [9:0] clip10(input int v, input int hi);
+        int w;
+        w = v;
+        if (w < 0) w = 0;
+        if (w > hi) w = hi;
+        return 10'(w);
     endfunction
 
     // ---------------------------------------------------------------- 表存储器
@@ -278,75 +318,149 @@ module sru_hiz #(
 
     assign upd_idle = (inflight == 3'd0);
 
-    // ---------------------------------------------------------------- 查询通路
-    // 一次处理一条查询：地址计算两级、4 次读与 4 次捕获、4 个最大值合成、与 dmin
-    // 比较各占一级。每级之间只有一层 20–28 位运算。
-    typedef enum logic [3:0] {
-        Q_IDLE = 4'd0,
-        Q_CLIP = 4'd1,      // 外扩 2 像素、夹取、块坐标
-        Q_ADDR = 4'd2,      // 4 个块地址与画面内像素数
-        Q_RD0  = 4'd3,
-        Q_RD1  = 4'd4,
-        Q_RD2  = 4'd5,
-        Q_RD3  = 4'd6,
-        Q_CAP3 = 4'd7,      // 等第 4 个读数据
-        Q_COMB = 4'd8,      // 4 个最大值合成
-        Q_CULL = 4'd9,      // 与 dmin 比较
-        Q_OUT  = 4'd10
-    } qstate_e;
+    // ---------------------------------------------------------------- tag FIFO
+    // 按接受顺序存 tag，输出那一拍取出（输出顺序 = 输入顺序）。深度 TDEPTH；
+    // 在途查询最多 7 条（见模块头），仿真里有溢出断言。读口是同步读 + 一级输出
+    // 寄存器（tag_dout），两次取出至少隔 4 拍，来得及。
+    logic [TW-1:0]    tag_mem [0:TDEPTH-1];
+    logic [TAW-1:0]   tag_wp;
+    logic [TAW-1:0]   tag_rp;
+    logic [TAW:0]     tag_cnt;
+    logic             tag_wr;
+    logic             tag_pop;
+    logic [TW-1:0]    tag_dout;
 
-    qstate_e qst;
+    always_ff @(posedge clk) begin
+        if (tag_wr) begin
+            tag_mem[tag_wp] <= s_tag;
+        end
+        // 取出这一拍照常给 m_tag 用的是 tag_dout（当前头）；同一拍照就把下一项预读
+        // 进来，这样结果 FIFO 里两条连着出队（背靠背两拍）时 tag 也跟得上。
+        tag_dout <= tag_mem[tag_pop ? (tag_rp + TAW'(1)) : tag_rp];
+    end
 
-    // 接受时锁存
-    logic signed [19:0] q_xmin, q_xmax, q_ymin, q_ymax;
-    logic [DW-1:0]      q_dmin;
-    logic [TW-1:0]      q_tag;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tag_wp  <= '0;
+            tag_rp  <= '0;
+            tag_cnt <= '0;
+        end else begin
+            if (tag_wr)  tag_wp <= tag_wp + TAW'(1);
+            if (tag_pop) tag_rp <= tag_rp + TAW'(1);
+            case ({tag_wr, tag_pop})
+                2'b10:   tag_cnt <= tag_cnt + 1'b1;
+                2'b01:   tag_cnt <= tag_cnt - 1'b1;
+                default: ;
+            endcase
+        end
+    end
 
-    // CLIP 级
-    logic [9:0]    q_bx0, q_bx1, q_by0, q_by1;
-    logic          q_wide;
+    // ---------------------------------------------------------------- 查询流水线
+    // 级：A（接受）→ CLIP（外扩 2 像素、夹取）→ BLK（块坐标、wide、块内像素数）
+    //     → ADDR（4 个块地址）→ RD 4 拍（捕获 + 取大）→ CMP（合成 + 与 dmin
+    //     比较）→ OUT。前四级整体推进（使能 adv），读级每 4 拍收一条。
 
-    // ADDR 级：4 个块地址由寄存器 q_bx* / q_by* 组合算（row_base 是常数乘法 + 加法），
-    // 直接进读口地址寄存器；画面内像素数打进寄存器给捕获级用。
-    wire logic [AW-1:0] q_qa0 = row_base(q_by0) + AW'(q_bx0);
-    wire logic [AW-1:0] q_qa1 = row_base(q_by0) + AW'(q_bx1);
-    wire logic [AW-1:0] q_qa2 = row_base(q_by1) + AW'(q_bx0);
-    wire logic [AW-1:0] q_qa3 = row_base(q_by1) + AW'(q_bx1);
-    logic [CW-1:0] q_qf0, q_qf1, q_qf2, q_qf3;
+    // 读级：rd_v 有效时每拍发一个块地址，ph = 该发第几个块（0..3）。
+    // 读级的输入在收下一条的那一拍从 ADDR 级锁存（ADDR 级同一拍被下一条覆盖）。
+    logic        rd_v;
+    logic [1:0]  ph;
+    logic [AW-1:0] rd_a0, rd_a1, rd_a2, rd_a3;
+    logic [CW-1:0] rd_f0, rd_f1, rd_f2, rd_f3;
+    logic          rd_wide;
+    logic [DW-1:0] rd_dmin;
 
-    // 4 个块的捕获（下面各一项：cnt 是否等于画面内像素数、mx）
-    logic          c_ok0, c_ok1, c_ok2, c_ok3;
-    logic [DW-1:0] c_mx0, c_mx1, c_mx2, c_mx3;
+    // ADDR 级（读级的输入端）的寄存器
+    logic        addr_v;
+    logic [AW-1:0] addr_a0, addr_a1, addr_a2, addr_a3;
+    logic [CW-1:0] addr_f0, addr_f1, addr_f2, addr_f3;
+    logic          addr_wide;
+    logic [DW-1:0] addr_dmin;
 
-    // 合成
-    logic          comb_ok;
-    logic [DW-1:0] comb_mx;
+    // 结果：CMP 前的 fin 级、两条的结果 FIFO（r0 是头）+ 输出寄存器
+    logic          fin_v;
+    logic          fin_wide;
+    logic [DW-1:0] fin_dmin;
+    logic          r0_v;
+    logic          r0_cull;
+    logic          r1_v;
+    logic          r1_cull;
+
+    logic          q_m_valid;
+    logic [TW-1:0] q_m_tag;
+    logic          q_m_cull;
+
+    // 合成（四块都有效且取大）与 dmin 比较；fin 级那一拍用
+    wire logic     cull_c;
+
+    // 结果通路容量 = 输出寄存器 + r0 + r1 三条。qpend（读级收下到输出握手之间
+    // 的条数）<= 2 时再收一条，最坏情况正好占满三条：一条已在输出寄存器上、
+    // 一条在 r0 / r1、一条还在读级。正常时每 4 拍一次输出握手落在读级收下一条
+    // 的那些拍上，qpend 稳定在 2，吞吐不受影响；m_ready = 0 时 qpend 到 3 就
+    // 停住，整条流水一起停。
+    wire logic m_free   = (!q_m_valid || m_ready);
+    wire logic m_hs     = q_m_valid && m_ready;
+    wire logic r0_pop   = r0_v && m_free;   // 头搬进输出寄存器
+    logic [2:0] qpend;                      // 读级里 / 结果通路里的查询条数
+    wire logic out_ok   = (qpend <= 3'd2);
+    // 读级空出来那一拍（ph == 3）可以收下一条
+    wire logic rd_free  = (!rd_v) || (ph == 2'd3);
+    // 前四级整体推进；读级每 4 拍才为 1，输出端挡住时整条停住。清空期间、
+    // cfg_en = 0（直通）时不动。
+    wire logic adv      = cfg_en && (state == ST_IDLE) && rd_free && out_ok;
+    wire logic rd_take  = adv && addr_v;
+
+    // tag FIFO 写入 = 接受一条查询（cfg_en = 1 且不在清空里）
+    wire logic q_s_ready = adv;
+
+    // ---------------------------------------------------------------- A 级
+    logic signed [19:0] a_xmin, a_xmax, a_ymin, a_ymax;
+    logic [DW-1:0]      a_dmin;
+    logic               a_v;
+
+    // ---------------------------------------------------------------- CLIP 级
+    logic [9:0]    clip_x0, clip_x1, clip_y0, clip_y1;
+    logic [DW-1:0] clip_dmin;
+    logic          clip_v;
+
+    // ---------------------------------------------------------------- BLK 级
+    logic [9:0]    blk_bx0, blk_bx1, blk_by0, blk_by1;
+    logic          blk_wide;
+    logic [CW-1:0] blk_f0, blk_f1, blk_f2, blk_f3;
+    logic [DW-1:0] blk_dmin;
+    logic          blk_v;
+
+    // ---------------------------------------------------------------- 读级 / 捕获
+    // ctx1 与读口地址寄存器同拍；ctx2 与读数据寄存器同拍（对齐）。
+    logic          ctx1_v;
+    logic [1:0]    ctx1_idx;
+    logic [CW-1:0] ctx1_full;
+    logic          ctx1_wide;
+    logic [DW-1:0] ctx1_dmin;
+
+    logic          ctx2_v;
+    logic [1:0]    ctx2_idx;
+    logic [CW-1:0] ctx2_full;
+    logic          ctx2_wide;
+    logic [DW-1:0] ctx2_dmin;
+
+    logic          acc_ok;                  // 前面几块的 cnt 都等于画面内像素数
+    logic [DW-1:0] acc_mx;                  // 前面几块 mx 的最大值
 
     logic [AW-1:0] q_ra_d;
     logic [AW-1:0] q_ra_q;
     logic [EW-1:0] q_rd_q;
 
-    assign s_ready = (qst == Q_IDLE) && (!m_valid || m_ready);
-
-    // 外扩 2 像素、夹进块表覆盖的范围（组合，只在 Q_CLIP 前的接受级用一次）
-    function automatic logic [9:0] clip10(input int v, input int hi);
-        int w;
-        w = v;
-        if (w < 0) w = 0;
-        if (w > hi) w = hi;
-        return 10'(w);
-    endfunction
-
-    // 读口地址：4 次读依次发射
+    // 读口地址：ph 选 4 个块地址之一；不在读时保持
     always_comb begin
         q_ra_d = q_ra_q;
-        case (qst)
-            Q_ADDR:  q_ra_d = q_qa0;
-            Q_RD0:   q_ra_d = q_qa1;
-            Q_RD1:   q_ra_d = q_qa2;
-            Q_RD2:   q_ra_d = q_qa3;
-            default: ;
-        endcase
+        if (rd_v) begin
+            case (ph)
+                2'd0:    q_ra_d = rd_a0;
+                2'd1:    q_ra_d = rd_a1;
+                2'd2:    q_ra_d = rd_a2;
+                default: q_ra_d = rd_a3;
+            endcase
+        end
     end
 
     always_ff @(posedge clk) begin
@@ -361,93 +475,216 @@ module sru_hiz #(
         q_rd_q <= qmem[q_ra_q];
     end
 
+    // 捕获这一拍的数据对应的块号 / 画面内像素数 / dmin / wide
+    wire logic [CW-1:0] cap_full = ctx2_full;
+    wire logic          cap_ok   = (q_rd_q[EW-1 -: CW] == cap_full);
+    wire logic [DW-1:0] cap_mx   = q_rd_q[DW-1:0];
+
+    // ---------------------------------------------------------------- 前四级推进
     always_ff @(posedge clk) begin
         if (rst) begin
-            qst     <= Q_IDLE;
-            m_valid <= 1'b0;
-            m_tag   <= '0;
-            m_cull  <= 1'b0;
+            a_v     <= 1'b0;
+            clip_v  <= 1'b0;
+            blk_v   <= 1'b0;
+            addr_v  <= 1'b0;
+        end else if (adv) begin
+            // A 级：接受
+            a_v    <= s_valid;
+            a_xmin <= s_xmin;
+            a_xmax <= s_xmax;
+            a_ymin <= s_ymin;
+            a_ymax <= s_ymax;
+            a_dmin <= s_dmin;
+
+            // CLIP 级：外扩 2 像素、夹到块表范围
+            clip_v  <= a_v;
+            clip_x0 <= clip10(int'(a_xmin) - 2, XMAX);
+            clip_x1 <= clip10(int'(a_xmax) + 2, XMAX);
+            clip_y0 <= clip10(int'(a_ymin) - 2, YMAX);
+            clip_y1 <= clip10(int'(a_ymax) + 2, YMAX);
+            clip_dmin <= a_dmin;
+
+            // BLK 级：块坐标、wide、块内像素数
+            blk_v    <= clip_v;
+            blk_bx0  <= clip_x0 >> 3;
+            blk_bx1  <= clip_x1 >> 3;
+            blk_by0  <= clip_y0 >> 3;
+            blk_by1  <= clip_y1 >> 3;
+            // 有符号比较：xmin > xmax 这种非法输入也按「不宽」处理，与模型一致
+            blk_wide <= ((int'(clip_x1 >> 3) - int'(clip_x0 >> 3)) > 1) ||
+                        ((int'(clip_y1 >> 3) - int'(clip_y0 >> 3)) > 1);
+            blk_f0   <= blk_pixels(clip_x0 >> 3, clip_y0 >> 3);
+            blk_f1   <= blk_pixels(clip_x1 >> 3, clip_y0 >> 3);
+            blk_f2   <= blk_pixels(clip_x0 >> 3, clip_y1 >> 3);
+            blk_f3   <= blk_pixels(clip_x1 >> 3, clip_y1 >> 3);
+            blk_dmin <= clip_dmin;
+
+            // ADDR 级：4 个块地址
+            addr_v    <= blk_v;
+            addr_a0   <= row_base(blk_by0) + AW'(blk_bx0);
+            addr_a1   <= row_base(blk_by0) + AW'(blk_bx1);
+            addr_a2   <= row_base(blk_by1) + AW'(blk_bx0);
+            addr_a3   <= row_base(blk_by1) + AW'(blk_bx1);
+            addr_f0   <= blk_f0;
+            addr_f1   <= blk_f1;
+            addr_f2   <= blk_f2;
+            addr_f3   <= blk_f3;
+            addr_wide <= blk_wide;
+            addr_dmin <= blk_dmin;
+        end
+    end
+
+    // ---------------------------------------------------------------- 读级推进
+    // rd_v 有效时每拍发一个块地址；ph == 3 那一拍收下一条（rd_take），否则排空。
+    // ctx1 跟着地址走，ctx2 跟着读数据走（读延迟 2 拍）。
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            rd_v      <= 1'b0;
+            ph        <= 2'd0;
+            ctx1_v    <= 1'b0;
+            ctx2_v    <= 1'b0;
+            acc_ok    <= 1'b0;
+            acc_mx    <= '0;
+            fin_v     <= 1'b0;
+            r0_v      <= 1'b0;
+            r0_cull   <= 1'b0;
+            r1_v      <= 1'b0;
+            r1_cull   <= 1'b0;
+            qpend     <= 3'd0;
+            q_m_valid <= 1'b0;
+            q_m_cull  <= 1'b0;
+            q_m_tag   <= '0;
         end else begin
-            if (m_valid && m_ready) m_valid <= 1'b0;
+            // 读级相位
+            if (rd_v) begin
+                if (ph != 2'd3) begin
+                    ph <= ph + 2'd1;
+                end else if (rd_take) begin
+                    ph <= 2'd0;             // 下一条接着读
+                end else begin
+                    rd_v <= 1'b0;           // 排空
+                end
+            end else if (rd_take) begin
+                rd_v <= 1'b1;
+                ph   <= 2'd0;
+            end
 
-            case (qst)
-                Q_IDLE: begin
-                    if (s_valid && s_ready) begin
-                        q_xmin <= s_xmin;
-                        q_xmax <= s_xmax;
-                        q_ymin <= s_ymin;
-                        q_ymax <= s_ymax;
-                        q_dmin <= s_dmin;
-                        q_tag  <= s_tag;
-                        qst    <= Q_CLIP;
-                    end
-                end
+            // 收下一条时把 4 个地址 / 块内像素数 / 标志锁进读级
+            if (rd_take) begin
+                rd_a0   <= addr_a0;
+                rd_a1   <= addr_a1;
+                rd_a2   <= addr_a2;
+                rd_a3   <= addr_a3;
+                rd_f0   <= addr_f0;
+                rd_f1   <= addr_f1;
+                rd_f2   <= addr_f2;
+                rd_f3   <= addr_f3;
+                rd_wide <= addr_wide;
+                rd_dmin <= addr_dmin;
+            end
 
-                Q_CLIP: begin
-                    // 外扩 2 像素后夹到块表范围，换成块坐标
-                    q_bx0  <= clip10(int'(q_xmin) - 2, XMAX) >> 3;
-                    q_bx1  <= clip10(int'(q_xmax) + 2, XMAX) >> 3;
-                    q_by0  <= clip10(int'(q_ymin) - 2, YMAX) >> 3;
-                    q_by1  <= clip10(int'(q_ymax) + 2, YMAX) >> 3;
-                    qst <= Q_ADDR;
-                end
+            // ctx1 与读口地址寄存器同拍；ctx2 与读数据同拍
+            ctx1_v    <= rd_v;
+            ctx1_idx  <= ph;
+            ctx1_full <= (ph == 2'd0) ? rd_f0 :
+                         (ph == 2'd1) ? rd_f1 :
+                         (ph == 2'd2) ? rd_f2 : rd_f3;
+            ctx1_wide <= rd_wide;
+            ctx1_dmin <= rd_dmin;
 
-                Q_ADDR: begin
-                    // 有符号比较：xmin > xmax 这种非法输入也按「不宽」处理，与模型一致
-                    q_wide <= ((int'(q_bx1) - int'(q_bx0)) > 1) ||
-                              ((int'(q_by1) - int'(q_by0)) > 1);
-                    q_qf0 <= blk_pixels(q_bx0, q_by0);
-                    q_qf1 <= blk_pixels(q_bx1, q_by0);
-                    q_qf2 <= blk_pixels(q_bx0, q_by1);
-                    q_qf3 <= blk_pixels(q_bx1, q_by1);
-                    qst   <= Q_RD0;
-                end
+            ctx2_v    <= ctx1_v;
+            ctx2_idx  <= ctx1_idx;
+            ctx2_full <= ctx1_full;
+            ctx2_wide <= ctx1_wide;
+            ctx2_dmin <= ctx1_dmin;
 
-                Q_RD0: qst <= Q_RD1;     // q_ra_d 已发 read0
-                Q_RD1: begin
-                    // read0 的数据这一拍在 q_rd_q
-                    c_ok0 <= (q_rd_q[EW-1 -: CW] == q_qf0);
-                    c_mx0 <= q_rd_q[DW-1:0];
-                    qst   <= Q_RD2;
+            // 捕获 + 取大：每拍一层 7 位比较 + 一层 28 位取大
+            if (ctx2_v) begin
+                if (ctx2_idx == 2'd0) begin
+                    acc_ok  <= cap_ok;
+                    acc_mx  <= cap_mx;
+                end else begin
+                    acc_ok  <= acc_ok && cap_ok;
+                    acc_mx  <= (cap_mx > acc_mx) ? cap_mx : acc_mx;
                 end
-                Q_RD2: begin
-                    c_ok1 <= (q_rd_q[EW-1 -: CW] == q_qf1);
-                    c_mx1 <= q_rd_q[DW-1:0];
-                    qst   <= Q_RD3;
-                end
-                Q_RD3: begin
-                    c_ok2 <= (q_rd_q[EW-1 -: CW] == q_qf2);
-                    c_mx2 <= q_rd_q[DW-1:0];
-                    qst   <= Q_CAP3;
-                end
-                Q_CAP3: begin
-                    c_ok3 <= (q_rd_q[EW-1 -: CW] == q_qf3);
-                    c_mx3 <= q_rd_q[DW-1:0];
-                    qst   <= Q_COMB;
-                end
+            end
 
-                Q_COMB: begin
-                    comb_ok <= c_ok0 && c_ok1 && c_ok2 && c_ok3;
-                    comb_mx <= (c_mx0 > c_mx1 ? c_mx0 : c_mx1) >
-                               (c_mx2 > c_mx3 ? c_mx2 : c_mx3)
-                               ? (c_mx0 > c_mx1 ? c_mx0 : c_mx1)
-                               : (c_mx2 > c_mx3 ? c_mx2 : c_mx3);
-                    qst <= Q_CULL;
-                end
+            // 第 4 个块捕获的那一拍之后，fin 级给出 dmin / wide；下一拍比较
+            if (ctx2_v && (ctx2_idx == 2'd3)) begin
+                fin_v    <= 1'b1;
+                fin_wide <= ctx2_wide;
+                fin_dmin <= ctx2_dmin;
+            end else begin
+                fin_v    <= 1'b0;
+            end
 
-                Q_CULL: begin
-                    m_valid <= 1'b1;
-                    m_tag   <= q_tag;
-                    m_cull  <= comb_ok && (comb_mx < q_dmin) && !q_wide;
-                    qst     <= Q_OUT;
+            // CMP：合成（四块都有效且取大）与 dmin 比较，压进结果 FIFO
+            // （r0 是头；同一拍卸旧装新，两条都在途时进 r1）
+            if (r0_pop) begin
+                if (r1_v) begin
+                    r0_v    <= 1'b1;
+                    r0_cull <= r1_cull;
+                    r1_v    <= fin_v;
+                    r1_cull <= cull_c;
+                end else begin
+                    r0_v    <= fin_v;
+                    r0_cull <= cull_c;
+                    r1_v    <= 1'b0;
                 end
+            end else if (fin_v) begin
+                if (!r0_v) begin
+                    r0_v    <= 1'b1;
+                    r0_cull <= cull_c;
+                end else begin
+                    r1_v    <= 1'b1;
+                    r1_cull <= cull_c;
+                end
+            end
 
-                default: begin      // Q_OUT
-                    if (m_ready) qst <= Q_IDLE;
-                end
+            // 头的 cull 搬进输出寄存器，同时取 tag
+            if (r0_pop) begin
+                q_m_valid <= 1'b1;
+                q_m_cull  <= r0_cull;
+                q_m_tag   <= tag_dout;
+            end else if (q_m_valid && m_ready) begin
+                q_m_valid <= 1'b0;
+            end
+
+            // 在途查询计数：读级收一条 +1，输出握手 -1
+            case ({rd_take, m_hs})
+                2'b10:   qpend <= qpend + 3'd1;
+                2'b01:   qpend <= qpend - 3'd1;
+                default: ;
             endcase
         end
     end
+
+    assign tag_wr  = q_s_ready && s_valid;
+    assign tag_pop = r0_pop;
+    assign cull_c  = acc_ok && (acc_mx < fin_dmin) && !fin_wide;
+
+    // ---------------------------------------------------------------- cfg_en = 0 直通
+    // 一级寄存器：每拍一个，不读块表，cull 恒 0。cfg_en 只在帧之间变化。
+    logic          bp_v;
+    logic [TW-1:0] bp_tag;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            bp_v <= 1'b0;
+        end else if (!cfg_en) begin
+            if (s_valid && (!bp_v || m_ready)) begin
+                bp_v   <= 1'b1;
+                bp_tag <= s_tag;
+            end else if (bp_v && m_ready) begin
+                bp_v <= 1'b0;
+            end
+        end
+    end
+
+    assign s_ready = cfg_en ? q_s_ready : ((state == ST_IDLE) && (!bp_v || m_ready));
+    assign m_valid = cfg_en ? q_m_valid : bp_v;
+    assign m_cull  = cfg_en ? q_m_cull  : 1'b0;
+    assign m_tag   = cfg_en ? q_m_tag   : bp_tag;
 
     // ---------------------------------------------------------------- 清空
     logic [AW-1:0] clear_addr;
@@ -485,6 +722,25 @@ module sru_hiz #(
             endcase
         end
     end
+
+    // synthesis translate_off
+    // tag FIFO 深度：在途查询最多 8 条（模块头），TDEPTH = 16 留了一倍余量；
+    // 结果 FIFO 溢出也是设计错误。
+    always_ff @(posedge clk) begin
+        if (!rst && tag_wr && (tag_cnt == (TAW+1)'(TDEPTH))) begin
+            $display("HIZ_TAG_OVERFLOW cnt=%0d", tag_cnt);
+            $fatal(1);
+        end
+        if (!rst && fin_v && !r0_pop && r0_v && r1_v) begin
+            $display("HIZ_RES_OVERWRITE pend=%0d", qpend);
+            $fatal(1);
+        end
+        if (!rst && (qpend > 3'd3)) begin
+            $display("HIZ_PEND_RANGE pend=%0d", qpend);
+            $fatal(1);
+        end
+    end
+    // synthesis translate_on
 
 endmodule
 `default_nettype wire
