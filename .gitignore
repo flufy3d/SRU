@@ -40,3 +40,16 @@ vrm-viewer/node_modules/
 vrm-viewer/dist/
 vrm-viewer/public/m3/
 rtl/syn/build/
+
+# Board project (Quartus outputs; keep sources, .qsys and .ip)
+board/shell/output_files/
+board/shell/db/
+board/shell/incremental_db/
+board/shell/qdb/
+board/shell/tmp-clearbox/
+board/shell/dni/
+board/shell/shell_sys/
+board/shell/ip/shell_sys/*/
+board/shell/*.qws
+board/shell/*.rpt
+board/host/build/
