@@ -627,6 +627,13 @@ module tb_stitch_owner_core #(
                 $display("TB_STITCH_OQ_EARLY");
                 $fatal(1);
             end
+            // 收顶点的输入流水（va/vb/vw）还有数据时 quiet 不能为高，否则属主复制会
+            // 在最后几条顶点写进边缓冲之前查边。破坏实验「quiet 不算新增的拍数」靠这条抓。
+            if (dut.cap_quiet && (dut.u_cap.va_valid || dut.u_cap.vb_valid ||
+                                  dut.u_cap.vw_valid)) begin
+                $display("TB_STITCH_QUIET_WITH_VERTEX");
+                $fatal(1);
+            end
         end
     end
     // synthesis translate_on

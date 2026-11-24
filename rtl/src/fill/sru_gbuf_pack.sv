@@ -28,9 +28,9 @@
 //   ax / ay 原始值（未夹）实测最大 255 / 255（真实 251 / 248）；
 //   夹到 [-255, 255] 后正好占 9 位。
 //
-// 流水线 20 级、II = 1：内部倒数单元 sru_recip 原样实例化（13 级），
+// 流水线 21 级、II = 1：内部倒数单元 sru_recip 原样实例化（14 级），
 //   前面的组合逻辑算 |n|、l1 与 |n|*255，连同 depth / patch / low16 / 用户 tag /
-//   符号位一起放进 sru_recip 的 tag 带过 13 级；之后 7 级（每级之间最多一层宽运算）：
+//   符号位一起放进 sru_recip 的 tag 带过 14 级；之后 7 级（每级之间最多一层宽运算）：
 //     M1 乘法：p = (|n| * 255) * r（两路，各 24x25 -> 48 位）；
 //     M2 舍入与右移：a = (p + 2^(s-1)) >> s；
 //     M3a 按 nx / ny 的符号取正负：tx = ±a；
@@ -109,7 +109,7 @@ module sru_gbuf_pack #(parameter int TW = 32) (
     assign ny_neg = nys[16];
     assign nz_neg = nzs[16];
 
-    // ---- 倒数单元：|n|、|n|*255、depth/patch/low16/用户 tag 与符号位放进 tag 带过 13 级 ----
+    // ---- 倒数单元：|n|、|n|*255、depth/patch/low16/用户 tag 与符号位放进 tag 带过 14 级 ----
     logic              rcp_valid;
     logic              rcp_ready;
     logic [TW_RCP-1:0] rcp_tag_in;
