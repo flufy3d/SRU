@@ -13,7 +13,8 @@
 //
 // 测试平台里带一个 DDR 读口模型：
 //   - 一块 512 位宽的存储器，复位后从 img 流逐条读入（一条一拍，无反压）；
-//   - 命令队列深度 4；命令在队列里等 2–20 拍（随机）后开始回数据；
+//   - 命令队列深度 4；命令在队列里等 2–20 拍（随机）后开始回数据；队列计数按
+//     「同一拍收命令与结束突发各算一次」（装载单元命令连发时会碰到，与 tb_gbuf_pipe_ddr 相同）；
 //   - 数据拍之间按 +bp 随机插 1–3 个空拍；rd_dat_ready 为低时停住；
 //   - 每个突发的最后一个字带 rd_dat_last；命令字数由 len + 1 决定；
 //   - 地址越界或 cmd_len[6] = 1 时打印 TB_DDR_* 并 $fatal；
@@ -284,6 +285,10 @@ module tb_tex_loader ();
     logic         dat_last_q;
     int           n_cmds;
     int           n_words;
+    int           n_done;
+    int           inflight;
+    int           max_inflight;
+    int           max_rq;
 
     logic [31:0] rng;
     int          bp;
@@ -319,7 +324,9 @@ module tb_tex_loader ();
         int lend;
         int aend;
         int gap_n;
-        int midx;   // 存储器下标（addr - cfg_base + beat）
+        int midx;
+        int q_inc;
+        int q_dec;
 
         if (rst) begin
             q_count     <= 0;
@@ -333,8 +340,13 @@ module tb_tex_loader ();
             rng         <= seed_val;
             n_cmds      <= 0;
             n_words     <= 0;
+            n_done      <= 0;
+            max_inflight <= 0;
+            max_rq      <= 0;
         end else begin
             rng <= xs(rng);
+            q_inc = 0;      // 同一拍里收命令与结束突发可以同时发生（命令连发时会碰到）
+            q_dec = 0;
 
             // 1) 队列里的命令各自倒计时（新进来的这条在下面赋值，不在这里减）。
             for (int i = 0; i < QDEPTH; i++) begin
@@ -360,7 +372,7 @@ module tb_tex_loader ();
                 q_len[q_tail]   <= rd_cmd_len;
                 q_delay[q_tail] <= 16'(2 + (rng % 32'd19));    // 2..20 拍
                 q_tail          <= (q_tail == QDEPTH - 1) ? 0 : q_tail + 1;
-                q_count         <= q_count + 1;
+                q_inc           = 1;
                 n_cmds          <= n_cmds + 1;
             end
 
@@ -385,13 +397,17 @@ module tb_tex_loader ();
                 end
             end else if (dat_valid_q && rd_dat_ready) begin
                 n_words <= n_words + 1;
+                max_rq  <= (int'(dut.rq_cnt) > max_rq) ? int'(dut.rq_cnt) : max_rq;
                 if (beat == cur_len) begin
                     // 这个突发的最后一个字交出去了：出队。
+                    n_done <= n_done + 1;
+                    inflight = n_cmds - n_done;
+                    if (inflight > max_inflight) max_inflight <= inflight;
                     dat_valid_q <= 1'b0;
                     dat_last_q  <= 1'b0;
                     burst       <= 1'b0;
                     q_head      <= (q_head == QDEPTH - 1) ? 0 : q_head + 1;
-                    q_count     <= q_count - 1;
+                    q_dec       = 1;
                 end else begin
                     beat        <= beat + 7'd1;
                     dat_valid_q <= 1'b0;
@@ -400,6 +416,7 @@ module tb_tex_loader ();
                     gap_left    <= 16'(gap_n);
                 end
             end
+            q_count <= q_count + q_inc - q_dec;
         end
     end
 
@@ -474,8 +491,8 @@ module tb_tex_loader ();
         info_sink.close();
         ld_sink.close();
         $display("TB_LOAD words=%0d cycles=%0d", img_count, go_cycle);
-        $display("TB_STAT requests=%0d cmds=%0d words=%0d cycles=%0d",
-                 n_requests, n_cmds, n_words, cycle);
+        $display("TB_STAT requests=%0d cmds=%0d words=%0d cycles=%0d max_inflight=%0d max_rq=%0d",
+                 n_requests, n_cmds, n_words, cycle, max_inflight, max_rq);
         $display("TB_DONE requests=%0d cmds=%0d words=%0d cycles=%0d",
                  n_requests, n_cmds, n_words, cycle);
         $finish;

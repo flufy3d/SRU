@@ -501,6 +501,10 @@ module tb_gbuf_lanes #(
     // ---- 帧时间分解（只观察 DUT，不驱动任何信号；新行以 TB_STAT prof_ 开头）----
     logic [15:0]       prof_color_loads [LANES];
     logic [31:0]       prof_color_wait  [LANES];
+    logic [1:0]        prof_ct_state [LANES];
+    logic              prof_ct_out_pending [LANES];
+    logic              prof_ct_i_fire [LANES];
+    logic              prof_ct_ld_fire [LANES];
     logic [LANES-1:0]  prof_zb_ready;
 
     genvar gp;
@@ -509,6 +513,12 @@ module tb_gbuf_lanes #(
             assign prof_color_loads[gp] = dut.lane_color_loads[gp];
             assign prof_color_wait[gp]  = dut.lane_color_wait[gp];
             assign prof_zb_ready[gp]    = dut.g_lane[gp].u_lane.zb_s_ready;
+            assign prof_ct_state[gp]       = dut.g_lane[gp].u_lane.u_color.state_q;
+            assign prof_ct_out_pending[gp] = (dut.g_lane[gp].u_lane.u_color.out_q != 5'd0);
+            assign prof_ct_i_fire[gp]      = dut.g_lane[gp].u_lane.u_color.ldr_i_valid
+                                           && dut.g_lane[gp].u_lane.u_color.ldr_i_ready;
+            assign prof_ct_ld_fire[gp]     = dut.g_lane[gp].u_lane.u_color.ldr_ld_valid
+                                           && dut.g_lane[gp].u_lane.u_color.ldr_ld_ready;
         end
     endgenerate
 
@@ -541,13 +551,16 @@ module tb_gbuf_lanes #(
         .ow_edge       (st_owner_edge),
         .ow_corner     (st_owner_corner),
         .vd_state      (dut.u_front.u_vdisp.state_q),
+        .vd_out_pending(dut.u_front.u_vdisp.out_q != 6'd0),
+        .vd_i_fire     (dut.u_front.u_vdisp.ldr_i_valid
+                        && dut.u_front.u_vdisp.ldr_i_ready),
+        .vd_ld_fire    (dut.u_front.u_vdisp.ldr_ld_valid
+                        && dut.u_front.u_vdisp.ldr_ld_ready),
         .vd_s_valid    (dut.u_front.jr_valid),
         .vd_s_ready    (dut.u_front.vdi_ready),
         .vd_loads      (dut.u_front.u_vdisp.st_loads),
-        .ldr_state     (dut.u_front.u_vdisp.u_loader.state_q),
         .ldr_cmd_valid (dut.u_front.u_vdisp.u_loader.rd_cmd_valid),
         .ldr_cmd_ready (dut.u_front.u_vdisp.u_loader.rd_cmd_ready),
-        .ldr_dat_valid (dut.u_front.u_vdisp.u_loader.rd_dat_valid),
         .st_state      (dut.u_stitch.t_state),
         .st_cap_take   (dut.u_stitch.cap_take),
         .st_cap_rec    (dut.u_stitch.cap_m_rec),
@@ -559,6 +572,10 @@ module tb_gbuf_lanes #(
         .ln_lq_full    (dut.lq_full),
         .ln_color_loads(prof_color_loads),
         .ln_color_wait (prof_color_wait),
+        .ct_state      (prof_ct_state),
+        .ct_out_pending(prof_ct_out_pending),
+        .ct_i_fire     (prof_ct_i_fire),
+        .ct_ld_fire    (prof_ct_ld_fire),
         .dp_valid      (dut.hz_m_valid),
         .dp_ready      (dut.hz_m_ready),
         .hz_s_valid    (dut.hz_s_valid),
