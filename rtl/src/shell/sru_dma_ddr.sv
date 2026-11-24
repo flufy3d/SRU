@@ -290,7 +290,9 @@ module sru_dma_ddr #(
     end
 
     // ------------------------------------------------------------------ 读方向：记账 FIFO
-    logic [2:0]      rq_mem [0:RQ-1];
+    // 记账队列只有 3 位宽，用寄存器：被推断成 M20K 时「存储器读出 → 选路 → 下游 FIFO 弹出」
+    // 是 PCIe 时钟域最差的路径（2026-11-24 外壳第二次编译，−0.86 ns）。
+    (* ramstyle = "logic" *) logic [2:0]      rq_mem [0:RQ-1];
     logic [RQW-1:0]  rq_wp, rq_rp, rq_cnt;
     logic            rq_push, rq_pop, rq_v;
     logic [2:0]      rq_head;

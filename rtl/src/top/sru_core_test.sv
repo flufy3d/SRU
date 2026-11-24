@@ -192,6 +192,8 @@ module sru_core_test (
     logic [31:0] reg_gap;
 
     logic        busy_r, done_r, err_r, aborted_r, err_len_r;
+    logic        ck_pending;
+    logic        err_view;      // 对外的「有错误」：结束时锁存的 err_r，或比对流水刚记下的错误
 
     logic [31:0] err_words_r;
     logic [24:0] err_addr_r;
@@ -380,7 +382,7 @@ module sru_core_test (
             // 0x00–0x1F：控制与状态
             case (csr_addr[4:0])
                 R_ID:        rd_mux = {16'h0001, 16'h5401};
-                R_STATUS:    rd_mux = {27'd0, err_len_r, aborted_r, err_r, done_r, busy_r};
+                R_STATUS:    rd_mux = {27'd0, err_len_r, aborted_r, err_view, done_r && !ck_pending, busy_r || ck_pending};
                 R_TEST:      rd_mux = {27'd0, reg_test};
                 R_ADDR:      rd_mux = {7'd0, reg_addr};
                 R_COUNT:     rd_mux = reg_count;
@@ -441,19 +443,32 @@ module sru_core_test (
     end
 
     assign core_id = 16'h5401;
-    assign led     = {3'b000, err_r, busy_r};
+    assign led     = {3'b000, err_view, busy_r};
 
     // ------------------------------------------------------------------ 数据比较
     // 测试 1 的第 rr 个字、测试 2 的当前字的期望值（组合，所有状态都在算，只在不匹配时用）。
     logic [511:0] t1_pat, t2_pat, t2_exp;
-    logic         t1_bad, t2_bad;
+    // 读回比对分三级（2026-11-24 外壳第二次编译：「地址加法 → 16 路 xorshift → 掩码合并 → 比较 → 记录」
+    // 一拍做完，是 clk_sru 域最差的路径，−0.49 ns）：
+    //   第 1 级  记下这个数据的字地址、读到的值、是哪个测试、掩码序号；
+    //   第 2 级  由地址算期望值；
+    //   第 3 级  比较、计数、记第一个错误。
+    // 三级里还有数据时 STATUS 仍报忙、不报完成，主机看到完成时错误计数已经落定。
+    logic         ck1_v, ck2_v;
+    logic         ck1_t2;
+    logic [24:0]  ck1_addr, ck2_addr;
+    logic [3:0]   ck1_mi, ck2_mi;
+    logic [511:0] ck1_got, ck2_got, ck2_exp;
+    logic [511:0] ck1_pat;
+
+    assign ck1_pat    = word_pattern(ck1_addr, w_seed);
+    assign ck_pending = ck1_v || ck2_v;
+    assign err_view   = err_r || (err_words_r != 32'd0);
 
     assign t1_pat = word_pattern(w_addr + 25'(rr), w_seed);
     assign t2_pat = word_pattern(w_addr + 25'(t2_i), w_seed);
     assign t2_exp = merge_be(t2_pat, ~t2_pat, mask_of(t2_mi));
 
-    assign t1_bad = (state == S_T1_READ) && (ir_data !== t1_pat);
-    assign t2_bad = (state == S_T2_WAIT) && (ir_data !== t2_exp);
 
     // ------------------------------------------------------------------ 主状态机
     logic issue, recv, issue_read;
@@ -516,6 +531,8 @@ module sru_core_test (
             ts_rp           <= 4'd0;
             outstanding     <= 5'd0;
             lp1_v           <= 1'b0;
+            ck1_v           <= 1'b0;
+            ck2_v           <= 1'b0;
             lp2_v           <= 1'b0;
             lp1_lat         <= 32'd0;
             lp2_idx         <= 6'd0;
@@ -554,22 +571,27 @@ module sru_core_test (
             end
 
             // 错误记录（只在测试 1 的读阶段、测试 2 的等待阶段）。
-            if (recv && (state == S_T1_READ) && t1_bad) begin
-                err_words_r <= err_words_r + 32'd1;
-                if (err_words_r == 32'd0) begin
-                    err_addr_r <= w_addr + 25'(rr);
-                    err_info_r <= 32'd0;
-                    err_exp_r  <= t1_pat;
-                    err_got_r  <= ir_data;
-                end
+            ck1_v <= recv && ((state == S_T1_READ) || (state == S_T2_WAIT));
+            if (recv) begin
+                ck1_t2   <= (state == S_T2_WAIT);
+                ck1_addr <= w_addr + ((state == S_T2_WAIT) ? 25'(t2_i) : 25'(rr));
+                ck1_mi   <= t2_mi;
+                ck1_got  <= ir_data;
             end
-            if (recv && (state == S_T2_WAIT) && t2_bad) begin
+            ck2_v <= ck1_v;
+            if (ck1_v) begin
+                ck2_addr <= ck1_addr;
+                ck2_mi   <= ck1_t2 ? ck1_mi : 4'd0;
+                ck2_got  <= ck1_got;
+                ck2_exp  <= ck1_t2 ? merge_be(ck1_pat, ~ck1_pat, mask_of(ck1_mi)) : ck1_pat;
+            end
+            if (ck2_v && (ck2_got !== ck2_exp)) begin
                 err_words_r <= err_words_r + 32'd1;
                 if (err_words_r == 32'd0) begin
-                    err_addr_r <= w_addr + 25'(t2_i);
-                    err_info_r <= {28'd0, t2_mi};
-                    err_exp_r  <= t2_exp;
-                    err_got_r  <= ir_data;
+                    err_addr_r <= ck2_addr;
+                    err_info_r <= {28'd0, ck2_mi};
+                    err_exp_r  <= ck2_exp;
+                    err_got_r  <= ck2_got;
                 end
             end
 
@@ -772,7 +794,7 @@ module sru_core_test (
                             rd_cycles_r <= cyc - rd_start_cyc;
                             done_r      <= 1'b1;
                             busy_r      <= 1'b0;
-                            err_r       <= (err_words_r != 32'd0) || t2_bad;
+                            err_r       <= (err_words_r != 32'd0);
                             state       <= S_IDLE;
                         end else begin
                             state <= S_T2_WR1;

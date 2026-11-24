@@ -282,11 +282,24 @@ module sru_ddr_chan #(
                      + ((o_valid && !o_write && (o_port == 1'b1)) ? 1'b1 : 1'b0);
     end
 
+    // 读许可先寄存一拍再进仲裁（2026-11-24 外壳第二次编译：「预留求和 → 比较 → 仲裁 → 六百位输出寄存器的
+    // 选择」一拍做完，是 EMIF 时钟域最差的路径，−0.97 ns）。寄存的许可比实际晚一拍，这一拍里这个口最多
+    // 再装入一条读，所以门槛收紧一格：预留 + 1 < RDEPTH 才许可，等于返回 FIFO 少用一格。
+    logic [1:0] rd_ok;
+    always_ff @(posedge e_clk) begin
+        if (e_rst) begin
+            rd_ok <= 2'b00;
+        end else begin
+            rd_ok[0] <= (reserve[0] + 1'b1) < (CW + 1)'(RDEPTH);
+            rd_ok[1] <= (reserve[1] + 1'b1) < (CW + 1)'(RDEPTH);
+        end
+    end
+
     // 轮转仲裁：两个口都有可发的命令时一边一条；一个口的读被预留挡住时
     // 它自己的后续命令也不发（同一个口按序），但不影响另一个口。
     always_comb begin
-        p_ok = cmd_v[0] && (cmd_wr[0] || (reserve[0] < (CW + 1)'(RDEPTH)));
-        h_ok = cmd_v[1] && (cmd_wr[1] || (reserve[1] < (CW + 1)'(RDEPTH)));
+        p_ok = cmd_v[0] && (cmd_wr[0] || rd_ok[0]);
+        h_ok = cmd_v[1] && (cmd_wr[1] || rd_ok[1]);
         if (p_ok && h_ok) begin
             sel   = rr;
             grant = 1'b1;
