@@ -110,7 +110,7 @@
 | `sru_shell_port`（外壳，PCIe 硬核 BAR0 + 两个描述符引擎 + 两路 DDR 端口） | ✅ 2026-11-24：BAR0 寄存器、H2D / D2H 描述符引擎、状态记录写回、图案窗口与两路 DDR 接通；10 项测试 × 3 种子通过（仿真，不是板卡）；见 3.4 节 |
 | 外壳 Quartus 工程（Platform Designer 脚本、引脚、PR 区、时序约束） | 未开始 |
 | 测试核心（测试图案、DDR 部分掩码、DDR 读延迟直方图） | ✅ 2026-11-24：`sru_core_test` 与突发写适配 `sru_wr_adapt` 完成，7 用例 × 3 种子 × 3 反压共 63 次仿真通过（**仿真，不是板卡实测**）；见 3.5 节 |
-| `sru_core`（寄存器块、根面片送入、DDR 口适配、流式读出） | 未开始 |
+| `sru_core`（寄存器块、根面片送入、DDR 口适配、流式读出） | 进行中：2026-11-24 两个 DDR 输入单元完成——突发读适配 `sru_rd_adapt`、根面片记录 `sru/board/patchrec.py`、根面片送入 `sru_patch_feed`；3 用例 × 3 种子 × 3 反压共 27 次仿真通过（**仿真，不是板卡**）；整帧通路、寄存器块与其余部分未接；见 3.6 节 |
 | 主机工具 `board/host/` | 2026-11-24：从实验室 `host/` 复制 C 源码并加 SRU 命令；模拟后端离线测试 16 项通过，**没有上板**（3.1 节） |
 | 4 路顶层布局布线 | 未做（只综合过，估 76% ALM） |
 
@@ -725,6 +725,147 @@ SRU_RTL_SIM=all python -m pytest tests/test_core_test.py -q     # 7 个仿真各
   驱动，主机工具（`sru coretest ...`）只做过模拟后端的离线测试，两者没有在同一次仿真里对接。
 - 测试 2 每个字三步串行，600 字约 1.6 万拍（bp=0）；上板跑 4096 字（主机工具默认）大约
   10 万拍，可以接受，但不是吞吐测试。
+
+### 3.6 渲染核心的两个 DDR 输入单元（2026-11-24）
+
+一句话：渲染核心读 DDR 的两块输入在仿真里完成——把突发读口变成「一条命令一个字」的
+`sru_rd_adapt`，以及把主机写在 A 路 DDR 的根面片表读出来送进 `s_*` 的 `sru_patch_feed`
+（记录格式在 `sru/board/patchrec.py`）。3 个用例 × 种子 1 / 7 / 23 × 反压 0 / 50 / 80
+共 27 次仿真全部通过，期望数据与 `last` 逐条一致；**数字来自 Questa 2024.1 的行为级
+模型，是仿真，不是板卡实测；也没有跑 Quartus 综合、布局布线和时序。**
+
+新增文件：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/src/shell/sru_rd_adapt.sv` | 突发读 → 单字读：一条突发展开成 `len + 1` 条单字读，地址递增；命令不等数据、稳态每拍一条；在途 last FIFO 深 `OUTSTANDING`（默认 32） |
+| `rtl/src/top/sru_patch_feed.sv` | 根面片送入：按突发读根面片表，每 4 个字拼一条记录，送 `s_pid / s_eid / s_flip / s_count / s_p`；`busy / done / err` |
+| `sru/board/patchrec.py` | 根面片记录的打包 / 解包（整数、numpy 向量化），字节序与 `framebuf` / `ddrimage` 一致 |
+| `rtl/tb/shell/tb_ddr_rd_model.sv` | 单字读 DDR 存储模型（512 位、`c_ready` 随机、队列空后 5–40 拍随机延迟、按序、遵守 `r_ready`），两个测试平台共用 |
+| `rtl/tb/shell/tb_rd_adapt.sv` | `rd_adapt_random` 的测试平台：命令源、存储模型、随机反压的上游接收端 |
+| `rtl/tb/top/tb_patch_feed.sv` | 两个 patch_feed 用例的测试平台：`sru_patch_feed` + `sru_rd_adapt` 串起来，逐帧检查 `done` / `busy` / `err` |
+| `tools/rtl/cases_core_io.py` | 3 个用例的向量与期望流 |
+| `tests/test_patchrec.py` | 记录格式手算对照、`pack / unpack` 往返、用例登记与向量自洽 |
+| `tests/test_core_io.py` | 两个 RTL 文件的「没有 `initial` / 没有声明处赋初值」自查与 3 个仿真用例 |
+
+#### 根面片记录
+
+一帧的根面片表放在 A 路 DDR 的 `base` 字地址起，每片 4 个 512 位字（256 字节），
+按提交顺序排：
+
+| 字 | 内容 |
+|---|---|
+| 0 | `[13:0]` 面片号 pid；`[79:16]` 四条边的边号 eid（槽位 s 在 `[16+16s +: 16]`）；`[83:80]` flip；`[95:84]` 四条边的 count（槽位 s 在 `[84+3s +: 3]`）；其余为 0 |
+| 1 | `s_p[511:0]` |
+| 2 | `s_p[1023:512]` |
+| 3 | `s_p[1535:1024]` |
+
+`s_p` 里控制点的排法与 `sru_gbuf_lanes` 的端口 / `tb_gbuf_pipe` 的 `GP_CTRL` 宏相同：
+`p[a][b][c]` 在 `s_p[((a*4+b)*3+c)*32 +: 32]`，是 32 位有符号整数。eid 槽位 0 = u0、
+1 = u1、2 = v0、3 = v1，与 `s_eid` 的端口顺序一致。
+
+字节序：一个 512 位字的 bit 0 在第一个字节的最低位（小端），与
+`sru/core/framebuf.py::pack_frame` 和 `sru/asset/ddrimage.py` 的映像一致——一个字的
+8 个 64 位通道按低到高写出，每个通道 8 字节小端。`patchrec.pack` 直接产出这 256 字节，
+主机可以整块 DMA 到 `base << 6`。
+
+#### 两个单元做了什么
+
+- **`sru_rd_adapt`**：上游命令进一个深度 2 的小队列；当前突发的剩余字数单独计数，发完
+  就地换下一条，所以突发边界不留空拍，连续的单字突发也能每拍一条。每条单字读压一位
+  「是不是这条突发的最后一个字」进 `OUTSTANDING` 深的 FIFO，数据回来按序弹；FIFO 满时
+  停发读命令（`c_valid` 为 0），上游的 `rd_cmd_ready` 只受这个 2 深命令队列限制，不等
+  数据回完。命令输出与数据输出各一级寄存器，`c_valid` 不组合依赖 `c_ready`，
+  `r_ready = 输出寄存器空 || rd_dat_ready`，没有从 `r_valid` 到 `c_valid` 的路径。
+- **`sru_patch_feed`**：`start` 时采样 `cfg_base / cfg_count`。一条命令最多 32 个面片
+  = 128 个字（`rd_cmd_len = 127`），最后一条读剩下的；一条命令一定覆盖整数个面片，
+  所以突发边界也是面片边界。最多提前 2 条命令（上一条的数据还在送就可以发下一条），
+  相邻突发之间不用等读延迟。每 4 个字拼一条记录：字 0 拆 pid / eid / flip / count，
+  字 1–3 依次进 `s_p` 的低 / 中 / 高 512 位。输出只有一级寄存器，下游不收就压住
+  `rd_dat_ready` 反压 DDR 读数据；`s_valid` 是寄存器输出，不组合依赖 `s_ready`。
+  稳态下游一直收时每 4 拍一个面片。`done` 单拍：最后一个面片被下游收下之后；`cfg_count = 0`
+  时在 `start` 的下一拍给出。`err` 在 `rd_dat_last` 早到或缺失时置位并粘滞。
+- **`patchrec`**：`pack(pids, eids, flips, counts, ctrl) -> bytes` 与
+  `unpack(bytes) -> (pids, eids, flips, counts, ctrl)`；入参就是
+  `cases_gbuf_pipe` / `cases_gbuf_stitch` 那套数组：`eids / counts` 是 `(N, 4)`，
+  `ctrl` 是 `(N, 4, 4, 3)`。`unpack` 把 32 位控制点符号扩展到 int64。
+
+运行命令：
+
+```bash
+python -m tools.rtl_sim rd_adapt_random   --seed 1 --bp 50
+python -m tools.rtl_sim patch_feed_teapot --seed 1 --bp 50
+python -m tools.rtl_sim patch_feed_random --seed 1 --bp 50
+python -m pytest tests/test_patchrec.py tests/test_core_io.py -q
+SRU_RTL_SIM=all python -m pytest tests/test_core_io.py -q     # 3 个仿真各一次
+```
+
+实测（2026-11-24，Questa 2024.1，测试平台的存储模型；**仿真，不是板卡实测**）：
+
+3 个用例 × 种子 1 / 7 / 23 × 反压 0 / 50 / 80 共 27 次，全部退出码 0，
+期望数据 / `last` / `s_*` 字段逐条一致。
+
+`rd_adapt_random` 的 `TB_STAT`（每个种子 4567 / 4180 / 3822 个字；`cycles` 从第一条读
+命令握手到最后一个数据握手）：
+
+| 种子 | `words` | bp=0 | bp=50 | bp=80 |
+|---|---|---|---|---|
+| 1 | 4567 | **4601** | 9410 | 23672 |
+| 7 | 4180 | **4196** | 8668 | 21607 |
+| 23 | 3822 | **3831** | 7853 | 19398 |
+
+bp=0 时三组都满足验收线 `cycles ≤ words + 100`（4601 ≤ 4667、4196 ≤ 4280、
+3831 ≤ 3922）。命令数 = 字数（`c_cmds`），没有多发或少发。
+
+`patch_feed_*` 的 `TB_STAT cycles` 是整场拍数，含把存储映像装进测试平台的时间
+（茶壶 8320 字、随机 7032 字），所以下表另列每帧自己的拍数（`TB_FRAME cycles`，
+从 `start` 到 `done`）：
+
+| 用例（种子 1） | 面片数 | 每帧拍数（bp=0 / bp=80） | 整场 `cycles`（bp=0 / bp=50 / bp=80） |
+|---|---|---|---|---|
+| `patch_feed_teapot`（第 1 帧 / 第 2 帧倒序） | 32 / 32 | 158 / 166 与 678 / 672 | 8659 / 8863 / 9685 |
+| `patch_feed_random`（0 / 1 / 31 / 32 / 33 / 100 / 513） | 0 / 1 / 31 / 32 / 33 / 100 / 513 | 2 / 36 / 139 / 172 / 159 / 439 / 2076；bp=80 为 2 / 36 / 759 / 612 / 639 / 2055 / 10319 | 10095 / 12909 / 21494 |
+
+每 4 拍一个面片：513 个面片 2076 拍（4 × 513 = 2052，多出的 24 拍是命令启动、最后
+一个面片的输出寄存器和读延迟）；32 个面片 158–172 拍也是同样的常数开销。bp=80 时
+读数据被反压，拍数随下游 `s_ready` 变长，正常。
+
+种子 7 / 23 的整场拍数与种子 1 同量级（`rd_adapt_random` 见表；`patch_feed_teapot`
+8645–9716、`patch_feed_random` 10054–21494），全部通过。
+
+破坏实验（做完已恢复；都在本分支上跑过）：
+
+| 改动 | 用例 | 结果 |
+|---|---|---|
+| `sru_rd_adapt` 的 last 记到下一个字（`cur_left == 2`） | `rd_adapt_random --seed 1 --bp 50` | 抓到：`rd` 流大量 `last` 不一致，退出码 1 |
+| `sru_rd_adapt` 突发地址不递增（`cur_addr <= cur_addr`） | `rd_adapt_random --seed 1 --bp 50` | 抓到：`rd` 流 `data` 不一致，退出码 1 |
+| `sru_patch_feed` 字 1 与字 3 对调 | `patch_feed_teapot --seed 1 --bp 50` | 抓到：`p_a_b_c` 大量不一致，退出码 1 |
+| `sru_patch_feed` 的 eid 槽位顺序反了 | `patch_feed_teapot --seed 1 --bp 50` | 抓到：`eid0..3` 不一致，退出码 1 |
+| 最后一条突发多 4 个字（`issue_cp = issue_rem + 1`） | `patch_feed_random --seed 1 --bp 0` | 抓到：`TB_ERR frame=1`（`rd_dat_last` 位置不符），退出码 2 |
+| `cfg_count = 0` 时不出 `done` | `patch_feed_random --seed 1 --bp 0` | 抓到：`TB_FRAME_TIMEOUT frame=0 count=0 busy=0 done=0`，退出码 2 |
+
+**已知差距：面片的视图变换与深度分桶排序现在由主机做**（主机按排好的顺序写表），
+计划书已定事项第 35 条要求这些在 FPGA 上；RTL 的 `sru_depth_sort`、`sru_view_xform`
+还没接进整帧通路。`sru_patch_feed` 只按表里的提交顺序送，不重排。
+
+没做到 / 存疑：
+
+- **没有上板，也没有 Quartus 综合、布局布线和时序**（按任务约定不在本分支跑）。
+  最可疑的路径是 `sru_patch_feed` 的 1536 位 `s_p` 组装 / 输出寄存器与 512 位读数据
+  多路选择、`sru_rd_adapt` 的 32 项 last FIFO 与命令队列；资源占用没有数字。
+- **两个单元还没接进 `sru_core`**：`sru_core` 的寄存器块、整帧任务调度还没做，本节的
+  测试平台是 `sru_patch_feed` 直接串 `sru_rd_adapt`；`cfg_base / cfg_count` 以后由核心
+  寄存器块从主机写进来。
+- **主机工具还没有写根面片表的命令**：`board/host/` 现在会把资产映像和帧缓冲 DMA 到
+  DDR，但没有 `patchrec.pack` 的 C 版或调用；表格式只在 Python 与 RTL 仿真里验证。
+- 测试平台的读延迟模型是「队列空后 5–40 拍随机延迟、之后每拍一个字」，不是每条单字读
+  各自独立随机延迟；真实 DDR4 的逐命令延迟分布要用上板的测试核心测（3.5 节）。
+- `sru_patch_feed` 的 `start` 在 `busy` 为 1 时被忽略，没有「重启一帧」的语义；`cfg_base`
+  与 `cfg_count` 不做范围检查，主机要给合法的表地址与面片数。
+- `PATCHES_PER_CMD = 32`、`CMD_AHEAD = 2`、`OUTSTANDING = 32` 只跑过默认值，没有做参数
+  扫描；`sru_rd_adapt` 的在途窗口是固定的，读延迟很大时命令流会停、不会自适应。
+- 513 个面片的随机用例覆盖了最后一条不满 32 个面片的命令，但没覆盖 `cfg_count` 接近
+  16 位上限（65535）的情况。
 
 ## 4. 已知问题与待办
 - **帧率数字只含填充，不含读出与着色（2026-11-24 读代码发现，未实测）。** [hardware-budget](hardware-budget.md) 2.1 节的
