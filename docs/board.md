@@ -104,7 +104,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| `sru_ddr_chan`（外壳，每路 DDR 的两口跨时钟域 + 仲裁） | 未开始 |
+| `sru_ddr_chan`（外壳，每路 DDR 的两口跨时钟域 + 仲裁） | ✅ 2026-11-24：三个 RTL 单元与四个仿真用例完成，4 用例 × 3 种子 × 3 反压全部通过（仿真，不是板卡）；见 3.1 节 |
 | `sru_dma_ddr` 与 DMA 引擎（外壳；引擎复制自实验室 `projects/07_dma`） | 未开始 |
 | 外壳 Quartus 工程（Platform Designer 脚本、引脚、PR 区、时序约束） | 未开始 |
 | 测试核心（测试图案、DDR 部分掩码、DDR 读延迟直方图） | 未开始 |
@@ -155,6 +155,93 @@ powershell -NoProfile -ExecutionPolicy Bypass -File board/host/build.ps1 -Mock  
 `STATUS`、直方图和拍数是按规格造的，不是实测。上板第一次最可能出问题的是 PR 控制器 `0x2000` 的地址译码、
 PR 后 `CORE_STATUS[15:0]` 是否变成 `0x5401`、DDR 64 字节字与 DMA 32 字节对齐的配合，以及块表对 64
 取模的回绕。
+### 3.2 `sru_ddr_chan`：两口跨时钟域 + 仲裁（2026-11-24）
+
+一句话：P 口（150 MHz）和 H 口（250 MHz）各经一对异步 FIFO 进 EMIF 域（266.667 MHz），轮转仲裁成一路
+EMIF 用户口；读数据不能反压，靠每个口在发读命令前预留返回 FIFO 位置做到不丢；复位按口排空、两口互不影响。
+四个仿真用例与全部 36 种种子 / 反压组合通过，**数字来自测试平台的 EMIF 模型，不是板卡实测**。
+
+新增文件：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/src/shell/sru_sync_bits.sv` | 两级同步器（格雷码指针、复位、安静状态） |
+| `rtl/src/shell/sru_afifo.sv` | 格雷码指针异步 FIFO，寄存器阵列存储（`ramstyle = "logic"`），读侧一级输出寄存器 |
+| `rtl/src/shell/sru_ddr_chan.sv` | 本单元：两个命令 FIFO（深 16）、两个返回 FIFO（深 32）、轮转仲裁、顺序 FIFO、读预留、复位排空 |
+| `rtl/tb/shell/tb_ddr_chan.sv` | 三个异步时钟、EMIF 模型、命令源、读数据接收端、复位控制；四个顶层 |
+| `tools/rtl/cases_ddr_chan.py` | 四个用例的向量与 Python 存储模型（按字节掩码合并、未写字的地址图案） |
+| `tests/test_ddr_chan.py` | 存储模型自测、用例登记、向量自洽；仿真测试在 `SRU_RTL_SIM=all` 时跑 |
+
+做法（与第 2.3 节接口约定对应）：
+
+- 命令字 `{write, addr[24:0], wdata[511:0], be[63:0]}` 经深度 16 的 `sru_afifo` 进口时钟域；
+  两个口的读侧轮转仲裁，被选中的命令先进一级输出寄存器，再由寄存器直接驱动 `e_read / e_write / e_addr /
+  e_wdata / e_be`（`e_wdata[575:512] = 0`、`e_be[71:64] = 0`、`e_burst = 1`）。`e_ready` 只进输出寄存器的
+  换条使能和 FIFO 读指针的使能。
+- 读数据不丢：每个口在 EMIF 域记 `inflight`（已发 EMIF、还没写进返回 FIFO 的读）和返回 FIFO 写侧占用
+  `ret_level`（`sru_afifo` 的 `w_level`，含读侧输出寄存器里的字，只会偏大），两者之和小于 RDEPTH 才允许
+  再发这个口的读命令；写命令不受限制。一个口的读被挡住只挡它自己的后续命令，不挡另一个口。
+- 每条发出的读把口号压进一个深 64 的顺序 FIFO；读数据回来先打一拍，再按队头写进对应口的返回 FIFO。
+  读发出 / 返回各打一拍后才进 `inflight` 计数（照硬件实验室 `ddr_port.sv` 的教训）。
+- 复位：`p_rst` 同步进 EMIF 域后停止接收新命令（`p_c_ready` 低），命令 FIFO 里已收下的命令照常执行；
+  返回 FIFO 在 `p_clk` 域被读空，在途的读数据在 EMIF 域被丢弃；全部排空后 `p_quiet = 1`，`p_rst` 落下且
+  quiet 之后才恢复接收，所以不会吐出旧数据。H 口对 `h_rst` 同理。命令 FIFO 写侧的冷复位用 `e_rst`
+  同步到口时钟域后的信号，所以端口复位不会丢已收下的命令。
+
+运行命令：
+
+```bash
+python -m tools.rtl_sim ddr_chan_random --seed 1 --bp 50
+python -m tools.rtl_sim ddr_chan_cross  --seed 1 --bp 50
+python -m tools.rtl_sim ddr_chan_rate   --seed 1 --bp 50
+python -m tools.rtl_sim ddr_chan_reset  --seed 1 --bp 50
+python -m pytest tests/test_ddr_chan.py -q          # 纯 Python；仿真要 SRU_RTL_SIM=all
+```
+
+实测（2026-11-24，Questa 2024.1，测试平台的 EMIF 模型）：
+
+- 四个用例 × 种子 1 / 7 / 23 × 反压 0 / 50 / 80，共 36 次，全部退出码 0，期望读数据逐条一致。
+  `ddr_chan_random` 每口 4000 条命令（约一半读）、`ddr_chan_cross` 两阶段互读、`ddr_chan_reset` 两个口
+  各复位一次（含 33 条被压住不消费的读，返回 FIFO 先填满再复位）。
+- `ddr_chan_rate`：EMIF 一直 ready、读数据一直收、命令源一直 valid。P、H 各自 2000 条写再 2000 条读，
+  两个口的写、读阶段都是 **1999 拍**（从第一条命令握手到最后一条命令握手；验收线 2100）。三种种子相同，
+  因为该用例按要求忽略 `--bp`。
+
+| 种子 | `p_wr_cycles` | `p_rd_cycles` | `h_wr_cycles` | `h_rd_cycles` | `p_rd_lat_min` | `avg` | `max` |
+|---|---|---|---|---|---|---|---|
+| 1 | 1999 | 1999 | 1999 | 1999 | 16 | 19.98 | 20 |
+| 7 | 1999 | 1999 | 1999 | 1999 | 18 | 20.00 | 20 |
+| 23 | 1999 | 1999 | 1999 | 1999 | 13 | 19.99 | 20 |
+
+  读延迟的单位是 `p_clk` 拍（6.667 ns），从读命令在 P 口握手到对应数据在 `p_r_valid` 上握手；最小值随
+  三个时钟的起始相位变。模型的读延迟本身是 8–24 个 `e_clk` 拍（3.75 ns），按序、不重叠；上面的拍数还包含
+  两级同步器和返回 FIFO 的几拍。
+
+破坏实验（做完已恢复；都在 `m5/ddr-chan` 分支上跑过）：
+
+| 改动 | 用例 | 结果 |
+|---|---|---|
+| 读预留判断 `< RDEPTH` 改成 `<= RDEPTH` | `ddr_chan_reset --seed 1 --bp 50` | 抓到：`DDR_CHAN_RET_FULL port=0`，`$fatal`，退出码 2 |
+| 顺序 FIFO 两口对调（`ord_mem <= ~o_port`） | `ddr_chan_random --seed 1 --bp 50` | 抓到：`TB_RATE_TS_EMPTY`（数据送到没有在途读的口），退出码 2 |
+| `e_be` 高 8 位接错（`{8'd1, o_be}`） | `ddr_chan_random --seed 1 --bp 50` | 抓到：第一拍命令 `TB_EMIF_BE_HIGH addr=0000000`，退出码 2 |
+| `p_rst` 时不排空、不过滤返回数据 | `ddr_chan_reset --seed 1 --bp 50` | 抓到：返回 FIFO 停在 32 条、`p_quiet` 不为 1，`TB_RST_TIMEOUT`，退出码 2 |
+| 同步器少一级（`q = sync_s0`） | `ddr_chan_random`、`ddr_chan_reset` | **没抓到**，都 PASS：行为级仿真不建模亚稳态，单级和两级采样结果一样 |
+
+第一条一开始没被抓到：随机用例的 `--bp` 同时压低了命令源和读数据接收端，平均速率相同，返回 FIFO 填不满；
+后来把复位用例的预复位读加到 33 条（32 条压住不消费、第 33 条触发复位，复位延迟 256 拍再拉高）才把返回
+FIFO 填满。这个改动留在用例里，作为读预留的定向压力。
+
+没做到 / 存疑：
+
+- **没有上板，也没有 Quartus 综合、布局布线和时序**（按任务约定不在本分支跑）。EMIF 口由寄存器直驱是照
+  硬件实验室的教训写的，266.667 MHz 下实际能不能收敛要等综合报告；`sru_afifo` 读侧 16:1 组合读 + 2:1
+  地址选择在 266.667 MHz 下的时序也没有实测。
+- 字节掩码只在测试平台的 EMIF 模型里验证。实验室只测过全掩码写，部分掩码（G-buffer 按像素写依赖它）
+  仍要第一次上板专门测（第 2.3 节）。
+- 返回 FIFO 是 512 位 × 32 × 2、命令 FIFO 是 602 位 × 16 × 2 的寄存器阵列，资源占用没有综合数字。
+- `e_rst` 应在配置时和 `p_rst` / `h_rst` 一起拉高：命令 FIFO 写侧的冷复位来自同步后的 `e_rst`；运行中
+  单独拉 `e_rst` 会作废复位窗口里刚收下的命令（它本来就清空 EMIF 域）。
+- `ddr_chan_rate` 的三组 `--bp` 数字相同，因为它按要求忽略反压；其余三个用例的 `--bp` 生效。
 
 ## 4. 已知问题与待办
 
