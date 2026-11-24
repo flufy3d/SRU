@@ -1582,6 +1582,9 @@ def frame_cycles(stats, normal_mode: str = "interp", culled_quad_cost: int = 0):
     被 Hi-Z 剔除的四边形按 `culled_quad_cost` 计（默认 0 = 完全免费；保守建议 2 拍：
     包围盒/深度比较的流水线占用，见 m1_9 结果文档第 2d 节）。
     normal_mode="flat" 时写入按 1 拍/像素（法线取最近角点，不做插值+归一化）。
+
+    这是旧的纸面模型（不含前端属主复制、Hi-Z、多路队列与贴图装载）；按 RTL
+    实测定标的帧时间估算见 `sru.core.cycle_model.estimate`。
     """
     v = int(stats.get("samples", stats.get("vertices", 0)))
     q = int(stats.get("quads", 0)) + int(stats.get("seam_quads", 0))
