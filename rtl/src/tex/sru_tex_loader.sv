@@ -222,11 +222,19 @@ module sru_tex_loader #(
         logic         done;
     } rec_t;
 
-    rec_t        rq_mem [0:DQ-1];
+    // 读写地址不会相同（空的时候不读、满的时候不写），存储器单独一个不带复位的过程，
+    // 综合成块存储器；写数据 / 写使能在下面的组合过程里算（与状态机里的 rq_push_v 同条件）。
+    localparam int RQW = $bits(rec_t);
+    localparam int RQA = $clog2(DQ);
+    (* ramstyle = "no_rw_check" *) logic [RQW-1:0] rq_mem [0:DQ-1];
+    logic [RQW-1:0] rq_rdata_q;
+    rec_t        rq_wdata_c;
+    logic        rq_we_c;
     logic [7:0]  rq_wp, rq_rp;
     logic [8:0]  rq_cnt;
     logic        rq_out_valid;
     rec_t        rq_out_q;
+    assign rq_out_q = rec_t'(rq_rdata_q);
 
     // ---- 面片贴图信息 ----
     logic        i_valid_q;
@@ -372,6 +380,39 @@ module sru_tex_loader #(
     // 收字条件：元数据字随便收；装载记录只要 FIFO 还有地方就收（下游压住不影响 DDR）。
     assign rd_dat_ready = (state_q == ST_RUN) && !df_empty && (head.ct != CT_CONST)
                         && ((head.ct == CT_DIR) || (head.ct == CT_STEP) || !rq_full);
+
+    // 记录 FIFO 的写数据与写使能（组合），存储器的写与读出寄存器（不带复位）。
+    always_comb begin
+        rq_we_c    = 1'b0;
+        rq_wdata_c = '{data: rd_dat_data, kind: head.kind,
+                       word: 7'(head.wbase + beat_q),
+                       last: (beat_q == head.nwords - 7'd1) && head.last_chunk,
+                       done: (beat_q == head.nwords - 7'd1)
+                             && head.last_chunk && head.blk_last};
+        if (!rst && (state_q == ST_RUN) && !df_empty) begin
+            if (head.ct == CT_CONST) begin
+                rq_wdata_c = '{data: 512'(head.cval), kind: head.kind,
+                               word: 7'd0, last: 1'b1, done: head.blk_last};
+                rq_we_c    = !rq_full;
+            end else if (rd_dat_valid && rd_dat_ready) begin
+                if (head.ct == CT_BND) begin
+                    rq_wdata_c = '{data: rd_dat_data, kind: 2'd3,
+                                   word: 7'(beat_q), last: (beat_q == 7'd1),
+                                   done: 1'b0};
+                    rq_we_c    = 1'b1;
+                end else if ((head.ct != CT_DIR) && (head.ct != CT_STEP)) begin
+                    rq_we_c    = 1'b1;
+                end
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rq_we_c)
+            rq_mem[rq_wp[RQA-1:0]] <= RQW'(rq_wdata_c);
+        if (rq_pop)
+            rq_rdata_q <= rq_mem[rq_rp[RQA-1:0]];
+    end
 
     // ---------------------------------------------------------------- 命令生成（组合）
     // 元数据三项的存在标志与「从 meta_idx_q 起第一个要发的」。
@@ -606,7 +647,6 @@ module sru_tex_loader #(
             // -------------------------------------------------- 收数据 / 装载记录 FIFO
             // 输出寄存器：下游收下（ld_take）或空着且 FIFO 有记录时读下一条。
             if (rq_pop) begin
-                rq_out_q     <= rq_mem[rq_rp];
                 rq_out_valid <= 1'b1;
             end else if (ld_take) begin
                 rq_out_valid <= 1'b0;
@@ -679,7 +719,6 @@ module sru_tex_loader #(
             df_cnt <= df_cnt + (push_any ? 4'd1 : 4'd0) - (pop_v ? 4'd1 : 4'd0);
 
             if (rq_push_v) begin
-                rq_mem[rq_wp] <= rq_rec;
                 rq_wp <= (rq_wp == 8'(DQ-1)) ? '0 : rq_wp + 8'd1;
             end
             if (rq_pop) begin
