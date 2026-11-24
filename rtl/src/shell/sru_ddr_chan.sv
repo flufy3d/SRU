@@ -274,8 +274,12 @@ module sru_ddr_chan #(
     // 读的预留：inflight 是寄存的（晚两拍），iss_r 补上上一拍刚发出的读；
     // ret_level 只会偏大。三者之和 < RDEPTH 才允许再发这个口的读。
     always_comb begin
-        reserve[0] = {1'b0, inflight[0]} + {1'b0, iss_r[0]} + {1'b0, ret_level[0]};
-        reserve[1] = {1'b0, inflight[1]} + {1'b0, iss_r[1]} + {1'b0, ret_level[1]};
+        // 输出寄存器里还没被 EMIF 收下的那条读也算上：不算的话连续两拍各装入一条读时，
+        // 第二条看不到第一条，会比 RDEPTH 多放一条。
+        reserve[0] = {1'b0, inflight[0]} + {1'b0, iss_r[0]} + {1'b0, ret_level[0]}
+                     + ((o_valid && !o_write && (o_port == 1'b0)) ? 1'b1 : 1'b0);
+        reserve[1] = {1'b0, inflight[1]} + {1'b0, iss_r[1]} + {1'b0, ret_level[1]}
+                     + ((o_valid && !o_write && (o_port == 1'b1)) ? 1'b1 : 1'b0);
     end
 
     // 轮转仲裁：两个口都有可发的命令时一边一条；一个口的读被预留挡住时
@@ -442,6 +446,13 @@ module sru_ddr_chan #(
             if (ord_push && (ord_cnt == ORC'(ORD))) begin
                 $display("DDR_CHAN_RQ_OVF");
                 $fatal(1);
+            end
+            for (int i = 0; i < 2; i++) begin
+                if (int'(inflight[i]) + int'(iss_r[i]) + int'(ret_level[i])
+                    + ((o_valid && !o_write && (o_port == 1'(i))) ? 1 : 0) > RDEPTH) begin
+                    $display("DDR_CHAN_OVERCOMMIT port=%0d", i);
+                    $fatal(1);
+                end
             end
             if (ret_v && !drop[ret_port] &&
                 !(ret_port ? h_ret_wready : p_ret_wready)) begin
