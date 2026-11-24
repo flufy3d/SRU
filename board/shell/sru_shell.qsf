@@ -438,3 +438,17 @@ set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-
 # set_instance_assignment -name REGION_NAME pr_region -to u_core
 
 # Platform Designer 的 IP（make_qsys.tcl 生成；qsys-script --quartus-project 会把 IP_FILE 行加在下面）
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_clk_100.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_pcie.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_temp.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_pll.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_pr_ip.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_scratch_ram.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_regs_br.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_core_br.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_pcie_clk_br.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_pcie_rst_br.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_clk_50_br.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_clk_sru_br.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_emif_top.ip
+set_global_assignment -name IP_FILE ip/shell_sys/shell_sys_emif_bot.ip
