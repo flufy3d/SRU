@@ -1,7 +1,8 @@
 # 板级工程（外壳、主机工具、上板）
 
-一句话：2026-11-24 开始；外壳与核心的接口已定稿（本文第 2 节），RTL、Quartus 工程还没有，
-主机工具已从硬件实验室复制并加 SRU 命令、只在模拟后端上测过（3.1 节），没有上过板。
+一句话：2026-11-24 开始；外壳与核心的接口已定稿（本文第 2 节），外壳的 DDR 通道、PCIe DMA 桥与 PCIe 端口单元
+（BAR0 寄存器 + 描述符引擎）已在仿真里完成，Quartus 工程还没有；主机工具已从硬件实验室复制并加 SRU 命令、
+只在模拟后端上测过（3.1 节），没有上过板。
 
 相关文档：里程碑见 [计划书](SRU-总体计划书.md)「M6 上板」与已定事项第 36、38、47–50 条；板卡事实见
 [hardware-budget](hardware-budget.md) 第 1 节，来源是硬件实验室仓库 `../MS-FPGA1768-Hardware-Lab`（只读参考，
@@ -105,7 +106,8 @@
 | 部分 | 状态 |
 |---|---|
 | `sru_ddr_chan`（外壳，每路 DDR 的两口跨时钟域 + 仲裁） | ✅ 2026-11-24：三个 RTL 单元与四个仿真用例完成，4 用例 × 3 种子 × 3 反压全部通过（仿真，不是板卡）；见 3.2 节 |
-| `sru_dma_ddr`（外壳，PCIe 硬核两个 DMA 主端口 ↔ 两路 DDR 的 H 口） | 2026-11-24：桥已完成并对拍（4 用例 × 3 种子 × 3 反压全部通过，仿真，不是板卡）；DMA 引擎未做；见 3.3 节 |
+| `sru_dma_ddr`（外壳，PCIe 硬核两个 DMA 主端口 ↔ 两路 DDR 的 H 口） | 2026-11-24：桥已完成并对拍（4 用例 × 3 种子 × 3 反压全部通过，仿真，不是板卡）；已接进 `sru_shell_port`；见 3.3 节 |
+| `sru_shell_port`（外壳，PCIe 硬核 BAR0 + 两个描述符引擎 + 两路 DDR 端口） | ✅ 2026-11-24：BAR0 寄存器、H2D / D2H 描述符引擎、状态记录写回、图案窗口与两路 DDR 接通；10 项测试 × 3 种子通过（仿真，不是板卡）；见 3.4 节 |
 | 外壳 Quartus 工程（Platform Designer 脚本、引脚、PR 区、时序约束） | 未开始 |
 | 测试核心（测试图案、DDR 部分掩码、DDR 读延迟直方图） | 未开始 |
 | `sru_core`（寄存器块、根面片送入、DDR 口适配、流式读出） | 未开始 |
@@ -370,8 +372,159 @@ python -m pytest tests/test_dma_ddr.py -q          # 纯 Python；仿真要 SRU_
 - `dma_ddr_read` 的 1/8 未写区域读是故意覆盖「地址图案」路径；随机用例没有覆盖 2 GiB 边界附近
   的正常突发（只有最后那条跨路检查碰边界）。
 
-## 4. 已知问题与待办
+### 3.4 外壳寄存器（BAR0 `0x0000`–`0x0FFF`）与 `sru_shell_port`（2026-11-24）
 
+一句话：把硬件实验室 `07_dma` 的 DMA 引擎（描述符切分、状态记录、图案发生 / 校验、BAR0 寄存器）搬进 SRU，
+数据端从片上 4 MB RAM 换成 `sru_dma_ddr` 的两路 DDR H 口，FPGA 地址 `addr[32] = 1` 仍是图案窗口、
+`addr[32] = 0` 进 DDR（`addr[31]` 选路）；10 个自检测试 × 种子 1 / 7 / 23 全部通过。
+**数字来自 Questa 2024.1 的行为级仿真，不是板卡实测；也没有跑 Quartus 综合、布局布线和时序。**
+
+新增 / 复制的文件（复制文件头都写了来源仓库、路径、日期 2026-11-24、对方提交 `3c131eb` 和
+「硬件实验室 2026-11-20 板卡实测通过」）：
+
+| 文件 | 内容 | 相对实验室原文的改动 |
+|---|---|---|
+| `rtl/src/shell/sru_dma_pkg.sv` | 常量与图案函数 `pat_dw` / `pat_beat` | 包名 `dma_pkg` → `sru_dma_pkg`；加文件头。其余逐行相同 |
+| `rtl/src/shell/sru_dma_engine.sv` | `sru_dma_dir`（描述符引擎）、`sru_dma_txs_writer`（状态记录） | 模块名加 `sru_` 前缀、包名改 `sru_dma_pkg`；加文件头。其余逐行相同（只差原文 `default_nettype none` 后的一行空行） |
+| `rtl/src/shell/sru_dma_pattern.sv` | `sru_dma_checker`（图案校验器）+ `sru_dma_pattern`（图案读突发源） | 校验器从 `dma_beats.sv` 复制，模块名、包名改；图案发生部分原来内嵌在 `dma_port.sv` 里与 RAM 读延迟对齐，这里去掉 RAM 延迟和 RAM / 图案二选一，包成 `start` / `burstcount` 驱动的突发源。加文件头 |
+| `rtl/src/shell/sru_shell_port.sv` | BAR0 寄存器、两个引擎、TXS 写回、写方向分路、读方向按命令顺序合并、`sru_dma_ddr` 例化 | 以 `dma_port.sv` 为底改写（去 RAM、地址表、寄存器表、状态输入 / 输出、块表挪到 0x800），见文件头 |
+| `rtl/tb/shell/tb_shell_port.sv` | 硬核模型（readyLatency 3 描述符口、6 深 FIFO、乱序读 DMA、流水写 DMA、随机 TX 从端口、稀疏主机内存 + 64 个分散 4 MB 块）+ 两路 H 口存储模型 + 10 个自检测试 | 以实验室 `sim/tb_dma.sv` 为底改写，见文件头；随机数改成按 `+seed` 播种的 xorshift，三个种子可复现 |
+| `tools/rtl/cases_shell_port.py` | 11 个仿真用例（`shell_port_all` + 10 个单项） | 新写；自检式平台不导出向量，入口只看 `TB_DONE` 与退出码 |
+| `tests/test_shell_port.py` | 用例登记、复制文件头、顶层存在性；`SRU_RTL_SIM=all` 时跑一次 `shell_port_all` | 新写 |
+
+BAR0 寄存器表（字节偏移；32 位；未列出的地址读 0、写忽略）：
+
+| 偏移 | 名称 | 读写 | 说明 |
+|---|---|---|---|
+| `0x000` | `SHELL_ID` | RO | `0x53525501`（参数，默认此值） |
+| `0x004` | `CAPS` | RO | `0x00000015`（位 0 DDR4、位 2 PR、位 4 DMA；参数，默认此值） |
+| `0x008` | `CAPS2` | RO | `0` |
+| `0x00C` | `PORT_INDEX` | RO | `0`（参数，默认 0） |
+| `0x010` | `SCRATCH` | RW | 复位 0 |
+| `0x030` | `COUNTER` | RO | 核心时钟周期计数 `[31:0]` |
+| `0x040` | `ID` | RO | `0x50434945`（Windows 驱动检查） |
+| `0x050` | `TEMP` | RO | 输入 `temp_word` |
+| `0x060` | `VERSION` | RO | `0x53520001` |
+| `0x064` | `CLK_HZ` | RO | `250000000` |
+| `0x068` | `RAM_BYTES` | RO | `0`（片上 4 MB RAM 已去掉） |
+| `0x06C` | `CHUNK_SHIFT` | RO | `22`（4 MB 块） |
+| `0x070` | `CHUNK_COUNT` | RO | `64` |
+| `0x074` | `TIME_LO` | RO | 周期计数 `[31:0]`；读它同时锁存 `TIME_HI` |
+| `0x078` | `TIME_HI` | RO | `[63:32]`，由 `TIME_LO` 读锁存 |
+| `0x080` | `CTRL` | WO | `[0]` 启动 H2D、`[1]` 启动 D2H（同一次写 = 同时启动）、`[4]` 中止两个方向、`[8]` 清校验器（H2D 启动也清） |
+| `0x084` | `STATUS` | RO | `[0]` H2D busy、`[1]` D2H busy、`[2]`/`[3]` done、`[4]`/`[5]` aborted |
+| `0x088` | `PAT_SEED` | RW | 图案种子，复位 0 |
+| `0x08C` | `PAT_BASE_HI` | RO | `1`（图案窗口 `0x1_0000_0000`） |
+| `0x100` | H2D 块 | | 偏移见下面的方向块表 |
+| `0x180` | D2H 块 | | 同上 |
+| `0x200` | 校验器 `ERR_COUNT` | RO | 坏 dword 数（饱和） |
+| `0x204` / `0x208` | `ERR_ADDR` LO / HI | RO | 第一个坏 dword 的字节地址 |
+| `0x20C` | `ERR_EXP` | RO | 期望值 |
+| `0x210` | `ERR_GOT` | RO | 实际值 |
+| `0x214` / `0x218` | `BEATS` LO / HI | RO | 校验过的 256 位拍数 |
+| `0x300` | `DDR_STATUS` | RO | 输入 `ddr_status` |
+| `0x304` | `CORE_STATUS` | RO | 输入 `core_status` |
+| `0x308` | `CORE_CTRL` | RW | 输出 `core_ctrl`，复位 0 |
+| `0x310` | `DMA_WR_WORDS` | RO | `sru_dma_ddr` 的 `st_wr_words`（发给 DDR 的写命令数） |
+| `0x314` | `DMA_RD_WORDS` | RO | `st_rd_words`（发给 DDR 的读命令数） |
+| `0x318` | `DMA_ERR` | RO | 位 0 = `err_cross`（粘滞，复位清零） |
+| `0x800 + 8*i` | 主机内存块表第 i 项（0–63） | WO | 先写低 32 位（`+0`），写高 32 位（`+4`）时提交；原来在 `0x1000` |
+
+方向块（H2D `0x100`、D2H `0x180`，块内偏移）：
+
+| 偏移 | 名称 | 读写 | 说明 |
+|---|---|---|---|
+| `+0x00` / `+0x04` | `FPGA_LO` / `FPGA_HI` | RW | FPGA（Avalon）起始地址 |
+| `+0x08` | `LENGTH` | RW | 每遍字节数，32 的倍数 |
+| `+0x0C` | `CHUNK0` | RW | `[5:0]` 第一个块表项；第 `off` 字节在块 `(CHUNK0 + off / 4 MB) mod 64` |
+| `+0x10` | `DESC_SHIFT` | RW | log2 描述符字节数，8–19（复位 19 = 512 KB） |
+| `+0x14` | `LOOPS` | RW | `[15:0]` 遍数（复位 1） |
+| `+0x18` | `MAX_OUT` | RW | `[7:0]` 在途描述符 1–64（复位 64） |
+| `+0x1C` | `SEQ` | RW | 写进状态记录 DW0 |
+| `+0x20` / `+0x24` | `STAT_LO` / `STAT_HI` | RW | 16 字节状态记录的主机总线地址（0 = 不写） |
+| `+0x40` / `+0x44` / `+0x48` | `DESC_ISSUED` / `DESC_DONE` / `DESC_ERR` | RO | 描述符计数 |
+| `+0x4C` | `STATE` | RO | `[0]` busy、`[1]` done、`[2]` aborted |
+| `+0x50` … `+0x7C` | `T_FIRST`、`T_LAST`、`D_FIRST`、`D_LAST`、`BEATS`、`CYCLES` | RO | 各 64 位（LO、HI） |
+
+做法：
+
+- **写方向**（`rdm_*` → DDR 或图案）：硬核只在突发的第一拍给地址与 `burstcount`，本单元自己记住
+  起始地址和拍数，逐拍按 `addr[32]` 分路。`addr[32] = 1` 的拍送 `sru_dma_checker`，永不落 DDR；
+  `addr[32] = 0` 的拍送 `sru_dma_ddr`，并且每个连续段按 sru_dma_ddr 的一个独立突发发
+  （`burstcount` = 这一段剩下的拍数）。同一个硬核突发跨 `addr[32]` 时会被拆开，当前主机工具不会产生
+  这种突发，也没有专项用例。
+- **读方向**（`wrm_*` → 图案或 DDR → 硬核）：一个读突发整个落在一侧（主机工具保证），两个来源
+  按突发串行：上一串的 `readdatavalid` 全部送完才接受下一串，所以图案与 DDR 交替时也不会串数据。
+  图案串由 `sru_dma_pattern` 按地址即时产生；DDR 串交给 `sru_dma_ddr`，它按记账 FIFO 保证 A/B
+  两路以及多条读命令的返回顺序。
+- **块表**：`0x800`–`0x9FF`，写低 32 位暂存、写高 32 位提交并同时打进两个引擎的 64 项表。
+- **去掉的部分**：`dma_ram`、RAM 读延迟对齐、`dma_wr_beats` / `dma_rd_beats` 的 RAM 数据通路；
+  `RAM_BYTES` 读 0。描述符引擎、TXS 状态写回、图案校验器的逻辑没有改。
+
+运行命令：
+
+```bash
+python -m tools.rtl_sim shell_port_all        --seed 1 --bp 50
+python -m tools.rtl_sim shell_port_h2d_a      --seed 1 --bp 50
+python -m tools.rtl_sim shell_port_contract   --seed 1 --bp 50
+python -m pytest tests/test_shell_port.py -q                    # 纯 Python；仿真要 SRU_RTL_SIM=all
+SRU_RTL_SIM=all python -m pytest tests/test_shell_port.py -q    # 额外跑一次 shell_port_all
+```
+
+`shell_port_<名字>` 只跑一项：`contract`、`h2d_a`、`ddr_loop`、`chunk_wrap`、`unaligned`、
+`pattern`、`alt_read`、`simult`、`status`、`abort`；`shell_port_all` 跑全部 10 项。
+
+实测（2026-11-24，Questa 2024.1，行为级模型；**仿真，不是板卡实测**）：
+
+10 项 × 种子 1 / 7 / 23（`shell_port_all` 各跑一次，bp = 50）全部通过，退出码 0。表里是该测试
+自己的核心时钟拍数（`total_cycle` 在每项开始前取差，不含项间复位 / 块表重写）：
+
+| 测试 | 内容 | 种子 1 | 种子 7 | 种子 23 |
+|---|---|---|---|---|
+| `contract` | 契约寄存器、`CORE_CTRL` 读写、块表写入生效、`DMA_ERR` 复位 0 | 121 | 121 | 121 |
+| `h2d_ddr_a` | H2D 到 A 路 64 KB，4 KB 描述符、3 个在途；A 存储逐字节一致、范围外未写 | 2796 | 2796 | 2796 |
+| `ddr_loopback_b` | H2D 到 B 路 64 KB，再 D2H 回主机另一段；逐字节相同 | 14330 | 14330 | 14330 |
+| `chunk_wrap` | 4 MB + 64 KB，从块 63 开始回绕到块 0，目标是 DDR | 166543 | 166793 | 166543 |
+| `unaligned` | 起始地址与长度都是 32 的奇数倍（96 字节），首尾半字只改该改的 32 字节 | 293 | 293 | 293 |
+| `pattern` | 图案 H2D 校验、改一个 dword 后的计数 / 地址 / 期望 / 实际、D2H 图案 | 7893 | 7893 | 7893 |
+| `alt_read` | 图案 D2H 与 DDR D2H 前后紧接；再直接发 4 条图案 / DDR 交替读突发 | 1451 | 1481 | 1489 |
+| `simultaneous` | 一次 `CTRL = 0x3` 同时启动 H2D（A）与 D2H（B） | 13868 | 14368 | 13868 |
+| `status_record` | 状态记录 DW0–DW3；`STAT = 0` 时不写记录、TXS 不动 | 1009 | 997 | 1000 |
+| `abort` | `CTRL[4]` 中止后状态正确、排空后新传输完成、`DMA_ERR` 跨路置位并粘滞 | 83294 | 83815 | 83391 |
+
+整场拍数（含项间复位 / 块表重写）：种子 1 = 297 335，种子 7 = 298 624，种子 23 = 297 461。
+单项用例在种子 1 下也各跑过一次，10 次全部退出码 0。另外 `shell_port_all --seed 1 --bp 80`
+（更强的随机反压）也通过，10 项整场 620 971 拍。
+
+破坏实验（做完已恢复；都在本分支上跑过）：
+
+| 改动 | 用例 | 结果 |
+|---|---|---|
+| 写方向窗口判断取反（`iw_pattern = ~iw_cur33[32]`） | `shell_port_h2d_a --seed 1 --bp 50` | 抓到：`[h2d_ddr_a] H2D DDR A: 1024 / 1024 words differ`、`written words 0`、`DMA_WR_WORDS 0`，退出码 2 |
+| 块表偏移仍按 `0x1000`（译码改到 0x400，测试仍写 0x800） | `shell_port_h2d_a --seed 1 --bp 50` | 抓到：`1024 / 1024 words differ`（块表没写进去），退出码 2 |
+| A / B 两路在 `sru_dma_ddr` 例化处对调 | `shell_port_ddr_loop --seed 1 --bp 50` | 抓到：`[ddr_loopback_b] H2D DDR B: 1024 / 1024 words differ`，退出码 2 |
+| 图案 / DDR 读数据二选一弄反 | `shell_port_alt_read --seed 1 --bp 50` | 抓到：DDR D2H 1024 / 1024 dword 不一致、图案 D2H 64 个字不一致、手动交替读 16 拍全错，退出码 2 |
+| `DMA_ERR` 不粘滞（`err_cross <= accept_beat && in_cross`） | `shell_port_abort --seed 1 --bp 50` | 抓到：三条 `DMA_ERR` 检查全失败（跨路后读 0、再读仍 0），退出码 2 |
+
+没做到 / 存疑：
+
+- **没有上板，也没有 Quartus 综合、布局布线和时序**（按任务约定不在本分支跑）。250 MHz 下最可疑的
+  路径是写方向连续段扫描（15 次 33 位加法）、读方向图案 / DDR 二选一和 BAR0 的读多路选择；
+  两个引擎各带 64 × 64 位的块表寄存器，资源占用没有数字。
+- **读方向按突发串行**：图案与 DDR 交替的突发顺序正确，但一条传输里每隔一个突发就换来源时，
+  `sru_dma_ddr` 的读命令流水会被上一串的返回数据挡住，吞吐会下降；当前主机工具不产生这种传输，
+  也没有吞吐用例。
+- **写突发跨 `addr[32]`** 会被拆成两段，没有专项用例覆盖；正常主机工具不会产生。
+- **部分字节掩码**只在 `sru_dma_ddr` 的 H 口模型里验证过（另有它的用例）；外壳这层只测了
+  高半 / 低半 / 全字三种掩码，随机逐字节掩码没有专项用例。
+- **`DMA_ERR` 只测了写方向的跨路突发**；读方向的 `rb_cross` 只由 `sru_dma_ddr` 自己的用例覆盖，
+  本外壳的 10 项测试没有单独制造读跨路。
+- 图案窗口的读数据由 `sru_dma_pattern` 直接产生，没有 RAM 延迟对齐；上板后它与 `sru_dma_ddr`
+  读返回的实际延迟差多少没有测，串行化保证顺序但不保证两个来源的吞吐相同。
+- 实验室的主机工具（`board/host/`）还没有按这张表改动块表偏移（配置里已是 `0x800`）并上板跑；
+  本单元的测试平台是自检式的，不经过主机工具。
+
+## 4. 已知问题与待办
 - **帧率数字只含填充，不含读出与着色（2026-11-24 读代码发现，未实测）。** [hardware-budget](hardware-budget.md) 2.1 节的
   4 路帧拍数（胸像 2 957 204 等）是「放行输入到通路空闲」的拍数。之后还要读出 G-buffer、着色、写帧：
   - `sru_gbuf_lanes` 的读出是每像素一次 DDR 读、一次只有一个请求在途（`sru_zbuf_split` 的随机读口）。仿真里 DDR 模型的读延迟只有 1–8 拍；
