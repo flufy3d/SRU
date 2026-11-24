@@ -23,26 +23,26 @@
 // 二、面片门与装载
 //
 //   只有与已装载面片号相同的片段才进流水。来一个不同面片号（或 frame_start
-//   之后的第一个片段）时门立即关上：不再收片段，等流水里已收的片段全部出去
-//   （用「已收未出」计数器判断，最多 16 个），再向 sru_tex_loader 发一个
-//   want_color = 1（不要位移、不要 alpha、因此也不要边界记录）的请求。
-//   收到 done（信息记录的 i_done 或最后一条装载记录的 ld_done）后开门。
-//   同一片第二次到达（中间隔了别的片）会重新装载；frame_start 之后的第一片
-//   即使与上一帧最后一片同号也重新装载。
+//   之后的第一个片段）时门立即关上：不再收片段，**同时**向 sru_tex_loader 发一个
+//   want_color = 1（不要位移、不要 alpha、因此也不要边界记录）的请求，让装载单元
+//   在流水排空（「已收未出」计数器到 0，最多 16 个）的同时去读 DDR。信息记录与
+//   颜色块仍要等排空之后才收：i_ready / ld_ready 在 out_q != 0 时为 0，装载单元
+//   被反压住、不丢字；采样存储器只在握手那一拍写。收到 done（信息记录的 i_done 或
+//   最后一条装载记录的 ld_done）后开门。同一片第二次到达（中间隔了别的片）会重新
+//   装载；frame_start 之后的第一片即使与上一帧最后一片同号也重新装载。
 //
 //   kind = 2 的装载记录写入采样单元的贴图块缓冲；信息记录里的 color_lvl 是
 //   这一片的**有效等级**（常数块记 0），存下来给整片的采样用。常数颜色块由
 //   装载单元合成一条 word = 0、last = 1 的记录（低 16 位是常数值），采样单元
 //   在等级 0 下四个抽头落在同一个纹素，混合恰好还原它，所以不需要另走一条路。
 //
-//   换片的固定开销（DDR 回数据的等待另计）：
-//     门关上后等流水排空          0..16 拍（已收未出的片段数）
-//     检测换片 + 请求握手         1..2 拍
-//     装载单元目录命中            4 拍（PREP、INFO、块开始、块结束）
-//     装载单元目录不命中          6 拍（多 2 拍读目录字）
-//     常数块                      +1 拍（ST_CONST）
-//   上面是不含 DDR 回数据等待的固定拍数；颜色块每个字还要等 DDR（测试平台的
-//   读口模型每字之间另有随机空拍）。
+//   换片这一段的分法（与 tb_gbuf_prof 的 prof_color 四档一致）：
+//     请求握手                   1 拍（换片那一拍就发，不等排空）
+//     等流水排空                 0..16 拍（已收未出的片段数；装载同时进行）
+//     等 DDR / 装载单元固定开销 目录字 + 块命令的往返，颜色块每个字等 DDR
+//     收记录                     信息记录 + 颜色块的字，1 拍一条（DDR 供得上时）
+//   排空与装载重叠，所以排空那 0..16 拍只付一次；装载单元记录 FIFO 在排空期间
+//   先把颜色块收下，下游不用把 DDR 数据口压住。
 //
 // 三、旁路
 //
@@ -111,15 +111,13 @@ module sru_frag_color #(
 
     // ---------------------------------------------------------------- 门与流水
     localparam logic [1:0] ST_RUN   = 2'd0;     // 收片段
-    localparam logic [1:0] ST_DRAIN = 2'd1;     // 等流水排空
-    localparam logic [1:0] ST_REQ   = 2'd2;     // 装载请求握手
-    localparam logic [1:0] ST_LOAD  = 2'd3;     // 收信息与颜色块
+    localparam logic [1:0] ST_REQ   = 2'd1;     // 装载请求握手（换片那一拍就发）
+    localparam logic [1:0] ST_LOAD  = 2'd2;     // 等排空、收信息与颜色块
 
     logic [1:0]  state_q;
     logic        loaded_q;                      // cur_pid_q 这一片已装好
     logic [13:0] cur_pid_q;                     // 已装载（或正在装载）的面片号
     logic [13:0] want_pid_q;                    // 这次要装载的面片号
-    logic        ld_busy_q;                     // 装载请求进行中
     logic        stale_q;                       // 装载中来了 frame_start
     logic [15:0] st_loads_q;
     logic [31:0] st_wait_q;
@@ -301,14 +299,16 @@ module sru_frag_color #(
     assign out_dec = smp_m_valid && m_ready;
 
     // ---------------------------------------------------------------- 装载握手
+    // 请求在换片那一拍发出（不等排空）；记录只在流水排空（out_q == 0）之后才收。
     assign ldr_s_valid  = (state_q == ST_REQ);
     assign ldr_s_patch  = want_pid_q;
 
-    assign ldr_i_ready  = (state_q == ST_LOAD);
-    assign ldr_ld_ready = (state_q == ST_LOAD);
+    wire logic load_open = (state_q == ST_LOAD) && (out_q == 5'd0);
+    assign ldr_i_ready  = load_open;
+    assign ldr_ld_ready = load_open;
 
-    // 只要颜色块：kind = 2 的装载记录进采样缓冲。
-    assign smp_ld_valid = (state_q == ST_LOAD) && ldr_ld_valid && (ldr_ld_kind == 2'd2);
+    // 只要颜色块：kind = 2 的装载记录进采样缓冲。写使能跟「这一拍真的收下了」走。
+    assign smp_ld_valid = load_open && ldr_ld_valid && (ldr_ld_kind == 2'd2);
     assign smp_ld_word  = ldr_ld_word;
     assign smp_ld_data  = ldr_ld_data;
 
@@ -332,7 +332,6 @@ module sru_frag_color #(
             loaded_q   <= 1'b0;
             cur_pid_q  <= 14'd0;
             want_pid_q <= 14'd0;
-            ld_busy_q  <= 1'b0;
             stale_q    <= 1'b0;
             st_loads_q <= 16'd0;
             st_wait_q  <= 32'd0;
@@ -363,32 +362,24 @@ module sru_frag_color #(
             case (state_q)
                 ST_RUN: begin
                     if (s_valid && cfg_color_en && !gate_same) begin
+                        // 换片：门关上，请求立刻发出；记录等排空之后才收。
                         want_pid_q <= s_pid;
-                        state_q    <= ST_DRAIN;
-                    end
-                end
-
-                ST_DRAIN: begin
-                    if (frame_start) begin
-                        // 帧边界：丢弃这次还没发出的请求，回空闲等新片段。
-                        state_q <= ST_RUN;
-                    end else if ((out_q == 5'd0) && !ld_busy_q && !ldr_busy) begin
-                        state_q <= ST_REQ;
+                        state_q    <= ST_REQ;
                     end
                 end
 
                 ST_REQ: begin
                     if (frame_start) begin
+                        // 帧边界：丢弃这次还没发出的请求，回空闲等新片段。
                         state_q <= ST_RUN;
                     end else if (ldr_s_ready) begin
-                        ld_busy_q <= 1'b1;
                         if (st_loads_q != 16'hFFFF)
                             st_loads_q <= st_loads_q + 16'd1;
                         state_q <= ST_LOAD;
                     end
                 end
 
-                // ST_LOAD
+                // ST_LOAD：等 out_q 排空（load_open）后收记录。
                 default: begin
                     if (ldr_i_valid && ldr_i_ready)
                         lvl_q <= ldr_i_color_lvl;
@@ -396,7 +387,6 @@ module sru_frag_color #(
                         cur_pid_q <= want_pid_q;
                         loaded_q  <= !stale_q && !frame_start;
                         stale_q   <= 1'b0;
-                        ld_busy_q <= 1'b0;
                         state_q   <= ST_RUN;
                     end
                 end

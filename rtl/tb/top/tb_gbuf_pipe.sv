@@ -539,9 +539,19 @@ module tb_gbuf_pipe #(
     // 单路没有路间 FIFO（`ln_lq_full` 恒 0），_lane 的输入口就是填充路的入口。
     logic [15:0] prof_color_loads [1];
     logic [31:0] prof_color_wait  [1];
+    logic [1:0]  prof_ct_state [1];
+    logic        prof_ct_out_pending [1];
+    logic        prof_ct_i_fire [1];
+    logic        prof_ct_ld_fire [1];
 
     assign prof_color_loads[0] = st_color_loads;
     assign prof_color_wait[0]  = st_color_wait;
+    assign prof_ct_state[0]       = dut.u_lane.u_color.state_q;
+    assign prof_ct_out_pending[0] = (dut.u_lane.u_color.out_q != 5'd0);
+    assign prof_ct_i_fire[0]      = dut.u_lane.u_color.ldr_i_valid
+                                  && dut.u_lane.u_color.ldr_i_ready;
+    assign prof_ct_ld_fire[0]     = dut.u_lane.u_color.ldr_ld_valid
+                                  && dut.u_lane.u_color.ldr_ld_ready;
 
     tb_gbuf_prof #(.LANES(1), .NM(2)) u_prof (
         .clk           (clk),
@@ -572,13 +582,16 @@ module tb_gbuf_pipe #(
         .ow_edge       (st_owner_edge),
         .ow_corner     (st_owner_corner),
         .vd_state      (dut.u_front.u_vdisp.state_q),
+        .vd_out_pending(dut.u_front.u_vdisp.out_q != 6'd0),
+        .vd_i_fire     (dut.u_front.u_vdisp.ldr_i_valid
+                        && dut.u_front.u_vdisp.ldr_i_ready),
+        .vd_ld_fire    (dut.u_front.u_vdisp.ldr_ld_valid
+                        && dut.u_front.u_vdisp.ldr_ld_ready),
         .vd_s_valid    (dut.u_front.jr_valid),
         .vd_s_ready    (dut.u_front.vdi_ready),
         .vd_loads      (dut.u_front.u_vdisp.st_loads),
-        .ldr_state     (dut.u_front.u_vdisp.u_loader.state_q),
         .ldr_cmd_valid (dut.u_front.u_vdisp.u_loader.rd_cmd_valid),
         .ldr_cmd_ready (dut.u_front.u_vdisp.u_loader.rd_cmd_ready),
-        .ldr_dat_valid (dut.u_front.u_vdisp.u_loader.rd_dat_valid),
         .st_state      (dut.u_stitch.t_state),
         .st_cap_take   (dut.u_stitch.cap_take),
         .st_cap_rec    (dut.u_stitch.cap_m_rec),
@@ -590,6 +603,10 @@ module tb_gbuf_pipe #(
         .ln_lq_full    (1'b0),
         .ln_color_loads(prof_color_loads),
         .ln_color_wait (prof_color_wait),
+        .ct_state      (prof_ct_state),
+        .ct_out_pending(prof_ct_out_pending),
+        .ct_i_fire     (prof_ct_i_fire),
+        .ct_ld_fire    (prof_ct_ld_fire),
         .dp_valid      (dut.hz_m_valid),
         .dp_ready      (dut.hz_m_ready),
         .hz_s_valid    (dut.hz_s_valid),

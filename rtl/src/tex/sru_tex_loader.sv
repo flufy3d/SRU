@@ -22,67 +22,72 @@
 //   贴图块：从目录里的字偏移（相对 cfg_tex_base）开始，行优先、每块从字边界开始。
 //     位移 / alpha 每字 64 个 8 位纹素，颜色每字 32 个 RGB565（每纹素 2 字节）。
 //
-// 二、请求与缓存
+// 二、命令连发与请求
 //
-//   一次处理一个请求（s_ready 只在空闲时为高）。目录字与步长字各缓存一个字
-//   （字地址 + 512 位数据）：这次要的字地址与缓存相同就不发读命令；frame_start
-//   单拍把两个缓存置无效。步长只在 s_want_disp 为真时读；不要位移时不读，信息
-//   里的步长字段给 0。边界记录不缓存：要位移的请求每片都读两个字，地址由
-//   cfg_bnd_base 加片号的移位得到（没有乘法器）。常数块的目录字段当值字段用时，
-//   低 8 / 16 位就是常数值。
+//   一次处理一个请求（s_ready 只在空闲时为高）。面片号一定就按
+//   「目录 → 步长 → 边界记录 → 位移块 → 颜色块 → alpha 块」的顺序把命令连着发：
+//   - 目录字（地址只取决于面片号）不命中才发，步长字（只在要位移时读）不命中才发，
+//     边界记录（要位移时每片都读，不缓存）的地址也只取决于面片号；这三条不等数据
+//     回来就一条接一条发。
+//   - 贴图块的地址 / 字数 / 等级都在目录字里：目录字一回来就发块命令，不等边界记录
+//     的数据收完。一块超过 64 字（等级 6 的颜色块 128 字）分两条命令，第二条紧跟着
+//     第一条发。
+//   读命令的总数与顺序与 LoaderModel 的 cmds 完全相同（这是「命令集合不变」的依据）；
+//   发出的时刻提前了，命令延迟与数据搬移互相重叠。
 //
-// 三、面片贴图信息（一条记录，先于这一片的任何装载记录被收下）
+// 三、在途命令的上限与描述符 FIFO
+//
+//   每个已发出的命令压一条 21 位描述符进一个深度 8 的 FIFO（类型：目录 / 步长 /
+//   边界记录 / 贴图块 / 常数合成的记录；字数；块内起始字号；是否块的最后一段；
+//   是否本次请求的最后一块；常数记录的值）。数据按命令顺序回来，FIFO 头就是当前
+//   正在收数据的命令，据此决定每个字怎么处理、装载记录的 kind / word / last / done。
+//   - 一个请求最多 7 条命令 / 记录（目录、步长、边界记录、位移块、颜色块两段、
+//     alpha 块），FIFO 深度 8 覆盖最坏情况，所以「在途命令数 ≤ 8」；常数块只占
+//     描述符、不发 DDR 命令。一个请求处理完才收下一个，不会有跨请求的积压。
+//   - 装载记录进一个深度 DQ（默认 128）的记录 FIFO：写侧只看 FIFO 满不满，与下游
+//     ld_ready 无关。下游在等排空时把 ld_ready 拉低，这一片的字仍然可以收完，不会
+//     占住 sru_rd_arb 的数据通道、挡住别的装载单元（多路时前端与各路颜色共用读口）。
+//     深度按一次请求最多的记录数定：颜色块最大 128 字（等级 6），位移级是 2 个边界
+//     记录字 + 最多 64 字位移块 = 66。信息记录不进这块 FIFO，ld_valid 与 info_ack
+//     相与，保证信息记录先于这一片的任何装载记录交出去。
+//   常数块不读 DDR，合成一条 word = 0、last = 1 的记录：最低一个纹素是常数值
+//   （位移取偏移字段低 8 位、颜色取低 16 位、alpha 恒 255），其余位 0。
+//
+// 四、面片贴图信息（一条记录，先于这一片的任何装载记录被收下）
 //
 //   disp_lvl / color_lvl / alpha_lvl 是**有效等级**：各自的块是常数时记 0，
 //   非常数块照目录里的等级。颜色与 alpha 共用目录里的颜色等级字段，但两个
 //   常数标志独立，所以「颜色常数、alpha 非常数」和「颜色非常数、alpha 常数」
 //   两种片里 color_lvl 与 alpha_lvl 不同。alpha 块的字数按 alpha_lvl 算
-//   （数据按目录里的颜色等级排）。
-//   step_q16 是 32 位有符号的原值；不请求位移时是 0。
+//   （数据按目录里的颜色等级排）。step_q16 是 32 位有符号的原值；不请求位移时是 0。
+//   要位移时信息记录一定在边界记录之前交出去（装载记录被 info_ack 挡住），
+//   下游不用另接一条 done 脉冲：请求结束标记随最后一条装载记录或信息记录带出。
 //
-// 四、贴图块与装载记录
+// 五、状态机与拍数
 //
-//   块顺序固定为 [位移][颜色][alpha]，只输出被请求的那些。请求位移时先读这一片
-//   的边界记录（两个字），再输出 [边界记录 0][边界记录 1][位移][颜色][alpha]：
-//   两条给定序记录 kind = 3、word = 0 / 1、last 在第二条为 1、done 恒 0（请求的
-//   done 仍随最后一条贴图块记录带出）。非常数块读
-//   n = ceil(L*L*每纹素字节数 / 64) 个字，一条命令最多 64 字（等级 6 的颜色块
-//   128 字，分两条），每个字原样输出一条装载记录。常数块不读 DDR，合成一条
-//   word = 0、last = 1、done 随请求的记录：最低一个纹素是常数值（位移取偏移
-//   字段低 8 位、颜色取低 16 位、alpha 恒 255），其余位 0。
-//   ld_kind：0 位移、1 alpha、2 颜色、3 边界记录（前三个与 sru_tex_sample 的
-//   KIND 相同）。
-//   ld_word：块内字号（位移 / alpha 0..63，颜色 0..127，边界记录 0..1）。
-//
-//   请求结束标记用 i_done / ld_done 两位：随最后一条装载记录带出；没有任何块
-//   要读时随信息记录带出（i_done = 1）。这样下游不用另接一条 done 脉冲。
-//
-// 五、状态机（11 个状态）与拍数
-//
-//   IDLE →（缓存都不命中）META_CMD → META_DAT →（还要读步长）META_CMD →
-//   META_DAT → PREP → INFO →（要位移）BND_CMD → BND_DAT ×2 → NEXT →
-//   {CONST | BLK_CMD → BLK_DAT} → NEXT → …
-//   META_CMD 是目录 / 步长命令握手，META_DAT 是收那一个字；PREP 把信息记录
-//   装进寄存器；INFO 等信息被收下；BND_CMD 是边界记录命令握手，BND_DAT 收两个
-//   字（各输出一条装载记录，ld_ready 为 0 时停住，不丢字）；CONST 输出合成的
-//   常数记录；BLK_CMD 发当前命令（每条命令最多 64 字），BLK_DAT 收字并逐条输出
-//   装载记录；NEXT 选下一块或回 IDLE（从边界记录进来时启动的是 blk_sel_q 本身，
-//   不是它的下一块）。
-//   固定开销（不含 DDR 回数据的等待）：目录命中、不要步长时 2 拍（PREP、INFO）；
-//   每读一个目录 / 步长字加 2 拍（命令握手 + 数据握手）；要位移时边界记录再加
-//   1 拍命令握手 + 2 拍收字 + 1 拍 NEXT（收字与装载记录握手重叠，反压时停住）；
-//   每块开始 / 结束各 1 拍（INFO 握手后进 BLK_CMD 或 CONST，块结束后进 NEXT）；
-//   贴图块的连续字在 BLK_DAT 里一拍一个（受 DDR 数据通道和 ld_ready 反压）。
-//   frame_start 在 IDLE 采样（帧与帧之间给）；请求处理中来的 frame_start 忽略。
+//   状态只有 IDLE / RUN 两个，命令生成与收数据在 RUN 里同时进行：
+//   - 命令生成：元数据三项按存在与否依次发（1 拍一条，不空拍），发完等 dir_ok
+//     （目录命中时请求那一拍就算好了），再按块顺序发块命令 / 常数描述符，1 拍一条。
+//   - 收数据：按描述符 FIFO 的顺序处理；目录 / 步长字存进缓存寄存器并置 dir_ok /
+//     step_ok；两者都到齐的下一拍装信息记录；边界记录与贴图块的每个字变成一条装载
+//     记录。请求在「命令发完 + FIFO 空 + 信息记录已收下 + 没有待交的装载记录」时结束。
+//   固定开销（不含 DDR 回数据的等待）：目录命中、不要步长时 3 拍（装信息、信息握手）；
+//   每读一个目录 / 步长字加 2 拍；要位移时边界记录再加 1 拍命令 + 2 拍收字（收字与
+//   装载记录握手重叠，反压时停住）；每块开始 / 结束各 1 拍；贴图块的连续字 1 拍一个。
 //
 //   所有运算只有加法、移位和比较：块字数 n = (1 << (2·lvl + bpp_log2) + 63) >> 6，
-//   等级是 2 的幂；边界记录地址 = cfg_bnd_base + {patch, 1'b0}；没有乘法器、
-//   没有除法器。
-//   握手：rd_cmd_valid / rd_dat_ready / i_valid / ld_valid 都不组合依赖同一通道
-//   的 ready；i_valid、ld_valid 是寄存器，拉高后保持到握手、数据不变。
-//   纯数据寄存器（i_*、ld_data 等）不复位，控制寄存器（valid、状态机、计数器、
-//   指针）在同步高有效复位里置位。
-module sru_tex_loader (
+//   等级是 2 的幂；边界记录地址 = cfg_bnd_base + {patch, 1'b0}；没有乘法器、没有除法器。
+//   时序：块地址 / 字数在目录字到达那一拍从数据算出并进寄存器（一条 25 位加法），
+//   之后发块命令只用「块基地址 + 块内偏移」一条加法；512 位数据只进记录 FIFO 的
+//   写口与读出的一个 528 位输出寄存器，不和状态判断挤在一拍。
+//   握手：rd_cmd_valid / rd_dat_ready / i_valid / ld_valid 都不组合依赖同一通道的
+//   ready；i_valid 是寄存器，ld_valid 是「输出寄存器有效 & 信息已收下」，都不看
+//   ld_ready；拉高后保持到握手、数据不变。
+//   纯数据寄存器（i_*、dir_word、step_word、描述符与记录 FIFO 的内容）不复位，
+//   控制寄存器（valid、状态机、计数器、指针）在同步高有效复位里置位。
+module sru_tex_loader #(
+    parameter int DQ = 128                    // 装载记录 FIFO 深度（一次请求最多的记录数）
+) (
     input  wire logic         clk,
     input  wire logic         rst,              // 同步、高有效
     input  wire logic [24:0]  cfg_tex_base,     // 贴图区第一个字的地址（meta["base"]）
@@ -127,43 +132,101 @@ module sru_tex_loader (
     output logic              busy
 );
 
-    typedef enum logic [3:0] {
-        ST_IDLE,        // 等请求（s_ready 为高）
-        ST_META_CMD,    // 目录 / 步长命令握手
-        ST_META_DAT,    // 收目录 / 步长的那个字
-        ST_PREP,        // 把信息记录与第一块参数装进寄存器
-        ST_INFO,        // 信息记录等待被收下
-        ST_BND_CMD,     // 边界记录命令握手
-        ST_BND_DAT,     // 收边界记录的两个字
-        ST_CONST,       // 输出合成的常数装载记录
-        ST_BLK_CMD,     // 贴图块当前命令握手
-        ST_BLK_DAT,     // 收字并逐条输出装载记录
-        ST_NEXT         // 选下一块或结束
+    localparam int QD = 8;                      // 描述符 FIFO 深度 = 在途命令 / 记录数上限
+
+    typedef enum logic [1:0] {
+        ST_IDLE = 2'd0,
+        ST_RUN  = 2'd1
     } state_t;
+
+    // 描述符 FIFO 的一条：这条命令的数据怎么变成输出。
+    typedef enum logic [2:0] {
+        CT_DIR   = 3'd0,    // 目录字 → 缓存
+        CT_STEP  = 3'd1,    // 步长字 → 缓存
+        CT_BND   = 3'd2,    // 边界记录的一个字 → kind = 3
+        CT_BLK   = 3'd3,    // 贴图块的一段 → kind 照块
+        CT_CONST = 3'd4     // 常数块合成的一条记录（不发命令）
+    } ctype_t;
+
+    typedef struct packed {
+        ctype_t     ct;
+        logic [6:0] nwords;         // 这条命令的字数（1..64；常数记录为 1）
+        logic [1:0] kind;           // CT_BLK / CT_CONST 的装载记录 kind
+        logic [6:0] wbase;          // CT_BLK 在块内的起始字号
+        logic       last_chunk;     // CT_BLK：这条命令是该块的最后一段
+        logic       blk_last;       // CT_BLK / CT_CONST：这是本次请求的最后一块
+        logic [15:0] cval;          // CT_CONST 合成的常数值
+    } desc_t;
+
+    // 一块的参数（目录字到达时算一次，进寄存器）。
+    typedef struct packed {
+        logic         cst;
+        logic [7:0]   nwords;
+        logic [24:0]  addr;
+        logic [1:0]   kind;
+        logic [15:0]  cval;
+    } blk_t;
 
     state_t state_q;
 
     // ---- 请求 ----
     logic [13:0] patch_q;
-    logic        want_disp_q, want_color_q, want_alpha_q;
+    logic        wd_q, wc_q, wa_q;
+    logic        m_dir_q, m_step_q, m_bnd_q;    // 这三条命令要发
+    logic [1:0]  first_sel_q, last_sel_q;
 
-    // ---- 目录 / 步长缓存（各一个字） ----
+    // ---- 目录 / 步长缓存（各一个字）与本次请求的可用标志 ----
     logic [24:0]  dir_addr_q;
     logic         dir_valid_q;
     logic [511:0] dir_word_q;
     logic [24:0]  step_addr_q;
     logic         step_valid_q;
     logic [511:0] step_word_q;
-    logic         rd_is_step_q;                 // 本次元数据读的是步长字
+    logic         dir_ok_q;                     // 本请求的目录字已可用
+    logic         step_ok_q;                    // 本请求的步长字已可用
 
-    // ---- 当前读命令 ----
-    logic [24:0] cmd_addr_q;
-    logic [6:0]  cmd_len_q;                     // 字数减 1
+    // ---- 块参数 ----
+    logic [24:0]  blk_addr_q [0:2];
+    logic [7:0]   blk_n_q    [0:2];
+    logic         blk_cst_q  [0:2];
+    logic [1:0]   blk_kind_q [0:2];
+    logic [15:0]  blk_cval_q [0:2];
 
-    // ---- 边界记录 ----
-    logic [1:0]  bnd_rem_q;                     // 还没收的字数（2 -> 0）
-    logic        bnd_word_q;                    // 下一字的字号（0 / 1）
-    logic        bnd_first_q;                   // 边界记录之后先启动 blk_sel_q 本身
+    // ---- 命令生成 ----
+    logic [1:0]  meta_idx_q;                    // 0 目录、1 步长、2 边界记录、3 元数据发完
+    logic [1:0]  blk_sel_q;                     // 0 位移、1 颜色、2 alpha、3 无
+    logic [6:0]  blk_off_q;                     // 当前块已发到第几个字
+    logic        gen_on_q, gen_done_q;
+
+    // ---- 描述符 FIFO ----
+    desc_t       df_q [0:QD-1];
+    logic [2:0]  df_wp, df_rp;
+    logic [3:0]  df_cnt;
+
+    // ---- 读命令输出寄存器 ----
+    logic         cmd_valid_q;
+    logic [24:0]  cmd_addr_q;
+    logic [6:0]   cmd_len_q;
+
+    // ---- 数据 ----
+    logic [6:0]  beat_q;                        // 当前命令已收的第几个字
+
+    // ---- 装载记录 FIFO ----
+    // 每个字一条记录，按数据回来的顺序写进 FIFO；下游 ld_ready 慢时先攒在 FIFO 里，
+    // DDR 数据口不用停（一次请求的最多记录数 <= DQ，见模块头）。
+    typedef struct packed {
+        logic [511:0] data;
+        logic [1:0]   kind;
+        logic [6:0]   word;
+        logic         last;
+        logic         done;
+    } rec_t;
+
+    rec_t        rq_mem [0:DQ-1];
+    logic [7:0]  rq_wp, rq_rp;
+    logic [8:0]  rq_cnt;
+    logic        rq_out_valid;
+    rec_t        rq_out_q;
 
     // ---- 面片贴图信息 ----
     logic        i_valid_q;
@@ -174,39 +237,21 @@ module sru_tex_loader (
     logic [2:0]  i_flags_q;
     logic [31:0] i_step_q16_q;
     logic        i_done_q;
-
-    // ---- 贴图块进度 ----
-    logic [1:0]  blk_sel_q;                     // 0 位移、1 颜色、2 alpha、3 无
-    logic [1:0]  last_sel_q;                    // 本次请求最后要的一块（3 = 无）
-    logic [1:0]  blk_kind_q;                    // 装载记录的 kind
-    logic [7:0]  blk_rem_q;                     // 本块还没收的字数
-    logic [7:0]  blk_word_q;                    // 下一字的块内字号（0..127）
-    logic [24:0] blk_addr_q;                    // 下一字的字地址
-    logic [7:0]  cmd_left_q;                    // 当前命令还没收的字数
+    logic        info_start_q;                  // 信息记录已经装过
+    logic        info_ack_q;                    // 信息记录已经交出去
 
     // ---- 装载记录 ----
-    logic         ld_valid_q;
-    logic [1:0]   ld_kind_q;
-    logic [6:0]   ld_word_q;
-    logic [511:0] ld_data_q;
-    logic         ld_last_q;
-    logic         ld_done_q;
+    // （输出寄存器的字段在 rec_t 里；这里只有 FIFO 指针与 valid）
 
     // ---------------------------------------------------------------- 目录 / 步长字段
     // 字节 0 是字的 [7:0]，记录 r 的起点是 128*r。
     logic [127:0] drec;
-    logic [31:0]  f_disp_off;
-    logic [31:0]  f_color_off;
-    logic [31:0]  f_alpha_off;
     logic [3:0]   f_disp_lvl;
     logic [3:0]   f_color_lvl;
     logic [2:0]   f_flags;
     logic [31:0]  step_field;
 
     assign drec        = dir_word_q[{patch_q[1:0], 7'd0} +: 128];
-    assign f_disp_off  = drec[31:0];
-    assign f_color_off = drec[63:32];
-    assign f_alpha_off = drec[95:64];
     assign f_disp_lvl  = drec[99:96];
     assign f_color_lvl = drec[103:100];
     assign f_flags     = drec[106:104];
@@ -224,19 +269,7 @@ module sru_tex_loader (
     assign step_addr    = cfg_tex_base + cfg_dir_words + {10'd0, patch_q[13:4]};
     assign bnd_addr     = cfg_bnd_base + {10'd0, patch_q, 1'b0};
 
-    // ---------------------------------------------------------------- 块参数
-    // 每块的参数从目录字段组合算：是否常数、字数、起始字地址、装载记录的 kind、
-    // 常数块合成的 512 位字。bidx：0 位移、1 颜色、2 alpha（信息记录里的有效
-    // 等级在 ST_PREP 里单独算）。
-
-    typedef struct packed {
-        logic         cst;          // 常数块（不读 DDR）
-        logic [7:0]   nwords;       // 非常数块的字数
-        logic [24:0]  addr;         // 非常数块的第一个字地址
-        logic [1:0]   kind;         // 装载记录的 kind
-        logic [511:0] cdata;        // 常数块合成的字
-    } blk_t;
-
+    // ---------------------------------------------------------------- 块参数与顺序
     // 块字数：ceil(2^(2*lvl + two_bytes) / 64)，只用移位和加法。
     function automatic logic [7:0] block_words(input logic [2:0] lvl,
                                                input logic       two_bytes);
@@ -245,29 +278,37 @@ module sru_tex_loader (
         return 8'((16'(nbytes) + 16'd63) >> 6);
     endfunction
 
-    function automatic blk_t blk_of(input logic [1:0] bidx);
+    // 从 512 位目录字里第 rec_idx 条记录算一块的参数。bidx：0 位移、1 颜色、2 alpha。
+    function automatic blk_t blk_from(input logic [511:0] word,
+                                      input logic [1:0]   rec_idx,
+                                      input logic [24:0]  base,
+                                      input logic [1:0]   bidx);
+        logic [127:0] rec;
         blk_t b;
-        b     = '0;
-        b.cst = f_flags[bidx];
+        rec = word[{rec_idx, 7'd0} +: 128];
+        b = '0;
         case (bidx)
             2'd0: begin
-                b.kind      = 2'd0;
-                b.addr      = cfg_tex_base + 25'(f_disp_off);
-                b.cdata[7:0] = f_disp_off[7:0];
-                b.nwords    = block_words(f_disp_lvl[2:0], 1'b0);
+                b.cst    = rec[104];
+                b.kind   = 2'd0;
+                b.addr   = base + 25'(rec[31:0]);
+                b.cval   = {8'd0, rec[7:0]};
+                b.nwords = block_words(rec[98:96], 1'b0);
             end
             2'd1: begin
-                b.kind       = 2'd2;
-                b.addr       = cfg_tex_base + 25'(f_color_off);
-                b.cdata[15:0] = f_color_off[15:0];
-                b.nwords     = block_words(f_color_lvl[2:0], 1'b1);
+                b.cst    = rec[105];
+                b.kind   = 2'd2;
+                b.addr   = base + 25'(rec[63:32]);
+                b.cval   = rec[47:32];
+                b.nwords = block_words(rec[102:100], 1'b1);
             end
             default: begin
-                b.kind      = 2'd1;
-                b.addr      = cfg_tex_base + 25'(f_alpha_off);
-                b.cdata[7:0] = 8'hFF;
+                b.cst    = rec[106];
+                b.kind   = 2'd1;
+                b.addr   = base + 25'(rec[95:64]);
+                b.cval   = 16'h00FF;
                 // alpha 块按目录里的颜色等级排（与颜色块是否常数无关）。
-                b.nwords    = block_words(f_color_lvl[2:0], 1'b0);
+                b.nwords = block_words(rec[102:100], 1'b0);
             end
         endcase
         return b;
@@ -300,19 +341,9 @@ module sru_tex_loader (
     assign busy        = (state_q != ST_IDLE);
     assign s_ready     = (state_q == ST_IDLE) && !frame_start;
 
-    assign rd_cmd_valid = (state_q == ST_META_CMD) || (state_q == ST_BND_CMD)
-                       || (state_q == ST_BLK_CMD);
+    assign rd_cmd_valid = cmd_valid_q;
     assign rd_cmd_addr  = cmd_addr_q;
     assign rd_cmd_len   = cmd_len_q;
-
-    // 收字条件：元数据一个字；边界记录还有字没收且装载记录寄存器空或正被收下；
-    // 贴图块要还有字没收到，且装载记录寄存器空或正被收下（同一拍收旧记录、
-    // 装新字）。反压时数据保持，不丢字。
-    assign rd_dat_ready = (state_q == ST_META_DAT)
-                       || ((state_q == ST_BND_DAT) && (bnd_rem_q != 2'd0)
-                           && (!ld_valid_q || ld_ready))
-                       || ((state_q == ST_BLK_DAT) && (cmd_left_q != 8'd0)
-                           && (!ld_valid_q || ld_ready));
 
     assign i_valid      = i_valid_q;
     assign i_patch      = i_patch_q;
@@ -323,257 +354,345 @@ module sru_tex_loader (
     assign i_step_q16   = $signed(i_step_q16_q);
     assign i_done       = i_done_q;
 
-    assign ld_valid     = ld_valid_q;
-    assign ld_kind      = ld_kind_q;
-    assign ld_word      = ld_word_q;
-    assign ld_data      = ld_data_q;
-    assign ld_last      = ld_last_q;
-    assign ld_done      = ld_done_q;
+    assign ld_valid     = rq_out_valid && info_ack_q;
+    assign ld_kind      = rq_out_q.kind;
+    assign ld_word      = rq_out_q.word;
+    assign ld_data      = rq_out_q.data;
+    assign ld_last      = rq_out_q.last;
+    assign ld_done      = rq_out_q.done;
+
+    // ---------------------------------------------------------------- 描述符与数据
+    wire logic          df_empty = (df_cnt == '0);
+    wire logic          df_full  = (df_cnt == 4'(QD));
+    wire desc_t         head     = df_q[df_rp];
+    wire logic          rq_full  = (rq_cnt == 9'(DQ));
+    wire logic          ld_take  = rq_out_valid && info_ack_q && ld_ready;
+    wire logic          rq_pop   = (!rq_out_valid || ld_take) && (rq_cnt != '0);
+
+    // 收字条件：元数据字随便收；装载记录只要 FIFO 还有地方就收（下游压住不影响 DDR）。
+    assign rd_dat_ready = (state_q == ST_RUN) && !df_empty && (head.ct != CT_CONST)
+                        && ((head.ct == CT_DIR) || (head.ct == CT_STEP) || !rq_full);
+
+    // ---------------------------------------------------------------- 命令生成（组合）
+    // 元数据三项的存在标志与「从 meta_idx_q 起第一个要发的」。
+    logic [2:0]  meta_present;
+    logic [1:0]  nmeta;
+    logic        nmeta_found;
+    logic        meta_done;
+    logic        cmd_slot;                      // 读命令寄存器空着或这一拍被收下
+    logic        gen_base;                      // 生成器可以推一条
+    logic        push_meta, push_blk, push_const, push_blkcmd, push_any;
+
+    assign meta_present = {m_bnd_q, m_step_q, m_dir_q};
+
+    always_comb begin
+        nmeta_found = 1'b0;
+        nmeta       = 2'd0;
+        for (int k = 2; k >= 0; k--) begin
+            if ((k >= int'(meta_idx_q)) && meta_present[k]) begin
+                nmeta_found = 1'b1;
+                nmeta       = 2'(k);
+            end
+        end
+    end
+
+    assign meta_done = (meta_idx_q == 2'd3) || !nmeta_found;
+    assign cmd_slot  = !cmd_valid_q || rd_cmd_ready;
+    assign gen_base  = (state_q == ST_RUN) && gen_on_q && !gen_done_q && !df_full;
+
+    assign push_meta   = gen_base && !meta_done && cmd_slot;
+    assign push_blk    = gen_base && meta_done && dir_ok_q && (blk_sel_q != 2'd3);
+    assign push_const  = push_blk && blk_cst_q[blk_sel_q];
+    assign push_blkcmd = push_blk && !blk_cst_q[blk_sel_q] && cmd_slot;
+    assign push_any    = push_meta || push_const || push_blkcmd;
+
+    // 当前块要发的那一段：字数、块内偏移、是否最后一段 / 最后一块。
+    logic [7:0]  blk_rem;
+    logic [7:0]  blk_chunk;
+    logic [7:0]  blk_next;
+    logic        blk_lastc;
+    logic        blk_fin;
+    logic [24:0] blk_cmd_addr;
+
+    assign blk_rem      = blk_n_q[blk_sel_q] - {1'b0, blk_off_q};
+    assign blk_chunk    = (blk_rem > 8'd64) ? 8'd64 : blk_rem;
+    assign blk_next     = {1'b0, blk_off_q} + blk_chunk;
+    assign blk_lastc    = (blk_next == blk_n_q[blk_sel_q]);
+    assign blk_fin      = (blk_sel_q == last_sel_q);
+    assign blk_cmd_addr = blk_addr_q[blk_sel_q] + 25'(blk_off_q);
 
     // ---------------------------------------------------------------- 状态机
     always_ff @(posedge clk) begin
-        blk_t        bp;
-        logic [1:0]  nb;
-        logic [7:0]  chunk;
+        blk_t       bt;
+        desc_t      nd;
+        rec_t       rq_rec;
+        logic [1:0] nb;
+        logic       pop_v;
+        logic       rq_push_v;
+        logic       dir_hit, step_hit;
 
         if (rst) begin
-            state_q      <= ST_IDLE;
-            dir_valid_q  <= 1'b0;
-            step_valid_q <= 1'b0;
-            rd_is_step_q <= 1'b0;
-            i_valid_q    <= 1'b0;
-            i_done_q     <= 1'b0;
-            ld_valid_q   <= 1'b0;
-            ld_last_q    <= 1'b0;
-            ld_done_q    <= 1'b0;
-            patch_q      <= '0;
-            want_disp_q  <= 1'b0;
-            want_color_q <= 1'b0;
-            want_alpha_q <= 1'b0;
-            blk_sel_q    <= 2'd3;
-            last_sel_q   <= 2'd3;
-            blk_rem_q    <= 8'd0;
-            blk_word_q   <= 8'd0;
-            cmd_left_q   <= 8'd0;
-            bnd_rem_q    <= 2'd0;
-            bnd_word_q   <= 1'b0;
-            bnd_first_q  <= 1'b0;
+            state_q       <= ST_IDLE;
+            gen_on_q      <= 1'b0;
+            gen_done_q    <= 1'b0;
+            meta_idx_q    <= 2'd0;
+            blk_sel_q     <= 2'd3;
+            blk_off_q     <= 7'd0;
+            df_wp         <= '0;
+            df_rp         <= '0;
+            df_cnt        <= '0;
+            cmd_valid_q   <= 1'b0;
+            beat_q        <= 7'd0;
+            dir_valid_q   <= 1'b0;
+            step_valid_q  <= 1'b0;
+            dir_ok_q      <= 1'b0;
+            step_ok_q     <= 1'b0;
+            info_start_q  <= 1'b0;
+            info_ack_q    <= 1'b0;
+            i_valid_q     <= 1'b0;
+            i_done_q      <= 1'b0;
+            rq_wp         <= '0;
+            rq_rp         <= '0;
+            rq_cnt        <= '0;
+            rq_out_valid  <= 1'b0;
+            patch_q       <= '0;
+            wd_q          <= 1'b0;
+            wc_q          <= 1'b0;
+            wa_q          <= 1'b0;
+            m_dir_q       <= 1'b0;
+            m_step_q      <= 1'b0;
+            m_bnd_q       <= 1'b0;
+            first_sel_q   <= 2'd3;
+            last_sel_q    <= 2'd3;
         end else begin
-            case (state_q)
-                // -------------------------------------------------- 空闲
-                ST_IDLE: begin
-                    if (frame_start) begin
-                        dir_valid_q  <= 1'b0;
-                        step_valid_q <= 1'b0;
-                    end else if (s_valid) begin
-                        patch_q      <= s_patch;
-                        want_disp_q  <= s_want_disp;
-                        want_color_q <= s_want_color;
-                        want_alpha_q <= s_want_alpha;
-                        if (!(dir_valid_q && (dir_addr_in == dir_addr_q))) begin
-                            // 目录字不命中：先读它。
-                            rd_is_step_q <= 1'b0;
-                            cmd_addr_q   <= dir_addr_in;
-                            cmd_len_q    <= 7'd0;
-                            state_q      <= ST_META_CMD;
-                        end else if (s_want_disp
-                                     && !(step_valid_q && (step_addr_in == step_addr_q))) begin
-                            // 目录命中、步长不命中。
-                            rd_is_step_q <= 1'b1;
-                            cmd_addr_q   <= step_addr_in;
-                            cmd_len_q    <= 7'd0;
-                            state_q      <= ST_META_CMD;
-                        end else begin
-                            state_q <= ST_PREP;
+            pop_v = 1'b0;
+            rq_push_v = 1'b0;
+
+            // -------------------------------------------------- 请求（只在 IDLE）
+            if (state_q == ST_IDLE) begin
+                if (frame_start) begin
+                    dir_valid_q  <= 1'b0;
+                    step_valid_q <= 1'b0;
+                end else if (s_valid) begin
+                    dir_hit  = dir_valid_q && (dir_addr_in == dir_addr_q);
+                    step_hit = step_valid_q && (step_addr_in == step_addr_q);
+
+                    patch_q     <= s_patch;
+                    wd_q        <= s_want_disp;
+                    wc_q        <= s_want_color;
+                    wa_q        <= s_want_alpha;
+                    m_dir_q     <= !dir_hit;
+                    m_step_q    <= s_want_disp && !step_hit;
+                    m_bnd_q     <= s_want_disp;
+                    first_sel_q <= first_blk(s_want_disp, s_want_color, s_want_alpha);
+                    last_sel_q  <= last_blk(s_want_disp, s_want_color, s_want_alpha);
+                    dir_addr_q  <= dir_addr_in;
+                    dir_valid_q <= dir_hit;
+                    if (s_want_disp) begin
+                        step_addr_q  <= step_addr_in;
+                        step_valid_q <= step_hit;
+                    end
+                    dir_ok_q    <= dir_hit;
+                    step_ok_q   <= !s_want_disp || step_hit;
+                    if (dir_hit) begin
+                        // 目录命中：块参数这一拍就算好（不等任何数据）。
+                        for (int b = 0; b < 3; b++) begin
+                            bt = blk_from(dir_word_q, s_patch[1:0], cfg_tex_base, 2'(b));
+                            blk_addr_q[b] <= bt.addr;
+                            blk_n_q[b]    <= bt.nwords;
+                            blk_cst_q[b]  <= bt.cst;
+                            blk_kind_q[b] <= bt.kind;
+                            blk_cval_q[b] <= bt.cval;
                         end
                     end
+                    meta_idx_q   <= 2'd0;
+                    blk_sel_q    <= first_blk(s_want_disp, s_want_color, s_want_alpha);
+                    blk_off_q    <= 7'd0;
+                    gen_on_q     <= 1'b1;
+                    gen_done_q   <= 1'b0;
+                    beat_q       <= 7'd0;
+                    info_start_q <= 1'b0;
+                    info_ack_q   <= 1'b0;
+                    i_valid_q    <= 1'b0;
+                    state_q      <= ST_RUN;
                 end
+            end
 
-                // -------------------------------------------------- 目录 / 步长
-                ST_META_CMD: begin
-                    if (rd_cmd_ready) state_q <= ST_META_DAT;
+            // -------------------------------------------------- 面片贴图信息
+            // 目录 + 步长都到齐的下一拍装信息记录（字段取自两个缓存寄存器）。
+            if ((state_q == ST_RUN) && dir_ok_q && step_ok_q && !info_start_q) begin
+                i_patch_q     <= patch_q;
+                i_disp_lvl_q  <= f_flags[0] ? 3'd0 : f_disp_lvl[2:0];
+                i_color_lvl_q <= f_flags[1] ? 3'd0 : f_color_lvl[2:0];
+                i_alpha_lvl_q <= f_flags[2] ? 3'd0 : f_color_lvl[2:0];
+                i_flags_q     <= f_flags;
+                i_step_q16_q  <= wd_q ? step_field : 32'd0;
+                i_done_q      <= (first_sel_q == 2'd3);
+                i_valid_q     <= 1'b1;
+                info_start_q  <= 1'b1;
+            end
+            if (i_valid_q && i_ready) begin
+                i_valid_q  <= 1'b0;
+                info_ack_q <= 1'b1;
+            end
+
+            // -------------------------------------------------- 命令生成
+            // 读命令寄存器：旧命令被收下就清；这一拍推了新命令就装（同拍时新的优先）。
+            if (cmd_valid_q && rd_cmd_ready && !(push_meta || push_blkcmd))
+                cmd_valid_q <= 1'b0;
+
+            if ((state_q == ST_RUN) && gen_on_q && !gen_done_q
+                && (meta_idx_q != 2'd3) && !nmeta_found) begin
+                meta_idx_q <= 2'd3;             // 后面的元数据都不发
+            end
+
+            if (push_meta) begin
+                meta_idx_q <= nmeta + 2'd1;
+                nd = '0;
+                nd.nwords = 7'd1;
+                case (nmeta)
+                    2'd0: begin
+                        nd.ct     = CT_DIR;
+                        cmd_addr_q <= dir_addr;
+                        cmd_len_q  <= 7'd0;
+                    end
+                    2'd1: begin
+                        nd.ct     = CT_STEP;
+                        cmd_addr_q <= step_addr;
+                        cmd_len_q  <= 7'd0;
+                    end
+                    default: begin
+                        nd.ct     = CT_BND;
+                        nd.nwords = 7'd2;
+                        cmd_addr_q <= bnd_addr;
+                        cmd_len_q  <= 7'd1;
+                    end
+                endcase
+                cmd_valid_q <= 1'b1;
+            end else if (push_const) begin
+                nd = '0;
+                nd.ct       = CT_CONST;
+                nd.nwords   = 7'd1;
+                nd.kind     = blk_kind_q[blk_sel_q];
+                nd.cval     = blk_cval_q[blk_sel_q];
+                nd.blk_last = blk_fin;
+                nb = next_blk(blk_sel_q, wd_q, wc_q, wa_q);
+                blk_sel_q <= nb;
+                blk_off_q <= 7'd0;
+                if (nb == 2'd3) gen_done_q <= 1'b1;
+            end else if (push_blkcmd) begin
+                nd = '0;
+                nd.ct         = CT_BLK;
+                nd.nwords     = blk_chunk[6:0];
+                nd.kind       = blk_kind_q[blk_sel_q];
+                nd.wbase      = blk_off_q;
+                nd.last_chunk = blk_lastc;
+                nd.blk_last   = blk_fin;
+                cmd_addr_q    <= blk_cmd_addr;
+                cmd_len_q     <= 7'(blk_chunk - 8'd1);
+                cmd_valid_q   <= 1'b1;
+                if (blk_lastc) begin
+                    nb = next_blk(blk_sel_q, wd_q, wc_q, wa_q);
+                    blk_sel_q <= nb;
+                    blk_off_q <= 7'd0;
+                    if (nb == 2'd3) gen_done_q <= 1'b1;
+                end else begin
+                    blk_off_q <= blk_next[6:0];
                 end
+            end else if (gen_base && meta_done && (blk_sel_q == 2'd3)) begin
+                gen_done_q <= 1'b1;
+            end
 
-                ST_META_DAT: begin
-                    if (rd_dat_valid) begin
-                        if (rd_is_step_q) begin
-                            step_addr_q  <= cmd_addr_q;
+            // -------------------------------------------------- 收数据 / 装载记录 FIFO
+            // 输出寄存器：下游收下（ld_take）或空着且 FIFO 有记录时读下一条。
+            if (rq_pop) begin
+                rq_out_q     <= rq_mem[rq_rp];
+                rq_out_valid <= 1'b1;
+            end else if (ld_take) begin
+                rq_out_valid <= 1'b0;
+            end
+
+            if ((state_q == ST_RUN) && !df_empty) begin
+                if (head.ct == CT_CONST) begin
+                    // 常数块：不读 DDR，合成一条记录（FIFO 有地方就写）。
+                    if (!rq_full) begin
+                        rq_rec = '{data: 512'(head.cval), kind: head.kind,
+                                   word: 7'd0, last: 1'b1, done: head.blk_last};
+                        rq_push_v = 1'b1;
+                        pop_v     = 1'b1;
+                    end
+                end else if (rd_dat_valid && rd_dat_ready) begin
+                    case (head.ct)
+                        CT_DIR: begin
+                            dir_word_q  <= rd_dat_data;
+                            dir_valid_q <= 1'b1;
+                            dir_ok_q    <= 1'b1;
+                            // 目录字到的那一拍把三块参数算进寄存器（后面发块命令只用一条加法）。
+                            for (int b = 0; b < 3; b++) begin
+                                bt = blk_from(rd_dat_data, patch_q[1:0],
+                                              cfg_tex_base, 2'(b));
+                                blk_addr_q[b] <= bt.addr;
+                                blk_n_q[b]    <= bt.nwords;
+                                blk_cst_q[b]  <= bt.cst;
+                                blk_kind_q[b] <= bt.kind;
+                                blk_cval_q[b] <= bt.cval;
+                            end
+                        end
+                        CT_STEP: begin
                             step_word_q  <= rd_dat_data;
                             step_valid_q <= 1'b1;
-                            state_q      <= ST_PREP;
-                        end else begin
-                            dir_addr_q <= cmd_addr_q;
-                            dir_word_q <= rd_dat_data;
-                            dir_valid_q <= 1'b1;
-                            if (want_disp_q
-                                && !(step_valid_q && (step_addr == step_addr_q))) begin
-                                rd_is_step_q <= 1'b1;
-                                cmd_addr_q   <= step_addr;
-                                cmd_len_q    <= 7'd0;
-                                state_q      <= ST_META_CMD;
-                            end else begin
-                                state_q <= ST_PREP;
-                            end
+                            step_ok_q    <= 1'b1;
                         end
-                    end
-                end
-
-                // -------------------------------------------------- 信息记录
-                ST_PREP: begin
-                    i_patch_q     <= patch_q;
-                    i_disp_lvl_q  <= f_flags[0] ? 3'd0 : f_disp_lvl[2:0];
-                    i_color_lvl_q <= f_flags[1] ? 3'd0 : f_color_lvl[2:0];
-                    i_alpha_lvl_q <= f_flags[2] ? 3'd0 : f_color_lvl[2:0];
-                    i_flags_q     <= f_flags;
-                    i_step_q16_q  <= want_disp_q ? step_field : 32'd0;
-                    blk_sel_q     <= first_blk(want_disp_q, want_color_q, want_alpha_q);
-                    last_sel_q    <= last_blk(want_disp_q, want_color_q, want_alpha_q);
-                    i_done_q      <= (first_blk(want_disp_q, want_color_q,
-                                                want_alpha_q) == 2'd3);
-                    i_valid_q     <= 1'b1;
-                    state_q       <= ST_INFO;
-                end
-
-                ST_INFO: begin
-                    if (i_ready) begin
-                        i_valid_q <= 1'b0;
-                        if (blk_sel_q == 2'd3) begin
-                            state_q <= ST_IDLE;
-                        end else if (want_disp_q) begin
-                            // 先读这一片的边界记录（两个字），再输出第一块。
-                            cmd_addr_q  <= bnd_addr;
-                            cmd_len_q   <= 7'd1;
-                            bnd_rem_q   <= 2'd2;
-                            bnd_word_q  <= 1'b0;
-                            bnd_first_q <= 1'b1;
-                            state_q     <= ST_BND_CMD;
-                        end else begin
-                            bp = blk_of(blk_sel_q);
-                            blk_kind_q <= bp.kind;
-                            if (bp.cst) begin
-                                ld_kind_q  <= bp.kind;
-                                ld_word_q  <= 7'd0;
-                                ld_data_q  <= bp.cdata;
-                                ld_last_q  <= 1'b1;
-                                ld_done_q  <= (blk_sel_q == last_sel_q);
-                                ld_valid_q <= 1'b1;
-                                state_q    <= ST_CONST;
-                            end else begin
-                                blk_rem_q    <= bp.nwords;
-                                blk_word_q   <= 8'd0;
-                                blk_addr_q   <= bp.addr;
-                                chunk        = (bp.nwords > 8'd64) ? 8'd64 : bp.nwords;
-                                cmd_addr_q   <= bp.addr;
-                                cmd_len_q    <= 7'(chunk - 8'd1);
-                                cmd_left_q   <= chunk;
-                                state_q      <= ST_BLK_CMD;
-                            end
+                        CT_BND: begin
+                            rq_rec = '{data: rd_dat_data, kind: 2'd3,
+                                       word: 7'(beat_q), last: (beat_q == 7'd1),
+                                       done: 1'b0};
+                            rq_push_v = 1'b1;
                         end
-                    end
-                end
-
-                // -------------------------------------------------- 边界记录
-                ST_BND_CMD: begin
-                    if (rd_cmd_ready) state_q <= ST_BND_DAT;
-                end
-
-                ST_BND_DAT: begin
-                    // 旧装载记录握手；两个字都交出去以后从 NEXT 启动第一块。
-                    if (ld_valid_q && ld_ready) begin
-                        ld_valid_q <= 1'b0;
-                        if (bnd_rem_q == 2'd0) state_q <= ST_NEXT;
-                    end
-                    // 捕获一个边界记录字，装进装载记录寄存器。
-                    if (rd_dat_valid && rd_dat_ready) begin
-                        ld_valid_q <= 1'b1;
-                        ld_kind_q  <= 2'd3;
-                        ld_word_q  <= {6'd0, bnd_word_q};
-                        ld_data_q  <= rd_dat_data;
-                        ld_last_q  <= (bnd_rem_q == 2'd1);
-                        ld_done_q  <= 1'b0;
-                        bnd_word_q <= bnd_word_q + 1'b1;
-                        bnd_rem_q  <= bnd_rem_q - 2'd1;
-                    end
-                end
-
-                // -------------------------------------------------- 常数块
-                ST_CONST: begin
-                    if (ld_ready) begin
-                        ld_valid_q <= 1'b0;
-                        state_q    <= ST_NEXT;
-                    end
-                end
-
-                // -------------------------------------------------- 贴图块
-                ST_BLK_CMD: begin
-                    if (rd_cmd_ready) state_q <= ST_BLK_DAT;
-                end
-
-                ST_BLK_DAT: begin
-                    // 旧装载记录握手（可能与新字的捕获同拍）。
-                    if (ld_valid_q && ld_ready) begin
-                        ld_valid_q <= 1'b0;
-                        if (cmd_left_q == 8'd0) begin
-                            if (blk_rem_q == 8'd0) begin
-                                state_q <= ST_NEXT;
-                            end else begin
-                                chunk      = (blk_rem_q > 8'd64) ? 8'd64 : blk_rem_q;
-                                cmd_addr_q <= blk_addr_q;
-                                cmd_len_q  <= 7'(chunk - 8'd1);
-                                cmd_left_q <= chunk;
-                                state_q    <= ST_BLK_CMD;
-                            end
+                        default: begin  // CT_BLK
+                            rq_rec = '{data: rd_dat_data, kind: head.kind,
+                                       word: 7'(head.wbase + beat_q),
+                                       last: (beat_q == head.nwords - 7'd1)
+                                             && head.last_chunk,
+                                       done: (beat_q == head.nwords - 7'd1)
+                                             && head.last_chunk && head.blk_last};
+                            rq_push_v = 1'b1;
                         end
-                    end
-                    // 捕获一个 DDR 字，装进装载记录寄存器。
-                    if (rd_dat_valid && rd_dat_ready) begin
-                        ld_valid_q   <= 1'b1;
-                        ld_kind_q    <= blk_kind_q;
-                        ld_word_q    <= blk_word_q[6:0];
-                        ld_data_q    <= rd_dat_data;
-                        ld_last_q    <= (blk_rem_q == 8'd1);
-                        ld_done_q    <= (blk_rem_q == 8'd1) && (blk_sel_q == last_sel_q);
-                        blk_word_q   <= blk_word_q + 8'd1;
-                        blk_rem_q    <= blk_rem_q - 8'd1;
-                        blk_addr_q   <= blk_addr_q + 25'd1;
-                        cmd_left_q   <= cmd_left_q - 8'd1;
-                    end
-                end
-
-                // -------------------------------------------------- 下一块 / 结束
-                default: begin  // ST_NEXT
-                    // 从边界记录进来时启动 blk_sel_q 本身（第一块），否则前进一块。
-                    nb = bnd_first_q ? blk_sel_q
-                                     : next_blk(blk_sel_q, want_disp_q, want_color_q,
-                                                want_alpha_q);
-                    bnd_first_q <= 1'b0;
-                    if (nb == 2'd3) begin
-                        state_q <= ST_IDLE;
+                    endcase
+                    if (beat_q == head.nwords - 7'd1) begin
+                        beat_q <= 7'd0;
+                        pop_v  = 1'b1;
                     end else begin
-                        blk_sel_q <= nb;
-                        bp = blk_of(nb);
-                        blk_kind_q <= bp.kind;
-                        if (bp.cst) begin
-                            ld_kind_q  <= bp.kind;
-                            ld_word_q  <= 7'd0;
-                            ld_data_q  <= bp.cdata;
-                            ld_last_q  <= 1'b1;
-                            ld_done_q  <= (nb == last_sel_q);
-                            ld_valid_q <= 1'b1;
-                            state_q    <= ST_CONST;
-                        end else begin
-                            blk_rem_q    <= bp.nwords;
-                            blk_word_q   <= 8'd0;
-                            blk_addr_q   <= bp.addr;
-                            chunk        = (bp.nwords > 8'd64) ? 8'd64 : bp.nwords;
-                            cmd_addr_q   <= bp.addr;
-                            cmd_len_q    <= 7'(chunk - 8'd1);
-                            cmd_left_q   <= chunk;
-                            state_q      <= ST_BLK_CMD;
-                        end
+                        beat_q <= beat_q + 7'd1;
                     end
                 end
-            endcase
+            end
+
+            // -------------------------------------------------- FIFO 指针
+            if (push_any) begin
+                df_q[df_wp] <= nd;
+                df_wp       <= (df_wp == 3'(QD-1)) ? '0 : df_wp + 3'd1;
+            end
+            if (pop_v) begin
+                df_rp <= (df_rp == 3'(QD-1)) ? '0 : df_rp + 3'd1;
+            end
+            df_cnt <= df_cnt + (push_any ? 4'd1 : 4'd0) - (pop_v ? 4'd1 : 4'd0);
+
+            if (rq_push_v) begin
+                rq_mem[rq_wp] <= rq_rec;
+                rq_wp <= (rq_wp == 8'(DQ-1)) ? '0 : rq_wp + 8'd1;
+            end
+            if (rq_pop) begin
+                rq_rp <= (rq_rp == 8'(DQ-1)) ? '0 : rq_rp + 8'd1;
+            end
+            rq_cnt <= rq_cnt + (rq_push_v ? 9'd1 : 9'd0) - (rq_pop ? 9'd1 : 9'd0);
+
+            // -------------------------------------------------- 请求结束
+            if ((state_q == ST_RUN) && gen_done_q && df_empty && info_ack_q
+                && !i_valid_q && !cmd_valid_q && (rq_cnt == '0) && !rq_out_valid) begin
+                gen_on_q <= 1'b0;
+                state_q  <= ST_IDLE;
+            end
         end
     end
 

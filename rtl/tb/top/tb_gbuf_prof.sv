@@ -10,6 +10,9 @@
 //   - 流：每个口统计 valid&&ready（正在送）、valid&&!ready（有数据但被下游挡住）、
 //     !valid（没有数据）三类，三类互斥。
 //   - 状态机：每个状态一档，按拍计；几档合并后的语义在 report 里注明。
+//   - 位移级的装载与每一路的颜色装载各拆成四档（互斥，和 = 该级 ST_REQ + ST_LOAD 拍数）：
+//     req（请求握手）、drain（换片后流水还没排空、记录被压住）、recv（排空后正在收
+//     信息 / 装载记录）、ddr（排空后没有记录在收，等 DDR 数据与单元固定开销）。
 //   - Hi-Z 查询口单独一组：输入口（四边形进 Hi-Z）与输出口（查询结果出来）的
 //     握手 / 被挡 / 没数据拍数。cfg_hiz_en = 0 时输入口是直通寄存器那一级。
 //   - 缝合单元的后台配对链（FIFO → 配对单元 → 输出级）单独一组：空 / 非空在算 /
@@ -63,14 +66,15 @@ module tb_gbuf_prof #(
     input  wire logic [31:0]   ow_corner,   // 已有的 st_owner_corner
 
     // 4. 顶点位移级（sru_vertex_disp）与它的装载单元（sru_tex_loader）
-    input  wire logic [1:0]    vd_state,    // 0 = ST_RUN
+    input  wire logic [1:0]    vd_state,    // 0 = ST_RUN、1 = ST_REQ、2 = ST_LOAD
+    input  wire logic          vd_out_pending,  // 流水里还有顶点（out_q != 0）
+    input  wire logic          vd_i_fire,   // 信息记录握手
+    input  wire logic          vd_ld_fire,  // 装载记录握手
     input  wire logic          vd_s_valid,
     input  wire logic          vd_s_ready,
     input  wire logic [15:0]   vd_loads,    // DUT 自己的 st_loads
-    input  wire logic [3:0]    ldr_state,   // sru_tex_loader.state_q
     input  wire logic          ldr_cmd_valid,
     input  wire logic          ldr_cmd_ready,
-    input  wire logic          ldr_dat_valid,
 
     // 3. 缝合单元（sru_stitch）
     input  wire logic [2:0]    st_state,    // t_state
@@ -86,6 +90,10 @@ module tb_gbuf_prof #(
     input  wire logic [LANES-1:0] ln_lq_full,
     input  wire logic [15:0]      ln_color_loads [LANES],
     input  wire logic [31:0]      ln_color_wait  [LANES],
+    input  wire logic [1:0]       ct_state [LANES],       // sru_frag_color.state_q
+    input  wire logic             ct_out_pending [LANES], // 流水里还有片段
+    input  wire logic             ct_i_fire [LANES],
+    input  wire logic             ct_ld_fire [LANES],
     input  wire logic          dp_valid,    // Hi-Z 输出 → 分发器
     input  wire logic          dp_ready,
 
@@ -136,11 +144,6 @@ module tb_gbuf_prof #(
     localparam int ST_QCOLL = 6;
     localparam int ST_QSCAN = 7;
 
-    // sru_tex_loader（4 位）：只有三个 DAT 状态在等 DDR 数据
-    localparam int LD_META_DAT = 2;
-    localparam int LD_BND_DAT  = 6;
-    localparam int LD_BLK_DAT  = 9;
-
     // ---------------------------------------------------------------- 计数器
 
     logic [31:0] cyc;
@@ -182,10 +185,11 @@ module tb_gbuf_prof #(
     logic [31:0] vd_block_load;         // 其中门关着（装载 / 排空 / 换片）
     logic [31:0] vd_block_down;         // 其中门开着、下游不 ready
     logic [31:0] vd_ddr_cmd;            // 命令未被读口接受
-    logic [31:0] vd_ddr_dat;            // 等数据（装载单元在三个 DAT 状态且 rd_dat_valid = 0）
-    logic [31:0] vd_drain;              // ST_DRAIN 拍数（等上一片的顶点排空）
-    logic [31:0] vd_req;                // ST_REQ 拍数（等装载单元空闲）
-    logic [31:0] vd_ld;                 // ST_LOAD 拍数（真正装载）
+    logic [31:0] vd_drain;              // 装载中、流水还没排空（out_q != 0）
+    logic [31:0] vd_ddr;                // 排空以后、没有记录在收（等 DDR 数据 / 固定开销）
+    logic [31:0] vd_recv;               // 排空以后、正在收信息 / 装载记录
+    logic [31:0] vd_req;                // ST_REQ 拍数（请求握手）
+    logic [31:0] vd_ld;                 // ST_LOAD 拍数（从请求握手后到 done）
     logic [31:0] vd_ld_cur;             // 当前这次装载的 ST_LOAD 拍数
     logic [31:0] vd_ld_total;           // 全部装载的 ST_LOAD 拍数之和
     logic [31:0] vd_ld_max;
@@ -197,6 +201,11 @@ module tb_gbuf_prof #(
     logic [31:0] ln_idle  [LANES];
     logic [31:0] ln_zb0   [LANES];
     logic [31:0] ln_full  [LANES];
+    logic [31:0] ct_req   [LANES];
+    logic [31:0] ct_drain [LANES];
+    logic [31:0] ct_ddr   [LANES];
+    logic [31:0] ct_recv  [LANES];
+    logic [31:0] ct_busy  [LANES];
     logic [31:0] dp_fire, dp_stall, dp_idle;
 
     // 8. Hi-Z 查询口
@@ -264,8 +273,9 @@ module tb_gbuf_prof #(
             vd_block_load <= '0;
             vd_block_down <= '0;
             vd_ddr_cmd    <= '0;
-            vd_ddr_dat    <= '0;
             vd_drain      <= '0;
+            vd_ddr        <= '0;
+            vd_recv       <= '0;
             vd_req        <= '0;
             vd_ld         <= '0;
             vd_ld_cur     <= '0;
@@ -279,6 +289,11 @@ module tb_gbuf_prof #(
                 ln_idle[i]  <= '0;
                 ln_zb0[i]   <= '0;
                 ln_full[i]  <= '0;
+                ct_req[i]   <= '0;
+                ct_drain[i] <= '0;
+                ct_ddr[i]   <= '0;
+                ct_recv[i]  <= '0;
+                ct_busy[i]  <= '0;
             end
             dp_fire <= '0; dp_stall <= '0; dp_idle <= '0;
             hz_fire <= '0; hz_stall <= '0; hz_idle <= '0;
@@ -377,16 +392,25 @@ module tb_gbuf_prof #(
                     end
                     vd_was_run <= 1'b1;
                 end
-                // 三个状态分开计时：ST_DRAIN（1）等上一片排空、ST_REQ（2）等装载单元、
-                // ST_LOAD（3）真正装载（从发起到放顶点）。
-                if (vd_state == 2'd1) vd_drain <= vd_drain + 32'd1;
-                if (vd_state == 2'd2) vd_req   <= vd_req   + 32'd1;
-                if (vd_state == 2'd3) begin
+                // 装载这一段分四档（互斥，和 = ST_REQ + ST_LOAD 拍数）：
+                //   req    请求握手
+                //   drain  换片后流水还没排空（out_q != 0，记录被压住）
+                //   recv   排空以后正在收信息 / 装载记录（握手拍）
+                //   ddr    排空以后没有记录在收（等 DDR 数据与装载单元固定开销）
+                if (vd_state == 2'd1) vd_req <= vd_req + 32'd1;
+                if (vd_state == 2'd2) begin
                     vd_ld <= vd_ld + 32'd1;
+                    if (vd_out_pending) begin
+                        vd_drain <= vd_drain + 32'd1;
+                    end else if (vd_i_fire || vd_ld_fire) begin
+                        vd_recv <= vd_recv + 32'd1;
+                    end else begin
+                        vd_ddr <= vd_ddr + 32'd1;
+                    end
                     if (vd_was_run) vd_ld_cur <= 32'd1;
                     else             vd_ld_cur <= vd_ld_cur + 32'd1;
                 end
-                if ((vd_state != 2'd3) && (vd_ld_cur != 0)) begin
+                if ((vd_state != 2'd2) && (vd_ld_cur != 0)) begin
                     vd_ld_total <= vd_ld_total + vd_ld_cur;
                     if (vd_ld_cur > vd_ld_max) vd_ld_max <= vd_ld_cur;
                     vd_ld_cur   <= 32'd0;
@@ -399,11 +423,6 @@ module tb_gbuf_prof #(
                 if (vd_state != 2'd0) begin
                     if (ldr_cmd_valid && !ldr_cmd_ready)
                         vd_ddr_cmd <= vd_ddr_cmd + 32'd1;
-                    if ((ldr_state == 4'(LD_META_DAT)) ||
-                        (ldr_state == 4'(LD_BND_DAT))  ||
-                        (ldr_state == 4'(LD_BLK_DAT))) begin
-                        if (!ldr_dat_valid) vd_ddr_dat <= vd_ddr_dat + 32'd1;
-                    end
                 end
 
                 // ---- 6：每一路填充 ----
@@ -413,6 +432,18 @@ module tb_gbuf_prof #(
                     else                              ln_idle[i]  <= ln_idle[i]  + 32'd1;
                     if (!ln_zb_ready[i])              ln_zb0[i]   <= ln_zb0[i]   + 32'd1;
                     if (ln_lq_full[i])                ln_full[i]  <= ln_full[i]  + 32'd1;
+                    if (ct_state[i] != 2'd0) begin
+                        ct_busy[i] <= ct_busy[i] + 32'd1;
+                        if (ct_state[i] == 2'd1) begin
+                            ct_req[i] <= ct_req[i] + 32'd1;
+                        end else if (ct_out_pending[i]) begin
+                            ct_drain[i] <= ct_drain[i] + 32'd1;
+                        end else if (ct_i_fire[i] || ct_ld_fire[i]) begin
+                            ct_recv[i] <= ct_recv[i] + 32'd1;
+                        end else begin
+                            ct_ddr[i] <= ct_ddr[i] + 32'd1;
+                        end
+                    end
                 end
                 if (dp_valid && dp_ready)      dp_fire  <= dp_fire  + 32'd1;
                 else if (dp_valid)             dp_stall <= dp_stall + 32'd1;
@@ -548,21 +579,27 @@ module tb_gbuf_prof #(
                      wait_hist[ST_QCOLL], wait_hist[ST_QSCAN], wait_sum,
                      wait_bg_calc, wait_bg_out);
 
-            // 4. 位移级
-            $display("TB_STAT prof_disp loads=%0d dut_loads=%0d busy=%0d drain=%0d req=%0d load=%0d block_all=%0d block_load=%0d block_down=%0d load_total=%0d load_max=%0d",
-                     vd_loads_seen, vd_loads, vd_busy, vd_drain, vd_req, vd_ld,
-                     vd_block_all, vd_block_load, vd_block_down, vd_total, vd_max);
+            // 4. 位移级：装载这一段拆成 req（请求握手）/ drain（等流水排空）/
+            //    ddr（排空后等 DDR 数据与固定开销）/ recv（收信息与装载记录）。
+            $display("TB_STAT prof_disp loads=%0d dut_loads=%0d busy=%0d req=%0d drain=%0d ddr=%0d recv=%0d block_all=%0d block_load=%0d block_down=%0d load_total=%0d load_max=%0d",
+                     vd_loads_seen, vd_loads, vd_busy, vd_req, vd_drain, vd_ddr,
+                     vd_recv, vd_block_all, vd_block_load, vd_block_down,
+                     vd_total, vd_max);
             $display("TB_STAT prof_disp_load_dur total=%0d max=%0d sum_check=%0d",
                      vd_ld_total, vd_ld_max,
-                     vd_drain + vd_req + vd_ld - vd_busy);
-            $display("TB_STAT prof_disp_ddr cmd_stall=%0d dat_wait=%0d sum=%0d",
-                     vd_ddr_cmd, vd_ddr_dat, vd_ddr_cmd + vd_ddr_dat);
+                     vd_req + vd_drain + vd_ddr + vd_recv - vd_busy);
+            $display("TB_STAT prof_disp_ddr cmd_stall=%0d", vd_ddr_cmd);
 
             // 6. 每一路填充
             for (k = 0; k < LANES; k++) begin
                 $display("TB_STAT prof_lane lane=%0d in_fire=%0d in_stall=%0d in_idle=%0d color_loads=%0d color_wait=%0d zb_not_ready=%0d fifo_full=%0d",
                          k, ln_fire[k], ln_stall[k], ln_idle[k],
                          ln_color_loads[k], ln_color_wait[k], ln_zb0[k], ln_full[k]);
+                // 颜色级与位移级同样的四档：请求握手 / 等流水排空 / 等 DDR / 收记录。
+                $display("TB_STAT prof_color lane=%0d loads=%0d busy=%0d req=%0d drain=%0d ddr=%0d recv=%0d wait=%0d sum=%0d",
+                         k, ln_color_loads[k], ct_busy[k], ct_req[k], ct_drain[k],
+                         ct_ddr[k], ct_recv[k], ln_color_wait[k],
+                         ct_req[k] + ct_drain[k] + ct_ddr[k] + ct_recv[k]);
             end
             $display("TB_STAT prof_dispatch fire=%0d stall=%0d idle=%0d",
                      dp_fire, dp_stall, dp_idle);

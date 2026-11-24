@@ -20,10 +20,14 @@
 // 二、面片门与装载
 //
 //   只有与已装载面片号相同的顶点才进流水。来一个不同面片号（或 frame_start
-//   之后的第一个顶点）时门立即关上：不再收顶点，等流水里 38 级全部排空
-//   （用「已收未出」计数器判断），再向 sru_tex_loader 发一个 want_disp = 1 的
-//   请求。收到 done（信息记录的 i_done 或最后一条装载记录的 ld_done）后才重新
-//   开门。同一片第二次到达（中间隔了别的片）会重新装载。
+//   之后的第一个顶点）时门立即关上：不再收顶点，**同时**向 sru_tex_loader 发一个
+//   want_disp = 1 的请求，让装载单元在流水排空（「已收未出」计数器到 0）的同时去
+//   读 DDR。信息记录 / 边界记录 / 位移块仍要等排空之后才收：i_ready / ld_ready
+//   在 out_q != 0 时为 0，装载单元把记录先攒在它自己的记录 FIFO 里（DDR 口照常
+//   收完、不丢字）；边界记录寄存器、步长 / 等级寄存器与采样存储器都只在握手
+//   那一拍更新，在途的顶点看到的仍是自己面片的。
+//   收到 done（信息记录的 i_done 或最后一条装载记录的 ld_done）后重新开门。
+//   同一片第二次到达（中间隔了别的片）会重新装载。
 //
 //   frame_start 直通给 sru_tex_loader（清它的目录 / 步长缓存），同时清掉
 //   「当前已装载面片」与 st_loads。装载过程中来的 frame_start：请求无法撤销，
@@ -114,15 +118,13 @@ module sru_vertex_disp #(
 
     // ---------------------------------------------------------------- 门与流水
     localparam logic [1:0] ST_RUN   = 2'd0;     // 收顶点
-    localparam logic [1:0] ST_DRAIN = 2'd1;     // 等流水排空
-    localparam logic [1:0] ST_REQ   = 2'd2;     // 装载请求握手
-    localparam logic [1:0] ST_LOAD  = 2'd3;     // 收信息、边界记录与位移块
+    localparam logic [1:0] ST_REQ   = 2'd1;     // 装载请求握手（换片那一拍就发）
+    localparam logic [1:0] ST_LOAD  = 2'd2;     // 等排空、收信息 / 边界记录 / 位移块
 
     logic [1:0]  state_q;
     logic        loaded_q;                      // cur_pid_q 这一片已装好
     logic [13:0] cur_pid_q;                     // 已装载（或正在装载）的面片号
     logic [13:0] want_pid_q;                    // 这次要装载的面片号
-    logic        ld_busy_q;                     // 装载请求进行中
     logic        stale_q;                       // 装载中来了 frame_start
     logic [15:0] st_loads_q;
     logic [5:0]  out_q;                         // 已收未出的顶点数（最多 40）
@@ -457,17 +459,20 @@ module sru_vertex_disp #(
     assign out_dec = dsp_m_valid && m_ready;
 
     // ---------------------------------------------------------------- 装载握手
+    // 请求在换片那一拍发出（不等排空）；记录只在流水排空（out_q == 0）之后才收。
     assign ldr_s_valid  = (state_q == ST_REQ);
     assign ldr_s_patch  = want_pid_q;
 
-    assign ldr_i_ready  = (state_q == ST_LOAD);
-    assign ldr_ld_ready = (state_q == ST_LOAD);
+    wire logic load_open = (state_q == ST_LOAD) && (out_q == 6'd0);
+    assign ldr_i_ready  = load_open;
+    assign ldr_ld_ready = load_open;
 
     // kind = 3 的两个字进选择单元的记录寄存器；kind = 0 的字进采样缓冲。
-    assign sel_rec_we   = (state_q == ST_LOAD) && ldr_ld_valid && (ldr_ld_kind == 2'd3);
+    // 写使能必须跟「这一拍真的收下了」走（ld_ready 为 0 时记录只是停在装载单元里）。
+    assign sel_rec_we   = load_open && ldr_ld_valid && (ldr_ld_kind == 2'd3);
     assign sel_rec_half = ldr_ld_word[0];
     assign sel_rec_data = ldr_ld_data;
-    assign smp_ld_valid = (state_q == ST_LOAD) && ldr_ld_valid && (ldr_ld_kind == 2'd0);
+    assign smp_ld_valid = load_open && ldr_ld_valid && (ldr_ld_kind == 2'd0);
     assign smp_ld_word  = ldr_ld_word;
     assign smp_ld_data  = ldr_ld_data;
 
@@ -496,7 +501,6 @@ module sru_vertex_disp #(
             loaded_q   <= 1'b0;
             cur_pid_q  <= 14'd0;
             want_pid_q <= 14'd0;
-            ld_busy_q  <= 1'b0;
             stale_q    <= 1'b0;
             st_loads_q <= 16'd0;
             out_q      <= 6'd0;
@@ -521,32 +525,24 @@ module sru_vertex_disp #(
             case (state_q)
                 ST_RUN: begin
                     if (s_valid && cfg_disp_en && !gate_same) begin
+                        // 换片：门关上，请求立刻发出；记录等排空之后才收。
                         want_pid_q <= s_pid;
-                        state_q    <= ST_DRAIN;
-                    end
-                end
-
-                ST_DRAIN: begin
-                    if (frame_start) begin
-                        // 帧边界：丢弃这次还没发出的请求，回空闲等新顶点。
-                        state_q <= ST_RUN;
-                    end else if ((out_q == 6'd0) && !ld_busy_q && !ldr_busy) begin
-                        state_q <= ST_REQ;
+                        state_q    <= ST_REQ;
                     end
                 end
 
                 ST_REQ: begin
                     if (frame_start) begin
+                        // 帧边界：丢弃这次还没发出的请求，回空闲等新顶点。
                         state_q <= ST_RUN;
                     end else if (ldr_s_ready) begin
-                        ld_busy_q <= 1'b1;
                         if (st_loads_q != 16'hFFFF)
                             st_loads_q <= st_loads_q + 16'd1;
                         state_q <= ST_LOAD;
                     end
                 end
 
-                // ST_LOAD
+                // ST_LOAD：等 out_q 排空（load_open）后收记录。
                 default: begin
                     if (ldr_i_valid && ldr_i_ready) begin
                         lvl_q      <= ldr_i_disp_lvl;
@@ -557,7 +553,6 @@ module sru_vertex_disp #(
                         cur_pid_q <= want_pid_q;
                         loaded_q  <= !stale_q && !frame_start;
                         stale_q   <= 1'b0;
-                        ld_busy_q <= 1'b0;
                         state_q   <= ST_RUN;
                     end
                 end

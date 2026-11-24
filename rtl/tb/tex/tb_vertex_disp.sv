@@ -12,7 +12,8 @@
 //
 // 测试平台里带一个 DDR 读口模型（与 tb_tex_loader 相同）：
 //   - 一块 512 位宽的存储器，复位后从 img 流逐条读入（一条一拍，无反压）；
-//   - 命令队列深度 4；命令在队列里等 2–20 拍（随机）后开始回数据；
+//   - 命令队列深度 4；命令在队列里等 2–20 拍（随机）后开始回数据；队列计数按
+//     「同一拍收命令与结束突发各算一次」（装载单元命令连发时会碰到，与 tb_gbuf_pipe_ddr 相同）；
 //   - 数据拍之间按 +bp 随机插 1–3 个空拍；rd_dat_ready 为低时停住；
 //   - 每个突发的最后一个字带 rd_dat_last；地址越界或 cmd_len[6] = 1 时 $fatal；
 //   - +ddr0=1 把命令延迟和数据空拍都设成 0（测每片固定开销用）；
@@ -336,6 +337,8 @@ module tb_vertex_disp ();
         int aend;
         int gap_n;
         int midx;
+        int q_inc;
+        int q_dec;
 
         if (rst) begin
             q_count     <= 0;
@@ -351,6 +354,8 @@ module tb_vertex_disp ();
             n_words     <= 0;
         end else begin
             rng <= xs(rng);
+            q_inc = 0;      // 同一拍里收命令与结束突发可以同时发生（命令连发时会碰到）
+            q_dec = 0;
 
             // 1) 队列里的命令各自倒计时。
             for (int i = 0; i < QDEPTH; i++) begin
@@ -376,7 +381,7 @@ module tb_vertex_disp ();
                 q_len[q_tail]   <= rd_cmd_len;
                 q_delay[q_tail] <= (ddr0 != 0) ? 16'd0 : 16'(2 + (rng % 32'd19));
                 q_tail          <= (q_tail == QDEPTH - 1) ? 0 : q_tail + 1;
-                q_count         <= q_count + 1;
+                q_inc           = 1;
                 n_cmds          <= n_cmds + 1;
             end
 
@@ -406,7 +411,7 @@ module tb_vertex_disp ();
                     dat_last_q  <= 1'b0;
                     burst       <= 1'b0;
                     q_head      <= (q_head == QDEPTH - 1) ? 0 : q_head + 1;
-                    q_count     <= q_count - 1;
+                    q_dec       = 1;
                 end else begin
                     beat        <= beat + 7'd1;
                     dat_valid_q <= 1'b0;
@@ -416,6 +421,7 @@ module tb_vertex_disp ();
                     gap_left    <= 16'(gap_n);
                 end
             end
+            q_count <= q_count + q_inc - q_dec;
         end
     end
 
