@@ -409,19 +409,30 @@ module sru_gbuf_pipe
         end
     end
 
-    // flush：收到 frame_flush 后等前端 busy 落下，再给缝合单元一个单拍脉冲。
-    // 旁听口没有 FIFO，前端空了就说明这一帧的顶点都已经交给缝合单元了。
+    // flush：收到 frame_flush 后等前端 busy 连续 64 拍为低，再给缝合单元一个单拍脉冲。
+    // 旁听口没有 FIFO，前端空了就说明这一帧的顶点都已经交给缝合单元了。front_busy 只覆盖
+    // 各级的 valid / busy 与 FIFO 计数，投影、组装这些单元内部还有几级流水；忙信号落下的
+    // 下一拍可能仍有一级流水在走（实测 `gbuf_disp_upper --n 600` 就因此在不久后撞上
+    // flush：缝合单元已经不再收顶点，前端却还有一条要交给旁听口，整帧卡死）。连续 64 拍
+    // 为低压过最长的一条内部流水，之后才发 flush。
     logic flush_recv, flush_sent, flush_pulse;
+    logic [5:0] flush_quiet_q;
 
     always_ff @(posedge clk) begin
         if (rst || start_clear) begin
-            flush_recv  <= 1'b0;
-            flush_sent  <= 1'b0;
-            flush_pulse <= 1'b0;
+            flush_recv    <= 1'b0;
+            flush_sent    <= 1'b0;
+            flush_pulse   <= 1'b0;
+            flush_quiet_q <= 6'd0;
         end else begin
             flush_pulse <= 1'b0;
             if (frame_flush) flush_recv <= 1'b1;
-            if (flush_recv && !flush_sent && !front_busy && (rq_cnt == 3'd0)) begin
+            if (front_busy || (rq_cnt != 3'd0)) begin
+                flush_quiet_q <= 6'd0;
+            end else if (flush_quiet_q != 6'd63) begin
+                flush_quiet_q <= flush_quiet_q + 6'd1;
+            end
+            if (flush_recv && !flush_sent && (flush_quiet_q == 6'd63)) begin
                 flush_pulse <= 1'b1;
                 flush_sent  <= 1'b1;
             end
