@@ -53,3 +53,5 @@ board/shell/ip/shell_sys/*/
 board/shell/*.qws
 board/shell/*.rpt
 board/host/build/
+board/host/sru_host
+board/host/sru_host_mock

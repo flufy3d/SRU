@@ -1,6 +1,7 @@
 # 板级工程（外壳、主机工具、上板）
 
-一句话：2026-11-24 开始；外壳与核心的接口已定稿（本文第 2 节），RTL、Quartus 工程、主机工具都还没有，没有上过板。
+一句话：2026-11-24 开始；外壳与核心的接口已定稿（本文第 2 节），RTL、Quartus 工程还没有，
+主机工具已从硬件实验室复制并加 SRU 命令、只在模拟后端上测过（3.1 节），没有上过板。
 
 相关文档：里程碑见 [计划书](SRU-总体计划书.md)「M6 上板」与已定事项第 36、38、47–50 条；板卡事实见
 [hardware-budget](hardware-budget.md) 第 1 节，来源是硬件实验室仓库 `../MS-FPGA1768-Hardware-Lab`（只读参考，
@@ -108,8 +109,52 @@
 | 外壳 Quartus 工程（Platform Designer 脚本、引脚、PR 区、时序约束） | 未开始 |
 | 测试核心（测试图案、DDR 部分掩码、DDR 读延迟直方图） | 未开始 |
 | `sru_core`（寄存器块、根面片送入、DDR 口适配、流式读出） | 未开始 |
-| 主机工具 `board/host/` | 未开始 |
+| 主机工具 `board/host/` | 2026-11-24：从实验室 `host/` 复制 C 源码并加 SRU 命令；模拟后端离线测试 16 项通过，**没有上板**（3.1 节） |
 | 4 路顶层布局布线 | 未做（只综合过，估 76% ALM） |
+
+### 3.1 主机工具（2026-11-24）
+
+一句话：`sru_host` 能按 SRU 外壳的寄存器表读写两路 DDR、运行测试核心并检查 800×600 测试帧；
+窗口、日志和错误路径都在模拟后端上跑过，**没有在板卡上运行过**。
+
+来源与范围：从硬件实验室 `MS-FPGA1768-Hardware-Lab` 的 `host/`（提交 `3c131eb`）复制
+`fpga1768.c`、`core.c`、`profile.c/.h`、`bar_access.h`、`bar_windows.c`、`bar_linux.c`、`tool.h`、
+`sha256.c/.h`、`cap_temp.c`、`cap_pr.c`、`cap_dma.c`、`build.ps1`、`Makefile`，以及
+`projects/02_pcie_pio/driver/pcie_bar.h`。每个文件头注明了来源和改动。没有复制
+`cap_persona.c`、`cap_ddr.c`、`cap_flash.c`、`cap_i2c.c`、`cap_retimer.c`，对应命令已从命令表删除。
+新写 `cap_sru.c`、`bar_mock.c`、`profiles/sru_shell.ini`、`README.md` 和 `tests/test_board_host.py`。
+
+可执行文件名 `sru_host.exe`，避免和实验室的 `fpga1768.exe` 混淆。配置 `sru_shell.ini` 的关键点：
+
+- PR 控制器在 `0x2000`（`cap_pr.c` 通过 `regs.pr_*` 查配置，没有写死 `0x0100`）；
+- 主机内存块表在 `0x800`（`cap_dma.c` 通过 `regs.dma_chunk_table` 查配置，没有写死 `0x1000`）；
+- PR 之后的检查从实验室的 persona 寄存器（`0x0060`）改成 SRU 的 `CORE_STATUS`（`0x304`）；
+- CAPS `0x15` 的 DDR4 能力不再对应实验室的 `cap_ddr.c`，而是 `sru status` 和 DDR DMA 命令。
+
+命令：`sru status`、`sru core-reset on|off`、`sru ddr-write`、`sru ddr-read`、`sru ddr-fill`、
+`sru ddr-verify`、`sru coretest rw|be|lat|frame`、`sru frame-check`；`dma info|run|bench` 和
+`load-pr` 保留。DDR 传输一次最多 63 × 4 MB（块 0 放状态记录），更大的文件自动分多次。每条命令先检查
+`SHELL_ID`、CAPS 与 ID；DDR 命令先看这一路校准成功。
+
+构建与测试（建模机，2026-11-24）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File board/host/build.ps1          # build\sru_host.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File board/host/build.ps1 -Mock    # build\sru_host_mock.exe
+.venv/Scripts/python.exe -m pytest tests/test_board_host.py -q                   # 16 passed, 5.30 s
+```
+
+`-Wall -Wextra` 下 `cap_sru.c` 没有警告。全量 `python -m pytest -q`（2026-11-24）：746 passed、
+58 skipped、113.08 s（180 秒线内）。离线测试用
+`bar_mock.c` 模拟 BAR0、两路稀疏 DDR、DMA、PR 控制器和四个核心测试；模拟 DDR 落在
+`$SRU_MOCK_DDR`（默认 `tmp/sru_mock_ddr.bin`），因此跨进程的 `ddr-write` → `ddr-read` 能比对。
+测试还用 Python `sru/core/framebuf.py::pack_frame` 独立算了一份期望帧，证明 C 的图案与打包和 Python 一致。
+注入 `coretest-error` / `coretest-hang` / `d2h-corrupt` 可测返回码非 0 的路径。
+
+没做到 / 风险：没有上板；Linux 后端没有编译、没有测试（且 Linux 没有 DMA 内存分配）；模拟后端的
+`STATUS`、直方图和拍数是按规格造的，不是实测。上板第一次最可能出问题的是 PR 控制器 `0x2000` 的地址译码、
+PR 后 `CORE_STATUS[15:0]` 是否变成 `0x5401`、DDR 64 字节字与 DMA 32 字节对齐的配合，以及块表对 64
+取模的回绕。
 
 ## 4. 已知问题与待办
 

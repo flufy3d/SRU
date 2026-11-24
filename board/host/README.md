@@ -1,0 +1,181 @@
+# SRU 外壳的主机工具 `sru_host`
+
+一句话：这是从硬件实验室的主机工具 `fpga1768` 复制进来、再加 SRU 命令的版本；它按 SRU 外壳的
+BAR0（`0x0000`–`0xFFFF`）访问两路 DDR、测试核心和 PR 控制器。**2026-11-24 只在模拟后端上测试过，
+没有在板卡上运行过。**
+
+相关文档：[`docs/board.md`](../../docs/board.md)（外壳寄存器与 DDR 地址映射）、
+[`docs/setup.md`](../../docs/setup.md)（驱动与板卡环境）。
+
+## 来源与复制范围
+
+来源仓库：`MS-FPGA1768-Hardware-Lab`，原路径 `host/`，对方提交 `3c131eb`，复制日期 2026-11-24。
+每个复制的文件头都写了来源和相对原文的改动；原有的英文注释保留。
+
+| 文件 | 相对原文的改动 |
+|---|---|
+| `fpga1768.c` | 程序名与帮助改成 `sru_host`；去掉 `persona`、`ddr`、`flash-dump`、`i2c`、`retimer` 命令；加 `sru` 命令；probe/info 改用 `CORE_STATUS`；配置键按 SRU 外壳检查 |
+| `core.c` | 只改报错文字里的程序名 |
+| `profile.c` / `profile.h` | 无逻辑改动（注释里的路径改为 `board/host/`） |
+| `bar_access.h` | 注释补充模拟后端；接口不变 |
+| `bar_windows.c` | 驱动接口头文件改为本目录的 `pcie_bar.h` |
+| `bar_linux.c` | 只改 DMA 报错里的文档路径；代码不变 |
+| `pcie_bar.h` | 从 `projects/02_pcie_pio/driver/pcie_bar.h` 复制，内容相同（IOCTL、结构体、GUID 不能改） |
+| `sha256.c` / `sha256.h` | 无功能改动 |
+| `cap_temp.c` | 无功能改动 |
+| `cap_pr.c` | PR 基址由配置提供（SRU 在 `0x2000`）；原 persona 检查改成 `CORE_STATUS`（`0x304`）；`load-pr` 后的 persona 测试改成核心状态检查 |
+| `cap_dma.c` | 把主机内存池、块表编程、单次传输和状态轮询抽成共用函数（`dma_pool_*`、`dma_transfer`）；`dma run/bench` 行为不变 |
+| `build.ps1` | 输出 `build\sru_host.exe`；`-Mock` 编 `build\sru_host_mock.exe`；源文件表同步 |
+| `Makefile` | 目标 `sru_host`；`MOCK=1` 编 `sru_host_mock` |
+
+没有复制的模块：`cap_persona.c`、`cap_ddr.c`、`cap_flash.c`、`cap_i2c.c`、`cap_retimer.c`。它们对应的命令已从命令表删除。
+
+新写的文件：`cap_sru.c`（SRU 命令）、`bar_mock.c`（离线模拟后端）、
+`profiles/sru_shell.ini`（SRU 外壳配置）、`tests/test_board_host.py`（离线测试）。
+
+## 构建
+
+需要 gcc（MSYS2 UCRT64 或其它 MinGW-w64），放在 `PATH` 上，或用环境变量 `CC` 指定。
+
+```powershell
+# 真机版本（Windows，走实验室的 KMDF 驱动 1.1）
+.\build.ps1                       # -> build\sru_host.exe
+
+# 离线模拟版本（不访问板卡、不装驱动）
+.\build.ps1 -Mock                 # -> build\sru_host_mock.exe
+```
+
+Linux 后端（`bar_linux.c`）沿用实验室的方式，**这次没有在 Linux 上编译过**：
+
+```bash
+make -C board/host                # -> board/host/sru_host
+make -C board/host MOCK=1         # -> board/host/sru_host_mock
+```
+
+编译选项是 `-O2 -Wall -Wextra -std=c99`；Windows 上额外 `-static` 和 `-lsetupapi`。
+
+## 命令
+
+```
+sru_host [--bdf BDF] [--profile NAME] <command> [args]
+  list / probe / info / read / write / temp / selftest
+  load-pr FILE                         [PR]
+  sru ...                              SRU 外壳命令（见下）
+  dma info|run|bench                   [DMA] 实验室的吞吐测试，命令不变
+```
+
+SRU 命令：
+
+| 命令 | 作用 |
+|---|---|
+| `sru status` | 打印 `DDR_STATUS`、`CORE_STATUS`、`CORE_CTRL`、`DMA_WR_WORDS`/`DMA_RD_WORDS`/`DMA_ERR` 的解码结果和温度 |
+| `sru core-reset on\|off` | 写 `CORE_CTRL[0]`，保持 / 释放核心复位 |
+| `sru ddr-write a\|b BYTE_ADDR FILE` | 文件经 DMA（H2D）写到这一路；文件长度补 0 到 64 的倍数 |
+| `sru ddr-read a\|b BYTE_ADDR LENGTH FILE` | 经 DMA（D2H）读出存成文件；`LENGTH` 可带 K/M/G |
+| `sru ddr-fill a\|b BYTE_ADDR LENGTH VALUE32` | 先在主机内存填常数，再经 DMA 写入 |
+| `sru ddr-verify a\|b BYTE_ADDR FILE` | 读回比较，打印第一个不同的字节地址与两边的值；不同时返回 4 |
+| `sru coretest rw\|be\|lat\|frame [--ch a\|b] [--addr W] [--count N] [--seed S] [--gap G] [--timeout SEC]` | 配好测试核心寄存器、启动、轮询 `STATUS`，打印错误、拍数与 MB/s；`lat` 另打印最小 / 平均 / 最大和直方图 |
+| `sru frame-check BYTE_ADDR SEED [--save FILE]` | 从 A 路读回 1 920 000 字节，与主机按同一式子算出的期望帧逐字节比较；`--save` 保存原始字节 |
+
+约定：
+
+- DDR 的起始地址与长度必须是 32 的倍数；建议 64 对齐。`ddr-write` / `ddr-verify` 会把文件补 0 到 64 的倍数。
+- DMA 看到的地址：`bit32 = 1` 是图案窗口；`bit32 = 0` 是 DDR，`bit31` 选 A/B，`bit30:0` 是路内字节地址。
+- 每条 SRU 命令先检查 `SHELL_ID`、CAPS 和驱动要求的 `ID`（`0x50434945`）；DDR 命令还要求这一路
+  `DDR_STATUS[0] = 1` 且 `[1] = 0`（校准成功、没有失败）。
+- DMA 的主机内存池一块 4 MB。块 0 放两个 16 字节状态记录（H2D 在 +0、D2H 在 +64），数据用块 1 起，
+  所以一次传输最多 **63 × 4 MB = 252 MiB**；更大的文件自动分多次传输。
+- 测试核心的 `frame` 固定写 A 路 30 000 字（800×600）；`frame-check` 的期望像素为
+  `R = (x & 0xFF) ^ (SEED & 0xFF)`、`G = (y & 0xFF) ^ ((SEED >> 8) & 0xFF)`、
+  `B = (((x >> 8) & 3) << 6) | (((y >> 8) & 3) << 4) | ((((x >> 4) ^ (y >> 4)) & 1) ? 0xF : 0)`，
+  打包按 `sru/core/framebuf.py::pack_frame`（每像素 `B, G, R, 0`，行优先）。
+
+退出码沿用实验室工具：0 成功；1 设备 / BAR0 / DMA 内存分配失败；2 用法或文件错误；3 位流或 CAPS 不符；
+4 数据错误；5 BAR0 访问错误；6 超时或中止；7 PR 状态不是 SUCCESS；8 PR 前后 link/BAR0 变了。
+
+## 配置文件
+
+`profiles/sru_shell.ini` 按 `docs/board.md` 的 SRU 外壳寄存器表写成。键名沿用实验室的约定，
+模块只按 `section.key` 查偏移：
+
+| 段 | 内容 |
+|---|---|
+| `[profile]` | `name = sru_shell`、`shell_id = 0x53525501`、`caps = 0x00000015` |
+| `[regs]` | `0x000`–`0x2FF` 的外壳寄存器、`0x300`–`0x318` 的 SRU 新寄存器、`0x800` 的主机内存块表、`0x2000` 的 PR 控制器 |
+| `[sru]` | 新增外壳寄存器的偏移、核心窗口基址 `0x1000`、DDR 字大小 64 与每路 2 GiB |
+| `[dma]` | H2D/D2H 块与检查器的块内偏移、`VERSION`、图案窗口基址 |
+| `[pr]` | `alt_pr` 的 `CSR_VERSION = 0xAA500003` |
+| `[coretest]` | 测试核心的寄存器偏移（相对 `0x1000`）、`ID = 0x00015401`、`CLK_HZ = 150000000`、帧几何 |
+
+`cap_pr.c` 用 `regs.pr_*`（`0x2000` 起），`cap_dma.c` 用 `regs.dma_chunk_table`（`0x800`）；
+这两个模块没有写死偏移。PR 之后的检查读 `sru.core_status`（`0x304`），不是实验室的 persona 寄存器。
+
+搜索路径与实验室工具相同：`FPGA1768_PROFILES`、`<exe>/profiles`、`<exe>/../profiles`、
+`./profiles`、`./host/profiles`。在仓库根目录运行 `board/host/build/sru_host.exe` 时，
+`<exe>/../profiles` 就是 `board/host/profiles`，不用设环境变量。
+
+## 模拟后端
+
+`bar_mock.c` 实现同一套 `bar_access.h` 接口，行为按 `docs/board.md`：
+
+- 外壳寄存器、`CORE_STATUS` / `CORE_CTRL`、PR 控制器、主机内存块表都按表响应；
+- 两路“模拟 DDR”稀疏地按 64 字节字存放在哈希表里；
+- DMA 的 H2D / D2H 直接在主机内存块与模拟 DDR 之间拷贝，状态记录照常写进主机内存；
+- 四个测试核心测试都给出确定性结果：`rw` / `be` 报 0 错误，`lat` 产生延迟直方图，
+  `frame` 真的把 800×600 图案写进 A 路，供 `frame-check` 读回；
+- 模拟 DDR 落到一个文件，所以 `ddr-write` 与 `ddr-read` 分属两个进程时数据还在：
+  `SRU_MOCK_DDR`（默认 `tmp/sru_mock_ddr.bin`）。
+
+```bash
+# 在仓库根目录
+export FPGA1768_PROFILES=board/host/profiles
+export SRU_MOCK_DDR=tmp/sru_mock_ddr.bin
+board/host/build/sru_host_mock.exe selftest
+board/host/build/sru_host_mock.exe sru status
+```
+
+`bar_mock.c` 只用于离线测试，**不要用它判断板卡行为**。注入错误的开关：
+
+| 环境变量 | 效果 |
+|---|---|
+| `SRU_MOCK_INJECT=coretest-error` | 下一次 coretest 报 1 个数据错误（`STATUS[2]`，`ERR_*` 有值） |
+| `SRU_MOCK_INJECT=coretest-hang` | coretest 一直忙，用来测 `--timeout` 与中止 |
+| `SRU_MOCK_INJECT=d2h-corrupt` | 让第一次 D2H 读回的第一个字节取反，用来测 `ddr-verify` 的失败路径 |
+| `SRU_MOCK_CHUNKS=N` | 把模拟外壳的块表项数改成 N（2–64，默认 64），用来在较小文件上测「分多次传输」 |
+
+模拟后端的寄存器每次进程启动都复位；只有 DDR 内容跨进程保留。
+
+## 测试
+
+```bash
+.venv/Scripts/python.exe -m pytest tests/test_board_host.py -q
+```
+
+2026-11-24 实测：**16 passed，5.30 s**（包含编译）。测试按「PATH → `CC` → 常见 MSYS2 位置」找 gcc，
+找不到就跳过；它把 `bar_mock.c` 和其余源文件编到 pytest 的临时目录，然后跑：
+
+- `selftest`；
+- `sru status`；
+- `ddr-write` → `ddr-read` 比较文件；
+- 缩小模拟块数后的 9 MiB 文件（走「一次装不下、分多次传输」）；
+- `ddr-verify` 的相同 / 不同两种；
+- `load-pr` 在模拟 PR 控制器上走一遍（验证 `0x2000` 基址和 `CORE_STATUS` 检查）；
+- `coretest` 的 `rw` / `be` / `lat` / `frame`；
+- `coretest frame` → `frame-check`，并把读回的 1 920 000 字节再和 Python
+  `sru/core/framebuf.py::pack_frame` 算出的期望帧比一次；另测一次种子不符的失败路径；
+- 注入 `coretest-error`、`coretest-hang`、`d2h-corrupt` 时返回码非 0。
+
+## 没有做到 / 上板前要注意
+
+- **没有在板卡上运行过。** 上面的数字全部来自模拟后端。
+- Windows 后端依赖实验室的 KMDF 驱动 1.1（`1172:E003`）；驱动安装、签名、热重启后 64 位 BAR 的分配
+  沿用实验室流程，本工具没有改动驱动。
+- Linux 后端这次没有编译、没有测试；Linux 没有 DMA 内存分配，所以 `sru ddr-*` 和 `dma run` 在 Linux 上
+  会停在 `bar_dma_alloc`，这是实验室工具本来的限制。
+- `dma run --mode ram` 在 SRU 外壳上没有意义（`RAM_BYTES = 0`），会被拒绝。
+- `frame-check` 只读 A 路；`coretest frame` 固定写 A 路。
+- 模拟后端的 `STATUS`、`DDR_STATUS`、延迟直方图、拍数都是按规格造的，不是实测；上板后先用
+  `sru status`、`probe`、`coretest rw` 小批量核对，再跑 `frame`。
+- 第一次上板最可能出问题的地方：PR 控制器基址 `0x2000` 与 `alt_pr` 的地址译码、`CORE_STATUS` 的
+  核心标识是否在 PR 后变成 `0x5401`、DDR 的 64 字节字与 DMA 桥的 32 字节对齐、以及 63 个数据块的
+  块表回绕（`CHUNK0 + off/4MB` 对 64 取模）。
