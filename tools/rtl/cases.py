@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -41,6 +41,7 @@ class Case:
     sources: list[str]       # 要编译的 .sv，相对仓库根目录，按编译顺序
     export: Callable[[dict], tuple[list[Stream], list[Stream]]]
     default_n: int = 2000
+    plusargs: list[str] = field(default_factory=list)   # 额外传给 vsim 的 plusarg
 
 
 # --------------------------------------------------------------------------- stream_reg

@@ -80,7 +80,7 @@ def _compile_and_sim(case: Case, seed: int, bp: int, work: Path,
     print(f"编译：{len(case.sources)} 个文件 OK")
 
     sim_args = ["-c", "-quiet", "-work", "work", case.top,
-                f"+seed={seed}", f"+bp={bp}"]
+                f"+seed={seed}", f"+bp={bp}"] + list(case.plusargs)
     for stream in ins:
         sim_args.append(f"+{stream.arg}={_p(work / (stream.arg + '.bin'))}")
     for stream in exps:
