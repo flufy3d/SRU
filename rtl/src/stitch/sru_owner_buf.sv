@@ -58,7 +58,8 @@
 //     oq_* 也是寄存器输出。
 //   - 角点表读出（ct_q）先打一拍到 ct_v，比较与写回在下一拍（S_CORN2），计数在再下一拍
 //     （S_CORN3）加：读出 → 比较 → 写回 / 计数不再挤在一拍。
-//   - 回放的 m_* 直接来自 pos_q / usr_q（存储器输出寄存器），下游组装单元先入寄存器。
+//   - 回放的 m_* 来自输出寄存器 o_*：pos_q / usr_q（存储器输出寄存器）之后再打一拍，
+//     下游看到的 m_* 不再由存储器读出直接驱动。
 //
 // 拍数：收顶点 1 拍一个（角点 4 拍），回放 1 拍一个另加 2 拍启动；查边取决于缝合单元，
 // 每条查询的固定开销是发请求 1 拍 + 握手 1 拍 + 应答部分（缝合单元每拍一条）。
@@ -239,6 +240,13 @@ module sru_owner_buf #(
     logic [1:0]       q_side_r;
     logic [GW-1:0]    guard;            // oq_ready 连续为高的拍数（饱和）
 
+    // 回放输出寄存器：m_* 全部来自这一级，不再从 pos_q / usr_q 组合输出。
+    logic             o_valid;
+    logic signed [63:0] o_x, o_y;
+    logic signed [39:0] o_d;
+    logic             o_dvalid;
+    logic [UW-1:0]    o_user;
+
     logic             err_r;
     logic [31:0]      st_q_r, st_e_r, st_c_r, st_w_r;
 
@@ -302,14 +310,14 @@ module sru_owner_buf #(
     assign oq_n     = oq_n_q;
     assign or_ready = (state == S_QRSP);
 
-    assign m_valid  = q_valid;
-    assign m_x      = pos_q[104 +: 64];
-    assign m_y      = pos_q[40 +: 64];
-    assign m_d      = pos_q[0 +: 40];
-    assign m_dvalid = usr_q[UW];
-    assign m_user   = usr_q[UW-1:0];
+    assign m_valid  = o_valid;
+    assign m_x      = o_x;
+    assign m_y      = o_y;
+    assign m_d      = o_d;
+    assign m_dvalid = o_dvalid;
+    assign m_user   = o_user;
 
-    wire logic play_adv = (state == S_PLAY) && (!q_valid || m_ready);
+    wire logic out_take = !o_valid || m_ready;
 
     // 存储器口
     always_comb begin
@@ -356,7 +364,8 @@ module sru_owner_buf #(
         endcase
     end
 
-    assign rd_en   = play_adv || (state == S_PLAY0);
+    assign rd_en   = (state == S_PLAY0) ||
+                     ((state == S_PLAY) && out_take && q_valid && (rp != cnt));
     assign rd_addr = rp;
     assign pe_raddr = sub_pid;
 
@@ -578,14 +587,14 @@ module sru_owner_buf #(
                 end
 
                 S_PLAY: begin
-                    if (play_adv) begin
-                        if (rp == cnt) begin
-                            q_valid <= 1'b0;
-                            wp      <= '0;
-                            state   <= S_FILL;
-                        end else begin
-                            q_valid <= 1'b1;
-                            rp      <= rp + AW'(1);
+                    if (out_take) begin
+                        if (q_valid) begin
+                            if (rp == cnt) q_valid <= 1'b0;
+                            else           rp      <= rp + AW'(1);
+                        end
+                        if (!q_valid && (rp == cnt)) begin
+                            wp    <= '0;
+                            state <= S_FILL;
                         end
                     end
                 end
@@ -602,7 +611,23 @@ module sru_owner_buf #(
         end
     end
 
-    assign busy            = (state != S_FILL) || (wp != '0);
+    // 回放输出级：把 pos_q / usr_q 再打一拍给下游；out_take 为空或下游收下。
+    always_ff @(posedge clk) begin
+        if (rst || frame_start) begin
+            o_valid <= 1'b0;
+        end else if ((state == S_PLAY) && out_take) begin
+            o_valid <= q_valid;
+            if (q_valid) begin
+                o_x      <= pos_q[104 +: 64];
+                o_y      <= pos_q[40 +: 64];
+                o_d      <= pos_q[0 +: 40];
+                o_dvalid <= usr_q[UW];
+                o_user   <= usr_q[UW-1:0];
+            end
+        end
+    end
+
+    assign busy            = (state != S_FILL) || (wp != '0) || o_valid;
     assign err_owner       = err_r;
     assign st_queries      = st_q_r;
     assign st_edge_fixed   = st_e_r;

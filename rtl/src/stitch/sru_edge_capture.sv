@@ -63,18 +63,19 @@
 // 必须已经发完（剩下的条目都在 FIFO 里）。
 //
 // 吞吐：顶点 1 拍一个；一个子片的输出记录数 = 4 + Σ(n + 1)，生成器 1 拍一条记录，
-// 外加每个工作项 3 拍（取工作项 + 生成器输出级 + 收尾），所以一个子片占
-//   3 + 4 + Σ(n_p + 1) 拍（n_p 是 4 条边各自的 n），例如 2×2 子片 19 拍、16×16 子片 75 拍。
+// 外加每个工作项 4 拍（取工作项 + 等边缓冲写落地 + 生成器输出级 + 收尾），所以一个子片占
+//   4 + 4 + Σ(n_p + 1) 拍（n_p 是 4 条边各自的 n），例如 2×2 子片 20 拍、16×16 子片 76 拍。
 // 面片切换（一个 SWITCH 工作项）占 4 拍（取工作项 + 上一个面片的 PATCH_DONE + 生成器
 // 输出级 + 匹配），flush 占 4 拍。下游反压时记录 FIFO（含输出寄存器）先吸 9 条，
 // 满了才停生成器；收顶点与出记录由两套缓冲解耦。
 //
-// 流水线（2026-11-22 重新分级；每级寄存器之间最多一层窄运算，大寄存器组的写口与
-// 存储器的读数据都先过寄存器）：
-//   - 收顶点先打进 vw_*（地址 / 记录 / 四条边的写使能），下一拍才写 bank_rec / bank_ix /
-//     bank_iy；v_ready 不再组合地扇到三组寄存器的地址译码。
-//   - prow_x / prow_y 改成同步读：读地址在收顶点那一拍打进 prow_ra，数据下一拍进
-//     vw2_*，v1 边的写口再晚一拍（vw3_*）。
+// 流水线（2026-11-22 重新分级；2026-11-24 收顶点输入再分两级，每级寄存器之间最多
+// 一层窄运算，大寄存器组的写口与存储器的读数据都先过寄存器）：
+//   - 收顶点先打进 va_*（原始字段 / u_num、u_sh 的小加法 / 地址 / 四条边的写使能），
+//     下一拍算 u_acc / v_acc 进 vb_*，再下一拍拼记录进 vw_*，vw_valid 那一拍才写
+//     bank_rec / bank_ix / bank_iy；v_ready 不组合地扇到三组寄存器的地址译码。
+//   - prow_x / prow_y 在 va_* 那一拍写；同步读的地址在收顶点那一拍打进 prow_ra，数据在
+//     vb_* 那一拍进 vw_ix / vw_iy（v1 边的向内坐标）。
 //   - 生成器的组合输出（事件字段、g_vtx）先打进 gq_*，下一拍才写记录 FIFO；
 //     rf_mem 的异步读再打一拍进输出寄存器 od（m_* 全部是寄存器输出）。
 //
@@ -84,9 +85,9 @@
 // busy 与 quiet 的区别（2026-11-21）：busy 是「有在途的东西」，包含 cap_open（一个
 // 面片的第一个顶点到达后一直为高，直到下一个面片的顶点到达或 flush）与面片信息 FIFO
 // 非空；quiet 只表示「没有待出的东西」：两套边缓冲都是 BS_FREE（没有子片正在收、
-// 也没有子片等着出）、工作队列空、记录 FIFO 空、生成器与 gq_* 空闲、m_valid = 0。
-// 缝合单元的查询口用 quiet（不看 cap_open / pi_cnt），因为面片信息总是先于顶点到达，
-// 帧中间 busy 几乎不会落下。quiet = 1 时被剔除的面片（pi_culled）也不会自己出
+// 也没有子片等着出）、工作队列空、记录 FIFO 空、生成器与 gq_* 空闲、m_valid = 0、
+// 收顶点的 va_* / vb_* / vw_* 三级也空。缝合单元的查询口用 quiet（不看 cap_open / pi_cnt），
+// 因为面片信息总是先于顶点到达，帧中间 busy 几乎不会落下。quiet = 1 时被剔除的面片（pi_culled）也不会自己出
 // PATCH_DONE（那种情况生成器 / 工作队列会动），所以查询期间把 m_ready 压住就不会交错。
 
 module sru_edge_capture #(
@@ -224,7 +225,8 @@ module sru_edge_capture #(
         G_FL_POP     = 4'd8,
         G_FL_EMIT    = 4'd9,
         G_HALT       = 4'd10,
-        G_CD_EMIT    = 4'd11;
+        G_CD_EMIT    = 4'd11,
+        G_BANK_PRE   = 4'd12;    // 等边缓冲的最后一笔写落地（收顶点输入流水多了两拍）
 
     // ---------------------------------------------------------------- 面片信息 FIFO
 
@@ -251,26 +253,43 @@ module sru_edge_capture #(
 
     logic [1:0] bank_state [2];
 
-    // 收顶点的写口先打一拍：v_ready 只扇到这一组寄存器的使能，不再直接扇到
-    // bank_rec / bank_ix / bank_iy 的地址译码与写使能。
+    // 收顶点的三级输入流水：旁听口字段在 v_xfer 那一拍整体进 va_*；下一拍只做
+    // u_acc / v_acc 的一层加法进 vb_*；再下一拍拼记录进 vw_*，vw_valid 那一拍写边缓冲。
+    logic             va_valid;
+    logic [1:0]       va_bank;
+    logic [4:0]       va_i, va_j;
+    logic [12:0]      va_u_num, va_v_num;
+    logic [4:0]       va_u_sh, va_v_sh;
+    logic [19:0]      va_x, va_y;
+    logic [27:0]      va_d;
+    logic [47:0]      va_n;
+    logic             va_dvalid;
+    logic [19:0]      va_prev_x, va_prev_y;
+    logic             va_u0f, va_u0i, va_u1f;
+    logic             va_v0f, va_v0i, va_v1f, va_prow;
+
+    logic             vb_valid;
+    logic [1:0]       vb_bank;
+    logic [4:0]       vb_i, vb_j;
+    logic [31:0]      vb_u_acc, vb_v_acc;
+    logic [4:0]       vb_u_sh, vb_v_sh;
+    logic [19:0]      vb_x, vb_y;
+    logic [27:0]      vb_d;
+    logic [47:0]      vb_n;
+    logic             vb_dvalid;
+    logic [19:0]      vb_prev_x, vb_prev_y;
+    logic             vb_u0f, vb_u0i, vb_u1f;
+    logic             vb_v0f, vb_v0i, vb_v1f;
+
     logic             vw_valid;
     logic [1:0]       vw_bank;
     logic [4:0]       vw_i, vw_j;
     vrec_t            vw_rec;
     logic [19:0]      vw_x, vw_y;
     logic [19:0]      vw_prev_x, vw_prev_y;
+    logic [19:0]      vw_ix, vw_iy;
     logic             vw_u0f, vw_u0i, vw_u1f;
-    logic             vw_v0f, vw_v0i, vw_v1f, vw_prow;
-    // v1 边的向内坐标来自 prow 的同步读（地址一拍、数据一拍），比别的边多两拍
-    logic             vw2_valid;
-    logic [1:0]       vw2_bank;
-    logic [4:0]       vw2_i;
-    vrec_t            vw2_rec;
-    logic             vw3_valid;
-    logic [1:0]       vw3_bank;
-    logic [4:0]       vw3_i;
-    vrec_t            vw3_rec;
-    logic [19:0]      vw3_ix, vw3_iy;
+    logic             vw_v0f, vw_v0i, vw_v1f;
 
     // 生成器的输出先打一拍再进记录 FIFO：op_iv / g_piece 到 rf_mem 写口之间隔着这组寄存器
     logic             gq_valid;
@@ -332,19 +351,19 @@ module sru_edge_capture #(
     wire logic [4:0] v_i  = (v_ju > 5'd16) ? 5'd16 : v_ju;
     wire logic [4:0] v_j  = (v_jv > 5'd16) ? 5'd16 : v_jv;
 
-    // u / v 的 Q16（与 sru_quad_assemble 逐式相同）
+    // u / v 的 Q16（与 sru_quad_assemble 逐式相同）；u_num / u_sh 在 va_* 这一级算，
+    // u_acc / v_acc 在 va_* -> vb_* 这一级算，右移在 vb_* -> vw_* 这一级算。
     wire logic [12:0] u_num = ({5'd0, v_iu} << v_ku) + {8'd0, v_ju};
     wire logic [4:0]  u_sh  = {1'b0, v_su} + {2'b0, v_ku};
-    wire logic [31:0] u_acc = ({19'd0, u_num} << 16) + (32'd1 << (u_sh - 5'd1));
-    wire logic [31:0] u_val = u_acc >> u_sh;
 
     wire logic [12:0] v_num = ({5'd0, v_iv} << v_kv) + {8'd0, v_jv};
     wire logic [4:0]  v_sh  = {1'b0, v_sv} + {2'b0, v_kv};
-    wire logic [31:0] v_acc = ({19'd0, v_num} << 16) + (32'd1 << (v_sh - 5'd1));
-    wire logic [31:0] v_val = v_acc >> v_sh;
 
-    wire vrec_t wrec = '{x: v_x, y: v_y, d: v_d, u: u_val, v: v_val,
-                         n: v_n, dvalid: v_dvalid};
+    wire logic [31:0] u_val_w = vb_u_acc >> vb_u_sh;
+    wire logic [31:0] v_val_w = vb_v_acc >> vb_v_sh;
+
+    wire vrec_t wrec_w = '{x: vb_x, y: vb_y, d: vb_d, u: u_val_w, v: v_val_w,
+                           n: vb_n, dvalid: vb_dvalid};
 
     // 哪一条边在这一拍要写（同一个顶点最多落在两条边上，写的是不同的边缓冲）
     wire logic v_start = v_ju == 5'd0 && v_jv == 5'd0;   // 子片的第一个顶点
@@ -586,43 +605,100 @@ module sru_edge_capture #(
 
     // ---------------------------------------------------------------- 顺序逻辑
 
-    // prow 表：同步写 + 同步读（读地址在收顶点那一拍打进 prow_ra）
+    // prow 表：同步写 + 同步读（读地址在收顶点那一拍打进 prow_ra）。
+    // va_* 这一拍写（与改前的 vw_* 同拍），读数据在 vb_* 这一拍进 vw_ix / vw_iy。
     always_ff @(posedge clk) begin
-        if (vw_valid && vw_prow) begin
-            prow_x[vw_i] <= vw_x;
-            prow_y[vw_i] <= vw_y;
+        if (va_valid && va_prow) begin
+            prow_x[va_i] <= va_x;
+            prow_y[va_i] <= va_y;
         end
         prow_qx <= prow_x[prow_ra];
         prow_qy <= prow_y[prow_ra];
     end
 
-    // 边缓冲的写口：收顶点那一拍先把记录 / 地址 / 判定打进 vw_*，下一拍才写寄存器组。
-    // 一个顶点最多落在两条边上（u0 与 v0 等），各条边写自己的那几组寄存器。
+    // 收顶点的三级输入流水：
+    //   va_*：v_xfer 那一拍把旁听口字段整体打一拍，顺带算 u_num / u_sh（一层小加法）；
+    //   vb_*：只做 u_acc / v_acc 的一层 32 位加法；
+    //   vw_*：右移拼记录，下一拍写边缓冲。
+    // 旁听口没有反压，整条通路统一晚两拍；v_ready 的判据仍在 v_xfer 那一拍。
     always_ff @(posedge clk) begin
         if (rst) begin
+            va_valid <= 1'b0;
+            vb_valid <= 1'b0;
             vw_valid <= 1'b0;
         end else begin
-            vw_valid <= v_xfer;
+            va_valid <= v_xfer;
             if (v_xfer) begin
-                vw_bank   <= wr_bank;
-                vw_i      <= v_i;
-                vw_j      <= v_j;
-                vw_rec    <= wrec;
-                vw_x      <= v_x;
-                vw_y      <= v_y;
-                vw_prev_x <= prev_x;
-                vw_prev_y <= prev_y;
-                vw_u0f    <= wr_u0f;
-                vw_u0i    <= wr_u0i;
-                vw_u1f    <= wr_u1f;
-                vw_v0f    <= wr_v0f;
-                vw_v0i    <= wr_v0i;
-                vw_v1f    <= wr_v1f;
-                vw_prow   <= wr_prow;
+                va_bank   <= wr_bank;
+                va_i      <= v_i;
+                va_j      <= v_j;
+                va_u_num  <= u_num;
+                va_v_num  <= v_num;
+                va_u_sh   <= u_sh;
+                va_v_sh   <= v_sh;
+                va_x      <= v_x;
+                va_y      <= v_y;
+                va_d      <= v_d;
+                va_n      <= v_n;
+                va_dvalid <= v_dvalid;
+                va_prev_x <= prev_x;
+                va_prev_y <= prev_y;
+                va_u0f    <= wr_u0f;
+                va_u0i    <= wr_u0i;
+                va_u1f    <= wr_u1f;
+                va_v0f    <= wr_v0f;
+                va_v0i    <= wr_v0i;
+                va_v1f    <= wr_v1f;
+                va_prow   <= wr_prow;
+            end
+
+            vb_valid <= va_valid;
+            if (va_valid) begin
+                vb_bank   <= va_bank;
+                vb_i      <= va_i;
+                vb_j      <= va_j;
+                vb_u_acc  <= (32'(va_u_num) << 16) + (32'd1 << (va_u_sh - 5'd1));
+                vb_v_acc  <= (32'(va_v_num) << 16) + (32'd1 << (va_v_sh - 5'd1));
+                vb_u_sh   <= va_u_sh;
+                vb_v_sh   <= va_v_sh;
+                vb_x      <= va_x;
+                vb_y      <= va_y;
+                vb_d      <= va_d;
+                vb_n      <= va_n;
+                vb_dvalid <= va_dvalid;
+                vb_prev_x <= va_prev_x;
+                vb_prev_y <= va_prev_y;
+                vb_u0f    <= va_u0f;
+                vb_u0i    <= va_u0i;
+                vb_u1f    <= va_u1f;
+                vb_v0f    <= va_v0f;
+                vb_v0i    <= va_v0i;
+                vb_v1f    <= va_v1f;
+            end
+
+            vw_valid <= vb_valid;
+            if (vb_valid) begin
+                vw_bank   <= vb_bank;
+                vw_i      <= vb_i;
+                vw_j      <= vb_j;
+                vw_rec    <= wrec_w;
+                vw_x      <= vb_x;
+                vw_y      <= vb_y;
+                vw_prev_x <= vb_prev_x;
+                vw_prev_y <= vb_prev_y;
+                vw_ix     <= prow_qx;
+                vw_iy     <= prow_qy;
+                vw_u0f    <= vb_u0f;
+                vw_u0i    <= vb_u0i;
+                vw_u1f    <= vb_u1f;
+                vw_v0f    <= vb_v0f;
+                vw_v0i    <= vb_v0i;
+                vw_v1f    <= vb_v1f;
             end
         end
     end
 
+    // 边缓冲的写口：一个顶点最多落在两条边上，各条边写自己的那几组寄存器。
     always_ff @(posedge clk) begin
         if (vw_valid) begin
             if (vw_u0f) bank_rec[vw_bank][0][vw_j] <= vw_rec;
@@ -640,34 +716,10 @@ module sru_edge_capture #(
                 bank_ix[vw_bank][2][vw_i] <= vw_x;
                 bank_iy[vw_bank][2][vw_i] <= vw_y;
             end
-        end
-        // v1 边：prow 的地址 / 数据各打一拍，写口再晚两拍（vw3_* 级）
-        if (vw3_valid) begin
-            bank_rec[vw3_bank][3][vw3_i] <= vw3_rec;
-            bank_ix[vw3_bank][3][vw3_i]  <= vw3_ix;
-            bank_iy[vw3_bank][3][vw3_i]  <= vw3_iy;
-        end
-    end
-
-    // v1 边的第二 / 第三级：record / 地址先打一拍，prow 的同步读数据再打一拍
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            vw2_valid <= 1'b0;
-            vw3_valid <= 1'b0;
-        end else begin
-            vw2_valid <= vw_valid && vw_v1f;
-            if (vw_valid && vw_v1f) begin
-                vw2_bank <= vw_bank;
-                vw2_i    <= vw_i;
-                vw2_rec  <= vw_rec;
-            end
-            vw3_valid <= vw2_valid;
-            if (vw2_valid) begin
-                vw3_bank <= vw2_bank;
-                vw3_i    <= vw2_i;
-                vw3_rec  <= vw2_rec;
-                vw3_ix   <= prow_qx;
-                vw3_iy   <= prow_qy;
+            if (vw_v1f) begin
+                bank_rec[vw_bank][3][vw_i] <= vw_rec;
+                bank_ix[vw_bank][3][vw_i]  <= vw_ix;
+                bank_iy[vw_bank][3][vw_i]  <= vw_iy;
             end
         end
     end
@@ -814,7 +866,7 @@ module sru_edge_capture #(
                                 WT_BANK: begin
                                     g_piece <= 2'd0;
                                     g_vert  <= 5'd0;
-                                    g_state <= G_BANK_PIECE;
+                                    g_state <= G_BANK_PRE;
                                 end
                                 WT_SWITCH: begin
                                     sw_pid  <= wq_mem[wq_rp].pid;
@@ -831,6 +883,9 @@ module sru_edge_capture #(
                     end
                     G_CD_EMIT: begin
                         g_state <= G_IDLE;
+                    end
+                    G_BANK_PRE: begin
+                        g_state <= G_BANK_PIECE;
                     end
                     G_BANK_PIECE: begin
                         g_vert  <= 5'd0;
@@ -903,12 +958,13 @@ module sru_edge_capture #(
     assign busy = cap_open | (pi_cnt != '0) | (wq_cnt != '0) | (rf_cnt != '0)
                 | (g_state != G_IDLE) | (bank_state[0] != BS_FREE)
                 | (bank_state[1] != BS_FREE) | err_pi_r
-                | gq_valid | ov | vw_valid | vw2_valid | vw3_valid;
+                | gq_valid | ov | va_valid | vb_valid | vw_valid;
     // 没有待出的东西：两套边缓冲都空闲、工作队列 / 记录 FIFO 空、生成器空闲、
-    // m_valid = 0。不看 cap_open 与 pi_cnt（面片信息可以提前躺着）。
+    // m_valid = 0；收顶点的三级输入流水也空了（新增的拍数算在这里）。
+    // 不看 cap_open 与 pi_cnt（面片信息可以提前躺着）。
     assign quiet = (bank_state[0] == BS_FREE) && (bank_state[1] == BS_FREE)
                  && (wq_cnt == '0) && (rf_cnt == '0) && (g_state == G_IDLE)
-                 && !gq_valid && !m_valid;
+                 && !gq_valid && !m_valid && !va_valid && !vb_valid && !vw_valid;
     assign err_pi = err_pi_r;
 
     // synthesis translate_off
@@ -924,8 +980,9 @@ module sru_edge_capture #(
                          v_pid, v_ju, v_jv);
                 $fatal(1);
             end
-            if ((g_state == G_BANK_PIECE || g_state == G_BANK_VERT ||
-                 g_state == G_BANK_DONE) && (op_pid != cur_pid)) begin
+            if ((g_state == G_BANK_PRE || g_state == G_BANK_PIECE ||
+                 g_state == G_BANK_VERT || g_state == G_BANK_DONE) &&
+                (op_pid != cur_pid)) begin
                 $display("EDGE_CAPTURE_PID bank=%0d cur=%0d", op_pid, cur_pid);
                 $fatal(1);
             end

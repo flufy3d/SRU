@@ -15,8 +15,8 @@
 // 结构（每级寄存器之间最多一层宽运算）：
 //   P0  输入寄存器：x、y、d 与 tag（把上游的长组合路径切开）。
 //   P1  深度判据 d_pos / d_small / dvalid，以及送进倒数单元的 d（一次比较 + 二选一）。
-//   倒数单元 sru_recip（13 级）原样实例化；d 只在 (0, 2^28) 内送原值，否则送 0。
-//   x、y、dvalid、用户 tag 打包进 sru_recip 的 tag 带过这 13 级，保证与 (r, s) 对齐。
+//   倒数单元 sru_recip（14 级）原样实例化；d 只在 (0, 2^28) 内送原值，否则送 0。
+//   x、y、dvalid、用户 tag 打包进 sru_recip 的 tag 带过这 14 级，保证与 (r, s) 对齐。
 //   之后 11 级：
 //     R1 乘法第一层：p = (focal*16) * x 的三个分片（x 按 24/24/16 位切），y 同；
 //     R2 加法第一层：s01 = p0 + (p1 << 24)；
@@ -29,7 +29,7 @@
 //     R9 像素：px_sub = 中心 + term_x，py_sub = 中心 - term_y；
 //     R10 像素坐标（算术右移 4）与 valid 比较；
 //     R11 输出寄存器（px_sub / py_sub / valid / dvalid / tag）。
-//   整条流水线 26 拍延迟（输入 2 + 倒数 13 + 这里 11）、II = 1。
+//   整条流水线 27 拍延迟（输入 2 + 倒数 14 + 这里 11）、II = 1。
 //
 // 乘法拆级（rtl/README.md 编码约定第 7 条，单个 `*` 的操作数 <= 27x27）：
 //   第一层 6 个：20x24、20x24、20x16（x 路）+ 同三组（y 路）；
@@ -123,7 +123,7 @@ module sru_project #(parameter int TW = 32) (
         end
     end
 
-    // ---- 倒数单元：x、y、dvalid、tag 放在 tag 里带过 18 级 ----
+    // ---- 倒数单元：x、y、dvalid、tag 放在 tag 里带过 14 级 ----
     logic              rcp_valid;
     logic              rcp_ready;
     logic [TW_RCP-1:0] rcp_tag_in;
