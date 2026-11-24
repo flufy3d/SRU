@@ -332,9 +332,6 @@ module sru_ddr_chan #(
             o_valid <= 1'b0;
             o_write <= 1'b0;
             o_port  <= 1'b0;
-            o_addr  <= '0;
-            o_wdata <= '0;
-            o_be    <= '0;
             rr      <= 1'b0;
             ord_wp  <= '0;
             ord_rp  <= '0;
@@ -344,9 +341,6 @@ module sru_ddr_chan #(
                 o_valid <= 1'b1;
                 o_write <= cmd_wr[sel];
                 o_port  <= sel;
-                o_addr  <= cmd_addr[sel];
-                o_wdata <= cmd_wdata[sel];
-                o_be    <= cmd_be[sel];
                 rr      <= ~sel;
             end else if (o_take) begin
                 o_valid <= 1'b0;
@@ -363,6 +357,20 @@ module sru_ddr_chan #(
         end
     end
 
+    // 宽数据寄存器（命令的地址 / 数据 / 掩码、返回数据）不接复位：它们只在对应的 valid 为 1 时被使用，
+    // valid 由上面带复位的控制寄存器保证。2026-11-24 外壳第一次编译里 e_rst 到这一千多位寄存器的
+    // 扇出是 EMIF 时钟域最差的路径（−1.1 ns）。
+    always_ff @(posedge e_clk) begin
+        if (load) begin
+            o_addr  <= cmd_addr[sel];
+            o_wdata <= cmd_wdata[sel];
+            o_be    <= cmd_be[sel];
+        end
+        if (e_rvalid) begin
+            ret_data <= e_rdata[511:0];
+        end
+    end
+
     // ------------------------------------------------------------------ 在途读计数 / 返回打拍
     always_ff @(posedge e_clk) begin
         if (e_rst) begin
@@ -371,7 +379,6 @@ module sru_ddr_chan #(
             inflight[1] <= '0;
             ret_v    <= 1'b0;
             ret_port <= 1'b0;
-            ret_data <= '0;
         end else begin
             iss_r[0] <= rd_issue && (o_port == 1'b0);
             iss_r[1] <= rd_issue && (o_port == 1'b1);
@@ -385,7 +392,6 @@ module sru_ddr_chan #(
             ret_v <= e_rvalid;
             if (e_rvalid) begin
                 ret_port <= ord_head;
-                ret_data <= e_rdata[511:0];
             end
         end
     end

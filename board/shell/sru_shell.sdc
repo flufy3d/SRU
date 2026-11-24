@@ -30,7 +30,7 @@ derive_clock_uncertainty
 # 由它自带的约束处理。
 # --------------------------------------------------------------------------
 set_false_path -to [get_registers {*sru_sync_bits:*|sync_s0[*]}]
-set_false_path -from [get_registers {*sru_afifo:*|mem*}] -to [get_registers {*sru_afifo:*|rdata_r[*]}]
+set_false_path -from [get_keepers {*sru_afifo:*|*mem*}] -to [get_registers {*sru_afifo:*|rdata_r[*]}]
 
 # 温度传感器（内部 1 MHz 时钟），同 05 外壳。
 set_false_path -to [get_registers {ts_raw_m[*]}]

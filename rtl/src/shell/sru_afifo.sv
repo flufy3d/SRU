@@ -12,9 +12,9 @@
 // 同时按 valid/ready 流水，稳态每拍一个。`r_empty` 是读侧看到的空
 // （存储体和输出寄存器都空），它比写侧的新写入晚两级同步器的延迟。
 //
-// 存储体是寄存器阵列（ramstyle = logic），不是块存储器：本模块用在大位宽、
-// 小深度的场合；硬件实验室 2026-11-19 在 266.667 MHz 上实测过命令 FIFO 被推断成
-// M20K 后到 EMIF 硬核的建立时间不够，见 docs/board.md。
+// 存储体推断成 MLAB（ramstyle = MLAB：写侧时钟同步写、读侧组合读后只进输出寄存器），不是 M20K：
+// 硬件实验室 2026-11-19 实测过命令 FIFO 进 M20K 后到 EMIF 硬核的建立时间不够。最初写成寄存器阵列
+// （ramstyle = logic），2026-11-24 外壳第一次编译实测两路通道共 6.6 万 ALM、时序不过，改成 MLAB，见 docs/board.md。
 //
 // 深度语义：DEPTH 是写侧最多能领先使用者（r_valid && r_ready 握手）的字数；
 // 读侧那一级输出寄存器里的字也算在 DEPTH 里（`w_level` 把它数上），所以
@@ -45,7 +45,7 @@ module sru_afifo #(
 );
 
     // ------------------------------------------------------------------ 存储体
-    (* ramstyle = "logic" *) logic [W-1:0] mem [0:DEPTH-1];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [W-1:0] mem [0:DEPTH-1];
 
     // ------------------------------------------------------------------ 格雷码
     function automatic logic [AW:0] bin2gray(input logic [AW:0] b);
@@ -102,14 +102,18 @@ module sru_afifo #(
             w_ready <= 1'b0;
             w_level <= '0;
         end else begin
-            if (w_inc) begin
-                mem[wbin[AW-1:0]] <= w_data;
-            end
             wbin    <= wbin_nxt;
             wgray   <= wgray_nxt;
             w_ready <= ~w_full_nxt;
             // 写侧看到的占用：写指针（含本拍写入）减同步过来的读指针，偏大。
             w_level <= CW'(wbin_nxt - gray2bin(rgray_s));
+        end
+    end
+
+    // 存储体的写：单独一个没有复位的进程（推断存储器的模板）。复位与预热期间 w_ready = 0，不会写。
+    always_ff @(posedge w_clk) begin
+        if (w_inc) begin
+            mem[wbin[AW-1:0]] <= w_data;
         end
     end
 
@@ -120,6 +124,11 @@ module sru_afifo #(
     wire logic cur_take = rvalid_r && r_ready;               // 输出寄存器本拍被取走
     wire logic cur_ne   = (rgray != wgray_s);                // 从 rptr 起还有字
     wire logic next_ne  = (bin2gray(rbin + 1'b1) != wgray_s); // 从 rptr+1 起还有字
+
+    // 存储体的读：只有一个读地址（取走时读下一个字，否则读当前字），组合读出后只进 rdata_r。
+    wire logic [AW:0]   rbin_p1 = rbin + 1'b1;
+    wire logic [AW-1:0] raddr   = cur_take ? rbin_p1[AW-1:0] : rbin[AW-1:0];
+    wire logic [W-1:0]  mem_q   = mem[raddr];
 
     sru_sync_bits #(.W(AW + 1)) u_sync_wptr (
         .clk (r_clk),
@@ -139,11 +148,11 @@ module sru_afifo #(
             rgray    <= bin2gray(rbin + 1'b1);
             rvalid_r <= next_ne;
             if (next_ne) begin
-                rdata_r <= mem[(rbin + 1'b1) & (DEPTH - 1)];
+                rdata_r <= mem_q;
             end
         end else if (!rvalid_r && cur_ne) begin
             // 输出寄存器空：装第一个字。rbin 不前进（这个字还算在占用里）。
-            rdata_r  <= mem[rbin[AW-1:0]];
+            rdata_r  <= mem_q;
             rvalid_r <= 1'b1;
         end
     end

@@ -202,6 +202,9 @@ module sru_core_test (
     logic [31:0] lat_min_r, lat_max_r;
     logic [63:0] lat_sum_r;
     logic [31:0] lat_hist [0:63];
+    logic        lp1_v, lp2_v;      // 延迟统计的两级流水
+    logic [31:0] lp1_lat;
+    logic [5:0]  lp2_idx;
 
     // 启动时锁存的工作参数
     logic        w_port;        // 0 = A，1 = B
@@ -512,6 +515,10 @@ module sru_core_test (
             ts_wp           <= 4'd0;
             ts_rp           <= 4'd0;
             outstanding     <= 5'd0;
+            lp1_v           <= 1'b0;
+            lp2_v           <= 1'b0;
+            lp1_lat         <= 32'd0;
+            lp2_idx         <= 6'd0;
         end else begin
             cyc <= cyc + 32'd1;
 
@@ -567,15 +574,20 @@ module sru_core_test (
             end
 
             // 测试 3 的延迟统计（只在这个状态收数据）。
-            if (recv && (state == S_T3_ISSUE)) begin
-                logic [31:0] lat;
-                logic [5:0]  hidx;
-                lat = cyc - ts_mem[ts_rp];
-                if (lat < lat_min_r) lat_min_r <= lat;
-                if (lat > lat_max_r) lat_max_r <= lat;
-                lat_sum_r <= lat_sum_r + {32'd0, lat};
-                hidx = (lat >= 32'd63) ? 6'd63 : lat[5:0];
-                lat_hist[hidx] <= lat_hist[hidx] + 32'd1;
+            // 分两级：第 1 级算延迟（时间戳存储器读出后做减法），第 2 级更新最小 / 最大 / 和并选直方图项，再下一拍加 1。
+            // 2026-11-24 外壳第一次编译里「读时间戳 → 减 → 选项 → 加」一拍做完，是 clk_sru 域最差的路径（−1.3 ns）。
+            // 统计比最后一个数据晚两拍落定；主机读寄存器远慢于此。
+            lp1_v   <= recv && (state == S_T3_ISSUE);
+            lp1_lat <= cyc - ts_mem[ts_rp];
+            lp2_v   <= lp1_v;
+            lp2_idx <= (lp1_lat >= 32'd63) ? 6'd63 : lp1_lat[5:0];
+            if (lp1_v) begin
+                if (lp1_lat < lat_min_r) lat_min_r <= lp1_lat;
+                if (lp1_lat > lat_max_r) lat_max_r <= lp1_lat;
+                lat_sum_r <= lat_sum_r + {32'd0, lp1_lat};
+            end
+            if (lp2_v) begin
+                lat_hist[lp2_idx] <= lat_hist[lp2_idx] + 32'd1;
             end
 
             // 帧测试的 err_len 粘滞到 STATUS[4]（只在帧测试期间采样，启动那一拍不采）。

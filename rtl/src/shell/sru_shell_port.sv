@@ -406,72 +406,51 @@ module sru_shell_port #(
     // 分成两类：
     //   addr[32] = 1 → sru_dma_checker（图案窗口，不落 DDR）；
     //   addr[32] = 0 → sru_dma_ddr（路内地址 addr[31:0]）。
-    // 同一个硬核突发里如果跨了 addr[32]，就拆成几段；每段从 sru_dma_ddr 的角度
-    // 看是一个独立突发（burstcount 用这一段剩下的拍数）。主机工具当前不产生这种
-    // 突发（描述符 ≤ 512 KB 且与 4 GB 边界对齐），这里只是不让它把状态搞乱。
-    logic        iw_active;
-    logic [63:0] iw_start;
-    logic [4:0]  iw_n, iw_idx;
-    logic [4:0]  iw_cur_n, iw_cur_i;
+    // 整个突发的去向由第一拍的 addr[32] 决定（主机工具保证一个突发不跨 4 GB 边界：描述符
+    // 不超过 512 KB 且与边界对齐；跨边界的突发行为不保证）。去 DDR 的突发原样交给 sru_dma_ddr。
+    logic        iw_active;      // 突发中途（第一拍已收下，还有后续拍）
+    logic        iw_pat_q;       // 本突发属于图案窗口（第一拍的 addr[32]）
+    logic [63:0] iw_nxt;         // 突发里下一拍的字节地址
+    logic [4:0]  iw_rem;         // 突发还剩几拍
     logic [63:0] iw_addr;
-    logic [32:0] iw_cur33;
-    logic        iw_accept, iw_pattern, iw_stop;
-    logic [4:0]  iw_run;
+    logic        iw_accept, iw_pattern;
 
-    assign iw_cur_n = iw_active ? iw_n   : rdm_burstcount;
-    assign iw_cur_i = iw_active ? iw_idx : 5'd0;
-    assign iw_addr  = iw_active ? (iw_start + {54'd0, iw_idx, 5'd0}) : rdm_address;
-    assign iw_cur33 = iw_active ? (iw_start[32:0] + {23'd0, iw_idx, 5'd0})
-                                : rdm_address[32:0];
-    assign iw_pattern = iw_cur33[32];
+    // 2026-11-24：原来按拍扫描「连续落在同一窗口的拍数」、把跨 addr[32] 的突发拆段；外壳第一次编译里这段组合逻辑一直通到
+    // sru_dma_ddr 的数据寄存器，是 PCIe 时钟域最差的路径（7.6 ns，周期 4 ns），改成按突发决定。
+    assign iw_pattern = iw_active ? iw_pat_q : rdm_address[32];
+    assign iw_addr    = iw_active ? iw_nxt   : rdm_address;
 
-    // 从当前拍起、连续落在同一个窗口的拍数。当前拍地址的 addr[32] 不变的最长
-    // 前缀（最多 16 拍）；只算低 33 位，不需要完整的 64 位加法。
-    function automatic logic win33(input logic [32:0] base, input logic [4:0] idx);
-        logic [32:0] a;
-        a = base + {23'd0, idx, 5'd0};
-        return a[32];
-    endfunction
-
-    always_comb begin
-        iw_run  = 5'd1;
-        iw_stop = 1'b0;
-        for (int k = 1; k < 16; k++) begin
-            if (!iw_stop && ((iw_cur_i + 5'(k)) < iw_cur_n) &&
-                (win33(iw_cur33, iw_cur_i + 5'(k)) == iw_cur33[32]))
-                iw_run = iw_run + 5'd1;
-            else
-                iw_stop = 1'b1;
-        end
-    end
-
-    assign rdm_waitrequest  = rdm_write && !iw_pattern && ddr_rdm_waitrequest;
-    assign iw_accept        = rdm_write && !rdm_waitrequest;
-    assign ddr_rdm_write    = rdm_write && !iw_pattern && !ddr_rdm_waitrequest;
-    assign ddr_rdm_address  = iw_addr;
-    assign ddr_rdm_writedata = rdm_writedata;
+    assign rdm_waitrequest    = !iw_pattern && ddr_rdm_waitrequest;
+    assign iw_accept          = rdm_write && !rdm_waitrequest;
+    assign ddr_rdm_write      = rdm_write && !iw_pattern;
+    assign ddr_rdm_address    = rdm_address;
+    assign ddr_rdm_writedata  = rdm_writedata;
     assign ddr_rdm_byteenable = rdm_byteenable;
-    assign ddr_rdm_burstcount = iw_run;
+    assign ddr_rdm_burstcount = rdm_burstcount;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             iw_active <= 1'b0;
-            iw_start  <= 64'd0;
-            iw_n      <= 5'd0;
-            iw_idx    <= 5'd0;
+            iw_pat_q  <= 1'b0;
+            iw_rem    <= 5'd0;
         end else if (iw_accept) begin
             if (!iw_active) begin
-                iw_start  <= rdm_address;
-                iw_n      <= (rdm_burstcount == 5'd0) ? 5'd1 : rdm_burstcount;
-                iw_idx    <= (rdm_burstcount > 5'd1) ? 5'd1 : 5'd0;
+                iw_pat_q  <= rdm_address[32];
+                iw_rem    <= rdm_burstcount - 5'd1;
                 iw_active <= (rdm_burstcount > 5'd1);
             end else begin
-                iw_idx <= iw_idx + 5'd1;
-                if ((iw_idx + 5'd1) >= iw_n)
-                    iw_active <= 1'b0;
+                iw_rem    <= iw_rem - 5'd1;
+                iw_active <= (iw_rem > 5'd1);
             end
         end
     end
+
+    always_ff @(posedge clk) begin
+        if (iw_accept) begin
+            iw_nxt <= iw_addr + 64'd32;
+        end
+    end
+
 
     sru_dma_checker u_checker (
         .clk        (clk),
