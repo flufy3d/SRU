@@ -8,7 +8,7 @@
 [asset-compiler](asset-compiler.md)、[animation](animation.md)、
 [shading-shadow](shading-shadow.md)、 [acceptance](acceptance.md)、
 [hardware-budget](hardware-budget.md)、[reference-viewer](reference-viewer.md)、
-[rtl](rtl.md)（RTL 与仿真）；环境与资产见 [setup](setup.md)。
+[rtl](rtl.md)（RTL 与仿真）、[board](board.md)（板级工程与上板）；环境与资产见 [setup](setup.md)。
 
 ![VRM 查看器里的溟月](images/reference_viewer.png)
 

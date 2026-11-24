@@ -44,7 +44,7 @@
 ## 交付
 
 - 工作结果写进对应子系统的现状文档：`docs/overview.md`、`golden-model.md`、`asset-compiler.md`、
-  `animation.md`、`shading-shadow.md`、`acceptance.md`、`hardware-budget.md`、`reference-viewer.md`、`rtl.md`；
+  `animation.md`、`shading-shadow.md`、`acceptance.md`、`hardware-budget.md`、`reference-viewer.md`、`rtl.md`、`board.md`；
   环境与资产写进 `setup.md`。
   需要新文档时按子系统命名（例如 `texture-streaming.md`，仍放在 `docs/` 下），**不要按里程碑编号建结果文档**。
   内容：一句话结论、运行命令、实测数字（注明日期）、图片、没做到的部分。
