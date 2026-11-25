@@ -1,7 +1,8 @@
 # 综合脚本：对 rtl/src（各子目录）里的一个模块单独建工程（所有端口设成虚拟引脚），跑综合，可选再跑布局布线与时序。
 #
 # 用法（在仓库根目录；Quartus Prime Pro 25.1 只在 FPGA 机上）：
-#   quartus_sh -t rtl/syn/syn.tcl <顶层模块名> [syn|fit] [时钟周期 ns，默认 6.667 = 150 MHz]
+#   quartus_sh -t rtl/syn/syn.tcl <顶层模块名> [syn|fit] [时钟周期 ns，默认 6.667 = 150 MHz] [参数=值 ...]
+#   末尾的「参数=值」覆盖顶层模块的参数（例如 sru_core 的 LANES=4）；时钟端口叫 clk 或 clk_sru。
 # 输出在 rtl/syn/build/<顶层模块名>/（已忽略，不进仓库）。报告：
 #   output_files/<top>.syn.rpt   综合后的资源估计
 #   output_files/<top>.fit.rpt   布局布线后的 ALM / DSP / M20K（fit 模式）
@@ -28,6 +29,10 @@ project_new $top -overwrite
 set_global_assignment -name FAMILY "Arria 10"
 set_global_assignment -name DEVICE 10AXF40AA
 set_global_assignment -name TOP_LEVEL_ENTITY $top
+foreach pv [lrange $argv 3 end] {
+    set kv [split $pv =]
+    set_parameter -name [lindex $kv 0] [lindex $kv 1]
+}
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
 # 源码按子系统分在 rtl/src 的各个子目录里；头文件搜索路径每个子目录加一条
 foreach d [lsort [glob -directory $srcdir -type d *]] {
@@ -44,7 +49,7 @@ foreach f [lsort [glob -directory $srcdir -- */*.sv]] {
 # 核心模块的端口都在片内，不是器件引脚
 set_instance_assignment -name VIRTUAL_PIN ON -to *
 set sdc [open "$top.sdc" w]
-puts $sdc "create_clock -name clk -period $period \[get_ports clk\]"
+puts $sdc "create_clock -name clk -period $period \[get_ports -nowarn {clk clk_sru}\]"
 close $sdc
 set_global_assignment -name SDC_FILE "$top.sdc"
 
