@@ -226,7 +226,7 @@ module sru_tex_loader #(
     // 综合成块存储器；写数据 / 写使能在下面的组合过程里算（与状态机里的 rq_push_v 同条件）。
     localparam int RQW = $bits(rec_t);
     localparam int RQA = $clog2(DQ);
-    (* ramstyle = "no_rw_check" *) logic [RQW-1:0] rq_mem [0:DQ-1];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [RQW-1:0] rq_mem [0:DQ-1];
     logic [RQW-1:0] rq_rdata_q;
     rec_t        rq_wdata_c;
     logic        rq_we_c;

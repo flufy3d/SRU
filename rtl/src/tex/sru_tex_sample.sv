@@ -190,8 +190,9 @@ module sru_tex_sample #(
 
     // ------------------------------------------------------------ 存储器
     // 两块：偶数号字、奇数号字。每块 NB x 512 位，一个写口 + 两个同步读口。
-    logic [511:0] mem_ev [0:NB-1];
-    logic [511:0] mem_od [0:NB-1];
+    // 浅而宽（NB 项 × 512 位）：放 MLAB。4 路核心布局时 M20K 用到 100%（2026-11-25），这类存储器每个占 13 块 M20K 却只有 3 万位。
+    (* ramstyle = "MLAB" *) logic [511:0] mem_ev [0:NB-1];
+    (* ramstyle = "MLAB" *) logic [511:0] mem_od [0:NB-1];
 
     always_ff @(posedge clk) begin
         if (ld_valid) begin

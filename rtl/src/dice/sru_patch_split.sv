@@ -182,7 +182,7 @@ module sru_patch_split #(parameter int CW = 48, parameter int STACK_DEPTH = 64) 
 
     // ---------------------------------------------------------------- 栈
     // 每项 {su, sv, iu, iv, 控制点}。一个写口（数据和使能都是寄存器）、同步读。
-    logic [WORD_W-1:0] st_word [STACK_DEPTH];
+    (* ramstyle = "MLAB" *) logic [WORD_W-1:0] st_word [STACK_DEPTH];   // 浅而宽，不占 M20K（2026-11-25）
     logic [SPW-1:0]    sp;            // 栈里的项数（0..STACK_DEPTH）
 
     logic                  push_req;     // 本拍算出的「下一拍写栈」
