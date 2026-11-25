@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """z-buffer 拆分单元 `sru_zbuf_split` 的仿真用例。
 
-四个场景：
+五个场景：
 
 - `zbuf_split_small`（顶层 `tb_zbuf_split_small`，NPIX = 64、AW = 6）：随机片段流，
   但按「同像素、同深度、同并列键」成组地造，满足拆分单元的前提
@@ -18,13 +18,18 @@
   NPIX = 480000、AW = 19）：与 `zbuf_teapot` / `zbuf_torus` **相同的片段流与
   期望**（同一个 `_frame_export`，同一个种子）。导出时核对前提，不满足就报错。
 - `zbuf_split_rd`（顶层 `tb_zbuf_split_rd`）：写入同 `zbuf_split_small`，收完后
-  用握手随机读口按打乱的顺序把 0..63 全部读一遍，比较时按 addr 排序。
+  用流式读口一次一个请求、按打乱的顺序把 0..63 全部读一遍，比较时按 addr 排序。
+- `zbuf_split_stream`（顶层 `tb_zbuf_stream`）：写入同 `zbuf_split_small`，收完后
+  按 `seq` 流的地址序列连续发流式读请求（同字连续、跨字、重复地址、空像素），
+  多个请求同时在途；结果按请求顺序与金模型逐条比较。`+bp` 同时控制 sink 的
+  随机反压与 seq 源的随机空拍，DDR 模型随机反压、读数据 1–8 拍随机延迟。
 
 跑法：
 
     python -m tools.rtl_sim zbuf_split_small
     python -m tools.rtl_sim zbuf_split_small --n 5000 --bp 0 --seed 2
     python -m tools.rtl_sim zbuf_split_teapot --bp 0
+    python -m tools.rtl_sim zbuf_split_stream --seed 7 --bp 50
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from tools.rtl.cases import CASES, Case, Stream
 from tools.rtl.cases_zbuf import (
     NPIX_SMALL,
     _SMALL_DEPTHS,
+    _SMALL_EMPTY,
     _SMALL_WRITABLE,
     _check_key_premise,
     _check_order_free,
@@ -337,6 +343,78 @@ def _zbuf_split_rd_export(params: dict):
     return [in_stream], [out_stream, _stat_stream(addr, depth, payload)]
 
 
+# --------------------------------------------------------------------------- 流式随机读口
+
+_SEQ_FIELDS = [Field("addr", 32, False)]
+_STREAM_OUT_FIELDS = [
+    Field("addr", 32, False),
+    Field("filled", 1, False),
+    Field("depth", 28, False),
+    Field("payload", 64, False),
+]
+
+
+def _stream_seq(n: int, seed: int) -> np.ndarray:
+    """地址序列：同字连续、跨字、重复地址、空像素都覆盖。
+
+    前缀钉住 8 个字的正序 8 像素（同一个字最长的连续段），再接反向 / 重复 /
+    跨字 / 空像素的边界段；其余按状态机随机生成：重复、同字内换像素、下一个字、
+    任意地址、空像素、上一个字。
+    """
+    rng = np.random.default_rng(seed + 4242)
+    seq: list[int] = []
+    for w in range(8):
+        seq += list(range(w * 8, w * 8 + 8))
+    seq += [7, 8, 0, 63, 63, 63, 32, 33, 31, 24, 0, 56, 1, 2, 3,
+            11, 19, 27, 35, 43, 51, 59]
+    base = seq[-1]
+    while len(seq) < n:
+        r = int(rng.integers(0, 6))
+        if r == 0:
+            a = base                                  # 重复地址
+        elif r == 1:
+            a = (base & ~7) | int(rng.integers(0, 8))  # 同字内换像素
+        elif r == 2:
+            a = (base + 8) & 63                        # 下一个字
+        elif r == 3:
+            a = int(rng.integers(0, 64))               # 任意地址
+        elif r == 4:
+            a = int(rng.choice(_SMALL_EMPTY))          # 空像素
+        else:
+            a = (base - 8) & 63                        # 上一个字
+        seq.append(int(a))
+        base = a
+    return np.array(seq[:n], dtype=np.int64)
+
+
+def _zbuf_stream_export(params: dict):
+    addr, depth, payload, mem_depth, mem_payload = _split_vector(
+        params, "zbuf_split_stream")
+    n = int(params["n"])
+    seq_n = min(max(n, 1), 4096)
+    seq = _stream_seq(seq_n, int(params["seed"]))
+    md = np.asarray(mem_depth, dtype=np.int64)
+    mp = np.asarray(mem_payload, dtype=np.uint64)
+    filled = md[seq] != -1
+    out_depth = np.where(filled, md[seq], 0)
+    out_payload = np.zeros(seq_n, dtype=np.uint64)
+    out_payload[filled] = mp[seq][filled]
+    seq_stream = Stream(
+        arg="seq", fields=list(_SEQ_FIELDS), columns={"addr": seq},
+        source="tools.rtl.cases_zbuf_split._stream_seq（同字连续 / 跨字 / 重复 / 空像素）")
+    out_stream = Stream(
+        arg="out", fields=list(_STREAM_OUT_FIELDS),
+        columns={"addr": seq, "filled": np.asarray(filled, dtype=np.int64),
+                 "depth": out_depth, "payload": out_payload},
+        source=("sru.core.zbuffer.run_zbuffer + 按 seq 顺序取每像素的 "
+                "(filled, depth, payload)"),
+        mode="ordered")
+    return ([_in_stream(addr, depth, payload,
+                        "tools.rtl.cases_zbuf_split._split_samples（与 "
+                        "zbuf_split_small 相同的写入）"), seq_stream],
+            [out_stream, _stat_stream(addr, depth, payload)])
+
+
 # --------------------------------------------------------------------------- 登记
 
 def _zbuf_split_frame_export(scene_name: str, eye, target):
@@ -364,6 +442,14 @@ CASES["zbuf_split_rd"] = Case(
     top="tb_zbuf_split_rd",
     sources=list(_SOURCES),
     export=_zbuf_split_rd_export,
+    default_n=20000,
+)
+
+CASES["zbuf_split_stream"] = Case(
+    name="zbuf_split_stream",
+    top="tb_zbuf_stream",
+    sources=list(_SOURCES),
+    export=_zbuf_stream_export,
     default_n=20000,
 )
 

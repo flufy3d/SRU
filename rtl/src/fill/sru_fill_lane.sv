@@ -29,7 +29,7 @@
 //
 // LANES > 1（generate 的多路分支）：z-buffer 的项数 = sru_pkg::lane_npix(W, H, TLOG, LANES)，
 //   地址 = sru_lane_map 的 addr；每一路只存分给它的 16x16 块。start_dump 按本路的地址
-//   顺序读出（上层不用它，多路读出用随机读口 rd_*）。
+//   顺序读出（上层不用它，多路读出用流式读口 sv_* / sm_*）。
 //
 // 丢弃点：在 sru_quad_raster 之后、sr1 之前。光栅化仍然对每个微四边形做
 //   完整的覆盖判定（四个角点都在，不能提前按包围盒丢，否则会改变覆盖结果），逐片段
@@ -53,7 +53,7 @@
 //   并列回读 / 写入在途，新单元的 busy 已包含 DDR 写 FIFO 未排空）。
 //
 // stat_frags：本帧送进 z-buffer 的片段数（s_valid && s_ready 的握手数），清空时归零。
-// st_tie_reads：本帧并列回读的次数（z-buffer 在空闲、非读出、非随机读时发出的
+// st_tie_reads：本帧并列回读的次数（z-buffer 在空闲、非读出、流式读口为空时发出的
 //   DDR 读命令数），清空时归零。
 //
 // 同步高有效复位；没有上电初值；valid 不组合依赖同一通道的 ready；不用除法器。
@@ -139,15 +139,17 @@ module sru_fill_lane #(
     output logic [27:0]             m_depth,
     output logic [63:0]             m_word,
     output logic                    m_last,
-    // 随机读口（直通 sru_zbuf_split；多路读出用）：握手请求，rd_ready 为高时
-    // 那一拍才收下请求，延迟不固定，rd_ack 单拍应答。
-    input  wire logic               rd_valid,
-    output logic                    rd_ready,
-    input  wire logic [sru_pkg::lane_law(W, H, TLOG, LANES)-1:0] rd_addr,
-    output logic                    rd_ack,
-    output logic                    rd_filled,
-    output logic [27:0]             rd_depth,
-    output logic [63:0]             rd_payload
+    // 流式随机读口（直通 sru_zbuf_split；多路读出用）：每拍一个像素地址，
+    // 结果按请求顺序返回，多个请求可以同时在途。
+    input  wire logic               sv_valid,
+    output logic                    sv_ready,
+    input  wire logic [sru_pkg::lane_law(W, H, TLOG, LANES)-1:0] sv_addr,
+    output logic                    sm_valid,
+    input  wire logic               sm_ready,
+    output logic                    sm_filled,
+    output logic [27:0]             sm_depth,
+    output logic [63:0]             sm_payload,
+    output logic                    sv_busy
 );
 
     // ---------------------------------------------------------------- 位宽与字段排法
@@ -673,7 +675,8 @@ module sru_fill_lane #(
     wire logic [19:0] acc_user;
 
     sru_zbuf_split #(.AW(LAW), .NPIX(NPIX), .DW(DW), .PW(64), .UW(20),
-                     .KW(8), .KMSB(47), .DAW(26), .WQ(16)) u_zbuf (
+                     .KW(8), .KMSB(47), .DAW(26), .WQ(16),
+                     .SBN((LANES == 1) ? 8 : 4), .SQ(64)) u_zbuf (
         .clk         (clk),
         .rst         (rst),
         .start_clear (start_clear),
@@ -696,13 +699,15 @@ module sru_fill_lane #(
         .m_depth     (m_depth),
         .m_payload   (m_word),
         .m_last      (m_last),
-        .rd_valid    (rd_valid),
-        .rd_ready    (rd_ready),
-        .rd_addr     (rd_addr),
-        .rd_ack      (rd_ack),
-        .rd_filled   (rd_filled),
-        .rd_depth    (rd_depth),
-        .rd_payload  (rd_payload),
+        .sv_valid    (sv_valid),
+        .sv_ready    (sv_ready),
+        .sv_addr     (sv_addr),
+        .sm_valid    (sm_valid),
+        .sm_ready    (sm_ready),
+        .sm_filled   (sm_filled),
+        .sm_depth    (sm_depth),
+        .sm_payload  (sm_payload),
+        .sv_busy     (sv_busy),
         .cfg_base    (cfg_gbuf_base),
         .d_valid     (gd_valid),
         .d_ready     (gd_ready),
@@ -729,16 +734,14 @@ module sru_fill_lane #(
     end
 
     // 并列回读：z-buffer 发出的 DDR 读命令分三类——整帧读出（start_dump 之后到
-    // zbuf_busy 落下）、随机读（rd 请求握手到 rd_ack 之间）与并列回读（其余）。
-    // 三类互不重叠：读出期间 random 读口被挡；并列只在空闲收片段时发生，那时
-    // rd 口已经答完。所以「既不在读出、也没有随机读在途」时发出的读命令就是并列回读。
+    // zbuf_busy 落下）、流式读（sv_busy = 1）与并列回读（其余）。
+    // 三类互不重叠：读出期间流式读口在忙；并列只在空闲收片段时发生，那时流式读口
+    // 已经排空。所以「既不在读出、流式读口也空」时发出的读命令就是并列回读。
     logic dump_phase;
-    logic rf_pending;
 
     always_ff @(posedge clk) begin
         if (rst || start_clear) begin
             dump_phase   <= 1'b0;
-            rf_pending   <= 1'b0;
             st_tie_reads <= 32'd0;
         end else begin
             if (start_dump) begin
@@ -747,14 +750,7 @@ module sru_fill_lane #(
                 dump_phase <= 1'b0;
             end
 
-            if (rd_valid && rd_ready) begin
-                rf_pending <= 1'b1;
-            end
-            if (rd_ack) begin
-                rf_pending <= 1'b0;
-            end
-
-            if (gd_valid && gd_ready && !gd_write && !dump_phase && !rf_pending) begin
+            if (gd_valid && gd_ready && !gd_write && !dump_phase && !sv_busy) begin
                 st_tie_reads <= st_tie_reads + 32'd1;
             end
         end

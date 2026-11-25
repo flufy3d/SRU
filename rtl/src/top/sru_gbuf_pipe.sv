@@ -766,13 +766,15 @@ module sru_gbuf_pipe
         .m_depth     (m_depth),
         .m_word      (m_word),
         .m_last      (m_last),
-        .rd_valid    (1'b0),
-        .rd_ready    (),
-        .rd_addr     ('0),
-        .rd_ack      (),
-        .rd_filled   (),
-        .rd_depth    (),
-        .rd_payload  ()
+        .sv_valid    (1'b0),
+        .sv_ready    (),
+        .sv_addr     ('0),
+        .sm_valid    (),
+        .sm_ready    (1'b0),
+        .sm_filled   (),
+        .sm_depth    (),
+        .sm_payload  (),
+        .sv_busy     ()
     );
 
     // 丢掉的四边形直接吃掉 hiz 的输出；其余照原样交给填充路。

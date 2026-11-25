@@ -166,6 +166,14 @@ def test_cases_registered():
             assert (REPO / src).is_file(), f"{name} 的源文件 {src} 不存在"
 
 
+def test_slow_read_case_registered():
+    """读出对 DDR 延迟不敏感的验收用例：B 路读延迟固定 80 拍。"""
+    assert "core_teapot_l4_slow" in CASES
+    case = CASES["core_teapot_l4_slow"]
+    assert case.top == "tb_core_l4"
+    assert "+rlat=80" in case.plusargs
+
+
 def test_cases_sources_cover_core():
     for name in CORE_CASES:
         srcs = CASES[name].sources

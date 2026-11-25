@@ -110,6 +110,7 @@ module tb_core_ddr #(
     input  wire logic         clk,
     input  wire logic         rst,
     input  wire logic [31:0]  cyc,
+    input  wire logic [31:0]  rlat,          // >0：读延迟固定这么多拍；0：5–40 拍随机
     input  wire logic         c_valid,
     output logic              c_ready,
     input  wire logic         c_write,
@@ -260,11 +261,12 @@ module tb_core_ddr #(
                 mem[c_addr] = new_w;
             end
 
-            // 读命令：进队列，随机 5–40 拍后按序返回。
+            // 读命令：进队列，随机 5–40 拍后按序返回；+rlat 给定时固定延迟。
             if (do_push) begin
                 q_data[q_wp] <= mem_word(c_addr);
                 q_addr[q_wp] <= c_addr;
-                q_due[q_wp]  <= cyc + 32'd5 + (rng % 32'd36);
+                if (rlat != 32'd0) q_due[q_wp] <= cyc + rlat;
+                else               q_due[q_wp] <= cyc + 32'd5 + (rng % 32'd36);
                 q_wp         <= (q_wp == QDEPTH - 1) ? 7'd0 : q_wp + 7'd1;
             end
             if (do_pop) begin
@@ -296,6 +298,8 @@ module tb_core #(
     localparam logic [2:0] OP_DELAY = 3'd3;
     localparam logic [2:0] OP_DUMP  = 3'd4;
     localparam logic [2:0] OP_PRINT = 3'd5;
+
+    int rlat;                        // B 路读延迟（+rlat=0 时 5–40 随机）
 
     localparam logic [3:0] ST_FETCH   = 4'd0;
     localparam logic [3:0] ST_EXEC    = 4'd1;
@@ -376,7 +380,7 @@ module tb_core #(
     assign cyc32 = 32'(cycle);
 
     tb_core_ddr #(.SALT(11), .PRELOAD(1'b1)) u_ddr_a (
-        .clk (clk), .rst (rst), .cyc (cyc32),
+        .clk (clk), .rst (rst), .cyc (cyc32), .rlat (32'd0),
         .c_valid (a_c_valid), .c_ready (a_c_ready), .c_write (a_c_write),
         .c_addr (a_c_addr), .c_wdata (a_c_wdata), .c_be (a_c_be),
         .r_valid (a_r_valid), .r_ready (a_r_ready), .r_data (a_r_data),
@@ -384,7 +388,7 @@ module tb_core #(
     );
 
     tb_core_ddr #(.SALT(12), .PRELOAD(1'b0)) u_ddr_b (
-        .clk (clk), .rst (rst), .cyc (cyc32),
+        .clk (clk), .rst (rst), .cyc (cyc32), .rlat (32'(rlat)),
         .c_valid (b_c_valid), .c_ready (b_c_ready), .c_write (b_c_write),
         .c_addr (b_c_addr), .c_wdata (b_c_wdata), .c_be (b_c_be),
         .r_valid (b_r_valid), .r_ready (b_r_ready), .r_data (b_r_data),
@@ -408,6 +412,12 @@ module tb_core #(
     initial begin
         timeout = 64'd400_000_000;
         void'($value$plusargs("timeout=%d", timeout));
+    end
+
+    // B 路读延迟：+rlat=<n> 给定时固定 n 拍（验收读出对延迟不敏感），否则 5–40 随机。
+    initial begin
+        rlat = 0;
+        void'($value$plusargs("rlat=%d", rlat));
     end
 
     // ---- 寄存器口的向量驱动 ----

@@ -10,7 +10,7 @@
 //   in  ：每个根面片一条（pid + 16 个视图空间控制点）。
 //
 // 读出：渲染结束、所有路都空闲后，测试平台按行扫描顺序走每个像素，用 `sru_lane_map`
-// 算出 (lane, addr)，从对应那一路的随机读口读，输出 (addr, filled, depth, word)。
+// 算出 (lane, addr)，从对应那一路的流式读口读，输出 (addr, filled, depth, word)。
 // 全局 addr = py * 800 + px，与 `gbuf_pipe_*` 的期望记录一一对应。
 //
 // 结束前打印每一路的 stat_frags 与它们的和，以及 G-buffer DDR 口的
@@ -23,7 +23,7 @@
 // 广播握手：只有所有路都 ready 的那一拍才把同一个四边形同时交给每一路（s_valid 用
 // all_ready 限定）。否则先空出来的路会先收一次、另一路空出来时又收一次。
 //
-// 时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；整帧（清空 + 渲染 + 逐像素随机读）比单路
+// 时钟 / 复位 / 看门狗与 tb_gbuf_pipe 相同；整帧（清空 + 渲染 + 逐像素流式读）比单路
 // 读出多花几百万拍，看门狗同样放宽到 30,000,000 拍。
 
 `include "lut_vec.svh"
@@ -133,17 +133,18 @@ module tb_fill_lanes #(
     logic              err_overflow;
     logic              err_range;
 
-    // 每一路的状态与随机读口
+    // 每一路的状态与流式读口
     logic              lane_s_ready [LANES];
     logic              lane_busy    [LANES];
     logic [31:0]       lane_frags   [LANES];
-    logic [LAW-1:0]    lane_rd_addr [LANES];
-    logic              lane_rd_valid[LANES];
-    logic              lane_rd_ready[LANES];
-    logic              lane_rd_ack  [LANES];
-    logic              lane_rd_filled[LANES];
-    logic [DW-1:0]     lane_rd_depth[LANES];
-    logic [63:0]       lane_rd_word [LANES];
+    logic [LAW-1:0]    lane_sv_addr [LANES];
+    logic              lane_sv_valid[LANES];
+    logic              lane_sv_ready[LANES];
+    logic              lane_sm_valid[LANES];
+    logic              lane_sm_ready[LANES];
+    logic              lane_sm_filled[LANES];
+    logic [DW-1:0]     lane_sm_depth[LANES];
+    logic [63:0]       lane_sm_word [LANES];
     logic [31:0]       lane_tie_reads[LANES];
 
     // G-buffer 的 DDR 口：每一路一组，经 sru_ddr_arb 共用
@@ -482,13 +483,15 @@ module tb_fill_lanes #(
                 .m_depth     (),
                 .m_word      (),
                 .m_last      (),
-                .rd_valid    (lane_rd_valid[gi]),
-                .rd_ready    (lane_rd_ready[gi]),
-                .rd_addr     (lane_rd_addr[gi]),
-                .rd_ack      (lane_rd_ack[gi]),
-                .rd_filled   (lane_rd_filled[gi]),
-                .rd_depth    (lane_rd_depth[gi]),
-                .rd_payload  (lane_rd_word[gi])
+                .sv_valid    (lane_sv_valid[gi]),
+                .sv_ready    (lane_sv_ready[gi]),
+                .sv_addr     (lane_sv_addr[gi]),
+                .sm_valid    (lane_sm_valid[gi]),
+                .sm_ready    (lane_sm_ready[gi]),
+                .sm_filled   (lane_sm_filled[gi]),
+                .sm_depth    (lane_sm_depth[gi]),
+                .sm_payload  (lane_sm_word[gi]),
+                .sv_busy     ()
             );
         end
     endgenerate
@@ -604,8 +607,9 @@ module tb_fill_lanes #(
         out_depth     = 28'd0;
         out_word      = 64'd0;
         for (int i = 0; i < LANES; i++) begin
-            lane_rd_valid[i] = 1'b0;
-            lane_rd_addr[i]  = '0;
+            lane_sv_valid[i] = 1'b0;
+            lane_sv_addr[i]  = '0;
+            lane_sm_ready[i] = 1'b0;
         end
 
         wait (rst == 1'b0);
@@ -636,29 +640,34 @@ module tb_fill_lanes #(
         end
         render_cycles = cycle - render_start;
 
-        // 4) 按行扫描顺序逐像素从对应路的随机读口读。请求必须等 rd_ready 为高才
-        //    握手（新 z-buffer 的读口会因 DDR 反压、并列回读而拉低 ready，延迟也
-        //    不固定），握手之后等 rd_ack。
+        // 4) 按行扫描顺序逐像素从对应路的流式读口读。请求要等 sv_ready 为高才
+        //    握手（流式读口有空闲字缓冲、槽 FIFO 有位置时才收），之后等 sm_valid，
+        //    结果按请求顺序回来。一次一个请求，方便按行扫描顺序组输出记录。
         for (int y = 0; y < H; y++) begin
             for (int x = 0; x < W; x++) begin
                 map_x = 10'(x);
                 map_y = 10'(y);
                 @(negedge clk);
                 for (int i = 0; i < LANES; i++) begin
-                    lane_rd_valid[i] = (i == int'(map_lane));
+                    lane_sv_valid[i] = (i == int'(map_lane));
                 end
-                lane_rd_addr[int'(map_lane)] = map_addr;
-                while (!lane_rd_ready[int'(map_lane)]) @(negedge clk);
+                lane_sv_addr[int'(map_lane)] = map_addr;
+                while (!lane_sv_ready[int'(map_lane)]) @(negedge clk);
                 @(posedge clk);                 // 请求在沿上被选中那一路收下
                 @(negedge clk);
-                lane_rd_valid[int'(map_lane)] = 1'b0;
-                while (!lane_rd_ack[int'(map_lane)]) @(negedge clk);
+                lane_sv_valid[int'(map_lane)] = 1'b0;
+
+                lane_sm_ready[int'(map_lane)] = 1'b1;
+                while (!lane_sm_valid[int'(map_lane)]) @(negedge clk);
 
                 out_addr   = 32'(y * W + x);
-                out_filled = lane_rd_filled[int'(map_lane)];
-                out_depth  = lane_rd_depth[int'(map_lane)];
-                out_word   = lane_rd_word[int'(map_lane)];
+                out_filled = lane_sm_filled[int'(map_lane)];
+                out_depth  = lane_sm_depth[int'(map_lane)];
+                out_word   = lane_sm_word[int'(map_lane)];
                 out_valid  = 1'b1;
+                @(posedge clk);                 // 结果握手
+                @(negedge clk);
+                lane_sm_ready[int'(map_lane)] = 1'b0;
                 // 已经在一个 negedge 上：ready 只在下个 posedge 更新，先看当前值。
                 while (!snk_ready) @(negedge clk);
                 @(posedge clk);                 // 输出握手

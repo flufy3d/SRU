@@ -2,11 +2,13 @@
 
 三部分：
 
-1. 用例登记：四个用例的顶层、默认条数、源文件都在。
+1. 用例登记：五个用例的顶层、默认条数、源文件都在（含流式读口的
+   `zbuf_split_stream`）。
 2. 纯 Python：`zbuf_split_small` 小规模导出，输出恒为 64 条、空像素恰好 8 个；
    输入满足拆分单元的前提（载荷 [63:48] = clip(depth >> 4, 0, 65535)）；
    并列比例达到要求（一半以上同深度、其中一半以上键也相同且低 40 位不同、
-   少量整个载荷相同）。
+   少量整个载荷相同）；`zbuf_split_stream` 的地址序列覆盖同字连续 / 跨字 /
+   重复地址 / 空像素。
 3. 需要 Questa：跑一次 `zbuf_split_small` 仿真（没有设置 `SRU_RTL_SIM=all`、
    没有仿真器或仿真器正忙就跳过）。
 """
@@ -44,12 +46,14 @@ def _export(name: str, n: int = 0, seed: int = 1):
 
 def test_zbuf_split_case_registration():
     names = ("zbuf_split_small", "zbuf_split_teapot", "zbuf_split_torus",
-             "zbuf_split_rd")
+             "zbuf_split_rd", "zbuf_split_stream")
     assert set(names) <= set(CASES)
     assert CASES["zbuf_split_small"].top == "tb_zbuf_split_small"
     assert CASES["zbuf_split_small"].default_n == 20000
     assert CASES["zbuf_split_rd"].top == "tb_zbuf_split_rd"
     assert CASES["zbuf_split_rd"].default_n == 20000
+    assert CASES["zbuf_split_stream"].top == "tb_zbuf_stream"
+    assert CASES["zbuf_split_stream"].default_n == 20000
     for name in ("zbuf_split_teapot", "zbuf_split_torus"):
         assert CASES[name].top == "tb_zbuf_split_frame"
         assert CASES[name].default_n == 0
@@ -59,6 +63,34 @@ def test_zbuf_split_case_registration():
     assert (REPO / "rtl/src/fill/sru_zbuf_split.sv").is_file()
     assert (REPO / "rtl/tb/fill/tb_zbuf_split.sv").is_file()
     assert (REPO / "rtl/tb/fill/tb_zbuf_split_ddr.sv").is_file()
+
+
+def test_zbuf_split_stream_export_shape():
+    """流式读口的地址序列覆盖同字连续 / 跨字 / 重复 / 空像素，输出按请求顺序。"""
+    ins, exps = CASES["zbuf_split_stream"].export({"n": 512, "seed": 3})
+    assert [s.arg for s in ins] == ["in", "seq"]
+    assert [s.arg for s in exps] == ["out", "stat"]
+    seq = ins[1]
+    assert [f.name for f in seq.fields] == ["addr"]
+    out = exps[0]
+    assert [f.name for f in out.fields] == ["addr", "filled", "depth", "payload"]
+    assert out.mode == "ordered"
+    a = seq.columns["addr"].astype(np.int64)
+    assert a.size == 512
+    assert a.min() >= 0 and a.max() < SMALL_NPIX
+    assert np.array_equal(out.columns["addr"], a)
+    # 同一个字里连续 8 个像素的段存在；重复地址存在；空像素存在。
+    same_word_runs = 0
+    for i in range(7, len(a)):
+        if np.all((a[i - 7:i + 1] >> 3) == (a[i] >> 3)) and \
+                np.array_equal(a[i - 7:i + 1], np.arange(a[i - 7], a[i - 7] + 8)):
+            same_word_runs += 1
+    assert same_word_runs > 0
+    assert int((a[1:] == a[:-1]).sum()) > 0
+    assert len(set(a.tolist()) & set(_SMALL_EMPTY.tolist())) > 0
+    filled = out.columns["filled"].astype(np.int64)
+    assert np.all(out.columns["depth"][filled == 0] == 0)
+    assert np.all(out.columns["payload"][filled == 0] == 0)
 
 
 def test_zbuf_split_small_export_shape_and_ties():
