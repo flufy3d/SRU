@@ -245,6 +245,12 @@ module sru_ddr_chan #(
     logic          p_ok, h_ok;
 
     logic          o_valid, o_write, o_port;
+    // 暂存级：仲裁选中的命令在输出寄存器被 EMIF 占住时先放这里（见下面「输出寄存器」一段）
+    logic          k_valid, k_write, k_port;
+    logic [24:0]   k_addr;
+    logic [511:0]  k_wdata;
+    logic [63:0]   k_be;
+    logic          in_rdy;            // 寄存：下一拍暂存级是空的，可以再从命令 FIFO 取一条
     logic [24:0]   o_addr;
     logic [511:0]  o_wdata;
     logic [63:0]   o_be;
@@ -277,9 +283,11 @@ module sru_ddr_chan #(
         // 输出寄存器里还没被 EMIF 收下的那条读也算上：不算的话连续两拍各装入一条读时，
         // 第二条看不到第一条，会比 RDEPTH 多放一条。
         reserve[0] = {1'b0, inflight[0]} + {1'b0, iss_r[0]} + {1'b0, ret_level[0]}
-                     + ((o_valid && !o_write && (o_port == 1'b0)) ? 1'b1 : 1'b0);
+                     + ((o_valid && !o_write && (o_port == 1'b0)) ? 1'b1 : 1'b0)
+                     + ((k_valid && !k_write && (k_port == 1'b0)) ? 1'b1 : 1'b0);
         reserve[1] = {1'b0, inflight[1]} + {1'b0, iss_r[1]} + {1'b0, ret_level[1]}
-                     + ((o_valid && !o_write && (o_port == 1'b1)) ? 1'b1 : 1'b0);
+                     + ((o_valid && !o_write && (o_port == 1'b1)) ? 1'b1 : 1'b0)
+                     + ((k_valid && !k_write && (k_port == 1'b1)) ? 1'b1 : 1'b0);
     end
 
     // 读许可先寄存一拍再进仲裁（2026-11-24 外壳第二次编译：「预留求和 → 比较 → 仲裁 → 六百位输出寄存器的
@@ -316,7 +324,11 @@ module sru_ddr_chan #(
     end
 
     wire logic o_take  = o_valid && e_ready;
-    wire logic load    = grant && (!o_valid || e_ready);
+    // 从命令 FIFO 取命令只看寄存的 in_rdy，不看 e_ready（2026-11-25 外壳第三次编译：EMIF 的 ready
+    // 直接决定命令 FIFO 的弹出，「ready → 弹出 → FIFO 读地址 → MLAB 读出 → 寄存器」是 EMIF 时钟域
+    // 最差的路径，−0.31 ns）。取出的命令在输出寄存器空或正被收下时直接进输出寄存器，否则进暂存级。
+    wire logic o_free  = !o_valid || e_ready;
+    wire logic load    = grant && in_rdy;
     wire logic rd_issue = o_take && !o_write;
 
     assign cmd_pop[0] = load && (sel == 1'b0);
@@ -345,19 +357,41 @@ module sru_ddr_chan #(
             o_valid <= 1'b0;
             o_write <= 1'b0;
             o_port  <= 1'b0;
+            k_valid <= 1'b0;
+            k_write <= 1'b0;
+            k_port  <= 1'b0;
+            in_rdy  <= 1'b0;
             rr      <= 1'b0;
             ord_wp  <= '0;
             ord_rp  <= '0;
             ord_cnt <= '0;
         end else begin
-            if (load) begin
-                o_valid <= 1'b1;
-                o_write <= cmd_wr[sel];
-                o_port  <= sel;
-                rr      <= ~sel;
+            // in_rdy = 1 时暂存级一定是空的，所以 load 与 k_valid 不会同时为 1。
+            if (k_valid) begin
+                if (o_free) begin
+                    o_valid <= 1'b1;
+                    o_write <= k_write;
+                    o_port  <= k_port;
+                    k_valid <= 1'b0;
+                end
+            end else if (load) begin
+                if (o_free) begin
+                    o_valid <= 1'b1;
+                    o_write <= cmd_wr[sel];
+                    o_port  <= sel;
+                end else begin
+                    k_valid <= 1'b1;
+                end
             end else if (o_take) begin
                 o_valid <= 1'b0;
             end
+            if (load) begin
+                k_write <= cmd_wr[sel];
+                k_port  <= sel;
+                rr      <= ~sel;
+            end
+            // 下一拍暂存级是否为空
+            in_rdy <= k_valid ? o_free : !(load && !o_free);
 
             if (ord_push) begin
                 ord_mem[ord_wp] <= o_port;
@@ -374,10 +408,17 @@ module sru_ddr_chan #(
     // valid 由上面带复位的控制寄存器保证。2026-11-24 外壳第一次编译里 e_rst 到这一千多位寄存器的
     // 扇出是 EMIF 时钟域最差的路径（−1.1 ns）。
     always_ff @(posedge e_clk) begin
+        // 暂存级的数据每次取命令都写；输出寄存器的数据在「空或正被收下」时装入（暂存级优先）。
+        // 没有新命令时装进去的是无关值，由 o_valid 把关。这样 e_ready 到这六百位寄存器只经过一级使能。
         if (load) begin
-            o_addr  <= cmd_addr[sel];
-            o_wdata <= cmd_wdata[sel];
-            o_be    <= cmd_be[sel];
+            k_addr  <= cmd_addr[sel];
+            k_wdata <= cmd_wdata[sel];
+            k_be    <= cmd_be[sel];
+        end
+        if (o_free) begin
+            o_addr  <= k_valid ? k_addr  : cmd_addr[sel];
+            o_wdata <= k_valid ? k_wdata : cmd_wdata[sel];
+            o_be    <= k_valid ? k_be    : cmd_be[sel];
         end
         if (e_rvalid) begin
             ret_data <= e_rdata[511:0];
@@ -427,9 +468,9 @@ module sru_ddr_chan #(
     // ------------------------------------------------------------------ 安静
     always_comb begin
         idle_raw[0] = cmd_empty[0] && (inflight[0] == '0) && (ret_level[0] == '0)
-                      && !(o_valid && (o_port == 1'b0));
+                      && !(o_valid && (o_port == 1'b0)) && !(k_valid && (k_port == 1'b0));
         idle_raw[1] = cmd_empty[1] && (inflight[1] == '0) && (ret_level[1] == '0)
-                      && !(o_valid && (o_port == 1'b1));
+                      && !(o_valid && (o_port == 1'b1)) && !(k_valid && (k_port == 1'b1));
     end
 
     // 命令 FIFO 的读侧比写侧晚两级同步器才看到新命令，所以「空」要连续保持
@@ -468,7 +509,8 @@ module sru_ddr_chan #(
             end
             for (int i = 0; i < 2; i++) begin
                 if (int'(inflight[i]) + int'(iss_r[i]) + int'(ret_level[i])
-                    + ((o_valid && !o_write && (o_port == 1'(i))) ? 1 : 0) > RDEPTH) begin
+                    + ((o_valid && !o_write && (o_port == 1'(i))) ? 1 : 0)
+                    + ((k_valid && !k_write && (k_port == 1'(i))) ? 1 : 0) > RDEPTH) begin
                     $display("DDR_CHAN_OVERCOMMIT port=%0d", i);
                     $fatal(1);
                 end

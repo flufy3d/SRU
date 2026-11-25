@@ -150,7 +150,9 @@ module sru_dma_ddr #(
     assign accept_beat = rdm_write && !rdm_waitrequest;
 
     // ------------------------------------------------------------------ 写命令缓冲
-    logic [WCW-1:0]  wcmd_mem [0:WCD-1];
+    // 写命令缓冲只有 WCD（默认 4）项，用寄存器：被推断成 M20K 时「存储器读出 → 仲裁」是 PCIe 时钟域
+    // 最差的路径（2026-11-25 外壳第三次编译，−0.56 ns）。
+    (* ramstyle = "logic" *) logic [WCW-1:0]  wcmd_mem [0:WCD-1];
     logic [WCWP-1:0] wcmd_wp, wcmd_rp, wcmd_cnt;
     logic            wcmd_push, wcmd_pop, wcmd_v;
     logic [WCW-1:0]  wcmd_head;
