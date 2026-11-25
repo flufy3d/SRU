@@ -539,6 +539,7 @@ python -m tools.rtl_sim gbuf_lanes4_stitch_teapot     # 另有 lanes1 / lanes2 �
   还没做：alpha（正式资产全不透明，映像里也还没有 alpha 的模式与阈值）。
 - **多路顶层的正式资产整帧（2026-11-21）。** `sru_gbuf_lanes` 接上了位移、属主复制、每一路的颜色级；DDR 读口经 `sru_rd_arb` 由前端和各路共用（`LANES + 1` 个主端口）。
   测试平台的 DDR 读口模型搬到 `rtl/tb/top/tb_gbuf_pipe_ddr.sv`，单路、多路两个测试平台共用。用例 `gbuf_lanes<N>_color_<机位>_<on|off>`（N = 1 / 2 / 4，on / off = Hi-Z 开关），期望帧与 `gbuf_color_<机位>` 相同。
+  2026-11-25：这个顶层与 `sru_shade` / `sru_frame_writer` 一起接进了可综合的渲染核心顶层 `sru_core`（寄存器块 + 两个 DDR 口 + 整帧调度），整帧经 DDR 逐位对拍通过；见 [board](board.md) 3.8 节。
 
   ```
   python -m tools.rtl_sim gbuf_lanes4_color_upper_on
