@@ -22,6 +22,8 @@ set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
 set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
 set_global_assignment -name ERROR_CHECK_FREQUENCY_DIVISOR 1
 set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+# 布局种子：同硬件实验室 05 / 07 工程（默认种子下 PCIe 硬核到 IP 自带输入寄存器的路径差零点几纳秒，属布局波动）。
+set_global_assignment -name SEED 2
 
 # 源文件（静态区）
 set_global_assignment -name SYSTEMVERILOG_FILE sru_shell.sv

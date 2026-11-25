@@ -255,7 +255,7 @@ module sru_ddr_chan #(
     logic [511:0]  o_wdata;
     logic [63:0]   o_be;
 
-    logic          ord_mem   [0:ORD-1];
+    (* ramstyle = "MLAB, no_rw_check" *) logic          ord_mem   [0:ORD-1];   // 1 位宽，不占 M20K
     logic [ORW-1:0] ord_wp, ord_rp;
     logic [ORC-1:0] ord_cnt;
     logic          ord_head, ord_empty, ord_push, ord_pop;

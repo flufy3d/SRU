@@ -522,7 +522,8 @@ module sru_dma_ddr #(
     end
 
     // ------------------------------------------------------------------ 统计 / 跨路标志
-    logic [1:0] wr_inc, rd_inc;
+    // 增量先寄存一拍再加（计数晚一拍；2026-11-25 外壳第五次编译这条差 0.22 ns）。
+    logic [1:0] wr_inc, rd_inc, wr_inc_q, rd_inc_q;
 
     assign wr_inc = {1'b0, (h_c_valid[1] && h_c_ready[1] &&  h_c_write[1])}
                   + {1'b0, (h_c_valid[0] && h_c_ready[0] &&  h_c_write[0])};
@@ -534,9 +535,13 @@ module sru_dma_ddr #(
             st_wr_words <= '0;
             st_rd_words <= '0;
             err_cross   <= 1'b0;
+            wr_inc_q    <= '0;
+            rd_inc_q    <= '0;
         end else begin
-            st_wr_words <= st_wr_words + {30'd0, wr_inc};
-            st_rd_words <= st_rd_words + {30'd0, rd_inc};
+            wr_inc_q    <= wr_inc;
+            rd_inc_q    <= rd_inc;
+            st_wr_words <= st_wr_words + {30'd0, wr_inc_q};
+            st_rd_words <= st_rd_words + {30'd0, rd_inc_q};
             if ((accept_beat && in_cross) || (rb_accept && rb_cross)) begin
                 err_cross <= 1'b1;
             end
