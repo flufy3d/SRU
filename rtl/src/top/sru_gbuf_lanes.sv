@@ -26,7 +26,7 @@
 //   这条事件并计入 stat_upd_dropped。为什么丢事件是安全的见下面的「Hi-Z 更新合并」。
 //   ── 清空 / 读出（本文件）──
 //   start_clear 转给所有路与 Hi-Z；start_dump 由本文件的读出状态机按行扫描顺序走每个
-//   像素，用 sru_lane_map 算 (lane, addr)，从那一流的随机读口读，经一个小 FIFO 以
+//   像素，用 sru_lane_map 算 (lane, addr)，从那一流的流式读口读，经一个小 FIFO 以
 //   valid/ready 送出。m_addr = py * W + px，与 `sru_gbuf_pipe` 的读出流格式相同。
 //
 // 为什么掩码外的路不可能有这个四边形的片段（与广播接法结果相同的理由）：
@@ -88,14 +88,17 @@
 //      只有拍数可能差。idle 已经把新单元的在途写（busy 含 DDR 写 FIFO）与并列回读
 //      算进去，也把 Hi-Z 的在途更新（upd_idle）算进去。
 //
-// 读出：start_dump 之后状态机从 (0, 0) 走到 (W-1, H-1)，按行扫描顺序每像素发一个
-//   随机读请求（握手：rd_ready 为高才收下，延迟不固定），等 rd_ack 回来再把
-//   (全局地址, filled, depth, word) 压进一个深 OUTDEPTH 的 FIFO，按 valid/ready
-//   送出。一次只有一个请求在途，收到 ack 才发下一个；输出 FIFO 有空位才发请求
-//   （rd_ack 不能反压）。LANES > 1 时读出地址就是 sru_lane_map 算出的那一路的
-//   路内地址（块优先排法）；LANES = 1 时 sru_fill_lane 的 z-buffer 用的是行扫描地址
-//   py * cam_width + px，所以这一路直接用这个地址（读出路径与多路时相同）。
-//   调用方保证 start_dump 之前通路已经 idle（随机读口只在一路 zbuf 空闲时有效）。
+// 读出：start_dump 之后状态机从 (0, 0) 走到 (W-1, H-1)，按行扫描顺序每拍向目标
+//   路的流式读口送一个像素地址（目标路能收时；输出 FIFO 满只反压结果，不会在字
+//   中间停住发请求），结果按请求顺序从每路的 sm_* 回来，再按行扫描顺序压进一个深
+//   OUTDEPTH 的 FIFO，按 valid/ready 送出。请求与输出是两条各自递增的扫描指针：
+//   发出的像素按顺序进各路的槽 FIFO，输出指针走到哪个像素就从哪一路取它最早未取
+//   的结果（每一路内部保序，所以正好是那个像素）。DDR 读在 sru_zbuf_split 内部
+//   按 8 个像素一个字合并，多个字可以同时在途；读出拍数基本不随 DDR 读延迟变化。
+//   LANES > 1 时读出地址就是 sru_lane_map 算出的那一路的路内地址（块优先排法）；
+//   LANES = 1 时 sru_fill_lane 的 z-buffer 用的是行扫描地址 py * cam_width + px，
+//   所以这一路直接用这个地址。调用方保证 start_dump 之前通路已经 idle（流式读口
+//   只在空闲时有效，busy 含流式读口的槽与在途读）。
 //
 // idle：前端 busy、每一路的 busy、每路四边形 FIFO 非空、每路更新 FIFO 非空、
 //   Hi-Z 的在途输出 / 清空 / 更新落盘、读出状态机（含在途请求）一起取反，再用 6 位
@@ -349,13 +352,14 @@ module sru_gbuf_lanes
     logic [9:0]              lane_acc_x     [LANES];
     logic [9:0]              lane_acc_y     [LANES];
 
-    logic [LANES-1:0]        lane_rd_valid;
-    logic [LAW-1:0]          lane_rd_addr  [LANES];
-    logic [LANES-1:0]        lane_rd_ready;
-    logic [LANES-1:0]        lane_rd_ack;
-    logic [LANES-1:0]        lane_rd_filled;
-    logic [DW-1:0]           lane_rd_depth [LANES];
-    logic [63:0]             lane_rd_word  [LANES];
+    logic [LANES-1:0]        lane_sv_valid;
+    logic [LAW-1:0]          lane_sv_addr  [LANES];
+    logic [LANES-1:0]        lane_sv_ready;
+    logic [LANES-1:0]        lane_sm_valid;
+    logic [LANES-1:0]        lane_sm_ready;
+    logic [LANES-1:0]        lane_sm_filled;
+    logic [DW-1:0]           lane_sm_depth [LANES];
+    logic [63:0]             lane_sm_word  [LANES];
     logic [31:0]             lane_tie_reads [LANES];
 
     // G-buffer 的 DDR 命令口：每一路一组，经 sru_ddr_arb 共用
@@ -1018,7 +1022,7 @@ module sru_gbuf_lanes
                 .s_local     (lq_dout[gi][HZ_LOCAL_LSB +: 8]),
                 .s_slast     (lq_dout[gi][HZ_SLAST_LSB]),
                 .start_clear (start_clear),
-                .start_dump  (1'b0),          // 多路读出用随机读口
+                .start_dump  (1'b0),          // 多路读出用流式读口 sv_* / sm_*
                 .busy        (lane_busy[gi]),
                 .zbuf_busy   (lane_zbuf_busy[gi]),
                 .stat_frags  (lane_frags[gi]),
@@ -1043,13 +1047,15 @@ module sru_gbuf_lanes
                 .m_depth     (),
                 .m_word      (),
                 .m_last      (),
-                .rd_valid    (lane_rd_valid[gi]),
-                .rd_ready    (lane_rd_ready[gi]),
-                .rd_addr     (lane_rd_addr[gi]),
-                .rd_ack      (lane_rd_ack[gi]),
-                .rd_filled   (lane_rd_filled[gi]),
-                .rd_depth    (lane_rd_depth[gi]),
-                .rd_payload  (lane_rd_word[gi])
+                .sv_valid    (lane_sv_valid[gi]),
+                .sv_ready    (lane_sv_ready[gi]),
+                .sv_addr     (lane_sv_addr[gi]),
+                .sm_valid    (lane_sm_valid[gi]),
+                .sm_ready    (lane_sm_ready[gi]),
+                .sm_filled   (lane_sm_filled[gi]),
+                .sm_depth    (lane_sm_depth[gi]),
+                .sm_payload  (lane_sm_word[gi]),
+                .sv_busy     ()
             );
         end
     endgenerate
@@ -1141,11 +1147,13 @@ module sru_gbuf_lanes
     end
 
     // ---------------------------------------------------------------- 整帧读出
-    // 按行扫描顺序逐像素：sru_lane_map 给出 (lane, 路内地址)，向那一路的随机读口发
-    // 一个握手请求；rd_ready 为高那一拍请求才被收下，之后等 rd_ack（延迟不固定），
-    // 把 (全局地址, filled, depth, word) 压进输出 FIFO。一次只有一个请求在途，
-    // 收到 ack 才发下一个；输出 FIFO 有空位时才发请求（rd_ack 不能反压）。
-    // 全局地址 = py * W + px = 已发出的像素数，按顺序递增。
+    // 两条各自递增的行扫描指针：
+    //   发请求：按 (0,0) → (W-1,H-1) 每拍把当前像素的路内地址送进目标路的流式读口
+    //           （目标路能收时）。全局地址 = py * W + px。
+    //   收结果：同样按行扫描顺序，走到哪个像素就从哪一路取它最早未取的结果（每一路
+    //           内部按请求顺序返回，所以正好是那个像素），压进输出 FIFO。
+    // 每路的流式读口内部按 8 个像素一个字合并 DDR 读、允许多个字在途；这里不再有
+    // 「一次一个请求」的限制，也不需要在途请求的 lane / addr 记录。
 
     localparam logic [1:0] DS_IDLE = 2'd0;
     localparam logic [1:0] DS_RUN  = 2'd1;
@@ -1158,23 +1166,27 @@ module sru_gbuf_lanes
 
     logic [1:0]              dstate;
     logic [11:0]             dump_px, dump_py;
-    logic [AW-1:0]           dump_gaddr;
-    logic [1:0]              map_lane;
+    logic [AW-1:0]           dump_gaddr;            // 下一个要发的像素（全局）
+    logic [11:0]             out_px, out_py;
+    logic [AW-1:0]           out_gaddr;             // 下一个要收的像素（全局）
+    logic                    dump_done;             // 全部像素都已发出
+    logic                    out_done;              // 全部像素都已收进输出 FIFO
+    logic [1:0]              map_lane;              // 发请求那一侧的 (lane, addr)
     logic [LAW-1:0]          map_addr;
+    logic [1:0]              omap_lane;             // 收结果那一侧的 lane
     logic                    dump_issue;
     logic                    out_push;
-    logic                    req_pending;           // 已发出、还没收到 rd_ack
-    logic [1:0]              pend_lane;             // 在途请求的那一路
-    logic [AW-1:0]           pend_gaddr;            // 在途请求的全局像素地址
+    logic                    target_ready;
 
-    // 读出地址：LANES > 1 时用 sru_lane_map 的路内地址（块内连续，块按 (ty, k) 排）；
+    // 发请求地址：LANES > 1 时用 sru_lane_map 的路内地址（块内连续，块按 (ty, k) 排）；
     // LANES = 1 时 sru_fill_lane 的 z-buffer 用的是行扫描地址 py * cam_width + px，
-    // 与 sru_lane_map 的地址（块优先排法）不同，所以这里直接算行扫描地址，读出路径
-    // （随机读口 → 输出 FIFO → m_*）与多路时完全一样。
+    // 与 sru_lane_map 的地址（块优先排法）不同，所以这里直接算行扫描地址。
+    // 收结果只需要 lane：再算一遍输出指针的 lane。
     generate
         if (LANES == 1) begin : g_dump_addr_single
-            assign map_lane = 2'd0;
-            assign map_addr = LAW'(24'(dump_py) * 24'(cam_width) + 24'(dump_px));
+            assign map_lane  = 2'd0;
+            assign omap_lane = 2'd0;
+            assign map_addr  = LAW'(24'(dump_py) * 24'(cam_width) + 24'(dump_px));
         end else begin : g_dump_addr_multi
             sru_lane_map #(.W(W), .H(H), .TLOG(TLOG), .LANES(LANES)) u_dump_map (
                 .x    (dump_px[9:0]),
@@ -1182,12 +1194,25 @@ module sru_gbuf_lanes
                 .lane (map_lane),
                 .addr (map_addr)
             );
+            sru_lane_map #(.W(W), .H(H), .TLOG(TLOG), .LANES(LANES)) u_out_map (
+                .x    (out_px[9:0]),
+                .y    (out_py[9:0]),
+                .lane (omap_lane),
+                .addr ()
+            );
         end
     endgenerate
 
-    for (gi = 0; gi < LANES; gi++) begin : g_rd_sel
-        assign lane_rd_valid[gi] = dump_issue && (map_lane == 2'(gi));
-        assign lane_rd_addr[gi]  = map_addr;
+    for (gi = 0; gi < LANES; gi++) begin : g_sv_sel
+        assign lane_sv_valid[gi] = dump_issue && (map_lane == 2'(gi));
+        assign lane_sv_addr[gi]  = map_addr;
+    end
+
+    always_comb begin
+        target_ready = 1'b0;
+        for (int i = 0; i < LANES; i++) begin
+            if (map_lane == 2'(i)) target_ready = lane_sv_ready[i];
+        end
     end
 
     localparam int OUTW_REC = OUT_ADDR_LSB + AW;     // 112（AW = 19）
@@ -1207,40 +1232,20 @@ module sru_gbuf_lanes
     assign m_word   = out_dout[0 +: 64];
     assign m_last   = (out_dout[OUT_ADDR_LSB +: AW] == AW'(NPIX - 1));
 
-    // 收到 ack 那一拍，按在途请求记住的那一路选数据（同一拍只有那一路的 rd_ack 为 1）。
-    logic                    rd_filled_sel;
-    logic [DW-1:0]           rd_depth_sel;
-    logic [63:0]             rd_word_sel;
+    // 发请求：DS_RUN、还没发完、目标路能收。输出 FIFO 满时不在这里停（停了会
+    // 在字中间停下、让这个字被释放后重取）；每路的字缓冲自然限制在途像素数。
+    assign dump_issue = (dstate == DS_RUN) && !dump_done && !out_done
+                        && target_ready;
 
+    // 收结果：只从「输出指针当前所在的那一路」取；该路 head 就是当前像素。
+    // 输出 FIFO 有空位时才收（满时反压一路的 sm_ready，读数据留在字缓冲里）。
     always_comb begin
-        rd_filled_sel = 1'b0;
-        rd_depth_sel  = '0;
-        rd_word_sel   = '0;
         for (int i = 0; i < LANES; i++) begin
-            if (pend_lane == 2'(i)) begin
-                rd_filled_sel = lane_rd_filled[i];
-                rd_depth_sel  = lane_rd_depth[i];
-                rd_word_sel   = lane_rd_word[i];
-            end
+            lane_sm_ready[i] = (dstate != DS_IDLE) && (omap_lane == 2'(i))
+                               && (int'(out_cnt) < OUTDEPTH);
         end
+        out_push = lane_sm_valid[omap_lane] && lane_sm_ready[omap_lane];
     end
-
-    assign out_push = req_pending && lane_rd_ack[pend_lane];
-
-    // 请求只在目标那一路的 rd_ready 为高时发出（真正握手）；rd_ready 低时保持
-    // 当前像素的请求，等它空出来。
-    logic rd_ready_sel;
-
-    always_comb begin
-        rd_ready_sel = 1'b0;
-        for (int i = 0; i < LANES; i++) begin
-            if (map_lane == 2'(i)) rd_ready_sel = lane_rd_ready[i];
-        end
-    end
-
-    // 发请求：只在 DS_RUN，上一请求已经答完，输出 FIFO 有空位，且目标路能收。
-    assign dump_issue = (dstate == DS_RUN) && !req_pending
-                        && (int'(out_cnt) < OUTDEPTH) && rd_ready_sel;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -1248,17 +1253,37 @@ module sru_gbuf_lanes
             dump_px    <= 12'd0;
             dump_py    <= 12'd0;
             dump_gaddr <= '0;
-            req_pending <= 1'b0;
-            pend_lane  <= 2'd0;
-            pend_gaddr <= '0;
+            dump_done  <= 1'b0;
+            out_px     <= 12'd0;
+            out_py     <= 12'd0;
+            out_gaddr  <= '0;
+            out_done   <= 1'b0;
         end else begin
             if (dump_issue) begin
-                req_pending <= 1'b1;
-                pend_lane   <= map_lane;
-                pend_gaddr  <= dump_gaddr;
+                dump_gaddr <= dump_gaddr + 1'b1;
+                if (dump_px == 12'(W - 1)) begin
+                    dump_px <= 12'd0;
+                    if (dump_py == 12'(H - 1)) begin
+                        dump_done <= 1'b1;
+                    end else begin
+                        dump_py <= dump_py + 1'b1;
+                    end
+                end else begin
+                    dump_px <= dump_px + 1'b1;
+                end
             end
             if (out_push) begin
-                req_pending <= 1'b0;
+                out_gaddr <= out_gaddr + 1'b1;
+                if (out_px == 12'(W - 1)) begin
+                    out_px <= 12'd0;
+                    if (out_py == 12'(H - 1)) begin
+                        out_done <= 1'b1;
+                    end else begin
+                        out_py <= out_py + 1'b1;
+                    end
+                end else begin
+                    out_px <= out_px + 1'b1;
+                end
             end
             case (dstate)
                 DS_IDLE: begin
@@ -1267,25 +1292,18 @@ module sru_gbuf_lanes
                         dump_px    <= 12'd0;
                         dump_py    <= 12'd0;
                         dump_gaddr <= '0;
+                        dump_done  <= 1'b0;
+                        out_px     <= 12'd0;
+                        out_py     <= 12'd0;
+                        out_gaddr  <= '0;
+                        out_done   <= 1'b0;
                     end
                 end
                 DS_RUN: begin
-                    if (dump_issue) begin
-                        dump_gaddr <= dump_gaddr + 1'b1;
-                        if (dump_px == 12'(W - 1)) begin
-                            dump_px <= 12'd0;
-                            if (dump_py == 12'(H - 1)) begin
-                                dstate <= DS_TAIL;
-                            end else begin
-                                dump_py <= dump_py + 1'b1;
-                            end
-                        end else begin
-                            dump_px <= dump_px + 1'b1;
-                        end
-                    end
+                    if (dump_done) dstate <= DS_TAIL;
                 end
                 DS_TAIL: begin
-                    if (!req_pending && (out_cnt == 0)) dstate <= DS_IDLE;
+                    if (out_done && (out_cnt == 0)) dstate <= DS_IDLE;
                 end
                 default: dstate <= DS_IDLE;
             endcase
@@ -1298,9 +1316,14 @@ module sru_gbuf_lanes
     logic [OAW-1:0]          out_rd;
     logic [OCW-1:0]          out_cnt_r;
     logic [OUTW_REC-1:0]     out_dout_r;
+    logic [OUTW_REC-1:0]     out_rec;
 
     assign out_cnt  = out_cnt_r;
     assign out_dout = out_dout_r;
+
+    // 这一拍从目标路收到的记录（地址用输出指针的全局地址）。
+    assign out_rec = {out_gaddr, lane_sm_filled[omap_lane],
+                      lane_sm_depth[omap_lane], lane_sm_word[omap_lane]};
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -1309,7 +1332,7 @@ module sru_gbuf_lanes
             out_cnt_r <= '0;
         end else begin
             if (out_push) begin
-                out_mem[out_wr] <= {pend_gaddr, rd_filled_sel, rd_depth_sel, rd_word_sel};
+                out_mem[out_wr] <= out_rec;
                 out_wr          <= out_wr + 1'b1;
             end
             if (out_pop) begin
@@ -1318,8 +1341,7 @@ module sru_gbuf_lanes
             case ({out_push, out_pop})
                 2'b10: begin
                     out_cnt_r <= out_cnt_r + 1'b1;
-                    if (out_cnt_r == 0) out_dout_r <= {pend_gaddr, rd_filled_sel,
-                                                       rd_depth_sel, rd_word_sel};
+                    if (out_cnt_r == 0) out_dout_r <= out_rec;
                 end
                 2'b01: begin
                     out_cnt_r <= out_cnt_r - 1'b1;
@@ -1327,7 +1349,7 @@ module sru_gbuf_lanes
                 end
                 2'b11: begin
                     if (out_cnt_r == 1) begin
-                        out_dout_r <= {pend_gaddr, rd_filled_sel, rd_depth_sel, rd_word_sel};
+                        out_dout_r <= out_rec;
                     end else if (out_cnt_r > 1) begin
                         out_dout_r <= out_mem[out_rd + 1'b1];
                     end
@@ -1424,7 +1446,7 @@ module sru_gbuf_lanes
         for (int i = 0; i < LANES; i++) zbuf_busy_any = zbuf_busy_any || lane_zbuf_busy[i];
     end
 
-    assign zbuf_busy = zbuf_busy_any || hz_busy || (dstate != DS_IDLE) || req_pending;
+    assign zbuf_busy = zbuf_busy_any || hz_busy || (dstate != DS_IDLE);
 
     // 缝合打开时还算上缝合单元的 busy，并要求 frame_flush 已收到、flush 已发出。
     wire logic stitch_wait = cfg_stitch_en && (!flush_recv || !flush_sent || st_busy);
@@ -1432,7 +1454,7 @@ module sru_gbuf_lanes
                          | q_pending | u_pending
                          | hz_m_valid | !hz_s_ready
                          | hz_busy | !hz_upd_idle | stitch_wait
-                         | (dstate != DS_IDLE) | req_pending;
+                         | (dstate != DS_IDLE);
 
     logic [5:0] idle_cnt;
 

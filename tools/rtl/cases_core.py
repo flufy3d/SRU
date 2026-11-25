@@ -9,7 +9,7 @@
     → 写 CTRL[0] 启动 → 轮询 STATUS 等完成（要求 done=1、8 个粘滞错误位全 0）
     → 读统计（打印 TB_STAT）→ 把 A 路模型里帧缓冲的 30000 个字导出 `frame` 流。
 
-五个用例：
+五个用例（另有一个读出延迟验收用例）：
 
 - `core_upper_n600`：正式资产胸像机位前 600 个面片（位移 / 属主复制 / 缝合 / 颜色 /
   Hi-Z 全开），`LANES = 1`。期望帧与 `frame_e2e_upper --n 600` 的 `fb` 流逐位相同：
@@ -25,6 +25,8 @@
 - `core_two_frames`：茶壶前 8 个面片、两个不同机位连续两帧；第二帧换帧缓冲基址、
   换机位（换视图空间控制点，所以换一张根面片表），核对两帧都对、第二帧不受第一帧
   残留影响、统计每帧重新计。
+- `core_teapot_l4_slow`：同 `core_teapot_l4`，但 B 路读延迟固定 80 拍（`+rlat=80`），
+  用来验收读出拍数基本不随 DDR 读延迟变化。默认 5–40 拍随机的用例不变。
 
 正式资产不在（`tmp/m41_shade.sru`）时 `core_upper_*` 报明确的错误（与
 `gbuf_disp_*` / `frame_e2e_*` 的跳过方式相同）；茶壶与两帧用例不依赖资产。
@@ -683,6 +685,13 @@ CASES["core_teapot"] = Case(
 CASES["core_teapot_l4"] = Case(
     name="core_teapot_l4", top="tb_core_l4", sources=list(_SOURCES),
     export=lambda p: _teapot_export(p, 4), default_n=0,
+)
+
+# 读出对 DDR 延迟不敏感的验收用例：B 路读延迟固定 80 拍（默认是 5–40 随机）。
+CASES["core_teapot_l4_slow"] = Case(
+    name="core_teapot_l4_slow", top="tb_core_l4", sources=list(_SOURCES),
+    export=lambda p: _teapot_export(p, 4), default_n=0,
+    plusargs=["+rlat=80"],
 )
 
 CASES["core_two_frames"] = Case(

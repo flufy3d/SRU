@@ -77,10 +77,21 @@
 //   读命令只在有地方放这条字的数据时才发（双缓冲，最多领先一个字的取数）。
 //   空像素 m_filled = 0、m_depth = m_payload = 0（DDR 里那 8 个字节可能是垃圾，
 //   必须在这里屏蔽）。start_dump 只在空闲且流水线空时接收。
-// 随机读口：rd_valid / rd_ready / rd_addr 请求，rd_ack 单拍应答，带
-//   rd_filled / rd_depth / rd_payload；一次一个请求，延迟不固定。空像素直接答，
-//   不读 DDR。只在 busy = 0 且没有片段在送时用；处理期间 s_ready = 0，避免和
-//   片段流抢片上读口。
+// 流式随机读口（sv_* / sm_*，多路顶层的整帧读出用）：
+//   sv_valid / sv_ready / sv_addr 每拍收一个像素的路内地址；sm_valid / sm_ready
+//   按请求顺序返回 (filled, depth, payload)，多个请求可以同时在途。内部按 8 个
+//   像素一组处理 DDR 字：同一个 DDR 字里的连续像素只发一条 DDR 读，取回的 512 位
+//   字留在字缓冲里，后续像素直接从对应的 8 字节取载荷；空像素屏蔽成
+//   filled = 0、depth = payload = 0（DDR 里那 8 个字节可能是垃圾）。
+//   片上 (有效位, 深度) 在输出那一拍按像素读一次：一个读口每拍一个像素，正好
+//   与 sm_* 的每拍一个像素相配。DDR 读数据不能反压，所以在途 DDR 读的条数由
+//   「有字缓冲可分配」约束：字缓冲 SBN 项 × 8 像素，最多 SBN 条读在途，不会溢出。
+//   多路顶层取 SBN = 4（4 路 × 4 = 16 = sru_ddr_arb 的顺序 FIFO 深度），单路取 8。
+//   单路时每个字紧挨着，持续 1 像素/拍要求 SBN >= (L + 8) / 8（8 项覆盖 L <= 56，
+//   验收用的 5–40 拍随机延迟足够）；4 路时每一路每 64 个全局像素才收到两个字，
+//   4 项覆盖验收的 rlat = 80（推导与实测见 docs/rtl.md）。
+//   只在 busy = 0、没有片段在送时用；处理期间 s_ready = 0，避免和片段流抢片上
+//   读口。start_clear / start_dump 也等流式读口排空才接收。
 //
 // 写入被接受事件 acc_*：语义与 sru_zbuf 相同——每个赢的片段一拍，acc_first 是该
 //   像素原来是空的（算上前递），acc_depth / acc_user 是赢的片段的值。并列后赢的
@@ -98,7 +109,9 @@ module sru_zbuf_split #(
     parameter int KW   = 8,           // 并列键位宽
     parameter int KMSB = 47,          // 并列键最高位在载荷里的位置（[KMSB -: KW]）
     parameter int DAW  = 26,          // DDR 字地址位宽
-    parameter int WQ   = 16           // DDR 写命令 FIFO 深度
+    parameter int WQ   = 16,          // DDR 写命令 FIFO 深度
+    parameter int SBN  = 4,           // 流式读字缓冲项数（同时在途的 DDR 读条数上界）
+    parameter int SQ   = 64           // 流式读像素槽深度（2 的幂）
 ) (
     input  wire logic            clk,
     input  wire logic            rst,
@@ -126,14 +139,16 @@ module sru_zbuf_split #(
     output logic [DW-1:0]        m_depth,
     output logic [PW-1:0]        m_payload,
     output logic                 m_last,
-    // 随机读口：握手请求，单拍 rd_ack
-    input  wire logic            rd_valid,
-    output logic                 rd_ready,
-    input  wire logic [AW-1:0]   rd_addr,
-    output logic                 rd_ack,
-    output logic                 rd_filled,
-    output logic [DW-1:0]        rd_depth,
-    output logic [PW-1:0]        rd_payload,
+    // 流式随机读口：每拍一个像素地址，结果按请求顺序返回
+    input  wire logic            sv_valid,
+    output logic                 sv_ready,
+    input  wire logic [AW-1:0]   sv_addr,
+    output logic                 sm_valid,
+    input  wire logic            sm_ready,
+    output logic                 sm_filled,
+    output logic [DW-1:0]        sm_depth,
+    output logic [PW-1:0]        sm_payload,
+    output logic                 sv_busy,       // 流式读口还有槽 / 在途命令 / 未取完的字
     // DDR 口
     input  wire logic [DAW-1:0]  cfg_base,      // 载荷区第一个字的字地址
     output logic                 d_valid,
@@ -149,8 +164,14 @@ module sru_zbuf_split #(
     localparam int MEMW   = 1 + DW + KW;             // {有效位, 深度, 键}
     localparam int NWORDS = (NPIX + 7) / 8;          // DDR 字数
     localparam int WW     = $clog2(NWORDS + 1);      // 字计数位宽
-    localparam int OFD    = 16;                      // 读出输出 FIFO 深度（条）
-    localparam int RQD    = 3;                       // 重放队列深度（在途片段数）
+    localparam int OFD    = 16;                     // 读出输出 FIFO 深度（条）
+    localparam int RQD    = 3;                      // 重放队列深度（在途片段数）
+    localparam int SBW    = (SBN <= 1) ? 1 : $clog2(SBN);   // 字缓冲下标位宽
+    localparam int SQC    = $clog2(SQ + 1);                 // 槽计数位宽
+    localparam int SQW    = (SQ <= 1) ? 1 : $clog2(SQ);     // 槽指针位宽
+    localparam int WDW    = AW - 3;                         // DDR 字地址（路内）位宽
+    localparam int MF     = 8;                      // 元数据预取 FIFO 深度（条）
+    localparam int MFC    = $clog2(MF + 1);
 
     localparam logic [3:0] ST_IDLE     = 4'd0;
     localparam logic [3:0] ST_CLEAR    = 4'd1;
@@ -162,17 +183,8 @@ module sru_zbuf_split #(
     localparam logic [3:0] ST_TIE_CMP2 = 4'd7;
     localparam logic [3:0] ST_TIE_DEC  = 4'd8;
 
-    localparam logic [2:0] RF_IDLE = 3'd0;
-    localparam logic [2:0] RF_MEM1 = 3'd1;
-    localparam logic [2:0] RF_MEM2 = 3'd2;
-    localparam logic [2:0] RF_MEM3 = 3'd3;
-    localparam logic [2:0] RF_REQ  = 3'd4;
-    localparam logic [2:0] RF_DATA = 3'd5;
-    localparam logic [2:0] RF_ACK  = 3'd6;
-
     // ---------------------------------------------------------------- 信号
     logic [3:0]      state;
-    logic [2:0]      rf_state;
 
     logic [MEMW-1:0] mem [0:NPIX-1];
     logic [AW-1:0]   ra_q;
@@ -191,14 +203,14 @@ module sru_zbuf_split #(
     logic [UW-1:0]   ac_u;
     logic [AW-1:0]   dump_ra;
     logic            dump_issue;
-    logic            rf_issue;
+    logic            mf_issue;
 
     logic            accept;
     logic            inj;           // 从重放队列注入
     logic            take_ext;      // 从上游握手
     logic            pipe_empty;    // 流水线（不含重放队列）空
     logic            rq_empty;
-    logic            rf_busy;
+    logic            stream_busy;
 
     // P1..P4（P1 等读数据、P2 等读数据寄存器、P3 比较、P4 写）
     logic            v1, v2, v3, v4;
@@ -247,10 +259,50 @@ module sru_zbuf_split #(
     logic            push_tie;
     logic            push_wf;
 
-    logic [AW-1:0]   rf_a;
-    logic            rf_filled_q;
-    logic [DW-1:0]   rf_depth_q;
-    logic [PW-1:0]   rf_payload_q;
+    // ---------------------------------------------------------------- 流式读口
+    // 像素槽：按请求顺序存 {字缓冲下标, 字内偏移}
+    logic [SBW-1:0]  ss_wb  [0:SQ-1];
+    logic [2:0]      ss_of  [0:SQ-1];
+    logic [SQW-1:0]  ss_wp, ss_rp;
+    logic [SQC-1:0]  ss_cnt;
+
+    // 字缓冲：512 位载荷 + 路内字地址 + 引用计数（0 = 空闲）+ 数据已回来
+    logic [511:0]    sw_dat  [0:SBN-1];
+    logic [WDW-1:0]  sw_addr [0:SBN-1];
+    logic [SQC-1:0]  sw_refs [0:SBN-1];
+    logic            sw_rdy  [0:SBN-1];
+
+    // DDR 读命令队列（发命令时知道是哪个字缓冲）
+    logic [SBW-1:0]  sf_idx [0:SBN-1];
+    logic [SBW:0]    sf_cnt;
+    logic [SBW-1:0]  sf_wp, sf_rp;
+
+    // 读数据返回队列（命令被 DDR 口收下的顺序）
+    logic [SBW-1:0]  sr_idx [0:SBN-1];
+    logic [SBW:0]    sr_cnt;
+    logic [SBW-1:0]  sr_wp, sr_rp;
+
+    // 元数据（有效位 + 深度）预取 FIFO：输出那一拍每像素读一次片上存储器
+    logic            mf_fil [0:MF-1];
+    logic [DW-1:0]   mf_dep [0:MF-1];
+    logic [2:0]      mf_wp, mf_rp;
+    logic [MFC-1:0]  mf_cnt;
+    logic [1:0]      mf_pf;          // 已发出、还没回来的元数据读（0..3）
+    logic [2:0]      mf_pv;          // 元数据读的 3 拍延迟线
+    logic [SQW-1:0]  mp;             // 下一个要预取元数据的槽
+
+    logic [SBN-1:0]  sw_match;
+    logic [SBN-1:0]  sw_free;
+    logic            alloc_hit;
+    logic            alloc_free;
+    logic [SBW-1:0]  alloc_idx;
+    logic [SBW-1:0]  free_idx;
+    logic [SBW:0]    free_cnt;
+    logic            sv_fire;
+    logic            sm_fire;
+    logic            stream_cmd;
+    logic            stream_rdata;
+    logic [AW-1:0]   mf_ra;
 
     logic [511:0]    tie_word;
     logic [PW-1:0]   tie_old_q;
@@ -301,7 +353,7 @@ module sru_zbuf_split #(
     logic            cmd_wr;
     logic            cmd_tie;
     logic            cmd_dump;
-    logic            cmd_rd;
+    logic            cmd_stream;
     logic [2:0]      wr_lane;
     logic [AW-1:0]   acc_addr;
 
@@ -340,13 +392,15 @@ module sru_zbuf_split #(
 
     // ---------------------------------------------------------------- 读口选择
     // 「保持」分支用 ra_hold（ra_q 的副本），存储器的读地址口因此没有反馈 mux。
+    // 流式读口的元数据预取与片段流共用这一个读口：片段握手的那一拍优先给片段，
+    // 没有片段时才给预取（两者不会同时有效：流式读只在空闲、没有片段时用）。
     always_comb begin
         if (state == ST_DUMP) begin
             ra_sel = dump_issue ? dump_ra : ra_hold;
-        end else if (rf_issue) begin
-            ra_sel = rd_addr;
-        end else if (state == ST_IDLE) begin
+        end else if (accept) begin
             ra_sel = ac_a;
+        end else if (mf_issue) begin
+            ra_sel = mf_ra;
         end else begin
             ra_sel = ra_hold;
         end
@@ -354,8 +408,14 @@ module sru_zbuf_split #(
 
     // ---------------------------------------------------------------- 组合判据
     assign rq_empty = (rq_v == {RQD{1'b0}});
-    assign rf_busy  = (rf_state != RF_IDLE);
     assign wf_empty = (wf_count == 6'd0);
+
+    // 流式读口是否还有像素槽 / DDR 命令 / 读数据 / 元数据读在途。start_clear /
+    // start_dump / 片段握手都要等它排空；busy 也包含它，上层因此不会在读出中途
+    // 清空或开始下一帧。
+    assign stream_busy = (ss_cnt != 0) || (sf_cnt != 0) || (sr_cnt != 0)
+                         || (mf_pf != 0);
+    assign sv_busy = stream_busy;
 
     // 本拍的片段来源：重放队列优先（队列非空时 s_ready 为 0）。
     // tie_fire 那一拍流水线被清掉，所以既不注入也不握手（s_ready 那时已经是 0，
@@ -390,7 +450,7 @@ module sru_zbuf_split #(
     // tie_fire 也要算：那一拍流水线要清掉，握手进来会丢片段（s_ready 是上一拍的判据，
     // 所以要看的是「下一拍会不会清流水线」）。
     assign next_ready = (state == ST_IDLE) && !tie_fire && !tie_now
-                        && rq_empty && !rf_busy && wf_ok_q;
+                        && rq_empty && !stream_busy && !sv_fire && wf_ok_q;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -401,7 +461,7 @@ module sru_zbuf_split #(
     end
 
     assign pipe_empty = !v1 && !v2 && !v3 && !v4 && wf_empty;
-    assign busy = (state != ST_IDLE) || !pipe_empty || !rq_empty;
+    assign busy = (state != ST_IDLE) || !pipe_empty || !rq_empty || stream_busy;
 
     assign of_full    = (of_count == 6'(OFD));
     assign of_advance = push_busy && !of_full;
@@ -419,14 +479,14 @@ module sru_zbuf_split #(
         end
     end
 
-    // 清空 / 读出只在空闲、流水线空、没有重放 / 随机读时开始；两者同时只做清空。
+    // 清空 / 读出只在空闲、流水线空、没有重放 / 流式读时开始；两者同时只做清空。
     logic clear_start_ok;
     logic dump_start_ok;
     assign clear_start_ok = (state == ST_IDLE) && start_clear && pipe_empty
-                            && rq_empty && !rf_busy;
+                            && rq_empty && !stream_busy && !sv_fire;
     assign dump_start_ok  = (state == ST_IDLE) && start_dump && !start_clear
-                            && pipe_empty && rq_empty && !rf_busy
-                            && (of_count == 6'd0);
+                            && pipe_empty && rq_empty && !stream_busy
+                            && !sv_fire && (of_count == 6'd0);
 
     // ---------------------------------------------------------------- 前递与比较（P3）
     // 逐候选做字典序比较；候选 = rd_v（片上读数据）、sh1、sh2、P4（这一拍在写）。
@@ -690,11 +750,15 @@ module sru_zbuf_split #(
     // ---------------------------------------------------------------- DDR 命令口
     assign wr_lane = wf_a[wf_head[3:0]][2:0];
 
+    // 流式读的 DDR 读命令：有字缓冲的取数命令排在最前（同一路 FIFO，保序）。
+    assign stream_cmd = (state == ST_IDLE) && (sf_cnt != 0)
+                        && !start_clear && !start_dump;
+
     always_comb begin
-        cmd_wr   = 1'b0;
-        cmd_tie  = 1'b0;
-        cmd_dump = 1'b0;
-        cmd_rd   = 1'b0;
+        cmd_wr     = 1'b0;
+        cmd_tie    = 1'b0;
+        cmd_dump   = 1'b0;
+        cmd_stream = 1'b0;
         d_valid  = 1'b0;
         d_write  = 1'b0;
         d_addr   = '0;
@@ -708,10 +772,10 @@ module sru_zbuf_split #(
             cmd_dump = 1'b1;
             d_valid  = 1'b1;
             d_addr   = cfg_base + DAW'(fw);
-        end else if (rf_state == RF_REQ) begin
-            cmd_rd  = 1'b1;
-            d_valid = 1'b1;
-            d_addr  = cfg_base + DAW'(rf_a >> 3);
+        end else if (stream_cmd) begin
+            cmd_stream = 1'b1;
+            d_valid    = 1'b1;
+            d_addr     = cfg_base + DAW'(sw_addr[sf_idx[sf_rp]]);
         end else if (!wf_empty) begin
             cmd_wr  = 1'b1;
             d_valid = 1'b1;
@@ -860,64 +924,161 @@ module sru_zbuf_split #(
     assign m_payload = of_payload[of_head[3:0]];
     assign m_last    = m_valid && (of_addr[of_head[3:0]] == AW'(NPIX - 1));
 
-    // ---------------------------------------------------------------- 随机读口
-    assign rd_ready = (state == ST_IDLE) && pipe_empty && rq_empty && !rf_busy
-                      && !start_clear && !start_dump;
-    assign rf_issue = rd_valid && rd_ready;
+    // ---------------------------------------------------------------- 流式读口
+    assign sv_fire = sv_valid && sv_ready;
+    assign sm_fire = sm_valid && sm_ready;
 
-    assign rd_ack     = (rf_state == RF_ACK);
-    assign rd_filled  = rf_filled_q;
-    assign rd_depth   = rf_depth_q;
-    assign rd_payload = rf_payload_q;
+    // 输出：头部的槽 + 预取到的 (有效位, 深度) + 字缓冲里的 64 位载荷。
+    // 空像素在输出这一拍屏蔽成 0（DDR 里那 8 个字节可能是垃圾）。
+    assign sm_valid   = (ss_cnt != 0) && (mf_cnt != 0)
+                        && sw_rdy[ss_wb[ss_rp]];
+    assign sm_filled  = mf_fil[mf_rp];
+    assign sm_depth   = mf_fil[mf_rp] ? mf_dep[mf_rp] : '0;
+    assign sm_payload = sm_filled
+                        ? PW'(sw_dat[ss_wb[ss_rp]][64*ss_of[ss_rp] +: 64])
+                        : '0;
+
+    // 元数据预取：提前 MF 条把「下一个槽」的 (有效位, 深度) 读进 FIFO。存储器
+    // 读口 2 拍地址 + 1 拍数据寄存器，所以结果在发出后第 3 拍进 FIFO。
+    assign mf_issue = (state == ST_IDLE) && !accept
+                      && ((mf_cnt + MFC'(mf_pf)) < MFC'(MF))
+                      && (mp != ss_wp);
+    assign mf_ra = (AW'(sw_addr[ss_wb[mp]]) << 3) | AW'(ss_of[mp]);
+
+    // 字缓冲分配：先看有没有已经取回 / 正在取的同一个字（复用），否则挑一个空闲
+    // （引用计数 0）的项，清掉 ready 并发一条 DDR 读。sv_ready 只在有空闲项时
+    // 才为高，所以这里一定能选到。
+    always_comb begin
+        for (int j = 0; j < SBN; j++) begin
+            // 命中条件：地址相同，且这一项「正在用」（可能还在等 DDR 数据）或者
+            // 已经取回数据（空闲但内容还有效，可以当一个小缓存复用）。只匹配
+            // ready 的项会让同一个字在数据回来之前的后续像素各发一条 DDR 读。
+            sw_match[j] = (sw_addr[j] == sv_addr[AW-1:3])
+                          && ((sw_refs[j] != 0) || sw_rdy[j]);
+            sw_free[j]  = (sw_refs[j] == 0);
+        end
+        alloc_hit  = 1'b0;
+        alloc_idx  = '0;
+        for (int j = SBN - 1; j >= 0; j--) begin
+            if (sw_match[j]) begin
+                alloc_hit = 1'b1;
+                alloc_idx = SBW'(j);
+            end
+        end
+        alloc_free = 1'b0;
+        free_idx   = '0;
+        for (int j = SBN - 1; j >= 0; j--) begin
+            if (sw_free[j]) begin
+                alloc_free = 1'b1;
+                free_idx   = SBW'(j);
+            end
+        end
+        free_cnt = '0;
+        for (int j = 0; j < SBN; j++) begin
+            if (sw_refs[j] == 0) free_cnt = free_cnt + 1'b1;
+        end
+    end
+
+    // 读数据回来：按「命令被收下的顺序」队列找到字缓冲项写进去。
+    assign stream_rdata = d_rvalid && (state == ST_IDLE) && (sr_cnt != 0);
+
+    // sv_ready：这一拍有没有空闲字缓冲、槽 FIFO 有没有位置。只看寄存器状态
+    // 和当前地址是否命中已有字缓冲（同一个字里的后续像素即使在字缓冲全满时也能
+    // 继续收，不会在字中间停住导致这个字被释放后重取）。不依赖 sv_valid，
+    // 也不把 sm_ready 带进来。
+    assign sv_ready = (state == ST_IDLE) && pipe_empty && rq_empty
+                      && !start_clear && !start_dump
+                      && (ss_cnt < SQC'(SQ))
+                      && ((free_cnt != 0) || alloc_hit);
 
     always_ff @(posedge clk) begin
-        if (rst) begin
-            rf_state     <= RF_IDLE;
-            rf_filled_q  <= 1'b0;
-            rf_depth_q   <= '0;
-            rf_payload_q <= '0;
+        if (rst || clear_start_ok) begin
+            ss_wp  <= '0;
+            ss_rp  <= '0;
+            ss_cnt <= '0;
+            for (int j = 0; j < SBN; j++) begin
+                sw_refs[j] <= '0;
+                sw_rdy[j]  <= 1'b0;
+            end
+            sf_wp  <= '0;
+            sf_rp  <= '0;
+            sf_cnt <= '0;
+            sr_wp  <= '0;
+            sr_rp  <= '0;
+            sr_cnt <= '0;
+            mf_wp  <= '0;
+            mf_rp  <= '0;
+            mf_cnt <= '0;
+            mf_pf  <= '0;
+            mf_pv  <= '0;
+            mp     <= '0;
         end else begin
-            case (rf_state)
-                RF_IDLE: begin
-                    if (rf_issue) begin
-                        rf_a       <= rd_addr;
-                        rf_state   <= RF_MEM1;
-                    end
+            // ---- 像素槽 ----
+            if (sv_fire) begin
+                ss_wb[ss_wp] <= alloc_hit ? alloc_idx : free_idx;
+                ss_of[ss_wp] <= sv_addr[2:0];
+                ss_wp        <= ss_wp + 1'b1;
+            end
+            if (sm_fire) begin
+                ss_rp <= ss_rp + 1'b1;
+            end
+            ss_cnt <= ss_cnt + SQC'(sv_fire) - SQC'(sm_fire);
+
+            // ---- 字缓冲：引用计数 + 取数 ----
+            for (int j = 0; j < SBN; j++) begin
+                logic [SQC-1:0] nref;
+                nref = sw_refs[j];
+                if (sm_fire && (ss_wb[ss_rp] == SBW'(j))) begin
+                    nref = nref - 1'b1;
                 end
-                RF_MEM1: begin
-                    rf_state <= RF_MEM2;
+                if (sv_fire && ((alloc_hit ? alloc_idx : free_idx) == SBW'(j))) begin
+                    nref = nref + 1'b1;
                 end
-                RF_MEM2: begin
-                    rf_state <= RF_MEM3;
-                end
-                RF_MEM3: begin
-                    if (rd_v[MEMW-1]) begin
-                        rf_filled_q <= 1'b1;
-                        rf_depth_q  <= rd_v[KW +: DW];
-                        rf_state    <= RF_REQ;
-                    end else begin
-                        rf_filled_q  <= 1'b0;
-                        rf_depth_q   <= '0;
-                        rf_payload_q <= '0;
-                        rf_state     <= RF_ACK;
-                    end
-                end
-                RF_REQ: begin
-                    if (d_ready) begin
-                        rf_state <= RF_DATA;
-                    end
-                end
-                RF_DATA: begin
-                    if (d_rvalid) begin
-                        rf_payload_q <= d_rdata[64*rf_a[2:0] +: 64];
-                        rf_state     <= RF_ACK;
-                    end
-                end
-                RF_ACK: begin
-                    rf_state <= RF_IDLE;
-                end
-                default: rf_state <= RF_IDLE;
-            endcase
+                sw_refs[j] <= nref;
+            end
+            if (sv_fire && !alloc_hit) begin
+                sw_addr[free_idx] <= sv_addr[AW-1:3];
+                sw_rdy[free_idx]  <= 1'b0;
+            end
+            if (stream_rdata) begin
+                sw_dat[sr_idx[sr_rp]] <= d_rdata;
+                sw_rdy[sr_idx[sr_rp]] <= 1'b1;
+                sr_rp <= sr_rp + 1'b1;
+            end
+
+            // ---- DDR 读命令队列 / 读数据返回队列 ----
+            if (sv_fire && !alloc_hit) begin
+                sf_idx[sf_wp] <= free_idx;
+                sf_wp         <= sf_wp + 1'b1;
+            end
+            if (stream_cmd && d_ready) begin
+                sf_rp <= sf_rp + 1'b1;
+            end
+            sf_cnt <= sf_cnt + SBW'(sv_fire && !alloc_hit)
+                             - SBW'(stream_cmd && d_ready);
+
+            if (stream_cmd && d_ready) begin
+                sr_idx[sr_wp] <= sf_idx[sf_rp];
+                sr_wp         <= sr_wp + 1'b1;
+            end
+            sr_cnt <= sr_cnt + SBW'(stream_cmd && d_ready)
+                             - SBW'(stream_rdata);
+
+            // ---- 元数据预取 FIFO ----
+            mf_pv <= {mf_pv[1:0], mf_issue};
+            if (mf_issue) begin
+                mp <= mp + 1'b1;
+            end
+            if (mf_pv[2]) begin
+                mf_fil[mf_wp] <= rd_v[MEMW-1];
+                mf_dep[mf_wp] <= rd_v[KW +: DW];
+                mf_wp         <= mf_wp + 1'b1;
+            end
+            if (sm_fire) begin
+                mf_rp <= mf_rp + 1'b1;
+            end
+            mf_pf  <= mf_pf + 2'(mf_issue) - 2'(mf_pv[2]);
+            mf_cnt <= mf_cnt + MFC'(mf_pv[2]) - MFC'(sm_fire);
         end
     end
 
@@ -1019,6 +1180,28 @@ module sru_zbuf_split #(
             end
             if ((state == ST_CLEAR) && !pipe_empty) begin
                 $display("ZBUF_SPLIT_CLEAR_BUSY");
+                $fatal(1);
+            end
+            // ---- 流式读口 ----
+            if (ss_cnt > SQC'(SQ)) begin
+                $display("ZBUF_SPLIT_SS_OVF n=%0d depth=%0d", ss_cnt, SQ);
+                $fatal(1);
+            end
+            if (sf_cnt > (SBW+1)'(SBN) || sr_cnt > (SBW+1)'(SBN)) begin
+                $display("ZBUF_SPLIT_SQ_OVF sf=%0d sr=%0d depth=%0d",
+                         sf_cnt, sr_cnt, SBN);
+                $fatal(1);
+            end
+            if (mf_cnt > MFC'(MF)) begin
+                $display("ZBUF_SPLIT_MF_OVF n=%0d depth=%0d", mf_cnt, MF);
+                $fatal(1);
+            end
+            if (sv_fire && !alloc_hit && !alloc_free) begin
+                $display("ZBUF_SPLIT_SV_NO_BUF");
+                $fatal(1);
+            end
+            if (d_rvalid && (state == ST_IDLE) && (sr_cnt == 0)) begin
+                $display("ZBUF_SPLIT_STREAM_SPURIOUS");
                 $fatal(1);
             end
         end
