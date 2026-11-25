@@ -301,7 +301,10 @@ module sru_dma_ddr #(
     logic            rd_port, rd_first_hi, rd_two;
 
     assign rq_v = (rq_cnt != '0);
-    assign rq_head = rq_mem[rq_rp];
+    // 队头另存一份寄存器 rq_head（2026-11-25 外壳第四次编译：「rq_mem 十六选一 → 选路 → 取数 →
+    // 通道返回 FIFO 弹出 → MLAB 读出」是 PCIe 时钟域最差的自有路径，−0.09 ns）。每拍按「弹不弹」
+    // 在当前读位置和下一个读位置之间选，正被写入的那一项直接取新值。
+    // （逻辑在下面「记账 FIFO 指针」处，rc_* 声明之后。）
     assign rd_port     = rq_head[2];
     assign rd_first_hi = rq_head[1];
     assign rd_two      = rq_head[0];
@@ -392,11 +395,19 @@ module sru_dma_ddr #(
     // 在途读 = 记账 FIFO 占用 + 返回拍缓冲里没送完的字；有一条读突发在分解时也挡住新突发。
     // 新突发只要求至少一个空位；它的字随空位逐个发出，记账 FIFO 不会溢出。
     assign rd_used = {2'd0, rq_cnt} + {4'd0, buf_words};
-    assign wrm_waitrequest = rb_active || (rd_used >= RQ_CAP);
+    // 「还有空位」先寄存一拍（2026-11-25 外壳第四次编译：「buf_words → 求和 → 比较 → waitrequest →
+    // 端口单元的寄存器使能」−0.07 ns）。寄存的值晚一拍，这一拍里在途数最多再加一，所以门槛收紧
+    // 一格：在途 + 1 < RQ 才算有空位，等于记账 FIFO 少用一格。
+    logic rd_room;
+    always_ff @(posedge clk) begin
+        if (rst) rd_room <= 1'b0;
+        else     rd_room <= (rd_used + 7'd1) < RQ_CAP;
+    end
+    assign wrm_waitrequest = rb_active || !rd_room;
 
     assign rb_accept = wrm_read && !wrm_waitrequest;
 
-    assign rc_valid = rb_active && (rd_used < RQ_CAP);
+    assign rc_valid = rb_active && rd_room;
     assign rc_port = rb_port;
     assign rc_addr = rb_waddr;
     assign rb_left = {1'b0, rb_n} - rb_inext;
@@ -431,6 +442,16 @@ module sru_dma_ddr #(
 
     assign rq_push = rc_accept;
     assign rq_pop  = accept_word;
+
+    logic [RQW-1:0]  rq_rp1;
+    logic [2:0]      rq_new, rq_cand0, rq_cand1;
+    assign rq_rp1   = (rq_rp == RQW'(RQ - 1)) ? '0 : rq_rp + 1'b1;
+    assign rq_new   = {rc_port, rc_first_hi, rc_two};
+    assign rq_cand0 = (rq_push && (rq_wp == rq_rp))  ? rq_new : rq_mem[rq_rp];
+    assign rq_cand1 = (rq_push && (rq_wp == rq_rp1)) ? rq_new : rq_mem[rq_rp1];
+    always_ff @(posedge clk) begin
+        rq_head <= rq_pop ? rq_cand1 : rq_cand0;
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin

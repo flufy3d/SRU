@@ -516,14 +516,18 @@ module sru_shell_port #(
             pat_n          <= 5'd0;
         end else begin
             pat_start <= 1'b0;
+            // 起始地址和拍数在空闲时每拍都记（只在 pat_start 那一拍被用到），不等 waitrequest
+            // 算出来（2026-11-25 外壳第四次编译，−0.07 ns）。
+            if (rd_state == RD_IDLE) begin
+                pat_start_addr <= wrm_address;
+                pat_n          <= rd_n;
+            end
             case (rd_state)
             RD_IDLE: begin
                 if (rd_accept) begin
                     if (rd_pattern) begin
                         rd_state       <= RD_PAT;
                         pat_start      <= 1'b1;
-                        pat_start_addr <= wrm_address;
-                        pat_n          <= rd_n;
                     end else begin
                         rd_state <= RD_DDR;
                         rd_rem   <= rd_n;
