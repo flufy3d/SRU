@@ -150,8 +150,10 @@ def test_tb_stat_print_fields():
 
 CORE_CASES = {
     "core_upper_n600": ("tb_core_l1", True),
+    "core_upper_n600_l2": ("tb_core_l2", True),
     "core_upper_n600_l4": ("tb_core_l4", True),
     "core_teapot": ("tb_core_l1", False),
+    "core_teapot_l2": ("tb_core_l2", False),
     "core_teapot_l4": ("tb_core_l4", False),
     "core_two_frames": ("tb_core_l1", False),
 }
@@ -177,14 +179,15 @@ def test_cases_sources_cover_core():
 
 def test_cases_top_module_exists():
     text = TB.read_text(encoding="utf-8")
-    for top in ("tb_core_l1", "tb_core_l4"):
+    for top in ("tb_core_l1", "tb_core_l2", "tb_core_l4"):
         assert re.search(r"module\s+%s\s*\(" % top, text), f"测试平台里没有 {top}"
 
 
 def test_case_params_documented():
-    """每个用例的 LANES 参数：名字里带 _l4 的是 4 路，其余 1 路。"""
+    """每个用例的 LANES 参数：名字里带 _l2 / _l4 的是 2 / 4 路，其余 1 路。"""
     for name, (top, _needs_asset) in CORE_CASES.items():
-        want = "tb_core_l4" if name.endswith("_l4") else "tb_core_l1"
+        want = "tb_core_l4" if name.endswith("_l4") else (
+            "tb_core_l2" if name.endswith("_l2") else "tb_core_l1")
         assert top == want, name
 
 
