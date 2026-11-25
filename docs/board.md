@@ -110,7 +110,7 @@
 | `sru_shell_port`（外壳，PCIe 硬核 BAR0 + 两个描述符引擎 + 两路 DDR 端口） | ✅ 2026-11-24：BAR0 寄存器、H2D / D2H 描述符引擎、状态记录写回、图案窗口与两路 DDR 接通；10 项测试 × 3 种子通过（仿真，不是板卡）；见 3.4 节 |
 | 外壳 Quartus 工程（Platform Designer 脚本、引脚、PR 区、时序约束） | 进行中：2026-11-25 外壳 + 测试核心平铺编译（不划 PR 区）六次，28 988 ALM（7%）、58 块 M20K；EMIF 两个域与 `clk_sru` 域时序通过，PCIe 域还差 0.08 ns（2 个端点，硬核内部路径）；PR 区未划，**没有上板**；见 3.7 节 |
 | 测试核心（测试图案、DDR 部分掩码、DDR 读延迟直方图） | ✅ 2026-11-24：`sru_core_test` 与突发写适配 `sru_wr_adapt` 完成，7 用例 × 3 种子 × 3 反压共 63 次仿真通过（**仿真，不是板卡实测**）；见 3.5 节 |
-| `sru_core`（寄存器块、根面片送入、DDR 口适配、流式读出） | 进行中：2026-11-24 两个 DDR 输入单元完成——突发读适配 `sru_rd_adapt`、根面片记录 `sru/board/patchrec.py`、根面片送入 `sru_patch_feed`；3 用例 × 3 种子 × 3 反压共 27 次仿真通过（**仿真，不是板卡**）；整帧通路、寄存器块与其余部分未接；见 3.6 节 |
+| `sru_core`（寄存器块、根面片送入、DDR 口适配、整帧调度、填充 / 着色 / 帧写出） | ✅ 2026-11-25：整帧通路接完，5 个用例 × 3 种子 / 反压组合的帧缓冲 30000 个字逐位一致（**仿真，不是板卡**）；寄存器表见 3.8 节 |
 | 主机工具 `board/host/` | 2026-11-24：从实验室 `host/` 复制 C 源码并加 SRU 命令；模拟后端离线测试 16 项通过，**没有上板**（3.1 节） |
 | 4 路顶层布局布线 | 未做（只综合过，估 76% ALM） |
 
@@ -904,6 +904,285 @@ board\shelluild.ps1 -Stage compile      # 综合、布局布线、时序分析�
   这三处留到划了 PR 区的工程上一起收。
 - 没有验证的：PR 区的位置与大小、区里能圈进多少 M20K、核心换成渲染核心之后静态区的时序。
 
+### 3.8 渲染核心 `sru_core`（2026-11-25）
+
+一句话：整帧的渲染核心接完了——寄存器块 + 根面片送入 + `sru_gbuf_lanes` + `sru_shade` +
+`sru_frame_writer` + 两个 DDR 口，一帧由「清空 → 从 DDR 读根面片送进前端 → 填充 →
+读出 G-buffer → 着色 → 帧写出」自己走完；5 个用例（正式资产胸像前 600 片 1 路 / 4 路、
+茶壶整帧 1 路 / 4 路、茶壶前 8 片连续两帧）在三种种子 / 反压组合下帧缓冲 30000 个字
+逐位一致，粘滞错误位全 0。**数字来自 Questa 2024.1 的行为级模型，是仿真，不是板卡实测；
+也没有跑 Quartus 综合、布局布线和时序。**
+
+新增文件：
+
+| 文件 | 内容 |
+|---|---|
+| `rtl/src/top/sru_core.sv` | 核心顶层：寄存器块、整帧调度状态机、A 路读写命令合并、根面片读数据的弹性缓冲、各子单元的例化 |
+| `rtl/tb/top/tb_core.sv` | 测试平台：两路 512 位存储模型（A 路按 `mem` 流预装）、寄存器口向量驱动、帧缓冲导出、看门狗与「无进展」检查、调试用的 `+dbg` / `+pdbg` / `+wdbg` / `+fdbg` / `+rdbg` / `+acmd` 探针 |
+| `tools/rtl/cases_core.py` | 5 个用例的向量（寄存器操作序列、A 路预装内容、期望帧） |
+| `sru/board/coreregs.py` | 寄存器表（名字 → 字节偏移、位域）：RTL 的 `R_*`、测试平台与以后的主机工具都从它取 |
+| `tests/test_core_regs.py` | 寄存器表自洽、RTL / 测试平台常数与表一致、用例登记、RTL 里没有 `initial` / 声明处初值 |
+
+结构（详见 `sru_core.sv` 文件头）：
+
+```
+                      ┌─ sru_patch_feed（根面片表 → s_*）─┐
+ A 路：sru_rd_arb(2) ──┤                                   ├─ 弹性 FIFO(32 字) → sru_patch_feed 的读数据
+        （轮转）       └─ sru_gbuf_lanes 的贴图读口 ───────┘
+         ↓ sru_rd_adapt（突发 → 一条命令一个字）┐
+         sru_frame_writer → sru_wr_adapt ──────┴→ 轮转合并（输出寄存）→ a_c_* ；a_r_* 只回 rd_adapt
+ B 路：sru_gbuf_lanes 的 gd_* 直连 b_c_*（b_r_ready 恒 1；gd_addr[25] = 1 置粘滞错误位）
+ G-buffer 读出 m_*（行优先，m_addr = py*800 + px）→ sru_shade（px/py 由地址除常数 800）
+   → sru_frame_writer（cfg_base = FB_BASE）→ sru_wr_adapt → A 路
+```
+
+**根面片读数据的弹性缓冲（为什么不是把 `sru_patch_feed` 直接接到仲裁器）。** `sru_rd_arb` 的读数据按命令顺序返回，一个主端口不收数据就会挡住另一个。根面片的消费端是 `sru_gbuf_lanes` 的 `s_ready`，前端在装位移贴图时会关门；如果这时根面片的数据压在队头，前端那次贴图读就拿不到数据，两边互等。第一次跑 `core_upper_n600` 就撞上了：前端吃过 14 个面片后卡死，`sru_rd_arb` 队头是根面片的数据、前端的读命令排在它后面。修法是给根面片一路加一个 32 字的弹性 FIFO，并把 `sru_patch_feed` 的 `PATCHES_PER_CMD` 由 32 改成 2：任何时刻压在一次贴图读前面的根面片数据不超过 `CMD_AHEAD × PATCHES_PER_CMD × 4 + 4` = 2×2×4+4 = 20 字，FIFO 永远能吸收，这个上界只与两个参数有关、与帧长无关。没有改读出、也没有改现有单元。
+
+**帧边界复位。** 启动那一拍把流水线软复位一次（与 `sru_core_test` 的做法相同），`start_clear` 在下一拍，所以清空不会被复位吃掉。只靠 `start_clear` 时第二帧会卡住：缝合单元的边截取记着上一帧已经收到 flush（`flush_seen` 只在复位时清），第二帧不再收顶点。表存储（两组查找表、着色器五张表）不带复位，写完的内容跨帧保留。
+
+一帧的流程（与 `tb_frame_e2e` 相同）：写 `CTRL[0]` 启动 → `start_clear` → 等 `zbuf_busy`
+落下 → 启动 `sru_patch_feed` → 它 `done` 后给一拍 `frame_flush` → 等 `idle`（整条通路排空，
+含缝合单元的 flush）→ `start_dump` → 读出 + 着色 + 写出 → `frame_done` 且 A 路的写命令
+都已被外壳收下 → 置 `STATUS[1]`。帧与帧之间不拉 `rst_sru`、也不重写寄存器与表：流水线在
+启动那一拍软复位一次（见上），四个拍数与 A / B 命令计数在启动那一拍重新计，
+`sru_gbuf_lanes` 的统计由 `start_clear` 清零。
+
+`core_id = 16'h5301`，`ID = 0x0001_5301`（高 16 位接口版本 1）。
+
+#### 寄存器表
+
+由 `sru/board/coreregs.py::markdown_table()` 生成（字地址 = 字节偏移 / 4；`csr_rdata`
+在读请求的下一拍有效；未列出的地址读 0、写忽略）。
+
+| 偏移 | 名称 | 读写 | 说明 |
+|---|---|---|---|
+| `0x000` | `ID` | RO | 0x0001_5301（高 16 位接口版本 1，低 16 位核心标识） |
+| `0x004` | `CTRL` | WO | start[0]；clear_errors[1]；只写；[0] 启动一帧，[1] 清粘滞错误（空闲时把流水线软复位） |
+| `0x008` | `STATUS` | RO | busy[0]；done[1]；err_overflow[8]；err_range[9]；err_stitch[10]；err_disp[11]；err_owner[12]；err_count[13]；err_patch_feed[14]；err_gd_range[15]；[0] 忙 [1] 完成（启动时清）[15:8] 粘滞错误位 |
+| `0x00C` | `CLK_HZ` | RO | 150000000 |
+| `0x010` | `LANES` | RO | 本核心的填充路数（1 / 2 / 4） |
+| `0x020` | `CAM_FOCAL` | RW | focal[15:0]；焦距（16 位） |
+| `0x024` | `CAM_NEAR16_CTRL` | RW | near16_ctrl[31:0]；near * scale * 16 |
+| `0x028` | `CAM_NEAR16` | RW | near16[31:0]；near * 16 |
+| `0x02C` | `CAM_WIDTH` | RW | width[11:0]；画面宽 |
+| `0x030` | `CAM_HEIGHT` | RW | height[11:0]；画面高 |
+| `0x034` | `CFG_G_Q4` | RW | g_q4[7:0]；切分密度参数 |
+| `0x038` | `CFG_SWITCH` | RW | bspline[0]；hiz_en[1]；stitch_en[2]；disp_en[3]；owner_en[4]；color_en[5]；开关位 |
+| `0x03C` | `CFG_TEX_BASE` | RW | base[24:0]；资产映像的起始字地址 |
+| `0x040` | `CFG_DIR_WORDS` | RW | words[24:0]；面片目录表的字数 |
+| `0x044` | `CFG_BND_BASE` | RW | base[24:0]；边界记录表的起始字地址 |
+| `0x048` | `CFG_GBUF_BASE` | RW | base[24:0]；G-buffer 载荷区（B 路）的起始字地址 |
+| `0x04C` | `PATCH_BASE` | RW | base[24:0]；根面片表的起始字地址（A 路） |
+| `0x050` | `PATCH_COUNT` | RW | count[15:0]；这一帧的根面片数 |
+| `0x054` | `FB_BASE` | RW | base[24:0]；帧缓冲的起始字地址（A 路） |
+| `0x060` | `LIGHT_DIR0` | RW | data[31:0]；cfg_light_dir[31:0]：l0x / l0y，各 16 位 Q1.14 |
+| `0x064` | `LIGHT_DIR1` | RW | data[31:0]；cfg_light_dir[63:32]：l0z / l1x |
+| `0x068` | `LIGHT_DIR2` | RW | data[31:0]；cfg_light_dir[95:64]：l1y / l1z |
+| `0x06C` | `LIGHT_DIR3` | RW | data[31:0]；cfg_light_dir[127:96]：l2x / l2y |
+| `0x070` | `LIGHT_DIR4` | RW | data[31:0]；cfg_light_dir[143:128]：l2z（只用 [15:0]） |
+| `0x074` | `LIGHT_W0` | RW | data[31:0]；cfg_light_w[31:0]：l0r / l0g，各 21 位 Q12 |
+| `0x078` | `LIGHT_W1` | RW | data[31:0]；cfg_light_w[63:32]：l0b / l1r（[20:0] / [41:21]） |
+| `0x07C` | `LIGHT_W2` | RW | data[31:0]；cfg_light_w[95:64]：l1g / l1b |
+| `0x080` | `LIGHT_W3` | RW | data[31:0]；cfg_light_w[127:96]：l2r / l2g |
+| `0x084` | `LIGHT_W4` | RW | data[31:0]；cfg_light_w[159:128]：l2b / 空 |
+| `0x088` | `LIGHT_W5` | RW | data[31:0]；cfg_light_w[188:160]：[28:0] 有效 |
+| `0x08C` | `HEMI_DIR0` | RW | data[31:0]；cfg_hemi_dir[31:0]：hx / hy |
+| `0x090` | `HEMI_DIR1` | RW | data[31:0]；cfg_hemi_dir[47:32]：hz（[15:0]） |
+| `0x094` | `HEMI_SKY0` | RW | data[31:0]；cfg_hemi_sky[31:0]：r / g |
+| `0x098` | `HEMI_SKY1` | RW | data[31:0]；cfg_hemi_sky[62:32]：b（[30:0]） |
+| `0x09C` | `HEMI_GROUND0` | RW | data[31:0]；cfg_hemi_ground[31:0]：r / g |
+| `0x0A0` | `HEMI_GROUND1` | RW | data[31:0]；cfg_hemi_ground[62:32]：b（[30:0]） |
+| `0x0A4` | `SHADE_INV2F` | RW | data[31:0]；round(2^16 / (2*focal))，<= 256 |
+| `0x0A8` | `SHADE_W` | RW | data[31:0]；画面宽（像素），800 |
+| `0x0AC` | `SHADE_H` | RW | data[31:0]；画面高（像素），600 |
+| `0x0B0` | `SHADE_BG` | RW | data[31:0]；背景灰（8 位） |
+| `0x0B4` | `SHADE_UNLIT_EYES` | RW | data[31:0]；[0] 眼睛不受光照 |
+| `0x0C0` | `TBL_SEL` | RW | sel[2:0]；0 lut / 1 rlut / 2 pm / 3 mat / 4 s2l / 5 l2s / 6 rsq |
+| `0x0C4` | `TBL_ADDR` | RW | addr[13:0]；表内下标 |
+| `0x0C8` | `TBL_WE` | WO | we[0]；写 1 给 `TBL_SEL` 选的表一个单拍写使能 |
+| `0x0CC` | `TBL_WDATA0` | RW | data[31:0]；第 0 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0D0` | `TBL_WDATA1` | RW | data[31:0]；第 1 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0D4` | `TBL_WDATA2` | RW | data[31:0]；第 2 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0D8` | `TBL_WDATA3` | RW | data[31:0]；第 3 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0DC` | `TBL_WDATA4` | RW | data[31:0]；第 4 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0E0` | `TBL_WDATA5` | RW | data[31:0]；第 5 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0E4` | `TBL_WDATA6` | RW | data[31:0]；第 6 个 32 位数据字（`mat` 需要 8 个） |
+| `0x0E8` | `TBL_WDATA7` | RW | data[31:0]；第 7 个 32 位数据字（`mat` 需要 8 个） |
+| `0x100` | `CLEAR_CYCLES` | RO | 启动到 zbuf_busy 落下的拍数 |
+| `0x104` | `RENDER_CYCLES` | RO | 启动 sru_patch_feed 到 idle 的拍数 |
+| `0x108` | `SHADE_CYCLES` | RO | start_dump 到帧写完的拍数 |
+| `0x10C` | `FRAME_CYCLES` | RO | 启动到置完成位的拍数 |
+| `0x110` | `STAT_QUADS` | RO | 进到 Hi-Z 这一级的四边形数 |
+| `0x114` | `STAT_HIZ_CULLED` | RO | 被 Hi-Z 剔掉的四边形数 |
+| `0x118` | `STAT_SEAM_QUADS` | RO | 送进填充的缝合三角形数 |
+| `0x11C` | `STAT_UPD_DROPPED` | RO | Hi-Z 更新事件丢弃数 |
+| `0x120` | `ST_TIE_READS` | RO | 各路并列回读次数之和 |
+| `0x124` | `ST_COLOR_LOADS` | RO | 各路颜色块装载次数之和 |
+| `0x128` | `ST_COLOR_WAIT` | RO | 各路因装载挡住片段的拍数之和 |
+| `0x12C` | `ST_OWNER_QUERIES` | RO | 属主复制的查询次数 |
+| `0x130` | `ST_OWNER_EDGE` | RO | 属主复制：边命中次数 |
+| `0x134` | `ST_OWNER_CORNER` | RO | 属主复制：角点改动次数 |
+| `0x138` | `ST_OWNER_WAIT` | RO | 属主复制等待拍数 |
+| `0x140` | `STAT_LANE0_QUADS` | RO | 第 0 路收到的四边形数（LANES 以外读 0） |
+| `0x144` | `STAT_LANE1_QUADS` | RO | 第 1 路收到的四边形数（LANES 以外读 0） |
+| `0x148` | `STAT_LANE2_QUADS` | RO | 第 2 路收到的四边形数（LANES 以外读 0） |
+| `0x14C` | `STAT_LANE3_QUADS` | RO | 第 3 路收到的四边形数（LANES 以外读 0） |
+| `0x150` | `STAT_LANE0_FRAGS` | RO | 第 0 路送进 z-buffer 的片段数（LANES 以外读 0） |
+| `0x154` | `STAT_LANE1_FRAGS` | RO | 第 1 路送进 z-buffer 的片段数（LANES 以外读 0） |
+| `0x158` | `STAT_LANE2_FRAGS` | RO | 第 2 路送进 z-buffer 的片段数（LANES 以外读 0） |
+| `0x15C` | `STAT_LANE3_FRAGS` | RO | 第 3 路送进 z-buffer 的片段数（LANES 以外读 0） |
+| `0x160` | `A_RD_CMDS` | RO | A 路读命令数 |
+| `0x164` | `A_WR_CMDS` | RO | A 路写命令数 |
+| `0x168` | `B_RD_CMDS` | RO | B 路读命令数 |
+| `0x16C` | `B_WR_CMDS` | RO | B 路写命令数 |
+
+#### 运行命令
+
+```bash
+python -m tools.rtl_sim core_upper_n600    --seed 1  --bp 50
+python -m tools.rtl_sim core_upper_n600_l4 --seed 7  --bp 0
+python -m tools.rtl_sim core_teapot        --seed 1  --bp 50
+python -m tools.rtl_sim core_teapot_l4     --seed 23 --bp 80
+python -m tools.rtl_sim core_two_frames    --seed 1  --bp 50
+python -m pytest tests/test_core_regs.py -q            # 纯 Python（寄存器表 / 用例登记）
+```
+
+测试平台只通过核心的端口说话：寄存器口由 `op` 向量驱动（写 / 读并比较 / 等 `STATUS`
+完成 / 延时 / 导出帧缓冲 / 打印统计），A / B 两路各一个 512 位存储模型（`c_ready` 随机、
+读数据按命令顺序、5–40 拍随机延迟后返回、遵守 `r_ready`、写后读保序）。A 路在仿真开始时
+按 `mem` 流预装「主机写好的内容」：资产映像（`sru.asset.ddrimage.build_image`）与根面片
+表（`sru.board.patchrec.pack`），装载完成前 `rst` 保持为高。一帧结束后把 A 路模型里帧缓冲
+的 30000 个字导出成 `frame` 流，与期望逐位比较（地址 + 512 位数据）。
+
+#### 期望帧的来源
+
+- `core_upper_n600` / `_l4`：直接调用 `tools/rtl/cases_frame_e2e.py::_frame_e2e_export`
+  （`frame_e2e_upper --n 600`），取它的 `in` 流打根面片表、`img` 流打资产映像、`fb` 流
+  做期望帧——与端到端用例是同一份金模型（金模型渲染 + `shade.shade` + `framebuf.pack_frame`，
+  关阴影、提交顺序 `depth_bucket_order`）。`fb` 的地址从 0 平移到核心的 `FB_BASE`
+  （`0x40_0000`），数据一个字节都不动。正式资产不在（`tmp/m41_shade.sru`）时导出报明确的
+  错误，与 `gbuf_color_*` / `frame_e2e_*` 的跳过方式相同。
+- `core_teapot` / `_l4`：茶壶没有资产贴图与材质，期望帧这样得到：
+  1. 与 `gbuf_stitch_teapot_hiz` 同一份金模型：`fill.prepare`（按 `depth_bucket_order` 提交）
+     + `fill.stitch_prepared` + `render_prepared("exact_interp", "interp")` 得到 G-buffer；
+  2. 材质用**一行中性 MToon**（`TEAPOT_MATERIAL`：toony = 0.9、shadingShift = 0、
+     shade/base = 0.5、无 rim / 自发光 / 描边，所有面片指向材质 0），由
+     `shade.runtime_params` 算出 `mat` 表的一行 256 位；这就是 frame_e2e 用的同一套
+     材质参数与同一张表布局；
+  3. 灯光用 `shade.viewer_lights(camq.view)`，世界空间的三盏方向光 + 半球光常数与
+     frame_e2e 相同；
+  4. 对这个 G-buffer 调 `shade.shade(shadow=None、不描边、背景 235、颜色模式)`。
+     茶壶用例 `cfg_color_en = 0`，填充写进 G-buffer 低 16 位的是 u8 / v8；`sru_shade`
+     没有颜色 / 参数模式开关，固定把低 16 位当 RGB565 解，所以期望帧也按颜色模式算
+     （`cases_core._ColorBoundFrame` 只给 `shade` 一个 `color_bound=True` 的视图，
+     G-buffer 字本身不动）。**这是 M6.1 上板第一次要对的画面**，画面上的颜色来自
+     (u8, v8) 被当成 RGB565 的花纹，不是贴图颜色。
+- `core_two_frames`：茶壶前 8 个面片，两个机位（`(0,2.2,4)` 与 `(0,1.2,2)`）各渲一帧；
+  两个机位的视图空间控制点不同，所以两张根面片表、两个帧缓冲基址（`0x40_0000` /
+  `0x80_0000`）。期望帧是两帧各 30000 个字拼起来。第二帧换了机位，所以「第二帧不清空」
+  会让残留的深度真的改变画面（同一帧渲两次就抓不到，见破坏实验 7）。
+
+#### 拍数
+
+下表是 2026-11-25 Questa 2024.1 的实测（`TB_STAT`，单位 `clk_sru` 拍 = 6.667 ns）。
+**仿真，DDR 的延迟是测试平台模型（5–40 拍随机、按序），不是板卡实测。** `shade_cycles`
+是 `start_dump` 到帧写完的拍数，它的主体是 G-buffer 读出（每像素一次 DDR 读、一次只有
+一个请求在途，见第 4 节），不要和填充拍数（`render_cycles`）混在一起看。
+
+种子 7 / 反压 0（`--seed 7 --bp 0`，无反压，最快的一组）：
+
+| 用例 | 路数 | `clear_cycles` | `render_cycles` | `shade_cycles` | `frame_cycles` | quads | a_rd / a_wr | b_rd / b_wr |
+|---|---|---|---|---|---|---|---|---|
+| `core_upper_n600` | 1 | 480 003 | 225 214 | 3 613 464 | 4 318 681 | 3 912 | 19 467 / 30 000 | 51 692 / 51 949 |
+| `core_upper_n600_l4` | 4 | 126 467 | 150 779 | 3 666 823 | 3 944 069 | 3 912 | 39 293 / 30 000 | 51 692 / 51 950 |
+| `core_teapot` | 1 | 480 003 | 585 934 | 5 330 825 | 6 396 762 | 8 720 | 128 / 30 000 | 124 705 / 131 267 |
+| `core_teapot_l4` | 4 | 126 467 | 480 640 | 5 454 549 | 6 061 656 | 8 720 | 128 / 30 000 | 124 705 / 131 267 |
+| `core_two_frames` 第 1 帧 | 1 | 480 003 | 230 483 | 4 649 956 | 5 360 442 | 2 560 | 32 / 30 000 | 95 816 / 98 405 |
+| `core_two_frames` 第 2 帧 | 1 | 480 003 | 875 495 | 10 521 293 | 11 876 791 | 9 096 | 32 / 30 000 | 345 551 / 355 965 |
+
+种子 1 / 反压 50（`--seed 1 --bp 50`）：
+
+| 用例 | 路数 | `clear_cycles` | `render_cycles` | `shade_cycles` | `frame_cycles` | quads | a_rd / a_wr | b_rd / b_wr |
+|---|---|---|---|---|---|---|---|---|
+| `core_upper_n600` | 1 | 480 003 | 242 266 | 3 666 065 | 4 388 334 | 3 912 | 19 533 / 30 000 | 51 692 / 51 949 |
+| `core_upper_n600_l4` | 4 | 126 467 | 171 287 | 3 718 608 | 4 016 362 | 3 912 | 39 302 / 30 000 | 51 692 / 51 950 |
+| `core_teapot` | 1 | 480 003 | 609 408 | 5 456 706 | 6 546 117 | 8 720 | 128 / 30 000 | 124 705 / 131 267 |
+| `core_teapot_l4` | 4 | 126 467 | 517 409 | 5 585 910 | 6 229 786 | 8 720 | 128 / 30 000 | 124 705 / 131 267 |
+| `core_two_frames` 第 1 帧 | 1 | 480 003 | 257 797 | 4 753 642 | 5 491 442 | 2 560 | 32 / 30 000 | 95 816 / 98 405 |
+| `core_two_frames` 第 2 帧 | 1 | 480 003 | 958 491 | 10 869 973 | 12 308 467 | 9 096 | 32 / 30 000 | 345 551 / 355 965 |
+
+种子 23 / 反压 80（`--seed 23 --bp 80`，更强的随机反压；填充与读出都被 DDR 口拖慢）：
+
+| 用例 | 路数 | `clear_cycles` | `render_cycles` | `shade_cycles` | `frame_cycles` | quads | a_rd / a_wr | b_rd / b_wr |
+|---|---|---|---|---|---|---|---|---|
+| `core_upper_n600` | 1 | 480 003 | 366 597 | 3 818 600 | 4 665 200 | 3 912 | 19 407 / 30 000 | 51 692 / 51 948 |
+| `core_upper_n600_l4` | 4 | 126 467 | 317 979 | 3 872 003 | 4 316 449 | 3 912 | 39 189 / 30 000 | 51 692 / 51 949 |
+| `core_teapot` | 1 | 480 003 | 914 538 | 5 828 237 | 7 222 778 | 8 720 | 128 / 30 000 | 124 705 / 131 267 |
+| `core_teapot_l4` | 4 | 126 467 | 851 825 | 5 946 113 | 6 924 405 | 8 720 | 128 / 30 000 | 124 705 / 131 267 |
+| `core_two_frames` 第 1 帧 | 1 | 480 003 | 523 498 | 5 032 325 | 6 035 826 | 2 560 | 32 / 30 000 | 95 816 / 98 405 |
+| `core_two_frames` 第 2 帧 | 1 | 480 003 | 1 915 157 | 11 887 867 | 14 283 027 | 9 096 | 32 / 30 000 | 345 551 / 355 965 |
+
+说明：
+
+- `clear_cycles` 是清空 z-buffer / Hi-Z 块表的拍数：1 路 480 000 个像素、4 路每路 126 464 个
+  （`lane_npix`），加 3 拍启动开销。它与画面内容无关，三个组合相同。
+- `render_cycles` 是填充（含前端、位移贴图装载、属主复制、缝合）。4 路比 1 路少 7%–33%，
+  但这次的场景很小（胸像 600 片 3 912 个四边形、茶壶 8 720 个），前端与每片一次的贴图装载
+  占大头，与 [rtl](rtl.md) 4.6 节「多路几乎没有带来加速」的结论一致。反压 80 比反压 0
+  的填充长 1.6–2.2 倍（写命令要等 `c_ready`）。
+- `shade_cycles` **单独列出**：它主要是 G-buffer 读出（每像素一次 DDR 读、一次一个在途），
+  是填充的 9–24 倍（胸像 600 片 16 倍、茶壶 9 倍）。反压 80 只让它慢 6%–13%：这一段的
+  时间由模型的 5–40 拍读延迟决定，与 `c_ready` 关系不大。它不是填充的性能，不要混在一起报。
+- `a_rd` 在 4 路时约为 1 路的 2 倍（胸像 39 302 对 19 533）：每一路各自装载同一片的颜色块，
+  与 [rtl](rtl.md) 4.6 节记录的已知行为相同。`a_wr` 都是 30 000（帧缓冲 600 行 × 50 字）。
+- `b_rd` / `b_wr` 是 G-buffer 载荷（B 路）的读 / 写命令数；`b_rd` 基本等于被覆盖像素数加上
+  并列回读（`tie_reads`），`b_wr` 是接受的片段写入数。
+- 三个种子 / 反压组合下帧缓冲都逐位一致、`STATUS[15:8]` 全 0（5 个用例 × 3 个组合 = 15 次仿真，
+  另加 8 次破坏实验）。
+
+
+#### 破坏实验（做完已恢复）
+
+每一行都是改一处、跑一个用例、恢复，日志在 `tmp/break_*.log`（脚本 `tmp/run_breaks.py`，
+不进仓库的 `tools/`）。
+
+| 改动 | 用例 | 结果 |
+|---|---|---|
+| A `frame_flush` 提前到 `sru_patch_feed` 送完之前（清空结束那一拍就给） | `core_teapot --seed 1 --bp 0` | 抓到：缝合单元先收到 flush，前端第 4 个面片之后不再收顶点，`TB_STALL`（a_rd=40、quads=0、`rq_cnt=3`），退出码 2 |
+| B 不等 `idle` 就 `start_dump` | `core_teapot --seed 1 --bp 0` | 抓到：`frame` 流第 8725 个字起不一致（读出时填充还没落完，G-buffer 字不同），退出码 1 |
+| C 帧缓冲基址没接（`sru_frame_writer` 的 `cfg_base` 接 0） | `core_teapot --seed 1 --bp 0` | 抓到：`frame` 流从第 9 个字起不一致（写到了 0 起的地址，帧缓冲读到的是地址图案），退出码 1 |
+| D `px` / `py` 对调 | `core_teapot --seed 1 --bp 0` | **没抓到**，逐位一致（退出码 0）：这份材质没有边缘光，`sru_shade` 里 `px/py` 只进边缘光那一项，所以对这套数据是等价改动 |
+| E 表写入口的 `mat` 少写一段（只写 `TBL_WDATA0/1`，即材质的 64 位以上不写） | `core_teapot --seed 1 --bp 0` | 抓到：`frame` 流第 7973 个字起不一致（`a_q16` / `inv` 的高位变成 0，toon 阶跃不同），退出码 1 |
+| F A 路读写合并时写命令可以覆盖还没被收下的读（`take_*` 不带 `aw_free`） | `core_upper_n600 --seed 1 --bp 50` | 抓到：`TB_STALL`（a_rd=14 后没有进展，根面片读的地址被跳过 / 重复，`rx_left=2 widx=2`），退出码 2。这就是集成时真的踩到的 bug，见上面的「弹性缓冲」一段 |
+| G 第二帧不清空（`start_clear` 只在第一帧给） | `core_two_frames --seed 1 --bp 50` | 抓到：`frame` 流第 42476 个字起不一致（第二帧残留第一帧的深度；两帧机位不同，残留真的改变画面），退出码 1 |
+| H `cfg_gbuf_base` 没接（接 0） | `core_teapot --seed 1 --bp 0` | **没抓到**，逐位一致（退出码 0）：填充和读出用的是同一个基址寄存器，接成 0 只是把 B 路的 G-buffer 区挪到 0 起，两边一致、结果不变（是等价改动）。要抓它得同时检查 B 路的地址或让两块区重叠 |
+
+#### 没做到 / 存疑
+
+- **没有上板，也没有 Quartus 综合、布局布线和时序**（按任务约定不在本分支跑）。最可疑的路径：
+  `sru_shade`（已有单独综合数字：7 540 ALM / 92 DSP）、4 路 `sru_gbuf_lanes`（估 76% ALM）、
+  以及本文件新加的 A 路命令合并（读 / 写两条命令流 + 输出寄存）与寄存器读多路选择
+  （79 个寄存器里含 512 位的表数据影子）。PR 区能不能圈进这些资源没有实测。
+- **G-buffer 读出仍然是每像素一次 DDR 读、一次只有一个请求在途**（`sru_zbuf_split` 的随机读口，
+  第 4 节的已知问题）。所以 `shade_cycles` 远大于 `render_cycles`：茶壶 480 000 个像素里
+  124 702 个被覆盖，`shade_cycles` 约 700 万拍，是填充的十几倍；胸像 600 片 `shade_cycles`
+  366 万拍。本任务按要求没有改读出。
+- **读出 + 着色 + 写出没有和填充重叠**：核心是一段一段走的（先等 `idle` 再 `start_dump`），
+  所以一帧的总拍数是四段之和。上板帧率要等第 4 节的读出改造。
+- **`lanes = 2` 没有用例**：任务只要求 1 路和 4 路；`sru_gbuf_lanes` 的 2 路已在它自己的用例里
+  对拍过，核心的 2 路只是多一个 `LANES` 参数值，没有跑（顶层 `tb_core_l2` 在）。
+- **DDR 延迟是测试平台模型**（`c_ready` 随机、读数据 5–40 拍、按序返回），不是板卡实测；
+  上板的真实延迟、EMIF 的返回 FIFO 深度对 `sru_rd_adapt` 的在途窗口（32）够不够要看实测。
+- **`core_two_frames` 只覆盖两帧**；更多帧、以及两帧之间改表（不重新装载）没有专门用例。
+- **茶壶用例的颜色不是「贴图颜色」**：G-buffer 低 16 位是 u8 / v8，`sru_shade` 固定按 RGB565
+  解，所以画面是 (u8, v8) 被当成颜色的花纹（见「期望帧的来源」）。这是 M6.1 要对的画面，
+  不是最终外观；正式外观要开颜色模式（`cfg_color_en = 1`）并装载颜色贴图，而茶壶没有资产。
+- **测试平台的 `+dbg` / `+pdbg` / `+wdbg` / `+fdbg` / `+rdbg` / `+acmd` 是调试探针**，
+  默认不开；它们用层次化引用读核心内部的信号，改了模块内部信号名就要同步改测试平台。
+- **`STATUS` 的 `err_count` 位同时汇总 `sru_frame_writer` 的 `err_count` 与 `sru_wr_adapt` 的
+  `err_len`**（两者都是「帧写出的数据流位置不对」）；没有分开的位。
+
+
 ## 4. 已知问题与待办
 - **帧率数字只含填充，不含读出与着色（2026-11-24 读代码发现，未实测）。** [hardware-budget](hardware-budget.md) 2.1 节的
   4 路帧拍数（胸像 2 957 204 等）是「放行输入到通路空闲」的拍数。之后还要读出 G-buffer、着色、写帧：
@@ -913,6 +1192,10 @@ board\shelluild.ps1 -Stage compile      # 综合、布局布线、时序分析�
     按这个下限，胸像约 344 万拍（43.6 帧 / 秒）、全身约 391 万拍（38.4）、脸部约 604 万拍（24.8，离 30 帧差 21% 而不是 11%）。
     茶壶（填充约 60 万拍）不受影响。
   - 待办：流式读出（排进核心的任务）；着色并行（每拍两个像素）或与下一帧的填充重叠，等上板校准之后和脸部缺口一起定。
+- **每像素一次 DDR 读的代价在渲染核心上量到了（2026-11-25，仿真，见 3.8 节的拍数表）。** 茶壶整帧
+  480 000 个像素里 124 702 个被覆盖，`shade_cycles` 533 万拍（无反压）而填充 `render_cycles` 只有 59 万拍；
+  胸像 600 片是 361 万对 23 万。4 路对这一段没有帮助（每一路各读各的像素）。这正是上面「改成连续发读命令 /
+  流式读出」要解决的部分：本任务按要求没有动读出。
 - PR 区能圈进多少 M20K 没有实测。单路顶层用 2 490 块（器件共 2 713 块），4 路估计更多；静态区自己也要用一些，
   PR 区又不能包含 I/O 列。要用试布局实测，放不下时如实报告（已定事项第 49 条）。
 - 每次 JTAG 加载 `.sof` 之后要热重启主机，主持代理的会话会断；加载前先和用户确认（`AGENTS.md`）。
