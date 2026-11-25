@@ -20,9 +20,9 @@
 //   B 路： sru_gbuf_lanes 的 gd_* 直连 b_c_*（写后读顺序依赖同一个口上先收下的命令
 //          先生效，中间没有寄存级）；b_r_ready 恒 1。gd_addr[25] = 1 写一个粘滞错误位。
 //
-//   G-buffer 读出流（m_*，行优先，m_addr = py * 800 + px）→ sru_shade（px / py 由地址除
-//   常数 800 得到，与 tb_frame_e2e 的 pix_x / pix_y 相同）→ sru_frame_writer（cfg_base
-//   = FB_BASE）→ sru_wr_adapt → A 路。
+//   G-buffer 读出流（m_*，行优先，m_addr = py * 800 + px）→ sru_shade（px / py 由随
+//   读出握手递增的计数器给出，与 tb_frame_e2e 的 pix_x / pix_y 相同）→ sru_frame_writer
+//   （cfg_base = FB_BASE）→ sru_wr_adapt → A 路。
 //
 // 寄存器表见 `sru/board/coreregs.py`（名字、偏移、位域都以它为准；本文件的 `R_*`
 // 是字地址 = 偏移 / 4，`tests/test_core_regs.py` 核对两边一致）。要点：
@@ -241,7 +241,6 @@ module sru_core #(
 
     // 帧控制脉冲
     logic         start_clear, start_dump, frame_flush, pf_start;
-    logic         pipe_rst;
     logic         start_pulse, clear_err;
 
     // ------------------------------------------------------------------ 子模块状态
@@ -350,11 +349,12 @@ module sru_core #(
 
     // 整帧调度状态
     localparam logic [2:0] S_IDLE  = 3'd0;
-    localparam logic [2:0] S_CLEAR = 3'd1;
-    localparam logic [2:0] S_FEED  = 3'd2;
-    localparam logic [2:0] S_FLUSH = 3'd3;
-    localparam logic [2:0] S_DRAIN = 3'd4;
-    localparam logic [2:0] S_DUMP  = 3'd5;
+    localparam logic [2:0] S_BEGIN = 3'd1;   // 软复位已经打出去，这一拍给 start_clear
+    localparam logic [2:0] S_CLEAR = 3'd2;
+    localparam logic [2:0] S_FEED  = 3'd3;
+    localparam logic [2:0] S_FLUSH = 3'd4;
+    localparam logic [2:0] S_DRAIN = 3'd5;
+    localparam logic [2:0] S_DUMP  = 3'd6;
     logic [2:0] fstate;
 
     // 寄存器读多路
@@ -369,12 +369,56 @@ module sru_core #(
     // 之间不复位核心就不能只靠 start_clear：缝合单元的边截取记着上一帧的 flush 已经收到
     // （`flush_seen`），第二帧的顶点会被它挡住。表存储（lut / rlut / 着色器五张表）不带
     // 复位，内容保留；z-buffer / Hi-Z 由随后的 start_clear 清。
-    // 复位在启动那一拍，start_clear 在下一拍（寄存器输出），所以清空不会被复位吃掉。
+    //
+    // 复位是寄存器输出：`pipe_rst_src`（启动 / 清错误译码出来的组合脉冲）打进每个大
+    // 子模块各自的一份复位寄存器（`(* preserve *)`，防止 Quartus 把它们并成一个再扇到
+    // 全片）。原来是组合的 `pipe_rst` 从 busy_r 一路扇到整条流水线，4 路布局里到插值
+    // 单元的除法存储器是 −6.3 ns（docs/board.md 3.9 节）。rst_sru 仍然同步进入：子模块
+    // 看到的是 `rst_sru | prst_x`，复位期间立刻有效，释放后多保持一拍（只是多复位一拍）。
+    // 因为软复位比原来晚一拍，start_clear 也相应再推后一拍（fstate 多一个 S_BEGIN 状态），
+    // 否则清空会被复位吃掉。
     // 清错误：只在空闲时生效，同样把流水线软复位；同一次写里既有启动又有清错误时按启动。
     assign start_pulse = csr_write && (csr_addr == R_CTRL) && csr_wdata[0] && !busy_r;
     assign clear_err   = csr_write && (csr_addr == R_CTRL) && csr_wdata[1]
                        && !csr_wdata[0] && !busy_r;
-    assign pipe_rst    = rst_sru || clear_err || start_pulse;
+    wire logic pipe_rst_src;
+    assign pipe_rst_src = clear_err || start_pulse;
+
+    (* preserve *) logic prst_gbuf, prst_shade, prst_fw, prst_wrad;
+    (* preserve *) logic prst_rdar, prst_rdad, prst_pfeed, prst_local;
+
+    always_ff @(posedge clk_sru) begin
+        if (rst_sru) begin
+            prst_gbuf  <= 1'b1;
+            prst_shade <= 1'b1;
+            prst_fw    <= 1'b1;
+            prst_wrad  <= 1'b1;
+            prst_rdar  <= 1'b1;
+            prst_rdad  <= 1'b1;
+            prst_pfeed <= 1'b1;
+            prst_local <= 1'b1;
+        end else begin
+            prst_gbuf  <= pipe_rst_src;
+            prst_shade <= pipe_rst_src;
+            prst_fw    <= pipe_rst_src;
+            prst_wrad  <= pipe_rst_src;
+            prst_rdar  <= pipe_rst_src;
+            prst_rdad  <= pipe_rst_src;
+            prst_pfeed <= pipe_rst_src;
+            prst_local <= pipe_rst_src;
+        end
+    end
+
+    wire logic pipe_rst_gbuf, pipe_rst_shade, pipe_rst_fw, pipe_rst_wrad;
+    wire logic pipe_rst_rdar, pipe_rst_rdad, pipe_rst_pfeed, pipe_rst_local;
+    assign pipe_rst_gbuf  = rst_sru | prst_gbuf;
+    assign pipe_rst_shade = rst_sru | prst_shade;
+    assign pipe_rst_fw    = rst_sru | prst_fw;
+    assign pipe_rst_wrad  = rst_sru | prst_wrad;
+    assign pipe_rst_rdar  = rst_sru | prst_rdar;
+    assign pipe_rst_rdad  = rst_sru | prst_rdad;
+    assign pipe_rst_pfeed = rst_sru | prst_pfeed;
+    assign pipe_rst_local = rst_sru | prst_local;
 
     assign core_id = 16'h5301;
 
@@ -404,7 +448,7 @@ module sru_core #(
 
     // ------------------------------------------------------------------ 粘滞错误
     always_ff @(posedge clk_sru) begin
-        if (pipe_rst) begin
+        if (pipe_rst_local) begin
             e_overflow <= 1'b0;
             e_range    <= 1'b0;
             e_stitch   <= 1'b0;
@@ -601,9 +645,15 @@ module sru_core #(
                         b_wr_cmds       <= 32'd0;
                         cyc_frame_t0    <= cyc;
                         cyc_clear_t0    <= cyc;
-                        start_clear     <= 1'b1;
-                        fstate          <= S_CLEAR;
+                        fstate          <= S_BEGIN;
                     end
+                end
+
+                // 软复位在启动那一拍已经打进各子模块的复位寄存器，这一拍才给
+                // start_clear（晚一拍会被复位吃掉）。
+                S_BEGIN: begin
+                    start_clear <= 1'b1;
+                    fstate      <= S_CLEAR;
                 end
 
                 // 清空：先等几拍让 zbuf_busy 起来（清空一帧要几十万拍），再等它落下。
@@ -688,7 +738,7 @@ module sru_core #(
     assign pf_dat_last  = pf_fifo_mem[pf_fifo_raddr][512];
 
     always_ff @(posedge clk_sru) begin
-        if (pipe_rst) begin
+        if (pipe_rst_pfeed) begin
             pf_fifo_wp  <= 5'd0;
             pf_fifo_rp  <= 5'd0;
             pf_fifo_cnt <= 6'd0;
@@ -708,7 +758,7 @@ module sru_core #(
     // 主端口 0 = 根面片送入，1 = gbuf_lanes 的贴图读口；数据按命令顺序回到对应的主端口。
     sru_rd_arb #(.N(2), .QD(8)) u_rd_arb (
         .clk         (clk_sru),
-        .rst         (pipe_rst),
+        .rst         (pipe_rst_rdar),
         .s_cmd_valid ({gb_cmd_valid, pf_cmd_valid}),
         .s_cmd_ready ({gb_cmd_ready, pf_cmd_ready}),
         .s_cmd_addr  ({gb_cmd_addr, pf_cmd_addr}),
@@ -729,7 +779,7 @@ module sru_core #(
 
     sru_rd_adapt #(.OUTSTANDING(32)) u_rd_adapt (
         .clk          (clk_sru),
-        .rst          (pipe_rst),
+        .rst          (pipe_rst_rdad),
         .rd_cmd_valid (arb_cmd_valid),
         .rd_cmd_ready (arb_cmd_ready),
         .rd_cmd_addr  (arb_cmd_addr),
@@ -808,7 +858,7 @@ module sru_core #(
     // ------------------------------------------------------------------ 根面片送入
     sru_patch_feed #(.PATCHES_PER_CMD(PF_BURST), .CMD_AHEAD(PF_AHEAD)) u_patch_feed (
         .clk          (clk_sru),
-        .rst          (pipe_rst),
+        .rst          (pipe_rst_pfeed),
         .start        (pf_start),
         .cfg_base     (cfg_patch_base),
         .cfg_count    (cfg_patch_count),
@@ -837,7 +887,7 @@ module sru_core #(
         .NPIX(NPIX), .AW(AW), .W(WIDTH), .H(HEIGHT), .LANES(LANES), .TLOG(4)
     ) u_gbuf (
         .clk             (clk_sru),
-        .rst             (pipe_rst),
+        .rst             (pipe_rst_gbuf),
         .lut_we          (lut_we),
         .lut_addr        (lut_addr),
         .lut_wdata       (lut_wdata),
@@ -916,19 +966,44 @@ module sru_core #(
     );
 
     // ------------------------------------------------------------------ 读出 → 着色 → 帧写出
-    // px / py 由像素地址拆出来（行优先，addr = py * 800 + px），与 tb_frame_e2e 相同。
-    // 除数是常数 800（rtl/README.md 编码约定第 7 条允许常数除数）。
-    always_comb begin
-        pix_y = 10'(int'(m_addr) / WIDTH);
-        pix_x = 10'(int'(m_addr) - int'(pix_y) * WIDTH);
+    // px / py 是随读出握手递增的计数器（行优先，addr = py * 800 + px），与 tb_frame_e2e
+    // 的 pix_x / pix_y 逐位相同。原来用 m_addr / 800 的组合除法拆地址，Quartus 里
+    // `out_dout_r → div_0 → u_shade 的乘法器` 是 24 级、−15.7 ns 的路径
+    // （docs/board.md 3.9 节）。读出的顺序是行扫描、m_addr 从 0 连续递增（读出状态机
+    // 保证，本任务不改它），所以握手计数器与地址拆出来的值逐位相同；仿真里有
+    // m_addr 的一致性断言。帧开始时（start_dump）清零，最后一像素之后回绕。
+    always_ff @(posedge clk_sru) begin
+        if (rst_sru || start_dump) begin
+            pix_x <= 10'd0;
+            pix_y <= 10'd0;
+        end else if (m_valid && m_ready) begin
+            if (pix_x == 10'(WIDTH - 1)) begin
+                pix_x <= 10'd0;
+                pix_y <= (pix_y == 10'(HEIGHT - 1)) ? 10'd0 : pix_y + 10'd1;
+            end else begin
+                pix_x <= pix_x + 10'd1;
+            end
+        end
     end
+
+    // synthesis translate_off
+    // 计数器与读出的 m_addr 必须逐像素一致（m_addr = py * W + px 从 0 连续递增）。
+    always_ff @(posedge clk_sru) begin
+        if (!rst_sru && m_valid && m_ready) begin
+            if ((int'(pix_y) * WIDTH + int'(pix_x)) != int'(m_addr)) begin
+                $display("CORE_PIX_ADDR px=%0d py=%0d addr=%0d", pix_x, pix_y, m_addr);
+                $fatal(1);
+            end
+        end
+    end
+    // synthesis translate_on
 
     assign sh_s_valid = m_valid;
     assign m_ready    = sh_s_ready;
 
     sru_shade u_shade (
         .clk             (clk_sru),
-        .rst             (pipe_rst),
+        .rst             (pipe_rst_shade),
         .pm_we           (pm_we),
         .pm_addr         (pm_addr),
         .pm_wdata        (pm_wdata),
@@ -974,7 +1049,7 @@ module sru_core #(
 
     sru_frame_writer #(.W(WIDTH), .H(HEIGHT)) u_frame_writer (
         .clk          (clk_sru),
-        .rst          (pipe_rst),
+        .rst          (pipe_rst_fw),
         .cfg_base     (cfg_fb_base),
         .s_valid      (fw_s_valid),
         .s_ready      (fw_s_ready),
@@ -995,7 +1070,7 @@ module sru_core #(
 
     sru_wr_adapt u_wr_adapt (
         .clk          (clk_sru),
-        .rst          (pipe_rst),
+        .rst          (pipe_rst_wrad),
         .wr_cmd_valid (fw_cmd_valid),
         .wr_cmd_ready (fw_cmd_ready),
         .wr_cmd_addr  (fw_cmd_addr),

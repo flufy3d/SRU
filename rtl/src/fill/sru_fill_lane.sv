@@ -676,7 +676,7 @@ module sru_fill_lane #(
 
     sru_zbuf_split #(.AW(LAW), .NPIX(NPIX), .DW(DW), .PW(64), .UW(20),
                      .KW(8), .KMSB(47), .DAW(26), .WQ(16),
-                     .SBN((LANES == 1) ? 8 : 4), .SQ(64)) u_zbuf (
+                     .SBN((LANES <= 2) ? 8 : 4), .SQ(64)) u_zbuf (
         .clk         (clk),
         .rst         (rst),
         .start_clear (start_clear),

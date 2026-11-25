@@ -9,25 +9,26 @@
     → 写 CTRL[0] 启动 → 轮询 STATUS 等完成（要求 done=1、8 个粘滞错误位全 0）
     → 读统计（打印 TB_STAT）→ 把 A 路模型里帧缓冲的 30000 个字导出 `frame` 流。
 
-五个用例（另有一个读出延迟验收用例）：
+七个用例（另有一个读出延迟验收用例）：
 
 - `core_upper_n600`：正式资产胸像机位前 600 个面片（位移 / 属主复制 / 缝合 / 颜色 /
   Hi-Z 全开），`LANES = 1`。期望帧与 `frame_e2e_upper --n 600` 的 `fb` 流逐位相同：
   直接调用 `cases_frame_e2e._frame_e2e_export`，取它的 `in` 流做根面片表、`img` 流做
   资产映像、`fb` 流做期望帧，所以两边是同一份金模型（不多算、不复制）。
-- `core_upper_n600_l4`：同上，`LANES = 4`。
+- `core_upper_n600_l2` / `core_upper_n600_l4`：同上，`LANES = 2` / `4`。
 - `core_teapot`：茶壶 800×600 整帧（缝合开、Hi-Z 开、位移 / 属主复制 / 颜色关），
   `LANES = 1`。茶壶没有资产贴图与材质，期望帧的来历见 `_teapot_scene` 的注释与
   `docs/board.md` 3.8 节：单一材质（一行中性 MToon 参数，所有面片指向它）+ 查看器
   灯光（`shade.viewer_lights`，与 frame_e2e 同一组世界空间灯光常数），G-buffer 的
   低 16 位按 `sru_shade` 的固定行为当 RGB565 解。
-- `core_teapot_l4`：同上，`LANES = 4`。
+- `core_teapot_l2` / `core_teapot_l4`：同上，`LANES = 2` / `4`。
 - `core_two_frames`：茶壶前 8 个面片、两个不同机位连续两帧；第二帧换帧缓冲基址、
   换机位（换视图空间控制点，所以换一张根面片表），核对两帧都对、第二帧不受第一帧
   残留影响、统计每帧重新计。
 - `core_teapot_l4_slow`：同 `core_teapot_l4`，但 B 路读延迟固定 80 拍（`+rlat=80`），
   用来验收读出拍数基本不随 DDR 读延迟变化。默认 5–40 拍随机的用例不变。
 
+其中 `_l2` / `_l4` 是 2 路 / 4 路，其余 1 路。
 正式资产不在（`tmp/m41_shade.sru`）时 `core_upper_*` 报明确的错误（与
 `gbuf_disp_*` / `frame_e2e_*` 的跳过方式相同）；茶壶与两帧用例不依赖资产。
 
@@ -672,6 +673,11 @@ CASES["core_upper_n600"] = Case(
     export=lambda p: _upper_export(p, 1), default_n=600,
 )
 
+CASES["core_upper_n600_l2"] = Case(
+    name="core_upper_n600_l2", top="tb_core_l2", sources=list(_SOURCES),
+    export=lambda p: _upper_export(p, 2), default_n=600,
+)
+
 CASES["core_upper_n600_l4"] = Case(
     name="core_upper_n600_l4", top="tb_core_l4", sources=list(_SOURCES),
     export=lambda p: _upper_export(p, 4), default_n=600,
@@ -680,6 +686,11 @@ CASES["core_upper_n600_l4"] = Case(
 CASES["core_teapot"] = Case(
     name="core_teapot", top="tb_core_l1", sources=list(_SOURCES),
     export=lambda p: _teapot_export(p, 1), default_n=0,
+)
+
+CASES["core_teapot_l2"] = Case(
+    name="core_teapot_l2", top="tb_core_l2", sources=list(_SOURCES),
+    export=lambda p: _teapot_export(p, 2), default_n=0,
 )
 
 CASES["core_teapot_l4"] = Case(
@@ -691,6 +702,13 @@ CASES["core_teapot_l4"] = Case(
 CASES["core_teapot_l4_slow"] = Case(
     name="core_teapot_l4_slow", top="tb_core_l4", sources=list(_SOURCES),
     export=lambda p: _teapot_export(p, 4), default_n=0,
+    plusargs=["+rlat=80"],
+)
+
+# 同上，2 路（上板用的路数，已定事项第 51 条）：每路字缓冲 4 项时 80 拍延迟够不够。
+CASES["core_teapot_l2_slow"] = Case(
+    name="core_teapot_l2_slow", top="tb_core_l2", sources=list(_SOURCES),
+    export=lambda p: _teapot_export(p, 2), default_n=0,
     plusargs=["+rlat=80"],
 )
 

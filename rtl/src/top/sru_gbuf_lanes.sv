@@ -12,10 +12,14 @@
 //   sru_ddr_arb      各路 z-buffer 拆分单元（sru_zbuf_split）的 512 位载荷口共用一个
 //                    G-buffer DDR 命令口（gd_*）；第 i 路基址 = cfg_gbuf_base + i*2^(LAW-3)
 //   ── 合并（本文件）──
-//   普通微四边形与缝合三角形轮流进 Hi-Z（与 `sru_gbuf_pipe` 相同）
+//   普通微四边形与缝合三角形轮流进 Hi-Z（与 `sru_gbuf_pipe` 相同）；选中的一条先打进
+//   HZ_IN 寄存器（一项），包围盒的 min / max 从寄存器出发
 //   sru_hiz          四边形级 Hi-Z 查询（重叠流水，稳定时每 4 拍收一条），
 //                    cfg_hiz_en = 1 且 m_cull = 1 的丢掉
 //   ── 分发（本文件）──
+//   Hi-Z 输出先过两项寄存片（dsp_*，ready 只由寄存器给出），再两级掩码流水：
+//   dpx_* 算像素包围盒（四角 min / max、>> 4、外扩、夹取），dmsk_* 算块坐标与
+//   lane_mask；掩码寄存好之后才和每路 FIFO 的占用比较，决定压不压（细节见「分发流水线」）。
 //   每一路前面一个同步 FIFO（深 QDEPTH 条四边形）；一个四边形的掩码里所有路的 FIFO
 //   都有空位时，才把它同时压进这些 FIFO。空位按「当前占用 < QDEPTH」判，压缩与弹出
 //   同拍时指针各自前进，占用不变。
@@ -101,8 +105,8 @@
 //   只在空闲时有效，busy 含流式读口的槽与在途读）。
 //
 // idle：前端 busy、每一路的 busy、每路四边形 FIFO 非空、每路更新 FIFO 非空、
-//   Hi-Z 的在途输出 / 清空 / 更新落盘、读出状态机（含在途请求）一起取反，再用 6 位
-//   计数器确认连续 64 拍都为真。cfg_stitch_en = 1 时还要算上缝合单元的 busy，并且
+//   Hi-Z 的输入 / 在途输出 / 分发流水线 / 清空 / 更新落盘、读出状态机（含在途请求）
+//   一起取反，再用 6 位计数器确认连续 64 拍都为真。cfg_stitch_en = 1 时还要算上缝合单元的 busy，并且
 //   要求已经收到 frame_flush、flush 也已经发给缝合单元。zbuf_busy：所有路的 z-buffer
 //   （新单元的 busy 含 DDR 写 FIFO 未排空与并列回读）、Hi-Z、读出状态机（语义同
 //   `sru_gbuf_pipe`：清空 / 读出 / 流水线未空）。
@@ -333,9 +337,6 @@ module sru_gbuf_lanes
     logic                    hz_busy;
     logic                    hz_upd_idle;
 
-    wire logic [LANES-1:0]   disp_mask;
-    logic                    disp_fire;
-    logic                    disp_consume;
     logic [LANES-1:0]        lq_push;
     logic [LANES-1:0]        lq_valid;
     logic [LANES-1:0]        lq_pop;
@@ -718,6 +719,9 @@ module sru_gbuf_lanes
     assign hz_st_tag[HZ_PAD_LSB   +: 4]    = 4'(st_m_pad);
 
     // 两路轮流：上一拍谁进了 Hi-Z，这一拍就优先另一路；只有一路有效时直接放行。
+    // 选中的 tag 先打进 HZ_IN 寄存器，包围盒的 min / max 从寄存器出发：选择逻辑
+    // （依赖前端的 m_valid、缝合的 m_valid 与 last_stitch）不再拼进 20 位比较链，
+    // 那是 4 路布局里 14 级、−9.0 ns 的一条路径（docs/board.md 3.9 节）。
     logic hz_sel_stitch, last_stitch;
 
     wire logic pick_stitch = st_m_valid && (!q_valid || !last_stitch);
@@ -725,77 +729,89 @@ module sru_gbuf_lanes
     wire logic hz_s_valid  = pick_stitch || pick_quad;
 
     assign hz_sel_stitch = pick_stitch;
-    assign q_ready       = hz_s_ready && pick_quad;
-    assign st_m_ready    = hz_s_ready && pick_stitch;
+
+    wire logic [HZ_TAG_W-1:0] hz_s_tag = hz_sel_stitch ? hz_st_tag : hz_q_tag;
+
+    logic                hz_in_valid;        // HZ_IN 级：选择结果
+    logic [HZ_TAG_W-1:0] hz_in_tag;
+    wire logic           hz_in_ready = !hz_in_valid || hz_s_ready;
+    wire logic           hz_in_fire  = hz_s_valid && hz_in_ready;
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            hz_in_valid <= 1'b0;
+        end else if (hz_in_fire) begin
+            hz_in_valid <= 1'b1;
+        end else if (hz_in_valid && hz_s_ready) begin
+            hz_in_valid <= 1'b0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (hz_in_fire) hz_in_tag <= hz_s_tag;
+    end
+
+    assign q_ready    = hz_in_ready && pick_quad;
+    assign st_m_ready = hz_in_ready && pick_stitch;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             last_stitch <= 1'b0;
-        end else if (hz_s_valid && hz_s_ready) begin
+        end else if (hz_in_fire) begin
             last_stitch <= hz_sel_stitch;
         end
     end
-
-    wire logic [HZ_TAG_W-1:0] hz_s_tag = hz_sel_stitch ? hz_st_tag : hz_q_tag;
-    wire logic [4*20-1:0]     hz_cur_x = hz_sel_stitch ? st_m_x : q_x;
-    wire logic [4*20-1:0]     hz_cur_y = hz_sel_stitch ? st_m_y : q_y;
-    wire logic [4*32-1:0]     hz_cur_d = hz_sel_stitch ? st_m_d32 : q_d;
 
     function automatic logic signed [19:0] min4_20(input logic signed [19:0] a,
                                                      input logic signed [19:0] b,
                                                      input logic signed [19:0] c,
                                                      input logic signed [19:0] d);
-        logic signed [19:0] m;
-        m = a;
-        if (b < m) m = b;
-        if (c < m) m = c;
-        if (d < m) m = d;
-        return m;
+        logic signed [19:0] lo, hi;
+        lo = (b < a) ? b : a;
+        hi = (d < c) ? d : c;
+        return (hi < lo) ? hi : lo;
     endfunction
 
     function automatic logic signed [19:0] max4_20(input logic signed [19:0] a,
                                                      input logic signed [19:0] b,
                                                      input logic signed [19:0] c,
                                                      input logic signed [19:0] d);
-        logic signed [19:0] m;
-        m = a;
-        if (b > m) m = b;
-        if (c > m) m = c;
-        if (d > m) m = d;
-        return m;
+        logic signed [19:0] lo, hi;
+        lo = (b > a) ? b : a;
+        hi = (d > c) ? d : c;
+        return (hi > lo) ? hi : lo;
     endfunction
 
     function automatic logic signed [31:0] min4_32(input logic signed [31:0] a,
                                                      input logic signed [31:0] b,
                                                      input logic signed [31:0] c,
                                                      input logic signed [31:0] d);
-        logic signed [31:0] m;
-        m = a;
-        if (b < m) m = b;
-        if (c < m) m = c;
-        if (d < m) m = d;
-        return m;
+        logic signed [31:0] lo, hi;
+        lo = (b < a) ? b : a;
+        hi = (d < c) ? d : c;
+        return (hi < lo) ? hi : lo;
     endfunction
 
-    wire logic signed [19:0] hz_x0 = $signed(hz_cur_x[0*20 +: 20]);
-    wire logic signed [19:0] hz_x1 = $signed(hz_cur_x[1*20 +: 20]);
-    wire logic signed [19:0] hz_x2 = $signed(hz_cur_x[2*20 +: 20]);
-    wire logic signed [19:0] hz_x3 = $signed(hz_cur_x[3*20 +: 20]);
-    wire logic signed [19:0] hz_y0 = $signed(hz_cur_y[0*20 +: 20]);
-    wire logic signed [19:0] hz_y1 = $signed(hz_cur_y[1*20 +: 20]);
-    wire logic signed [19:0] hz_y2 = $signed(hz_cur_y[2*20 +: 20]);
-    wire logic signed [19:0] hz_y3 = $signed(hz_cur_y[3*20 +: 20]);
+    // 包围盒从 HZ_IN 寄存器算：四角的 min / max（两层比较）、算术右移 4 位 = 金模型的
+    // `// 16`（Q4 → 像素，负数向下取整）。
+    wire logic signed [19:0] hz_x0 = $signed(hz_in_tag[HZ_X_LSB + 0*20 +: 20]);
+    wire logic signed [19:0] hz_x1 = $signed(hz_in_tag[HZ_X_LSB + 1*20 +: 20]);
+    wire logic signed [19:0] hz_x2 = $signed(hz_in_tag[HZ_X_LSB + 2*20 +: 20]);
+    wire logic signed [19:0] hz_x3 = $signed(hz_in_tag[HZ_X_LSB + 3*20 +: 20]);
+    wire logic signed [19:0] hz_y0 = $signed(hz_in_tag[HZ_Y_LSB + 0*20 +: 20]);
+    wire logic signed [19:0] hz_y1 = $signed(hz_in_tag[HZ_Y_LSB + 1*20 +: 20]);
+    wire logic signed [19:0] hz_y2 = $signed(hz_in_tag[HZ_Y_LSB + 2*20 +: 20]);
+    wire logic signed [19:0] hz_y3 = $signed(hz_in_tag[HZ_Y_LSB + 3*20 +: 20]);
 
-    // 算术右移 4 位 = 金模型的 `// 16`（Q4 → 像素，负数向下取整）
     wire logic signed [19:0] hz_xmin = min4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
     wire logic signed [19:0] hz_xmax = max4_20(hz_x0, hz_x1, hz_x2, hz_x3) >>> 4;
     wire logic signed [19:0] hz_ymin = min4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
     wire logic signed [19:0] hz_ymax = max4_20(hz_y0, hz_y1, hz_y2, hz_y3) >>> 4;
 
-    wire logic signed [31:0] hz_d0 = $signed(hz_cur_d[0*32 +: 32]);
-    wire logic signed [31:0] hz_d1 = $signed(hz_cur_d[1*32 +: 32]);
-    wire logic signed [31:0] hz_d2 = $signed(hz_cur_d[2*32 +: 32]);
-    wire logic signed [31:0] hz_d3 = $signed(hz_cur_d[3*32 +: 32]);
+    wire logic signed [31:0] hz_d0 = $signed(hz_in_tag[HZ_D_LSB + 0*32 +: 32]);
+    wire logic signed [31:0] hz_d1 = $signed(hz_in_tag[HZ_D_LSB + 1*32 +: 32]);
+    wire logic signed [31:0] hz_d2 = $signed(hz_in_tag[HZ_D_LSB + 2*32 +: 32]);
+    wire logic signed [31:0] hz_d3 = $signed(hz_in_tag[HZ_D_LSB + 3*32 +: 32]);
     wire logic [DW-1:0]      hz_dmin = DW'(min4_32(hz_d0, hz_d1, hz_d2, hz_d3));
 
     sru_hiz #(.W(W), .H(H), .DW(DW), .TW(HZ_TAG_W)) u_hiz (
@@ -810,9 +826,9 @@ module sru_gbuf_lanes
         .upd_y       (upd_y),
         .upd_depth   (upd_depth),
         .upd_first   (upd_first),
-        .s_valid     (hz_s_valid),
+        .s_valid     (hz_in_valid),
         .s_ready     (hz_s_ready),
-        .s_tag       (hz_s_tag),
+        .s_tag       (hz_in_tag),
         .s_xmin      (hz_xmin),
         .s_xmax      (hz_xmax),
         .s_ymin      (hz_ymin),
@@ -827,13 +843,37 @@ module sru_gbuf_lanes
     wire logic hz_keep = hz_m_tag[HZ_KEEP_LSB];
     // 被剔掉：只看 keep = 1 的四边形（keep = 0 的本来就不进光栅化）。
     wire logic hz_drop = hz_m_valid && hz_m_cull && cfg_hiz_en && hz_keep;
+    // keep = 0 与被剔除的四边形不进分发流水线，Hi-Z 输出这一拍直接吃掉（与原来相同，
+    // 统计 stat_hiz_culled 也还在这一拍数，所以计数不受流水线影响）。
+    wire logic hz_skip = hz_m_valid && (!hz_keep || hz_drop);
 
-    // ---------------------------------------------------------------- 分发掩码
-    // 像素包围盒：四角 Q4 坐标的最小 / 最大 >> 4，四边外扩 2 像素（盖住光栅化的
-    // ceil((minx-8)/16) / floor((maxx-8)/16)，宁大勿小），夹到画面内，再换成块坐标。
-    // 缝合三角形 pad = 1 时光栅化左右各多扩 1 像素，仍然落在「>> 4 再外扩 2」里
-    // （推导见文件头），所以这里不需要看 pad。
-    // 块范围不超过 4x4 时掩码 = 范围内每个块的 lane 的并集；超过时取全部路。
+    // ---------------------------------------------------------------- 分发流水线
+    // Hi-Z 输出 → 分派原来是纯组合的：dm_* 的 min / max、外扩、夹取、lane_mask 一路算到
+    // disp_mask，再和 lq_full 比较出 hz_m_ready；从 sw_hiz_en 到 Hi-Z 的 s_ready 是
+    // 22 级、−12.9 ns（docs/board.md 3.9 节）。现在拆成三级寄存器：
+    //
+    //   级 0（dsp_*）：两项寄存片。ready 只由寄存器 dsp_v1 给出，lq_full 的组合结果
+    //                  不再进入 hz_m_ready；Hi-Z 的输出最多在这里等两拍。
+    //   级 1（dpx_*）：四角 Q4 坐标的 min / max（两层比较）→ >> 4 → 外扩 2 像素 →
+    //                  夹到画面内，得到像素包围盒的四个边界。
+    //   级 2（dmsk_*）：块坐标、块数、wide、lane_mask。掩码寄存好之后才与 lq_full
+    //                  比较（dmsk_push），决定这一拍压不压。
+    //
+    // 级间是 valid/ready：级 2 压不进去时只按住自己，级 1 / 级 0 依次被按住；hz_m_ready
+    // 只看级 0 的空位，反压链不回到 Hi-Z。三级的组合深度：dsp 没有运算；dpx 是四角
+    // min / max 的两层 20 位比较 → >> 4 → 外扩（22 位加）→ 夹取（比较 + 选择）；
+    // dmsk 是 10 位加减、比较与 lane_mask 的与或。原来这些全在一条链上（22 级，含与
+    // lq_full 的比较）。吞吐不变（下游有空位时每拍一条，级 2 每拍都能压）。
+    //
+    // 每路 FIFO 的满判断仍然是「占用 == QDEPTH」：级 2 在掩码寄存好、真正压之前才比较
+    // lq_full，压不进去就保持，不预占，所以不需要提前一格的预留计数。多出来的只是三拍
+    // 延迟；FIFO 的写入与占用更新在同一拍，占用不会超过 QDEPTH。
+    //
+    // 像素包围盒（与原来逐位相同）：四角 Q4 坐标的最小 / 最大 >> 4，四边外扩 2 像素
+    // （盖住光栅化的 ceil((minx-8)/16) / floor((maxx-8)/16)，宁大勿小），夹到画面内，
+    // 再换成块坐标。缝合三角形 pad = 1 时光栅化左右各多扩 1 像素，仍然落在「>> 4 再
+    // 外扩 2」里（推导见文件头），所以这里不需要看 pad。块范围不超过 4x4 时掩码 =
+    // 范围内每个块的 lane 的并集；超过时取全部路。
 
     function automatic logic [9:0] clip_pix(input logic signed [21:0] v, input int hi);
         if (v < 22'sd0) begin
@@ -844,41 +884,6 @@ module sru_gbuf_lanes
             return 10'(v);
         end
     endfunction
-
-    // 注意：掩码必须用 Hi-Z 输出那一拍的四边形坐标（hz_m_tag），不能用前端的 q_x / q_y——
-    // 两者差 7 拍（查询延迟），拿错会按另一个四边形算掩码。
-    wire logic signed [19:0] dm_x0 = $signed(hz_m_tag[HZ_X_LSB + 0*20 +: 20]);
-    wire logic signed [19:0] dm_x1 = $signed(hz_m_tag[HZ_X_LSB + 1*20 +: 20]);
-    wire logic signed [19:0] dm_x2 = $signed(hz_m_tag[HZ_X_LSB + 2*20 +: 20]);
-    wire logic signed [19:0] dm_x3 = $signed(hz_m_tag[HZ_X_LSB + 3*20 +: 20]);
-    wire logic signed [19:0] dm_y0 = $signed(hz_m_tag[HZ_Y_LSB + 0*20 +: 20]);
-    wire logic signed [19:0] dm_y1 = $signed(hz_m_tag[HZ_Y_LSB + 1*20 +: 20]);
-    wire logic signed [19:0] dm_y2 = $signed(hz_m_tag[HZ_Y_LSB + 2*20 +: 20]);
-    wire logic signed [19:0] dm_y3 = $signed(hz_m_tag[HZ_Y_LSB + 3*20 +: 20]);
-
-    wire logic signed [19:0] dm_xmin = min4_20(dm_x0, dm_x1, dm_x2, dm_x3) >>> 4;
-    wire logic signed [19:0] dm_xmax = max4_20(dm_x0, dm_x1, dm_x2, dm_x3) >>> 4;
-    wire logic signed [19:0] dm_ymin = min4_20(dm_y0, dm_y1, dm_y2, dm_y3) >>> 4;
-    wire logic signed [19:0] dm_ymax = max4_20(dm_y0, dm_y1, dm_y2, dm_y3) >>> 4;
-
-    wire logic signed [21:0] dm_ex0 = {{2{dm_xmin[19]}}, dm_xmin} - 22'sd2;
-    wire logic signed [21:0] dm_ex1 = {{2{dm_xmax[19]}}, dm_xmax} + 22'sd2;
-    wire logic signed [21:0] dm_ey0 = {{2{dm_ymin[19]}}, dm_ymin} - 22'sd2;
-    wire logic signed [21:0] dm_ey1 = {{2{dm_ymax[19]}}, dm_ymax} + 22'sd2;
-
-    wire logic [9:0] dm_px0 = clip_pix(dm_ex0, W - 1);
-    wire logic [9:0] dm_px1 = clip_pix(dm_ex1, W - 1);
-    wire logic [9:0] dm_py0 = clip_pix(dm_ey0, H - 1);
-    wire logic [9:0] dm_py1 = clip_pix(dm_ey1, H - 1);
-
-    wire logic [9:0] dm_tx0 = dm_px0 >> TLOG;
-    wire logic [9:0] dm_tx1 = dm_px1 >> TLOG;
-    wire logic [9:0] dm_ty0 = dm_py0 >> TLOG;
-    wire logic [9:0] dm_ty1 = dm_py1 >> TLOG;
-
-    wire logic [9:0] dm_nx = dm_tx1 - dm_tx0 + 10'd1;
-    wire logic [9:0] dm_ny = dm_ty1 - dm_ty0 + 10'd1;
-    wire logic       dm_wide = (dm_nx > 10'd4) || (dm_ny > 10'd4);
 
     // lane = (tx + S * ty) mod LANES；LANES 是 2 的幂，用低位掩码代替取模。
     function automatic logic [LANES-1:0] lane_mask(input logic [9:0] tx0,
@@ -905,7 +910,139 @@ module sru_gbuf_lanes
         return m;
     endfunction
 
-    assign disp_mask = lane_mask(dm_tx0, dm_tx1, dm_ty0, dm_ty1, dm_wide);
+    // 级 0：两项寄存片
+    logic                dsp_v0, dsp_v1;
+    logic [HZ_TAG_W-1:0] dsp_tag0, dsp_tag1;
+
+    // 级 1：包围盒
+    logic                dpx_valid;
+    logic [HZ_TAG_W-1:0] dpx_tag;
+    logic [9:0]          dpx_px0, dpx_px1, dpx_py0, dpx_py1;
+
+    // 级 2：掩码
+    logic                dmsk_valid;
+    logic [HZ_TAG_W-1:0] dmsk_tag;
+    logic [LANES-1:0]    dmsk_mask;
+
+    wire logic dmsk_push  = (dmsk_mask & lq_full) == {LANES{1'b0}};
+    wire logic dmsk_ready = !dmsk_valid || dmsk_push;
+    wire logic dpx_ready  = !dpx_valid || dmsk_ready;
+    wire logic dmsk_fire  = dmsk_valid && dmsk_push;
+    wire logic dsp_pop    = dsp_v0 && dpx_ready;
+    wire logic dsp_push   = hz_m_valid && hz_keep && !hz_drop && !dsp_v1;
+
+    // hz_m_ready 只看寄存器 dsp_v1 与 keep / cull，不依赖 lq_full。
+    assign hz_m_ready = hz_skip || !dsp_v1;
+    assign lq_push    = dmsk_fire ? dmsk_mask : {LANES{1'b0}};
+
+    // 级 1 的组合：四角 min / max（两层比较）→ >> 4 → 外扩 2 像素 → 夹取。
+    wire logic signed [19:0] dpx_x0 = $signed(dsp_tag0[HZ_X_LSB + 0*20 +: 20]);
+    wire logic signed [19:0] dpx_x1 = $signed(dsp_tag0[HZ_X_LSB + 1*20 +: 20]);
+    wire logic signed [19:0] dpx_x2 = $signed(dsp_tag0[HZ_X_LSB + 2*20 +: 20]);
+    wire logic signed [19:0] dpx_x3 = $signed(dsp_tag0[HZ_X_LSB + 3*20 +: 20]);
+    wire logic signed [19:0] dpx_y0 = $signed(dsp_tag0[HZ_Y_LSB + 0*20 +: 20]);
+    wire logic signed [19:0] dpx_y1 = $signed(dsp_tag0[HZ_Y_LSB + 1*20 +: 20]);
+    wire logic signed [19:0] dpx_y2 = $signed(dsp_tag0[HZ_Y_LSB + 2*20 +: 20]);
+    wire logic signed [19:0] dpx_y3 = $signed(dsp_tag0[HZ_Y_LSB + 3*20 +: 20]);
+
+    wire logic signed [19:0] dpx_xmin = min4_20(dpx_x0, dpx_x1, dpx_x2, dpx_x3) >>> 4;
+    wire logic signed [19:0] dpx_xmax = max4_20(dpx_x0, dpx_x1, dpx_x2, dpx_x3) >>> 4;
+    wire logic signed [19:0] dpx_ymin = min4_20(dpx_y0, dpx_y1, dpx_y2, dpx_y3) >>> 4;
+    wire logic signed [19:0] dpx_ymax = max4_20(dpx_y0, dpx_y1, dpx_y2, dpx_y3) >>> 4;
+
+    wire logic signed [21:0] dpx_ex0 = {{2{dpx_xmin[19]}}, dpx_xmin} - 22'sd2;
+    wire logic signed [21:0] dpx_ex1 = {{2{dpx_xmax[19]}}, dpx_xmax} + 22'sd2;
+    wire logic signed [21:0] dpx_ey0 = {{2{dpx_ymin[19]}}, dpx_ymin} - 22'sd2;
+    wire logic signed [21:0] dpx_ey1 = {{2{dpx_ymax[19]}}, dpx_ymax} + 22'sd2;
+
+    wire logic [9:0] dpx_c_px0 = clip_pix(dpx_ex0, W - 1);
+    wire logic [9:0] dpx_c_px1 = clip_pix(dpx_ex1, W - 1);
+    wire logic [9:0] dpx_c_py0 = clip_pix(dpx_ey0, H - 1);
+    wire logic [9:0] dpx_c_py1 = clip_pix(dpx_ey1, H - 1);
+
+    // 级 2 的组合：块坐标、块数、wide、lane_mask。
+    wire logic [9:0] dmsk_tx0 = dpx_px0 >> TLOG;
+    wire logic [9:0] dmsk_tx1 = dpx_px1 >> TLOG;
+    wire logic [9:0] dmsk_ty0 = dpx_py0 >> TLOG;
+    wire logic [9:0] dmsk_ty1 = dpx_py1 >> TLOG;
+
+    wire logic [9:0] dmsk_nx = dmsk_tx1 - dmsk_tx0 + 10'd1;
+    wire logic [9:0] dmsk_ny = dmsk_ty1 - dmsk_ty0 + 10'd1;
+    wire logic      dmsk_wide = (dmsk_nx > 10'd4) || (dmsk_ny > 10'd4);
+
+    wire logic [LANES-1:0] dmsk_c_mask = lane_mask(dmsk_tx0, dmsk_tx1,
+                                                   dmsk_ty0, dmsk_ty1, dmsk_wide);
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            dsp_v0 <= 1'b0;
+            dsp_v1 <= 1'b0;
+        end else begin
+            case ({dsp_push, dsp_pop})
+                2'b10: begin
+                    if (!dsp_v0) begin
+                        dsp_v0   <= 1'b1;
+                        dsp_tag0 <= hz_m_tag;
+                    end else begin
+                        dsp_v1   <= 1'b1;
+                        dsp_tag1 <= hz_m_tag;
+                    end
+                end
+                2'b01: begin
+                    dsp_v0   <= dsp_v1;
+                    dsp_tag0 <= dsp_tag1;
+                    dsp_v1   <= 1'b0;
+                end
+                2'b11: begin
+                    // 头被下游收走；还有一项就把它挪到头，新的一条接在队尾。
+                    if (!dsp_v1) begin
+                        dsp_tag0 <= hz_m_tag;
+                    end else begin
+                        dsp_tag0 <= dsp_tag1;
+                        dsp_tag1 <= hz_m_tag;
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            dpx_valid <= 1'b0;
+        end else if (dsp_pop) begin
+            dpx_valid <= 1'b1;
+        end else if (dpx_valid && dmsk_ready) begin
+            dpx_valid <= 1'b0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (dsp_pop) begin
+            dpx_tag <= dsp_tag0;
+            dpx_px0 <= dpx_c_px0;
+            dpx_px1 <= dpx_c_px1;
+            dpx_py0 <= dpx_c_py0;
+            dpx_py1 <= dpx_c_py1;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst || start_clear) begin
+            dmsk_valid <= 1'b0;
+        end else if (dpx_valid && dmsk_ready) begin
+            dmsk_valid <= 1'b1;
+        end else if (dmsk_fire) begin
+            dmsk_valid <= 1'b0;
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (dpx_valid && dmsk_ready) begin
+            dmsk_tag  <= dpx_tag;
+            dmsk_mask <= dmsk_c_mask;
+        end
+    end
 
     // ---------------------------------------------------------------- 每路四边形 FIFO
     // 环形缓冲 + 一个输出寄存器（first word fall through）：输出数据是寄存器，
@@ -916,14 +1053,6 @@ module sru_gbuf_lanes
     logic [QAW-1:0]          lq_wr   [LANES];
     logic [QAW-1:0]          lq_rd   [LANES];
     logic [QCW-1:0]          lq_cnt  [LANES];
-
-    assign disp_consume = hz_m_valid && (!hz_keep || hz_drop);
-    // 一个四边形的掩码里所有路的 FIFO 都有空位时才压；否则压住 Hi-Z 的输出。
-    assign disp_fire    = hz_m_valid && hz_keep && !hz_drop &&
-                          ((disp_mask & lq_full) == {LANES{1'b0}});
-    // hz_m_ready 只依赖下游的满标志，不依赖 hz_m_valid。
-    assign hz_m_ready   = disp_consume || ((disp_mask & lq_full) == {LANES{1'b0}});
-    assign lq_push      = disp_fire ? disp_mask : {LANES{1'b0}};
 
     always_comb begin
         for (int i = 0; i < LANES; i++) begin
@@ -944,7 +1073,7 @@ module sru_gbuf_lanes
         end else begin
             for (int i = 0; i < LANES; i++) begin
                 if (lq_push[i]) begin
-                    lq_mem[i][lq_wr[i]] <= hz_m_tag;
+                    lq_mem[i][lq_wr[i]] <= dmsk_tag;
                     lq_wr[i]            <= lq_wr[i] + 1'b1;
                 end
                 if (lq_pop[i]) begin
@@ -953,7 +1082,7 @@ module sru_gbuf_lanes
                 case ({lq_push[i], lq_pop[i]})
                     2'b10: begin
                         lq_cnt[i] <= lq_cnt[i] + 1'b1;
-                        if (lq_cnt[i] == 0) lq_dout[i] <= hz_m_tag;
+                        if (lq_cnt[i] == 0) lq_dout[i] <= dmsk_tag;
                     end
                     2'b01: begin
                         lq_cnt[i] <= lq_cnt[i] - 1'b1;
@@ -962,7 +1091,7 @@ module sru_gbuf_lanes
                     2'b11: begin
                         // 占用不变：弹掉老头，新的一条接在队尾。
                         if (lq_cnt[i] == 1) begin
-                            lq_dout[i] <= hz_m_tag;
+                            lq_dout[i] <= dmsk_tag;
                         end else if (lq_cnt[i] > 1) begin
                             lq_dout[i] <= lq_mem[i][lq_rd[i] + 1'b1];
                         end
@@ -1397,15 +1526,16 @@ module sru_gbuf_lanes
     // synthesis translate_off
     // 与 sru_gbuf_pipe 相同的两条检查：块表尺寸是编译期常数；keep = 1 的四边形的
     // 角点深度必须能装进 28 位，否则 Hi-Z 的 dmin 截短后比较不再保守。
-    // 另外检查 LANES = 1 时读出地址与 sru_fill_lane 用的 py * cam_width + px 一致。
+    // 另外检查 LANES = 1 时读出地址与 sru_fill_lane 用的 py * cam_width + px 一致，
+    // 以及分发流水线不会把一条四边形压进已经满的 FIFO。
     always_ff @(posedge clk) begin
-        if (!rst && hz_s_valid && hz_s_ready) begin
+        if (!rst && hz_in_valid && hz_s_ready) begin
             if ((int'(cam_width) != W) || (int'(cam_height) != H)) begin
                 $display("GBUF_LANES_HIZ_SIZE cam=%0dx%0d table=%0dx%0d",
                          cam_width, cam_height, W, H);
                 $fatal(1);
             end
-            if (hz_s_tag[HZ_KEEP_LSB] &&
+            if (hz_in_tag[HZ_KEEP_LSB] &&
                 ((hz_d0 < 0) || (hz_d0 >= (1 << 28)) ||
                  (hz_d1 < 0) || (hz_d1 >= (1 << 28)) ||
                  (hz_d2 < 0) || (hz_d2 >= (1 << 28)) ||
@@ -1414,6 +1544,10 @@ module sru_gbuf_lanes
                          hz_d0, hz_d1, hz_d2, hz_d3);
                 $fatal(1);
             end
+        end
+        if (!rst && dmsk_fire && ((dmsk_mask & lq_full) != {LANES{1'b0}})) begin
+            $display("GBUF_LANES_LQ_OVERFLOW mask=%b full=%b", dmsk_mask, lq_full);
+            $fatal(1);
         end
         if (!rst && dump_issue && (int'(map_addr) >= NPIX)) begin
             $display("GBUF_LANES_DUMP_ADDR map=%0d npix=%0d", map_addr, NPIX);
@@ -1448,10 +1582,14 @@ module sru_gbuf_lanes
 
     assign zbuf_busy = zbuf_busy_any || hz_busy || (dstate != DS_IDLE);
 
+    // 分发流水线里有数据也算忙（否则 idle 会在最后几条四边形还没压进 FIFO 时拉高）。
+    wire logic dsp_busy = hz_in_valid | dsp_v0 | dsp_v1 | dpx_valid | dmsk_valid;
+
     // 缝合打开时还算上缝合单元的 busy，并要求 frame_flush 已收到、flush 已发出。
     wire logic stitch_wait = cfg_stitch_en && (!flush_recv || !flush_sent || st_busy);
     wire logic pipe_busy = front_busy | lane_busy_any
                          | q_pending | u_pending
+                         | dsp_busy
                          | hz_m_valid | !hz_s_ready
                          | hz_busy | !hz_upd_idle | stitch_wait
                          | (dstate != DS_IDLE);
