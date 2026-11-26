@@ -1,8 +1,9 @@
 # SRU 外壳的主机工具 `sru_host`
 
 一句话：这是从硬件实验室的主机工具 `fpga1768` 复制进来、再加 SRU 命令的版本；它按 SRU 外壳的
-BAR0（`0x0000`–`0xFFFF`）访问两路 DDR、测试核心和 PR 控制器。**2026-11-24 只在模拟后端上测试过，
-没有在板卡上运行过。**
+BAR0（`0x0000`–`0xFFFF`）访问两路 DDR、测试核心 / 渲染核心寄存器窗口和 PR 控制器。
+**2026-11-24 起只在模拟后端上测试过，没有在板卡上运行过。** 渲染核心的上板回放流程
+（运行包、`sru core-ops`、上板清单）见 [`docs/board.md`](../../docs/board.md) 3.10 节。
 
 相关文档：[`docs/board.md`](../../docs/board.md)（外壳寄存器与 DDR 地址映射）、
 [`docs/setup.md`](../../docs/setup.md)（驱动与板卡环境）。
@@ -75,6 +76,7 @@ SRU 命令：
 | `sru ddr-fill a\|b BYTE_ADDR LENGTH VALUE32` | 先在主机内存填常数，再经 DMA 写入 |
 | `sru ddr-verify a\|b BYTE_ADDR FILE` | 读回比较，打印第一个不同的字节地址与两边的值；不同时返回 4 |
 | `sru coretest rw\|be\|lat\|frame [--ch a\|b] [--addr W] [--count N] [--seed S] [--gap G] [--timeout SEC]` | 配好测试核心寄存器、启动、轮询 `STATUS`，打印错误、拍数与 MB/s；`lat` 另打印最小 / 平均 / 最大和直方图 |
+| `sru core-ops FILE [--timeout SEC]` | 经 BAR0 核心窗口（`0x1000 + 字地址 × 4`）回放渲染核心的 op 序列：写、读并按掩码比较、等完成、延时、打印统计；返回 0 全部一致 / 4 有不一致 / 其它错误 |
 | `sru frame-check BYTE_ADDR SEED [--save FILE]` | 从 A 路读回 1 920 000 字节，与主机按同一式子算出的期望帧逐字节比较；`--save` 保存原始字节 |
 
 约定：
@@ -93,6 +95,27 @@ SRU 命令：
 退出码沿用实验室工具：0 成功；1 设备 / BAR0 / DMA 内存分配失败；2 用法或文件错误；3 位流或 CAPS 不符；
 4 数据错误；5 BAR0 访问错误；6 超时或中止；7 PR 状态不是 SUCCESS；8 PR 前后 link/BAR0 变了。
 
+### `sru core-ops` 的记录格式
+
+`FILE` 由 `tools/board_run.py export` 生成，每条记录 24 字节小端：
+`op` / 字地址 / 写值 / 期望 / 掩码 / 参数（当前 0）。op 码与 `rtl/tb/top/tb_core.sv`
+相同：
+
+| op | 含义 |
+|---|---|
+| 0 | 写：`BAR0[0x1000 + 字地址 × 4] = 写值` |
+| 1 | 读：掩码非 0 时要求 `(读值 & 掩码) == (期望 & 掩码)`；掩码 0 只读（`read_any`） |
+| 2 | 等完成：轮询核心 `STATUS`，`busy = 0` 且 `done = 1` 为完成；写值是轮询次数上限（0 = 不限），另有 `--timeout` 墙钟上限 |
+| 3 | 延时：写值是 `clk_sru` 拍数，主机按 `CLK_HZ` 折成睡眠 / 短忙等 |
+| 4 | 导出：主机什么都不做（帧由 `sru ddr-read` 读回） |
+| 5 | 打印：把之前 `read_any` 的寄存器按一行 `CORE_STAT name=value ...` 输出 |
+
+执行前检查 `SHELL_ID`、CAPS（DDR4 + PR）、两路 DDR 校准、`CORE_STATUS` 的核心标识
+`0x5301` 与复位位、核心窗口的 `ID`。读比较不一致时打印
+`CORE_MISMATCH addr=... name=... got=... exp=... mask=...`（最多 64 条），最后打印
+`CORE_OPS ops=... reads=... mismatches=...`。同目录的 `regnames.txt`（字地址 + 名字）
+用来给出寄存器名；没有这个文件时按地址打印。
+
 ## 配置文件
 
 `profiles/sru_shell.ini` 按 `docs/board.md` 的 SRU 外壳寄存器表写成。键名沿用实验室的约定，
@@ -105,6 +128,7 @@ SRU 命令：
 | `[sru]` | 新增外壳寄存器的偏移、核心窗口基址 `0x1000`、DDR 字大小 64 与每路 2 GiB |
 | `[dma]` | H2D/D2H 块与检查器的块内偏移、`VERSION`、图案窗口基址 |
 | `[pr]` | `alt_pr` 的 `CSR_VERSION = 0xAA500003` |
+| `[core]` | 渲染核心的 `ID = 0x00015301`、`CTRL` / `STATUS` / `CLK_HZ` / `LANES` / `FB_BASE` 偏移 |
 | `[coretest]` | 测试核心的寄存器偏移（相对 `0x1000`）、`ID = 0x00015401`、`CLK_HZ = 150000000`、帧几何 |
 
 `cap_pr.c` 用 `regs.pr_*`（`0x2000` 起），`cap_dma.c` 用 `regs.dma_chunk_table`（`0x800`）；
@@ -123,6 +147,11 @@ SRU 命令：
 - DMA 的 H2D / D2H 直接在主机内存块与模拟 DDR 之间拷贝，状态记录照常写进主机内存；
 - 四个测试核心测试都给出确定性结果：`rw` / `be` 报 0 错误，`lat` 产生延迟直方图，
   `frame` 真的把 800×600 图案写进 A 路，供 `frame-check` 读回；
+- 设 `SRU_MOCK_CORE=render`（或给了 `SRU_MOCK_CORE_FRAME`）时，核心窗口模拟 2 路渲染
+  核心 `sru_core`：只读寄存器按 `sru/board/coreregs.py` 返回（`LANES = 2`、`CLK_HZ =
+  150000000`、统计值是固定数字），RW 寄存器可写可读；写 `CTRL[0]` 启动后第 4 次读
+  `STATUS` 置 done；`SRU_MOCK_CORE_FRAME` 给一个 1 920 000 字节的文件时，启动那一拍
+  把它抄进模拟 A 路 DDR 的 `FB_BASE` 字地址处（字地址取自核心寄存器 `0x1054`）；
 - 模拟 DDR 落到一个文件，所以 `ddr-write` 与 `ddr-read` 分属两个进程时数据还在：
   `SRU_MOCK_DDR`（默认 `tmp/sru_mock_ddr.bin`）。
 
@@ -138,8 +167,11 @@ board/host/build/sru_host_mock.exe sru status
 
 | 环境变量 | 效果 |
 |---|---|
+| `SRU_MOCK_CORE=render` | 核心窗口从测试核心切到 2 路渲染核心（`core-ops` 用） |
+| `SRU_MOCK_CORE_FRAME=FILE` | 渲染核心启动时把 FILE 当成画好的帧写进 A 路 `FB_BASE`；也自动切到渲染核心模式 |
 | `SRU_MOCK_INJECT=coretest-error` | 下一次 coretest 报 1 个数据错误（`STATUS[2]`，`ERR_*` 有值） |
 | `SRU_MOCK_INJECT=coretest-hang` | coretest 一直忙，用来测 `--timeout` 与中止 |
+| `SRU_MOCK_INJECT=core-hang` | 渲染核心一直忙，用来测 `core-ops --timeout` |
 | `SRU_MOCK_INJECT=d2h-corrupt` | 让第一次 D2H 读回的第一个字节取反，用来测 `ddr-verify` 的失败路径 |
 | `SRU_MOCK_CHUNKS=N` | 把模拟外壳的块表项数改成 N（2–64，默认 64），用来在较小文件上测「分多次传输」 |
 
@@ -148,11 +180,13 @@ board/host/build/sru_host_mock.exe sru status
 ## 测试
 
 ```bash
-.venv/Scripts/python.exe -m pytest tests/test_board_host.py -q
+.venv/Scripts/python.exe -m pytest tests/test_board_host.py tests/test_board_run.py -q
 ```
 
-2026-11-24 实测：**16 passed，5.30 s**（包含编译）。测试按「PATH → `CC` → 常见 MSYS2 位置」找 gcc，
-找不到就跳过；它把 `bar_mock.c` 和其余源文件编到 pytest 的临时目录，然后跑：
+2026-11-24 实测 `test_board_host.py`：**16 passed，5.30 s**（包含编译）；
+2026-11-27 加上 `test_board_run.py` 后两个文件合计 **24 passed，15.27 s**。测试按
+「PATH → `CC` → 常见 MSYS2 位置」找 gcc，找不到就跳过；它把 `bar_mock.c` 和其余源文件
+编到 pytest 的临时目录，然后跑：
 
 - `selftest`；
 - `sru status`；
@@ -163,11 +197,16 @@ board/host/build/sru_host_mock.exe sru status
 - `coretest` 的 `rw` / `be` / `lat` / `frame`；
 - `coretest frame` → `frame-check`，并把读回的 1 920 000 字节再和 Python
   `sru/core/framebuf.py::pack_frame` 算出的期望帧比一次；另测一次种子不符的失败路径；
-- 注入 `coretest-error`、`coretest-hang`、`d2h-corrupt` 时返回码非 0。
+- 注入 `coretest-error`、`coretest-hang`、`d2h-corrupt` 时返回码非 0；
+- `tests/test_board_run.py`（2026-11-27）：`core-ops` 的写 / 读比较 / 等完成 / 超时，
+  用模拟后端把 `core_teapot_l2` 的运行包端到端跑 `board_run.py run`（得到 0），
+  改一个像素的帧得到 4 并报对像素坐标，注入 `core-hang` 很快返回非 0。
 
 ## 没有做到 / 上板前要注意
 
-- **没有在板卡上运行过。** 上面的数字全部来自模拟后端。
+- **没有在板卡上运行过。** 上面的数字全部来自模拟后端；渲染核心的回放流程
+  （`sru core-ops`、运行包、逐位帧比较）也只跑过模拟后端，上板清单见
+  [`docs/board.md`](../../docs/board.md) 3.10 节。
 - Windows 后端依赖实验室的 KMDF 驱动 1.1（`1172:E003`）；驱动安装、签名、热重启后 64 位 BAR 的分配
   沿用实验室流程，本工具没有改动驱动。
 - Linux 后端这次没有编译、没有测试；Linux 没有 DMA 内存分配，所以 `sru ddr-*` 和 `dma run` 在 Linux 上

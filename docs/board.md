@@ -111,7 +111,7 @@
 | 外壳 Quartus 工程（Platform Designer 脚本、引脚、PR 区、时序约束） | 2026-11-27：**外壳 + 2 路渲染核心整片平铺编译时序全部通过**（58% ALM、92% RAM 块，3.9 节），PR 区放不下、改平铺；之前：2026-11-25 外壳 + 测试核心平铺编译（不划 PR 区）六次，28 988 ALM（7%）、58 块 M20K；EMIF 两个域与 `clk_sru` 域时序通过，PCIe 域还差 0.08 ns（2 个端点，硬核内部路径）；PR 区未划，**没有上板**；见 3.7 节 |
 | 测试核心（测试图案、DDR 部分掩码、DDR 读延迟直方图） | ✅ 2026-11-24：`sru_core_test` 与突发写适配 `sru_wr_adapt` 完成，7 用例 × 3 种子 × 3 反压共 63 次仿真通过（**仿真，不是板卡实测**）；见 3.5 节 |
 | `sru_core`（寄存器块、根面片送入、DDR 口适配、整帧调度、填充 / 着色 / 帧写出） | ✅ 2026-11-25：整帧通路接完，5 个用例 × 3 种子 / 反压组合的帧缓冲 30000 个字逐位一致（**仿真，不是板卡**）；寄存器表见 3.8 节 |
-| 主机工具 `board/host/` | 2026-11-24：从实验室 `host/` 复制 C 源码并加 SRU 命令；模拟后端离线测试 16 项通过，**没有上板**（3.1 节） |
+| 主机工具 `board/host/` | 2026-11-27：加渲染核心的 `sru core-ops` 与模拟核心窗口、运行包回放流程（3.10 节）；全部离线测试 24 项通过，**没有上板**（3.1 节） |
 | 4 路顶层布局布线 | 2026-11-26：**2 路 `sru_core` 单独布局时序通过：157.8 MHz、50% ALM、RAM 块 90%**（不含外壳、不划 PR 区，3.9 节）；2026-11-25：`sru_core` 4 路单独布局放得下（70% ALM），但 RAM 块 99.5%、时序约 45 MHz；4 路只比 2 路快 5–16%，改用 2 路（已定事项第 51 条）；见 3.9 节 |
 
 ### 3.1 主机工具（2026-11-24）
@@ -134,8 +134,8 @@
 - CAPS `0x15` 的 DDR4 能力不再对应实验室的 `cap_ddr.c`，而是 `sru status` 和 DDR DMA 命令。
 
 命令：`sru status`、`sru core-reset on|off`、`sru ddr-write`、`sru ddr-read`、`sru ddr-fill`、
-`sru ddr-verify`、`sru coretest rw|be|lat|frame`、`sru frame-check`；`dma info|run|bench` 和
-`load-pr` 保留。DDR 传输一次最多 63 × 4 MB（块 0 放状态记录），更大的文件自动分多次。每条命令先检查
+`sru ddr-verify`、`sru coretest rw|be|lat|frame`、`sru core-ops`、`sru frame-check`；
+`dma info|run|bench` 和 `load-pr` 保留。DDR 传输一次最多 63 × 4 MB（块 0 放状态记录），更大的文件自动分多次。每条命令先检查
 `SHELL_ID`、CAPS 与 ID；DDR 命令先看这一路校准成功。
 
 构建与测试（建模机，2026-11-24）：
@@ -1418,6 +1418,133 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 恢复 / 移除 / 最小脉宽通过；没有未约束的时钟与端口。42 组「异步（Timed Unsafe）」传输都是经同步器的准静态量，余量 90 ns 以上，
 与外壳单独编译时同一类。出了 `board/shell/output_files/sru_shell.sof`（**还没有上板**）。
 
+
+### 3.10 上板运行渲染核心（2026-11-27）
+
+一句话：把仿真用例的「寄存器操作 + A 路 DDR 预装内容 + 期望帧」导出成运行包，
+经 PCIe 在板卡上回放并逐位比对的主机流程做完了；导出、`sru core-ops`、模拟后端、
+驱动脚本和离线测试都通过，**这一套还没有在板卡上执行过**。
+
+新增 / 改动的文件：
+
+| 文件 | 内容 |
+|---|---|
+| `tools/board_run.py` | `export`：调用 `tools.rtl.cases_core` 的导出函数生成运行包；`run`：按顺序调主机工具并逐字节比较帧 |
+| `board/host/cap_sru.c` | 新命令 `sru core-ops FILE [--timeout SEC]`：回放 op 序列（写 / 读并比较 / 等完成 / 延时 / 打印统计），返回 0 / 4 / 其它 |
+| `board/host/bar_mock.c` | 核心窗口的渲染核心模型（`SRU_MOCK_CORE=render`）：LANES 返回 2、写 CTRL 后第 4 次读 STATUS 置 done、`SRU_MOCK_CORE_FRAME` 把帧抄进模拟 A 路 DDR、`core-hang` 注入不完成 |
+| `board/host/profiles/sru_shell.ini` | 加 `[core]` 段（渲染核心的 ID / CTRL / STATUS / CLK_HZ / LANES / FB_BASE） |
+| `tests/test_board_run.py` | 导出包结构、`core-ops` 写 / 读比较 / 等完成 / 超时、模拟后端端到端、单像素不一致、核心不完成，共 8 项 |
+| `docs/board.md`、`board/host/README.md`、`tools/README.md` | 本文、命令与上板清单 |
+
+#### 运行包格式
+
+`python -m tools.board_run export <用例名> <目录>`。目前导出 `core_teapot_l2`
+（必须，茶壶整帧，`LANES = 2`）与 `core_upper_n600_l2`（需要 `tmp/m41_shade.sru`）。
+导出直接调用 `tools/rtl/cases_core.py` 的 `_teapot_export` / `_upper_export`，不复制场景代码；
+`LANES` 从 op 流里读 `LANES` 的期望值，不是 2 就报错。
+
+| 文件 | 大小 / 内容 |
+|---|---|
+| `ops.bin` | 每条 24 字节小端：`op` / 字地址 / 写值 / 期望 / 掩码 / 参数（当前 0）。op 码与 `rtl/tb/top/tb_core.sv` 相同：0 写、1 读并按掩码比较（掩码 0 只读不比较）、2 等完成、3 延时（参数是 `clk_sru` 拍数）、4 导出（主机什么都不做）、5 打印统计 |
+| `regionNNN.bin` | A 路 DDR 的一个连续预装区域，每个 512 位字 64 字节小端；`manifest.json` 里给出字地址与字节地址 |
+| `regnames.txt` | 每行「字地址 名字」，从 `sru/board/coreregs.py` 生成；`core-ops` 打印寄存器名用，没有也能按地址打印 |
+| `expect_frame.bin` | 1 920 000 字节 = 30 000 个字 × 64 字节，按 A 路帧缓冲的字节序（第 0 个字的 bit 0 是第 0 个字节的最低位；每像素 `B, G, R, 0`，行优先），与 `sru ddr-read a` 读回的字节完全同序 |
+| `manifest.json` | 用例名、`lanes`、`fb_base_word` / `fb_base_byte`、帧几何与字节数、区域表、op 条数、git 提交与是否脏、金模型来源说明（op / 预装内容 / 期望帧各自的 `Stream.source`） |
+
+`core_teapot_l2` 的实测包（2026-11-27，建模机）：53 751 条 op、1 个区域
+（根面片表 128 字 @ 字地址 `0x1000` = 字节 `0x40000`）、`FB_BASE = 0x40_0000`
+（字节 `0x1000_0000`）、期望帧 1 920 000 字节。导出约 2.4 s（主要是茶壶整帧金模型）。
+`core_upper_n600_l2`（正式资产在时）实测：2 个区域（资产映像 468 781 字 / 30 001 984 字节
+@ 字地址 `0x1000`，根面片表 2 400 字 / 153 600 字节 @ 字地址 `0x104000`），导出约 29.4 s。
+
+测试实测（2026-11-27，建模机）：`tests/test_board_run.py` **8 passed，9.69 s**（含编译模拟后端）；
+`tests/test_board_host.py` + `tests/test_board_run.py` **24 passed，15.27 s**；
+全量 `python -m pytest -q` **824 passed、77 skipped、127.13 s**（预算 180 秒内）。
+模拟后端上 `core_teapot_l2` 与 `core_upper_n600_l2`（两个区域、约 30 MB）都跑过完整 `run`，
+得到 `FRAME: MATCH`；这只证明主机流程与字节序自洽（模拟核心画出的帧就是期望帧），不是板卡实测。
+
+#### 核心字地址与主机 DMA 字节地址的对应
+
+**结论：同一路 DDR 上，核心的 512 位字地址 W 就是主机 DMA 字节地址 W × 64；A、B 路各自独立计数，B 路在 DMA 地址里用 bit31 = 1 选路，没有额外偏移。** 依据（逐段读过代码）：
+
+1. `board/host/cap_sru.c` 的 `ddr_fpga_addr()`（第 208–211 行）把 `(chan << 31) | byte_addr` 交给 DMA；`sru ddr-write` / `ddr-read` 的地址参数就是**路内字节地址**。
+2. `rtl/src/shell/sru_shell_port.sv` 第 17–20 行规定 `addr[32] = 0` 进 `sru_dma_ddr`、`addr[31]` 选路、`addr[30:0]` 是路内字节地址；写方向第 420–429 行把整条突发原样交给桥，读方向第 489–493 行同理。
+3. `rtl/src/shell/sru_dma_ddr.sv` 第 9–10 行写明「字地址 = `addr[30:6]`，`addr[5]` 选低 / 高半」；写方向在第 203、215 行取 `in_addr[30:6]` 作为 `a_c_addr` / `b_c_addr` 的命令字地址，读方向在第 392、431 行用 `wrm_address[30:6]` 作为第一个 / 后续字地址。即桥按 64 字节一个字访问 DDR，没有字节内偏移进入核心口。
+4. `board/shell/sru_shell.sv` 第 366–374 / 382–390 行把核心的 `p_c_addr` 直接接到 `sru_ddr_chan` 的 P 口，再原样进 EMIF 的 `e_addr`（`sru_ddr_chan` 不做地址换算）；第 227 行的核心寄存器口是 `cbr_addr[11:2]`，即 BAR0 字节偏移 ÷ 4 得到 `csr_addr`。
+5. 核心寄存器 `FB_BASE` 是**字地址**：`rtl/src/top/sru_core.sv` 第 541 行只取 `csr_wdata[24:0]`，第 1074 行把它接到 `sru_frame_writer` 的 `cfg_base`；`rtl/src/tex/sru_frame_writer.sv` 第 49、145 行把它直接当行起始字地址。因此 `FB_BASE = 0x40_0000` 对应主机字节地址 `0x1000_0000`。
+
+运行脚本里所有 `sru ddr-write` / `ddr-read` 的地址都按 `word_addr * 64` 计算，`core-ops` 的 op 地址则按 `0x1000 + 字地址 * 4` 写 BAR0（`core_word_off()`）。
+
+#### 命令
+
+```bash
+# 1) 导出运行包（正式资产在 tmp/m41_shade.sru 时才能导出 core_upper_n600_l2）
+.venv/Scripts/python.exe -m tools.board_run export core_teapot_l2 tmp/board_run/core_teapot_l2
+.venv/Scripts/python.exe -m tools.board_run export core_upper_n600_l2 tmp/board_run/core_upper_n600_l2
+
+# 2) 先看要执行的命令（不访问设备）
+.venv/Scripts/python.exe -m tools.board_run run tmp/board_run/core_teapot_l2 --dry-run
+
+# 3) 真机回放
+.venv/Scripts/python.exe -m tools.board_run run tmp/board_run/core_teapot_l2 \
+    --host board/host/build/sru_host.exe --timeout 60
+
+# 4) 模拟后端端到端（不访问板卡；期望帧被当成核心画出的帧）
+.venv/Scripts/python.exe -m tools.board_run run tmp/board_run/core_teapot_l2 \
+    --mock --host board/host/build/sru_host_mock.exe --timeout 5
+
+# 5) 只测这一套
+.venv/Scripts/python.exe -m pytest tests/test_board_run.py -q
+```
+
+`run` 的顺序：`sru status`（两路 DDR 校准成功、核心 ID `0x5301` 且不在复位，否则停）
+→ 每个区域 `sru ddr-write a` → `sru core-ops` → `sru ddr-read a <FB 字节地址> 1920000`
+→ 与 `expect_frame.bin` 逐字节比较 → 存 `frame.png` / `diff.png` 到 `tmp/board_run/<用例>/`
+→ 打印 `frame_cycles`、各段拍数与按 150 MHz 折算的帧率。返回码：0 逐位一致、4 不一致
+（寄存器读回或帧）、其它为错误（3 状态 / 设备检查失败，6 等完成超时）。
+
+`--mock` 时给所有子进程设 `SRU_MOCK_CORE=render`，并让 `core-ops` 用
+`SRU_MOCK_CORE_FRAME=expect_frame.bin`；环境里已经设了 `SRU_MOCK_CORE_FRAME` 时不覆盖
+（测试用这个注入一帧坏数据）。模拟 DDR 默认落在 `tmp/board_run/<用例>_ddr.bin`；
+环境里已有 `SRU_MOCK_DDR` 时用它、不删除。
+
+#### 上板清单
+
+**以下步骤都还没有在板卡上执行过。** 由用户执行或确认；不要写配置 flash，只用
+`.sof` 易失加载。JTAG 的写法照硬件实验室 `docs/toolchain/build-and-program.md` 与
+`projects/07_dma/README.md`。
+
+| # | 步骤 | 预期看到 / 不对时先查什么 |
+|---|---|---|
+| 1 | 确认散热风扇对着散热器吹；给板卡上电（整机 PSU 打开） | 风扇转；Windows 在几分钟内枚举到 PCIe 设备 `1172:E003`。没枚举：先查卡是否上电、槽位、BIOS 的 Above 4G Decoding 与 Gen3 设置 |
+| 2 | 确认 JTAG 链：`jtagconfig` | `Microsoft Catapult (64) [USB-0]` 下读出 `02E060DD 10AX115`。读不到或 `Unable to read device chain`：按实验室做法整机 PSU 断电再上电（FT232H 会锁死，重启电脑不够） |
+| 3 | 加载比特流（约 9 分钟，5 MHz TCK）：`quartus_pgm -m jtag -o "p;board\shell\output_files\sru_shell.sof"` | `Configuration succeeded`。`.sof` 不在仓库里，在 FPGA 机的 `board/shell/output_files/`；不要用 `-Mock` 版工具，也不要写 flash |
+| 4 | 热重启，让 BIOS 重新分配 64 位 BAR：`shutdown /r /t 0` | 重启后设备仍在，BAR0 有地址。热重启不会丢 FPGA 的易失配置；不要断电 |
+| 5 | 检查驱动与设备：设备管理器里 `1172:E003` 状态正常，驱动 1.1.0.0；在仓库根目录运行 `board/host/build/sru_host.exe probe` 和 `sru status` | `SHELL_ID 0x53525501`、`CAPS 0x00000015`、两路 `cal ok 1`、`DDR PLL: locked`、`CORE: ... id 0x5301, PR freeze 0, reset 0`。ID 是 `0x5401` 说明加载的是测试核心比特流；`id 0x0000` / `reset 1` 先看 `CORE_CTRL` 与 PLL |
+| 6 | 释放核心复位：`sru_host.exe sru core-reset off` | `core released`。如果刚才 `status` 已显示 `reset 0`，这一步是幂等的。**重复跑同一个包之前先 `core-reset on` 再 `off`**：运行包的 prologue 期望 `STATUS = 0`，而上一帧的 done 位是粘滞的（核心只在启动时清它） |
+| 7 | 导出并核对运行包（建模机或 FPGA 机均可）：`python -m tools.board_run export core_teapot_l2 tmp/board_run/core_teapot_l2`，再 `--dry-run` 看命令 | `EXPORT ... lanes=2 ... frame_bytes=1920000`；dry-run 里的 `ddr-write` 地址是 `262144`、`ddr-read` 地址是 `268435456` |
+| 8 | 在板卡上回放：`python -m tools.board_run run tmp/board_run/core_teapot_l2 --host board/host/build/sru_host.exe --timeout 60` | 每个区域 `Wrote ... bytes`、`CORE_OPS ... mismatches=0`、`FRAME: MATCH (1920000 bytes identical)`，随后是 `CYCLES: frame=...` 与 `fps`。注意这是 M6.1 要对的茶壶画面（G-buffer 低 16 位按 RGB565 解，不是贴图颜色） |
+| 9 | 不一致时 | 先看 `core-ops` 的 `CORE_MISMATCH`（寄存器名、读值、期望）与 `STATUS` 的 8 个错误位；再看 `tmp/board_run/<用例>/diff.png` 的红色像素位置；温度超过 80 ℃ 先停。帧只错一小块时先怀疑 DDR 部分掩码 / 写后读顺序，整帧错位时先怀疑 `FB_BASE` 与字节地址换算 |
+
+**没做到 / 存疑：**
+
+- **没有上板。** 上面的清单一步都没执行过；`sru_host.exe` 的真机路径、DMA、BAR0 核心窗口、
+  核心的 `STATUS` 轮询都只在模拟后端上测过。模拟后端的统计值是固定数字，不是实测。
+- **`core-ops` 等完成是「轮询 `STATUS` 直到 busy = 0 且 done = 1」**，每次轮询间隔 1 ms，
+  `--timeout` 是每个 wait op 的墙钟上限；没有做超时后的中止（核心的 `CTRL` 没有 abort 位），
+  超时后只能等这一帧自己结束或复位核心。
+- **运行包只支持单帧、`LANES = 2` 的用例**；`core_two_frames`、1 路 / 4 路用例不能导出。
+  `core_upper_n600_l2` 的资产映像约 30 MB，运行包的 `regionNNN.bin` 会比较大（未在板上验证
+  分多次 DMA 的耗时）。
+- **期望帧来自 `tools/rtl/cases_core.py` 的金模型**（茶壶：`fill` + `stitch_prepared` +
+  `render_prepared` + `shade.shade`；胸像：`frame_e2e_upper` 的 `fb` 流），不是查看器截图；
+  茶壶的颜色是 u8 / v8 被当 RGB565 的花纹，这是 M6.1 的验收画面，不是最终外观。
+- **模拟后端的「核心画出的帧」就是运行包里的期望帧**，所以模拟端到端只证明主机流程与字节序
+  自洽，不证明 RTL / 板卡真的画对；真机的逐位一致仍要靠这次上板回答。
+- **`sru core-ops` 的 op 记录按主机小端直接 `fread`**，运行包只在 Windows x86 主机上生成；
+  换大端主机要改成逐字段解析。
+- **PNG 只是回读帧与差异图**，没有做颜色校正 / 缩放；`diff.png` 把相同像素压暗 4 倍、不同
+  像素标红，方便找第一处差异。
 
 ## 4. 已知问题与待办
 - **帧率数字只含填充；读出段已解决（2026-11-25 更新）。** [hardware-budget](hardware-budget.md) 2.1 节的

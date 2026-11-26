@@ -47,4 +47,5 @@ python tools/evaluate_bake.py --shots upper
 | `export_motion_clip.py` | 片段导出给查看器 |
 | `inventory_vrm.py` | VRM 清点 |
 | `rtl_sim.py` | RTL 仿真入口：导出向量 → vlog 编译 → vsim 仿真 → 逐位比较（Questa 串行） |
+| `board_run.py` | 上板运行包：`export` 把核心仿真用例打包，`run` 经主机工具回放并逐位比较帧（见 docs/board.md 3.10） |
 | `cage/` | 从 VRM 重建控制笼（`build.py` 主入口，`rd.py` / `components.py` / `alloc.py` / `audit.py`） |
