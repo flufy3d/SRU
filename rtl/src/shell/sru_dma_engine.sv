@@ -11,8 +11,10 @@
 //   1. dma_dir → sru_dma_dir；
 //   2. dma_txs_writer → sru_dma_txs_writer；
 //   3. import dma_pkg::* → import sru_dma_pkg::*；
-//   4. 加这段来源说明（原文英文注释原样保留）。
-// 逻辑一个没改；SRU 外壳里由 sru_shell_port.sv 例化。
+//   4. 加这段来源说明（原文英文注释原样保留）；
+//   5. 2026-11-26（SRU 侧改，时序）：S_ISSUE 里的 off + dsz、两处比较提前到 S_PREP2
+//      寄存（off_nx / last_desc / more_pass），行为不变。
+// 除第 5 条外逻辑没改；SRU 外壳里由 sru_shell_port.sv 例化。
 // --------------------------------------------------------------------------
 // dma_engine — descriptor engine of 07_dma (replaces the Intel example
 // descriptor controller; the hard IP runs with internal_controller_hwtcl = 0)
@@ -120,6 +122,11 @@ module sru_dma_dir #(
 
     logic [63:0] fpga_base;
     logic [31:0] length, off, dsz;
+    // S_PREP2 先算好、S_ISSUE 再用（时序：dsz → 加法 → 比较 → off 清零原来在一拍里，
+    // 整片编译 −0.066 ns，docs/board.md 3.9 节）。off、dsz、length、pass、loops 在
+    // S_PREP2 到 S_ISSUE 之间不变，所以行为与原文相同。
+    logic [31:0] off_nx;
+    logic        last_desc, more_pass;
     logic [63:0] host_a, fpga_a;   // descriptor addresses (pipeline stage)
     logic [5:0]  chunk0;
     logic [4:0]  shift;
@@ -218,6 +225,9 @@ module sru_dma_dir #(
             state  <= S_PREP2;
         end
         S_PREP2: begin
+            off_nx    <= off + dsz;
+            last_desc <= (off + dsz >= length);
+            more_pass <= (pass + 16'd1 < loops);
             if (!IS_WRITE)        // read DMA: host -> FPGA
                 desc_data <= {6'd0, 1'b0, desc_issued[6:0], 18'(dsz >> 2), fpga_a, host_a};
             else                  // write DMA: FPGA -> host
@@ -230,8 +240,8 @@ module sru_dma_dir #(
                 cool        <= 2'd3;
                 if (desc_issued == 32'd0)
                     t_first <= now;
-                if (off + dsz >= length) begin
-                    if (pass + 16'd1 < loops) begin
+                if (last_desc) begin
+                    if (more_pass) begin
                         pass  <= pass + 16'd1;
                         off   <= 32'd0;
                         state <= S_LOOK;
@@ -240,7 +250,7 @@ module sru_dma_dir #(
                         state <= S_WAIT;
                     end
                 end else begin
-                    off   <= off + dsz;
+                    off   <= off_nx;
                     state <= S_LOOK;
                 end
             end
