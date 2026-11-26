@@ -14,8 +14,13 @@
  *
  * 环境变量：
  *   SRU_MOCK_DDR=path        模拟 DDR 的落盘文件（默认为 tmp/sru_mock_ddr.bin）
+ *   SRU_MOCK_CORE=render     核心窗口模拟 2 路渲染核心 sru_core（缺省是测试核心
+ *                            sru_core_test）；设了 SRU_MOCK_CORE_FRAME 也自动切换
+ *   SRU_MOCK_CORE_FRAME=path 渲染核心启动时把该文件（1 920 000 字节）当作画好的帧
+ *                            写进模拟 A 路 DDR 的 FB_BASE 处（字地址取自寄存器 0x1054）
  *   SRU_MOCK_INJECT=coretest-error   让下一次 coretest 报 1 个数据错误
  *   SRU_MOCK_INJECT=coretest-hang    让 coretest 一直忙（测超时与中止）
+ *   SRU_MOCK_INJECT=core-hang        让渲染核心一直忙（测 core-ops 的超时）
  *   SRU_MOCK_INJECT=d2h-corrupt      让 D2H 读回的第一个字节取反（测校验失败）
  *
  * 编译：build.ps1 -Mock 或 make MOCK=1。
@@ -584,10 +589,123 @@ static void core_run_test(void)
     g_core_status |= 0x02u;
 }
 
+/* ------------------------------------------------- render core (sru_core) */
+
+/*
+ * 核心窗口的第二种模型：`SRU_MOCK_CORE=render`（或给了 SRU_MOCK_CORE_FRAME）
+ * 时按 `sru/board/coreregs.py` 的渲染核心寄存器表响应。写入的 RW 寄存器原样保存，
+ * 只读寄存器给出固定值：LANES = 2，统计值是一帧茶壶的近似数字（不是实测）。
+ * 写 CTRL[0] 启动后，第 4 次读 STATUS 置 done；`SRU_MOCK_INJECT=core-hang` 时
+ * 永远忙。启动时若给了帧文件，把它抄进模拟 A 路 DDR 的 FB_BASE 字地址处。
+ */
+static uint32_t g_render_status;
+static uint32_t g_render_polls;
+static int      g_render_started;
+static int      g_render_hang;
+
+static int mock_core_render(void)
+{
+    const char *m = getenv("SRU_MOCK_CORE");
+    if (m && *m)
+        return !strcmp(m, "render");
+    const char *f = getenv("SRU_MOCK_CORE_FRAME");
+    return f && *f;
+}
+
+static void render_core_load_frame(void)
+{
+    const char *path = getenv("SRU_MOCK_CORE_FRAME");
+    if (!path || !*path)
+        return;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "bar_mock: cannot open SRU_MOCK_CORE_FRAME %s\n", path);
+        return;
+    }
+    uint32_t fb = g_reg[(0x1000u + 0x054u) / 4] & 0x01FFFFFFu;
+    uint8_t word[MOCK_DDR_WORD];
+    uint32_t i = 0;
+    while (i < 30000u && fread(word, 1, sizeof(word), f) == sizeof(word)) {
+        ddr_write_bytes(0, ((uint64_t)fb + i) * MOCK_DDR_WORD, word, sizeof(word));
+        i++;
+    }
+    if (i != 30000u)
+        fprintf(stderr, "bar_mock: %s has %u frame words, expected 30000\n", path, i);
+    fclose(f);
+}
+
+static void render_core_start(void)
+{
+    g_render_status = 0x01u;              /* busy */
+    g_render_polls = 0;
+    g_render_started = 1;
+    const char *inj = getenv("SRU_MOCK_INJECT");
+    g_render_hang = inj && !strcmp(inj, "core-hang");
+    render_core_load_frame();
+}
+
+static uint32_t render_core_status(void)
+{
+    if (g_render_started && (g_render_status & 0x01u) && !g_render_hang) {
+        g_render_polls++;
+        if (g_render_polls >= 4u)
+            g_render_status = 0x02u;      /* done */
+    }
+    return g_render_status;
+}
+
+static uint32_t render_core_read(uint32_t off)
+{
+    switch (off) {
+    case 0x000: return 0x00015301u;
+    case 0x004: return 0;                  /* CTRL 只写 */
+    case 0x008: return render_core_status();
+    case 0x00C: return MOCK_CORE_CLK_HZ;
+    case 0x010: return 2u;                 /* LANES */
+    case 0x100: return 243204u;            /* CLEAR_CYCLES */
+    case 0x104: return 575575u;            /* RENDER_CYCLES */
+    case 0x108: return 510690u;            /* SHADE_CYCLES */
+    case 0x10C: return 1329469u;           /* FRAME_CYCLES */
+    case 0x110: return 8720u;              /* STAT_QUADS */
+    case 0x118: return 840u;               /* STAT_SEAM_QUADS */
+    case 0x140: case 0x144: return 4360u;  /* lane 0 / 1 四边形 */
+    case 0x150: return 65634u;
+    case 0x154: return 65633u;
+    case 0x160: return 128u;               /* A_RD_CMDS */
+    case 0x164: return 30000u;             /* A_WR_CMDS */
+    case 0x168: return 60003u;             /* B_RD_CMDS */
+    case 0x16C: return 131267u;            /* B_WR_CMDS */
+    default:
+        if (off >= 0x100u && off < 0x170u)
+            return 0;                      /* 其余只读统计 */
+        return g_reg[(0x1000u + off) / 4];
+    }
+}
+
+static void render_core_write(uint32_t off, uint32_t v)
+{
+    if (g_core_reset)
+        return;
+    if (off == 0x004u) {
+        if (v & 0x02u) {                   /* 清粘滞错误（空闲时软复位） */
+            g_render_status = 0;
+            g_render_started = 0;
+        }
+        if (v & 0x01u)
+            render_core_start();
+        return;
+    }
+    if (off >= 0x100u && off < 0x170u)
+        return;                            /* 只读统计忽略写入 */
+    g_reg[(0x1000u + off) / 4] = v;
+}
+
 static uint32_t core_read(uint32_t off)
 {
     if (g_core_reset)
         return 0;
+    if (mock_core_render())
+        return render_core_read(off);
     switch (off) {
     case 0x000: return 0x00015401u;
     case 0x00C: return g_core_status;
@@ -604,6 +722,10 @@ static void core_write(uint32_t off, uint32_t v)
 {
     if (g_core_reset)
         return;
+    if (mock_core_render()) {
+        render_core_write(off, v);
+        return;
+    }
     if (off == 0x004) {
         if (v & 0x02u) {
             g_core_status = 0x08u;
@@ -716,7 +838,8 @@ int bar_read32(bar_t *b, uint32_t off, uint32_t *value)
         *value = 0x00011D1Du;               /* A/B 都校准成功，PLL 锁定 */
         return 0;
     case 0x304:
-        *value = (g_core_reset ? 0u : 0x5401u) | ((g_core_reset ? 1u : 0u) << 17) | (1u << 18);
+        *value = (g_core_reset ? 0u : (mock_core_render() ? 0x5301u : 0x5401u)) |
+                 ((g_core_reset ? 1u : 0u) << 17) | (1u << 18);
         return 0;
     case 0x308:
         *value = g_core_reset ? 1u : 0u;
@@ -742,6 +865,10 @@ int bar_write32(bar_t *b, uint32_t off, uint32_t value)
         return 0;
     case 0x308:
         g_core_reset = (int)(value & 1u);
+        if (g_core_reset) {
+            g_render_status = 0;           /* 复位清掉 done / busy */
+            g_render_started = 0;
+        }
         g_reg[0x308 / 4] = value;
         return 0;
     case 0x2004:

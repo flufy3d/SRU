@@ -13,7 +13,14 @@
  *   sru ddr-verify a|b BYTE_ADDR FILE
  *   sru coretest rw|be|lat|frame [--ch a|b] [--addr W] [--count N] [--seed S]
  *                                 [--gap G] [--timeout SEC]
+ *   sru core-ops FILE [--timeout SEC]
  *   sru frame-check BYTE_ADDR SEED [--save FILE]
+ *
+ * `core-ops` 回放 `tools/board_run.py export` 生成的 op 序列。每条记录 24 字节小端：
+ * op / 字地址 / 写值 / 期望 / 掩码 / 参数，op 码与 `rtl/tb/top/tb_core.sv` 相同
+ * （0 写、1 读并比较、2 等完成、3 延时、4 导出、5 打印统计）。地址是 BAR0 核心窗口
+ * （`sru.core_window`）内的字地址，字节偏移 = 字地址 * 4。同目录的 `regnames.txt`
+ * （字地址 + 名字）用来打印寄存器名；没有这个文件时按字地址打印。
  *
  * DMA 看到的 FPGA 地址：addr[32] = 1 是图案窗口；addr[32] = 0 是 DDR，
  * addr[31] 选路（0 = A，1 = B），addr[30:0] 是路内字节地址。
@@ -33,6 +40,22 @@
 #define CORE_ST_ERROR    0x00000004u
 #define CORE_ST_ABORTED  0x00000008u
 #define CORE_ST_FRAME    0x00000010u
+
+/* 渲染核心 CTRL / STATUS 的位（sru/board/coreregs.py）。 */
+#define RENDER_CTRL_START  0x00000001u
+#define RENDER_CTRL_CLEAR  0x00000002u
+#define RENDER_ST_BUSY     0x00000001u
+#define RENDER_ST_DONE     0x00000002u
+
+/* op 码与 tb_core.sv 相同。 */
+#define OP_WRITE 0u
+#define OP_READ  1u
+#define OP_WAIT  2u
+#define OP_DELAY 3u
+#define OP_DUMP  4u
+#define OP_PRINT 5u
+#define OP_RECORD_U32 6u
+#define OP_MAX_RECORDS (1u << 20)
 
 #define DDR_ST_CAL_OK    0x01u
 #define DDR_ST_CAL_FAIL  0x02u
@@ -55,6 +78,22 @@ static uint32_t core_rd(const char *key)
 static void core_wr(const char *key, uint32_t v)
 {
     wr(core_off(key), v);
+}
+
+/* 核心窗口的字地址（csr_addr）→ BAR0 字节偏移。 */
+static uint32_t core_word_off(uint32_t word)
+{
+    return reg("sru.core_window") + word * 4u;
+}
+
+static uint32_t core_rd_word(uint32_t word)
+{
+    return rd(core_word_off(word));
+}
+
+static void core_wr_word(uint32_t word, uint32_t v)
+{
+    wr(core_word_off(word), v);
 }
 
 static int parse_chan(const char *s, int *chan)
@@ -847,6 +886,260 @@ static int cmd_coretest(int argc, char **argv)
     return 0;
 }
 
+/* -------------------------------------------------------------- core ops */
+
+/* `regnames.txt`：每行“字地址 名字”，由 tools/board_run.py export 写出。 */
+static char g_core_name[1024][40];
+
+static void core_names_load(const char *ops_path)
+{
+    char dir[900], path[1024];
+    snprintf(dir, sizeof(dir), "%s", ops_path);
+    char *s1 = strrchr(dir, '/');
+    char *s2 = strrchr(dir, '\\');
+    char *slash = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+    if (slash)
+        slash[1] = '\0';
+    else
+        dir[0] = '\0';
+    snprintf(path, sizeof(path), "%sregnames.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;                       /* 名字可选，没有就按字地址打印 */
+    int addr;
+    char name[40];
+    while (fscanf(f, "%i %39s", &addr, name) == 2) {
+        if (addr >= 0 && addr < 1024)
+            snprintf(g_core_name[addr], sizeof(g_core_name[addr]), "%s", name);
+    }
+    fclose(f);
+}
+
+static const char *core_reg_name(uint32_t word)
+{
+    return g_core_name[word & 1023u][0] ? g_core_name[word & 1023u] : NULL;
+}
+
+/* 轮询 STATUS：busy 落下且 done = 1 才算完成；max_polls = 0 时不限次数，
+ * 只受墙钟 timeout_s 限制（与测试平台的 op=2 对应）。 */
+static int core_wait_done(uint32_t max_polls, double timeout_s)
+{
+    double t0 = plat_now();
+    uint64_t polls = 0;
+    for (;;) {
+        uint32_t st = core_rd("core.status");
+        if (!(st & RENDER_ST_BUSY) && (st & RENDER_ST_DONE))
+            return 0;
+        if (max_polls && polls >= max_polls) {
+            fprintf(stderr, "sru core-ops: wait poll limit %u reached (STATUS 0x%08X).\n",
+                    (unsigned)max_polls, (unsigned)st);
+            return -1;
+        }
+        if (plat_now() - t0 >= timeout_s) {
+            fprintf(stderr, "sru core-ops: timeout after %.1f s waiting for DONE "
+                            "(STATUS 0x%08X).\n", timeout_s, (unsigned)st);
+            return -1;
+        }
+        polls++;
+        plat_sleep_ms(1);
+    }
+}
+
+static void core_delay_cycles(uint32_t cycles, uint32_t clk)
+{
+    if (!cycles)
+        return;
+    if (!clk)
+        clk = 150000000u;
+    double sec = (double)cycles / (double)clk;
+    if (sec >= 0.002) {
+        plat_sleep_ms((unsigned)(sec * 1000.0 + 0.5));
+        return;
+    }
+    /* 短延时用忙等，避免 1 ms 的睡眠粒度把时序拉长。 */
+    double t0 = plat_now();
+    while (plat_now() - t0 < sec) {
+    }
+}
+
+static int cmd_core_ops(int argc, char **argv)
+{
+    const char *path = NULL;
+    double timeout = 60.0;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--timeout") && i + 1 < argc) {
+            char *end = NULL;
+            timeout = strtod(argv[++i], &end);
+            if (end == argv[i] || *end || !(timeout > 0.0)) {
+                fprintf(stderr, "sru core-ops: bad --timeout value.\n");
+                return 2;
+            }
+        } else if (!path && argv[i][0] != '-') {
+            path = argv[i];
+        } else {
+            fprintf(stderr, "usage: sru_host sru core-ops FILE [--timeout SEC]\n");
+            return 2;
+        }
+    }
+    if (!path) {
+        fprintf(stderr, "usage: sru_host sru core-ops FILE [--timeout SEC]\n");
+        return 2;
+    }
+    if (require_sru(CAP_DDR4, "sru core-ops") != 0 ||
+        need_cap(CAP_PR, "sru core-ops") != 0)
+        return 3;
+    for (int ch = 0; ch < 2; ch++) {
+        if (ddr_calibrated(ch, "sru core-ops") != 0)
+            return 3;
+    }
+
+    uint32_t want_id = reg("core.id_value");
+    uint32_t cs = rd(reg("sru.core_status"));
+    if ((cs & 0xFFFFu) != (want_id & 0xFFFFu) || (cs & (1u << 17))) {
+        fprintf(stderr, "sru core-ops: core not ready: CORE_STATUS 0x%08X (id 0x%04X, "
+                        "expected 0x%04X; reset %u). Run 'sru core-reset off' first.\n",
+                (unsigned)cs, (unsigned)(cs & 0xFFFFu), (unsigned)(want_id & 0xFFFFu),
+                (unsigned)((cs >> 17) & 1u));
+        return 3;
+    }
+    uint32_t id = core_rd("core.id");
+    if (id != want_id) {
+        fprintf(stderr, "sru core-ops: core window ID reads 0x%08X, expected 0x%08X.\n",
+                (unsigned)id, (unsigned)want_id);
+        return 3;
+    }
+    uint32_t clk = core_rd("core.clk_hz");
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        return 2;
+    }
+    core_names_load(path);
+
+    uint32_t sh[1024];
+    uint8_t seen[1024];
+    uint32_t seq[1024];
+    memset(sh, 0, sizeof(sh));
+    memset(seen, 0, sizeof(seen));
+    unsigned nseq = 0;
+    uint64_t ops = 0;
+    unsigned reads = 0, mismatches = 0, waits = 0, dumps = 0, prints = 0, delays = 0;
+    int rc = 0;
+
+    for (;;) {
+        uint32_t rec[OP_RECORD_U32];
+        size_t n = fread(rec, sizeof(uint32_t), OP_RECORD_U32, f);
+        if (n == 0)
+            break;
+        if (n != OP_RECORD_U32) {
+            fprintf(stderr, "sru core-ops: short record at op %llu (%zu words).\n",
+                    (unsigned long long)ops, n);
+            rc = 2;
+            break;
+        }
+        ops++;
+        if (ops > OP_MAX_RECORDS) {
+            fprintf(stderr, "sru core-ops: more than %u records.\n",
+                    (unsigned)OP_MAX_RECORDS);
+            rc = 2;
+            break;
+        }
+        uint32_t op = rec[0], addr = rec[1], wdata = rec[2];
+        uint32_t exp = rec[3], mask = rec[4];
+        if (addr >= 1024) {
+            fprintf(stderr, "sru core-ops: word address 0x%X is outside 0..1023.\n",
+                    (unsigned)addr);
+            rc = 2;
+            break;
+        }
+        switch (op) {
+        case OP_WRITE:
+            core_wr_word(addr, wdata);
+            break;
+        case OP_READ: {
+            reads++;
+            uint32_t got = core_rd_word(addr);
+            sh[addr] = got;
+            if (mask == 0) {
+                if (!seen[addr]) {
+                    seen[addr] = 1;
+                    seq[nseq++] = addr;
+                }
+            } else if ((got & mask) != (exp & mask)) {
+                mismatches++;
+                if (mismatches <= 64) {
+                    const char *name = core_reg_name(addr);
+                    if (name)
+                        printf("CORE_MISMATCH addr=0x%03X name=%s got=0x%08X "
+                               "exp=0x%08X mask=0x%08X\n", (unsigned)addr, name,
+                               (unsigned)got, (unsigned)exp, (unsigned)mask);
+                    else
+                        printf("CORE_MISMATCH addr=0x%03X got=0x%08X exp=0x%08X "
+                               "mask=0x%08X\n", (unsigned)addr, (unsigned)got,
+                               (unsigned)exp, (unsigned)mask);
+                }
+            }
+            break;
+        }
+        case OP_WAIT:
+            waits++;
+            if (core_wait_done(wdata, timeout) != 0) {
+                rc = 6;
+                goto done;
+            }
+            break;
+        case OP_DELAY:
+            delays++;
+            core_delay_cycles(wdata, clk);
+            break;
+        case OP_DUMP:
+            /* 帧缓冲由主机用 `sru ddr-read` 读回，这里什么都不做。 */
+            dumps++;
+            break;
+        case OP_PRINT:
+            printf("CORE_STAT");
+            for (unsigned i = 0; i < nseq; i++) {
+                uint32_t a = seq[i];
+                const char *name = core_reg_name(a);
+                if (name)
+                    printf(" %s=%u", name, (unsigned)sh[a]);
+                else
+                    printf(" 0x%03X=%u", (unsigned)a, (unsigned)sh[a]);
+            }
+            printf(" frame=%u\n", prints);
+            prints++;
+            break;
+        default:
+            fprintf(stderr, "sru core-ops: unknown op %u at record %llu.\n",
+                    (unsigned)op, (unsigned long long)(ops - 1));
+            rc = 2;
+            break;
+        }
+        if (rc != 0)
+            break;
+    }
+done:
+    fclose(f);
+    if (rc == 0 && ops == 0) {
+        fprintf(stderr, "sru core-ops: %s is empty.\n", path);
+        rc = 2;
+    }
+    if (rc != 0)
+        return rc;
+
+    printf("CORE_OPS ops=%llu reads=%u mismatches=%u waits=%u delays=%u dumps=%u\n",
+           (unsigned long long)ops, reads, mismatches, waits, delays, dumps);
+    if (mismatches) {
+        if (mismatches > 64)
+            fprintf(stderr, "sru core-ops: %u mismatches (first 64 printed).\n", mismatches);
+        else
+            fprintf(stderr, "sru core-ops: %u register read(s) differ.\n", mismatches);
+        return 4;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------ frame check */
 
 static uint8_t *expected_frame(uint32_t w, uint32_t h, uint32_t seed)
@@ -994,6 +1287,7 @@ static void sru_usage(void)
            "  --seed S       pattern seed (default 0)\n"
            "  --gap G        read gap in cycles, test lat only (0 = continuous)\n"
            "  --timeout SEC  poll timeout (default 10)\n"
+           "sru core-ops FILE [--timeout SEC]       replay a render-core op sequence\n"
            "sru frame-check BYTE_ADDR SEED [--save FILE]   compare a 800x600 frame\n");
 }
 
@@ -1018,6 +1312,8 @@ int cmd_sru(int argc, char **argv)
         return cmd_ddr_verify(argc - 1, argv + 1);
     if (!strcmp(sub, "coretest"))
         return cmd_coretest(argc - 1, argv + 1);
+    if (!strcmp(sub, "core-ops"))
+        return cmd_core_ops(argc - 1, argv + 1);
     if (!strcmp(sub, "frame-check"))
         return cmd_frame_check(argc - 1, argv + 1);
     sru_usage();
