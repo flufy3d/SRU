@@ -315,6 +315,16 @@ module sru_shade (
         end
     end
 
+    // 半球光的 sky - ground 只取决于帧配置，提前一拍算好存寄存器（每拍刷新，配置在
+    // 帧开始前写好、帧内不变，所以与原来逐位相同）。原来减法与乘法在同一拍，
+    // 2 路 sru_core 布局里 cfg_hemi_* → 加法 → DSP 是 −0.456 ns（docs/board.md 3.9 节）。
+    logic signed [21:0] sg_diff [0:2];
+    always_ff @(posedge clk) begin
+        for (int c = 0; c < 3; c++) begin
+            sg_diff[c] <= $signed({1'b0, sky[c]}) + (-$signed({1'b0, gnd[c]}));
+        end
+    end
+
     // ---------------- 输入组合：G-buffer 解包 ----------------
     wire logic [15:0] w_depth16 = s_word[63:48];
     wire logic [13:0] w_patch   = s_word[29:16];
@@ -725,8 +735,7 @@ module sru_shade (
                 end
             end
             for (int c = 0; c < 3; c++) begin
-                ph8[c] <= ($signed({1'b0, sky[c]}) + (-$signed({1'b0, gnd[c]})))
-                          * $signed({1'b0, w_ht});
+                ph8[c] <= sg_diff[c] * $signed({1'b0, w_ht});
             end
             tt4  <= w_t7;
             ptp4 <= 17'(w_t7) * 17'(w_t7);
