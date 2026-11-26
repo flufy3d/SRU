@@ -658,7 +658,8 @@ module sru_core #(
 
                 // 清空：先等几拍让 zbuf_busy 起来（清空一帧要几十万拍），再等它落下。
                 S_CLEAR: begin
-                    if (clr_wait != 32'd3) begin
+                    // 等 5 拍再看 zbuf_busy：start_clear 在 sru_gbuf_lanes 里还要过一级寄存器副本。
+                    if (clr_wait != 32'd5) begin
                         clr_wait <= clr_wait + 32'd1;
                     end else if (!zbuf_busy) begin
                         clear_cycles_r <= cyc - cyc_clear_t0;
@@ -777,6 +778,24 @@ module sru_core #(
         .m_dat_last  (arb_m_last)
     );
 
+    // 读数据寄存片（两项 skid）：sru_rd_adapt 的 rd_dat_ready（也就是送给外壳的 a_r_ready）
+    // 只来自寄存器。原来「各路颜色装载的 FIFO 计数（M20K 输出）→ 两级读仲裁的 ready →
+    // sru_rd_adapt → a_r_ready → 外壳 A 路读返回 FIFO 的弹出」是一条组合链，整片编译里
+    // −0.683 ns、600 多个终点（docs/board.md 3.9 节）。数据按顺序多走一拍，内容不变。
+    logic         rs_dat_valid, rs_dat_ready;
+    logic [511:0] rs_dat_data;
+    logic         rs_dat_last;
+    sru_stream_reg #(.W(513)) u_rd_skid (
+        .clk     (clk_sru),
+        .rst     (pipe_rst_rdar),
+        .s_valid (rs_dat_valid),
+        .s_ready (rs_dat_ready),
+        .s_data  ({rs_dat_last, rs_dat_data}),
+        .m_valid (arb_dat_valid),
+        .m_ready (arb_dat_ready),
+        .m_data  ({arb_m_last, arb_m_data})
+    );
+
     sru_rd_adapt #(.OUTSTANDING(32)) u_rd_adapt (
         .clk          (clk_sru),
         .rst          (pipe_rst_rdad),
@@ -784,10 +803,10 @@ module sru_core #(
         .rd_cmd_ready (arb_cmd_ready),
         .rd_cmd_addr  (arb_cmd_addr),
         .rd_cmd_len   (arb_cmd_len),
-        .rd_dat_valid (arb_dat_valid),
-        .rd_dat_ready (arb_dat_ready),
-        .rd_dat_data  (arb_m_data),
-        .rd_dat_last  (arb_m_last),
+        .rd_dat_valid (rs_dat_valid),
+        .rd_dat_ready (rs_dat_ready),
+        .rd_dat_data  (rs_dat_data),
+        .rd_dat_last  (rs_dat_last),
         .c_valid      (ad_c_valid),
         .c_ready      (ad_c_ready),
         .c_addr       (ad_c_addr),

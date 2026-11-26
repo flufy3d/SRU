@@ -42,6 +42,53 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_pkg.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_frame_writer.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/shell/sru_wr_adapt.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/top/sru_core_test.sv
+# 渲染核心 sru_core（LANES = 2，已定事项第 51 条）及其子模块；文件表与 tools/rtl/cases_core.py 的 _SOURCES 相同。
+# 缺省编进渲染核心；要编测试核心时加 set_global_assignment -name VERILOG_MACRO "SRU_TEST_CORE=1"。
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_recip.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_project.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_k_select.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_bezier_split.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_patch_split.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_bs2bz.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_stream_reg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_patch_setup.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_fd_dicer.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_dice_front.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_vertex_q16.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_block_float.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_rsqrt.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_normalize_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_normal_tan.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_normalize_q14.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_gbuf_pack.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_quad_assemble.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_quad_raster.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/common/sru_div_floor.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_quad_interp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_zbuf.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_zbuf_split.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_ddr_arb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_hiz.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_lane_map.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_tex_loader.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_tex_sample.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_disp_select.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_displace.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_vertex_disp.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/stitch/sru_owner_buf.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_frag_color.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/tex/sru_rd_arb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/dice/sru_quad_front.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/fill/sru_fill_lane.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/stitch/sru_edge_capture.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/stitch/sru_stitch_dir.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/stitch/sru_stitch_pair.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/stitch/sru_stitch.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/top/sru_gbuf_lanes.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/shell/sru_rd_adapt.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/shade/sru_shade.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/top/sru_patch_feed.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../../rtl/src/top/sru_core.sv
 
 # --------------------------------------------------------------------------
 # Configuration scheme (matches the on-board 1 Gb QSPI flash, ASx4)

@@ -202,8 +202,13 @@ module sru_shell (
     end
     wire [31:0] cbr_rdata = cbr_rgate ? 32'd0 : core_csr_rdata;
 
-    // PR 分区 pr_partition。基础版本的实体是 sru_core_test；实现版本在各自的 .qsf 里重新绑定。
+    // 核心：缺省是渲染核心 sru_core（2 路，已定事项第 51 条）；定义 SRU_TEST_CORE 时编测试核心。
+    // 两者端口相同（docs/board.md 第 2 节）。2 路核心要约 2 450 个 RAM 块，PR 区圈不下，整片平铺编译（3.9 节）。
+`ifdef SRU_TEST_CORE
     sru_core_test u_core (
+`else
+    sru_core #(.LANES(2)) u_core (
+`endif
         .clk_sru    (clk_sru),
         .rst_sru    (rst_sru),
         .csr_addr   (cbr_addr[11:2]),

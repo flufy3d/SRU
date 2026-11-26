@@ -220,6 +220,20 @@ module sru_gbuf_lanes
     output logic                    err_stitch       // sru_stitch 的四个错误标志汇总
 );
 
+    // start_clear 扇出：每组接收者一份寄存器副本（`(* preserve *)`，防止 Quartus 并回一个）。
+    // 原来外壳整片编译里 sru_core 的 start_clear 直接扇到前端、Hi-Z、缝合、各路与本文件的
+    // 计数器，走线两段各约 3 ns（docs/board.md 3.9 节）。各组同时晚一拍，彼此对齐。
+    (* preserve *) logic             sc_front, sc_hiz, sc_stitch, sc_top;
+    (* preserve *) logic [LANES-1:0] sc_lane;
+    always_ff @(posedge clk) begin
+        sc_front  <= start_clear;
+        sc_hiz    <= start_clear;
+        sc_stitch <= start_clear;
+        sc_top    <= start_clear;
+        sc_lane   <= {LANES{start_clear}};
+    end
+
+
     localparam int DW    = 28;                       // z-buffer 深度位宽
     localparam int S     = (LANES == 1) ? 0 : (LANES / 2);   // sru_lane_map 的 S
     localparam int LAW   = sru_pkg::lane_law(W, H, TLOG, LANES);
@@ -458,7 +472,7 @@ module sru_gbuf_lanes
         .cfg_tex_base    (cfg_tex_base),
         .cfg_dir_words   (cfg_dir_words),
         .cfg_bnd_base    (cfg_bnd_base),
-        .frame_start     (start_clear),
+        .frame_start     (sc_front),
         .rd_cmd_valid    (fr_rd_cmd_valid),
         .rd_cmd_ready    (fr_rd_cmd_ready),
         .rd_cmd_addr     (fr_rd_cmd_addr),
@@ -551,7 +565,7 @@ module sru_gbuf_lanes
     // culled = 1，缝合单元不等顶点就处理它，所以连续被剔除的面片再多也不会把队列堵死。
     // 队列里最多是「前端入口寄存器里的 1 个 + 拆分单元里的 1 个 + 等缝合单元收的」，4 项够。
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             rq_wp   <= '0;
             rq_ep   <= '0;
             rq_rp   <= '0;
@@ -584,7 +598,7 @@ module sru_gbuf_lanes
     logic [5:0] flush_quiet_q;
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             flush_recv    <= 1'b0;
             flush_sent    <= 1'b0;
             flush_pulse   <= 1'b0;
@@ -605,7 +619,7 @@ module sru_gbuf_lanes
     end
 
     assign st_flush       = cfg_stitch_en && flush_pulse;
-    assign st_frame_start = cfg_stitch_en && start_clear;
+    assign st_frame_start = cfg_stitch_en && sc_stitch;
 
     sru_stitch #(.SLOTS(SLOTS), .PIQ(PIQ)) u_stitch (
         .clk         (clk),
@@ -738,7 +752,7 @@ module sru_gbuf_lanes
     wire logic           hz_in_fire  = hz_s_valid && hz_in_ready;
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             hz_in_valid <= 1'b0;
         end else if (hz_in_fire) begin
             hz_in_valid <= 1'b1;
@@ -818,7 +832,7 @@ module sru_gbuf_lanes
         .clk         (clk),
         .rst         (rst),
         .cfg_en      (cfg_hiz_en),
-        .start_clear (start_clear),
+        .start_clear (sc_hiz),
         .busy        (hz_busy),
         .upd_idle    (hz_upd_idle),
         .upd_valid   (upd_valid),
@@ -974,7 +988,7 @@ module sru_gbuf_lanes
                                                    dmsk_ty0, dmsk_ty1, dmsk_wide);
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             dsp_v0 <= 1'b0;
             dsp_v1 <= 1'b0;
         end else begin
@@ -1008,7 +1022,7 @@ module sru_gbuf_lanes
     end
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             dpx_valid <= 1'b0;
         end else if (dsp_pop) begin
             dpx_valid <= 1'b1;
@@ -1028,7 +1042,7 @@ module sru_gbuf_lanes
     end
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             dmsk_valid <= 1'b0;
         end else if (dpx_valid && dmsk_ready) begin
             dmsk_valid <= 1'b1;
@@ -1064,7 +1078,7 @@ module sru_gbuf_lanes
     end
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             for (int i = 0; i < LANES; i++) begin
                 lq_wr[i]  <= '0;
                 lq_rd[i]  <= '0;
@@ -1150,7 +1164,7 @@ module sru_gbuf_lanes
                 .s_pid       (lq_dout[gi][HZ_PID_LSB +: 14]),
                 .s_local     (lq_dout[gi][HZ_LOCAL_LSB +: 8]),
                 .s_slast     (lq_dout[gi][HZ_SLAST_LSB]),
-                .start_clear (start_clear),
+                .start_clear (sc_lane[gi]),
                 .start_dump  (1'b0),          // 多路读出用流式读口 sv_* / sm_*
                 .busy        (lane_busy[gi]),
                 .zbuf_busy   (lane_zbuf_busy[gi]),
@@ -1246,7 +1260,7 @@ module sru_gbuf_lanes
     end
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             for (int i = 0; i < LANES; i++) uf_cnt[i] <= '0;
         end else begin
             for (int i = 0; i < LANES; i++) begin
@@ -1494,7 +1508,7 @@ module sru_gbuf_lanes
     // qseam 统计同样含它们）。
 
     always_ff @(posedge clk) begin
-        if (rst || start_clear) begin
+        if (rst || sc_top) begin
             stat_quads       <= 32'd0;
             stat_hiz_culled  <= 32'd0;
             stat_seam_quads  <= 32'd0;
