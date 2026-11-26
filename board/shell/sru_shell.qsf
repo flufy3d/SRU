@@ -25,6 +25,8 @@ set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
 # 布局种子：外壳单独编译时同硬件实验室 05 / 07 工程用 2；接进 2 路核心后种子 2 剩下缝合属性存储器地址、
 # PCIe 硬核输入寄存器等零点几纳秒的布局波动，2026-11-26 改试 3（docs/board.md 3.9 节）。
 set_global_assignment -name SEED 3
+# 整片 56% ALM、92% RAM 块，种子 2 / 3 分别剩缝合属性存储器与 PCIe IP 内部零点几纳秒（3.9 节），提高布局布线力度。
+set_global_assignment -name OPTIMIZATION_MODE "SUPERIOR PERFORMANCE"
 
 # 源文件（静态区）
 set_global_assignment -name SYSTEMVERILOG_FILE sru_shell.sv

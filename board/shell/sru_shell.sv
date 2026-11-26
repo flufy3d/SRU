@@ -93,6 +93,13 @@ module sru_shell (
     // PCIe 核心时钟域的复位。
     reg rst_pcie = 1'b1;
     always_ff @(posedge clk_pcie) rst_pcie <= !pcie_app_nreset;
+    // 每个接收单元一份副本（扇出与走线，整片编译 −0.272 ns，docs/board.md 3.9 节）。
+    (* preserve *) reg rst_pcie_port = 1'b1, rst_pcie_cha = 1'b1, rst_pcie_chb = 1'b1;
+    always_ff @(posedge clk_pcie) begin
+        rst_pcie_port <= !pcie_app_nreset;
+        rst_pcie_cha  <= !pcie_app_nreset;
+        rst_pcie_chb  <= !pcie_app_nreset;
+    end
 
     // ----------------------------------------------------------------------
     // 核心复位（clk_100 域产生）：PR 冻结期间与其后 511 拍、锁相环未锁定、
@@ -122,6 +129,12 @@ module sru_shell (
     sru_sync_bits #(.W(1)) u_sync_rst_sru (.clk (clk_sru), .d (core_rst_100), .q (core_rst_sync));
     reg  rst_sru = 1'b1;
     always_ff @(posedge clk_sru) rst_sru <= core_rst_sync;
+    // 两路 DDR 通道单元各一份副本（同上）。
+    (* preserve *) reg rst_sru_cha = 1'b1, rst_sru_chb = 1'b1;
+    always_ff @(posedge clk_sru) begin
+        rst_sru_cha <= core_rst_sync;
+        rst_sru_chb <= core_rst_sync;
+    end
 
     // ----------------------------------------------------------------------
     // 温度传感器（照 05 外壳，clk_100）。
@@ -293,7 +306,7 @@ module sru_shell (
 
     sru_shell_port u_port (
         .clk               (clk_pcie),
-        .rst               (rst_pcie),
+        .rst               (rst_pcie_port),
         .av_address        (rbr_addr),
         .av_read           (rbr_read),
         .av_write          (rbr_write),
@@ -350,11 +363,11 @@ module sru_shell (
         .e_read (ae_read), .e_write (ae_write), .e_addr (ae_addr), .e_wdata (ae_wdata),
         .e_be (ae_be), .e_burst (ae_burst), .e_ready (ae_ready),
         .e_rdata (ae_rdata), .e_rvalid (ae_rvalid),
-        .p_clk (clk_sru), .p_rst (rst_sru),
+        .p_clk (clk_sru), .p_rst (rst_sru_cha),
         .p_c_valid (ca_c_valid), .p_c_ready (ca_c_ready), .p_c_write (ca_c_write),
         .p_c_addr  (ca_c_addr),  .p_c_wdata (ca_c_wdata), .p_c_be    (ca_c_be),
         .p_r_valid (ca_r_valid), .p_r_ready (ca_r_ready), .p_r_data  (ca_r_data),
-        .h_clk (clk_pcie), .h_rst (rst_pcie),
+        .h_clk (clk_pcie), .h_rst (rst_pcie_cha),
         .h_c_valid (ha_c_valid), .h_c_ready (ha_c_ready), .h_c_write (ha_c_write),
         .h_c_addr  (ha_c_addr),  .h_c_wdata (ha_c_wdata), .h_c_be    (ha_c_be),
         .h_r_valid (ha_r_valid), .h_r_ready (ha_r_ready), .h_r_data  (ha_r_data),
@@ -366,11 +379,11 @@ module sru_shell (
         .e_read (be_read), .e_write (be_write), .e_addr (be_addr), .e_wdata (be_wdata),
         .e_be (be_be), .e_burst (be_burst), .e_ready (be_ready),
         .e_rdata (be_rdata), .e_rvalid (be_rvalid),
-        .p_clk (clk_sru), .p_rst (rst_sru),
+        .p_clk (clk_sru), .p_rst (rst_sru_chb),
         .p_c_valid (cb_c_valid), .p_c_ready (cb_c_ready), .p_c_write (cb_c_write),
         .p_c_addr  (cb_c_addr),  .p_c_wdata (cb_c_wdata), .p_c_be    (cb_c_be),
         .p_r_valid (cb_r_valid), .p_r_ready (cb_r_ready), .p_r_data  (cb_r_data),
-        .h_clk (clk_pcie), .h_rst (rst_pcie),
+        .h_clk (clk_pcie), .h_rst (rst_pcie_chb),
         .h_c_valid (hb_c_valid), .h_c_ready (hb_c_ready), .h_c_write (hb_c_write),
         .h_c_addr  (hb_c_addr),  .h_c_wdata (hb_c_wdata), .h_c_be    (hb_c_be),
         .h_r_valid (hb_r_valid), .h_r_ready (hb_r_ready), .h_r_data  (hb_r_data),

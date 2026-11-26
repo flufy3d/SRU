@@ -373,8 +373,7 @@ module sru_core #(
     // 复位是寄存器输出：`pipe_rst_src`（启动 / 清错误译码出来的组合脉冲）打进每个大
     // 子模块各自的一份复位寄存器（`(* preserve *)`，防止 Quartus 把它们并成一个再扇到
     // 全片）。原来是组合的 `pipe_rst` 从 busy_r 一路扇到整条流水线，4 路布局里到插值
-    // 单元的除法存储器是 −6.3 ns（docs/board.md 3.9 节）。rst_sru 仍然同步进入：子模块
-    // 看到的是 `rst_sru | prst_x`，复位期间立刻有效，释放后多保持一拍（只是多复位一拍）。
+    // 单元的除法存储器是 −6.3 ns（docs/board.md 3.9 节）。rst_sru 期间 prst_x 也是 1。
     // 因为软复位比原来晚一拍，start_clear 也相应再推后一拍（fstate 多一个 S_BEGIN 状态），
     // 否则清空会被复位吃掉。
     // 清错误：只在空闲时生效，同样把流水线软复位；同一次写里既有启动又有清错误时按启动。
@@ -411,14 +410,17 @@ module sru_core #(
 
     wire logic pipe_rst_gbuf, pipe_rst_shade, pipe_rst_fw, pipe_rst_wrad;
     wire logic pipe_rst_rdar, pipe_rst_rdad, pipe_rst_pfeed, pipe_rst_local;
-    assign pipe_rst_gbuf  = rst_sru | prst_gbuf;
-    assign pipe_rst_shade = rst_sru | prst_shade;
-    assign pipe_rst_fw    = rst_sru | prst_fw;
-    assign pipe_rst_wrad  = rst_sru | prst_wrad;
-    assign pipe_rst_rdar  = rst_sru | prst_rdar;
-    assign pipe_rst_rdad  = rst_sru | prst_rdad;
-    assign pipe_rst_pfeed = rst_sru | prst_pfeed;
-    assign pipe_rst_local = rst_sru | prst_local;
+    // 各子模块的复位只来自寄存器：prst_* 在 rst_sru 期间本来就是 1，所以不再和 rst_sru
+    // 组合或（整片编译里 rst_sru 从外壳一路走线、再过一级或门进缝合属性存储器的读地址，
+    // docs/board.md 3.9 节）。代价是 rst_sru 的生效与释放各晚一拍。
+    assign pipe_rst_gbuf  = prst_gbuf;
+    assign pipe_rst_shade = prst_shade;
+    assign pipe_rst_fw    = prst_fw;
+    assign pipe_rst_wrad  = prst_wrad;
+    assign pipe_rst_rdar  = prst_rdar;
+    assign pipe_rst_rdad  = prst_rdad;
+    assign pipe_rst_pfeed = prst_pfeed;
+    assign pipe_rst_local = prst_local;
 
     assign core_id = 16'h5301;
 
