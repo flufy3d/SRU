@@ -1518,7 +1518,7 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 |---|---|---|
 | 1 | 确认散热风扇对着散热器吹；给板卡上电（整机 PSU 打开） | 风扇转；Windows 在几分钟内枚举到 PCIe 设备 `1172:E003`。没枚举：先查卡是否上电、槽位、BIOS 的 Above 4G Decoding 与 Gen3 设置 |
 | 2 | 确认 JTAG 链：`jtagconfig` | `Microsoft Catapult (64) [USB-0]` 下读出 `02E060DD 10AX115`。读不到或 `Unable to read device chain`：按实验室做法整机 PSU 断电再上电（FT232H 会锁死，重启电脑不够） |
-| 3 | 加载比特流（约 9 分钟，5 MHz TCK）：`quartus_pgm -m jtag -o "p;board\shell\output_files\sru_shell.sof"` | `Configuration succeeded`。`.sof` 不在仓库里，在 FPGA 机的 `board/shell/output_files/`；不要用 `-Mock` 版工具，也不要写 flash |
+| 3 | 加载比特流（约 9 分钟，5 MHz TCK）：`quartus_pgm -m jtag -o "p;tmp\m6\sru_shell_66ebd08.sof"`（与实验室 `scripts/program.ps1 -Sof ...` 同一条命令；只有一根 JTAG 线时不用 `-c`） | `Configuration succeeded`。`.sof` 不在仓库里：时序全部通过的那一份（`66ebd08`，3.9 节第四次）在 FPGA 机上另存为 `tmp/m6/sru_shell_66ebd08.sof`，`board/shell/output_files/` 里的会被下一次编译覆盖；不要用 `-Mock` 版工具，也不要写 flash |
 | 4 | 热重启，让 BIOS 重新分配 64 位 BAR：`shutdown /r /t 0` | 重启后设备仍在，BAR0 有地址。热重启不会丢 FPGA 的易失配置；不要断电 |
 | 5 | 检查驱动与设备：设备管理器里 `1172:E003` 状态正常，驱动 1.1.0.0；在仓库根目录运行 `board/host/build/sru_host.exe probe` 和 `sru status` | `SHELL_ID 0x53525501`、`CAPS 0x00000015`、两路 `cal ok 1`、`DDR PLL: locked`、`CORE: ... id 0x5301, PR freeze 0, reset 0`。ID 是 `0x5401` 说明加载的是测试核心比特流；`id 0x0000` / `reset 1` 先看 `CORE_CTRL` 与 PLL |
 | 6 | 释放核心复位：`sru_host.exe sru core-reset off` | `core released`。如果刚才 `status` 已显示 `reset 0`，这一步是幂等的。**重复跑同一个包之前先 `core-reset on` 再 `off`**：运行包的 prologue 期望 `STATUS = 0`，而上一帧的 done 位是粘滞的（核心只在启动时清它） |
