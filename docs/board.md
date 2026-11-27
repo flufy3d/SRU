@@ -1035,6 +1035,10 @@ board\shell\build.ps1 -Stage compile      # 综合、布局布线、时序分析
 | `0x164` | `A_WR_CMDS` | RO | A 路写命令数 |
 | `0x168` | `B_RD_CMDS` | RO | B 路读命令数 |
 | `0x16C` | `B_WR_CMDS` | RO | B 路写命令数 |
+| `0x170` | `PF_DIAG0` | RO | 诊断（2026-11-27 加，查 `err_patch_feed` 用）：`sru_patch_feed` 第一次置 err 那个字的现场，[31] 有效、[30] `rd_dat_last`、[29:22] `rx_left_r`、[21:20] `word_idx_r`、[15:0] `rec_idx_r`；本帧没出错时为 0 |
+| `0x174` | `PF_DIAG1` | RO | 诊断：`sru_patch_feed` 收下的读数据字数 [15:0] / 其中 last = 1 的字数 [31:16]（低 16 位回绕，启动时清零） |
+| `0x178` | `PF_DIAG2` | RO | 诊断：写进根面片弹性 FIFO 的字数 [15:0] / 其中 last = 1 的字数 [31:16] |
+| `0x17C` | `PF_DIAG3` | RO | 诊断：`sru_rd_adapt` 从外壳 A 路收下的读数据字数 [15:0] / 送出且 last = 1 的字数 [31:16] |
 
 #### 运行命令
 

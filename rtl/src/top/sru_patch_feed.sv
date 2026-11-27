@@ -56,7 +56,16 @@ module sru_patch_feed #(
     output logic [11:0]        s_count,
     output logic [1535:0]      s_p,
 
-    output logic               err          // 粘滞：rd_dat_last 的位置与预期不符
+    output logic               err,         // 粘滞：rd_dat_last 的位置与预期不符
+
+    // 诊断（只读寄存器 PF_DIAG0 / PF_DIAG1 用，不影响送出的内容）：
+    //   dbg_snap  第一次置 err 那个字的现场：[31] 有效、[30] rd_dat_last、[29:22] rx_left_r、
+    //             [21:20] word_idx_r、[19:16] 0、[15:0] rec_idx_r；之后不再更新
+    //   dbg_words 收下的读数据字数（低 16 位，回绕）
+    //   dbg_lasts 其中 rd_dat_last = 1 的字数（低 16 位，回绕）
+    output logic [31:0]        dbg_snap,
+    output logic [15:0]        dbg_words,
+    output logic [15:0]        dbg_lasts
 );
 
     localparam int WORDS_PER_PATCH = 4;
@@ -64,6 +73,9 @@ module sru_patch_feed #(
     logic         busy_r;
     logic         done_r;
     logic         err_r;
+    logic [31:0]  dbg_snap_r;
+    logic [15:0]  dbg_words_r;
+    logic [15:0]  dbg_lasts_r;
 
     logic [24:0]  base_r;
     logic [15:0]  count_r;
@@ -138,6 +150,9 @@ module sru_patch_feed #(
     assign busy      = busy_r;
     assign done      = done_r;
     assign err       = err_r;
+    assign dbg_snap  = dbg_snap_r;
+    assign dbg_words = dbg_words_r;
+    assign dbg_lasts = dbg_lasts_r;
     assign s_valid   = out_valid_r;
     assign s_pid     = out_pid_r;
     assign s_eid     = out_eid_r;
@@ -150,6 +165,9 @@ module sru_patch_feed #(
             busy_r             <= 1'b0;
             done_r             <= 1'b0;
             err_r              <= 1'b0;
+            dbg_snap_r         <= 32'd0;
+            dbg_words_r        <= 16'd0;
+            dbg_lasts_r        <= 16'd0;
             base_r             <= 25'd0;
             count_r            <= 16'd0;
             issued_r           <= 16'd0;
@@ -187,8 +205,16 @@ module sru_patch_feed #(
 
             // 收一个读数据字，按 4 个字拼成一条面片记录。
             if (rd_dat_valid && rd_dat_ready) begin
+                dbg_words_r <= dbg_words_r + 16'd1;
+                if (rd_dat_last) begin
+                    dbg_lasts_r <= dbg_lasts_r + 16'd1;
+                end
                 if (rd_dat_last !== (rx_left_r == 8'd1)) begin
                     err_r <= 1'b1;
+                    if (!err_r) begin
+                        dbg_snap_r <= {1'b1, rd_dat_last, rx_left_r, word_idx_r,
+                                       4'd0, rec_idx_r};
+                    end
                 end
 
                 if (word_idx_r == 2'd0) begin

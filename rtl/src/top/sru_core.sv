@@ -38,6 +38,7 @@
 //   0x0C0–0x0E8   表写入口（TBL_SEL / TBL_ADDR / TBL_WDATA0..7 / TBL_WE）
 //   0x100–0x16C   只读统计（四个拍数、四边形 / Hi-Z / 缝合 / 颜色 / 属主计数、每路计数、
 //                 A / B 两路的读 / 写命令数）
+//   0x170–0x17C   只读诊断 PF_DIAG0..3（根面片读路径：err_patch_feed 的现场快照与各段字数 / last 数）
 //
 // 拍数的口径：
 //   CLEAR_CYCLES  启动那一拍到 zbuf_busy 落下的拍数（清空）
@@ -178,6 +179,10 @@ module sru_core #(
     localparam logic [9:0] R_A_WR_CMDS        = 10'h059;
     localparam logic [9:0] R_B_RD_CMDS        = 10'h05A;
     localparam logic [9:0] R_B_WR_CMDS        = 10'h05B;
+    localparam logic [9:0] R_PF_DIAG0         = 10'h05C;
+    localparam logic [9:0] R_PF_DIAG1         = 10'h05D;
+    localparam logic [9:0] R_PF_DIAG2         = 10'h05E;
+    localparam logic [9:0] R_PF_DIAG3         = 10'h05F;
 
     // 表写入口的 TBL_SEL 取值（与 coreregs.TBL_* 相同）。
     localparam logic [2:0] TBL_LUT  = 3'd0;
@@ -257,6 +262,9 @@ module sru_core #(
 
     // 根面片送入
     logic         pf_busy, pf_done, pf_err;
+    logic [31:0]  pf_dbg_snap;
+    logic [15:0]  pf_dbg_words, pf_dbg_lasts;
+    logic [15:0]  pff_in_words, pff_in_lasts, rda_in_words, rda_out_lasts;
     logic         pf_cmd_valid, pf_cmd_ready;
     logic [24:0]  pf_cmd_addr;
     logic [6:0]   pf_cmd_len;
@@ -900,8 +908,35 @@ module sru_core #(
         .s_flip       (pf_s_flip),
         .s_count      (pf_s_count),
         .s_p          (pf_s_p),
-        .err          (pf_err)
+        .err          (pf_err),
+        .dbg_snap     (pf_dbg_snap),
+        .dbg_words    (pf_dbg_words),
+        .dbg_lasts    (pf_dbg_lasts)
     );
+
+    // 根面片读路径的诊断计数（PF_DIAG2 / PF_DIAG3，每帧由软复位清零，低 16 位回绕）：
+    //   pff_in_*   写进 pf FIFO 的字数 / 其中 last = 1 的字数（读仲裁送给根面片口的）
+    //   rda_in_*   外壳 A 路读返回被 sru_rd_adapt 收下的字数
+    //   rda_out_*  sru_rd_adapt 送出（进读数据寄存片）且 last = 1 的字数
+    always_ff @(posedge clk_sru) begin
+        if (pipe_rst_pfeed) begin
+            pff_in_words <= 16'd0;
+            pff_in_lasts <= 16'd0;
+        end else if (pf_fifo_we) begin
+            pff_in_words <= pff_in_words + 16'd1;
+            if (arb_s_last) pff_in_lasts <= pff_in_lasts + 16'd1;
+        end
+    end
+    always_ff @(posedge clk_sru) begin
+        if (pipe_rst_rdad) begin
+            rda_in_words  <= 16'd0;
+            rda_out_lasts <= 16'd0;
+        end else begin
+            if (a_r_valid && a_r_ready) rda_in_words <= rda_in_words + 16'd1;
+            if (rs_dat_valid && rs_dat_ready && rs_dat_last)
+                rda_out_lasts <= rda_out_lasts + 16'd1;
+        end
+    end
 
     // ------------------------------------------------------------------ 多路填充
     sru_gbuf_lanes #(
@@ -1204,6 +1239,10 @@ module sru_core #(
                 R_A_WR_CMDS:        rd_mux = a_wr_cmds;
                 R_B_RD_CMDS:        rd_mux = b_rd_cmds;
                 R_B_WR_CMDS:        rd_mux = b_wr_cmds;
+                R_PF_DIAG0:         rd_mux = pf_dbg_snap;
+                R_PF_DIAG1:         rd_mux = {pf_dbg_lasts, pf_dbg_words};
+                R_PF_DIAG2:         rd_mux = {pff_in_lasts, pff_in_words};
+                R_PF_DIAG3:         rd_mux = {rda_out_lasts, rda_in_words};
                 default:            rd_mux = 32'd0;
             endcase
         end

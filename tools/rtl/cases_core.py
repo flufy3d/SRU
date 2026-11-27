@@ -306,7 +306,7 @@ def _run_frame(ops: Ops, *, cam: dict, sw: dict, bases: dict, scfg: dict,
                  "STAT_LANE1_QUADS", "STAT_LANE2_QUADS", "STAT_LANE3_QUADS",
                  "STAT_LANE0_FRAGS", "STAT_LANE1_FRAGS", "STAT_LANE2_FRAGS",
                  "STAT_LANE3_FRAGS", "A_RD_CMDS", "A_WR_CMDS", "B_RD_CMDS",
-                 "B_WR_CMDS"):
+                 "B_WR_CMDS", "PF_DIAG0", "PF_DIAG1", "PF_DIAG2", "PF_DIAG3"):
         ops.read_any(name)
     ops.print_stat()
     ops.dump()

@@ -547,6 +547,9 @@ module tb_core #(
                                      sh[10'h04B], sh[10'h04C], sh[10'h04D], sh[10'h04E],
                                      sh[10'h050], sh[10'h051], sh[10'h052], sh[10'h053],
                                      sh[10'h054], sh[10'h055], sh[10'h056], sh[10'h057]);
+                            // 根面片读路径的诊断 PF_DIAG0..3（与板上 CORE_STAT 对照）。
+                            $display("TB_STAT frame=%0d pf_diag0=0x%08X pf_diag1=0x%08X pf_diag2=0x%08X pf_diag3=0x%08X",
+                                     frame_idx, sh[10'h05C], sh[10'h05D], sh[10'h05E], sh[10'h05F]);
                             frame_idx <= frame_idx + 1;
                             st        <= ST_FETCH;
                         end

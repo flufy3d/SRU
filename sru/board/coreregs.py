@@ -257,6 +257,17 @@ def _build_regs() -> tuple:
         Reg("A_WR_CMDS", 0x164, "ro", (), "A 路写命令数"),
         Reg("B_RD_CMDS", 0x168, "ro", (), "B 路读命令数"),
         Reg("B_WR_CMDS", 0x16C, "ro", (), "B 路写命令数"),
+        # 根面片读路径的诊断（查 err_patch_feed 用；每帧启动时清零，计数低 16 位回绕）。
+        Reg("PF_DIAG0", 0x170, "ro",
+            (_f("rec_idx", 0, 16), _f("word_idx", 20, 2), _f("rx_left", 22, 8),
+             _f("last", 30, 1), _f("valid", 31, 1)),
+            "sru_patch_feed 第一次置 err 那个字的现场（valid = 0 表示本帧没出错）"),
+        Reg("PF_DIAG1", 0x174, "ro", (_f("words", 0, 16), _f("lasts", 16, 16)),
+            "sru_patch_feed 收下的读数据字数 / 其中 last = 1 的字数"),
+        Reg("PF_DIAG2", 0x178, "ro", (_f("words", 0, 16), _f("lasts", 16, 16)),
+            "写进根面片弹性 FIFO 的字数 / 其中 last = 1 的字数"),
+        Reg("PF_DIAG3", 0x17C, "ro", (_f("in_words", 0, 16), _f("out_lasts", 16, 16)),
+            "sru_rd_adapt 从外壳 A 路收下的读数据字数 / 送出且 last = 1 的字数"),
     ]
     return tuple(regs)
 
