@@ -475,12 +475,15 @@ def run_package(pkg: Path, *, host: Path | None = None, mock: bool = False,
                                 f"（返回 {p.returncode}）", 3)
 
     p = _run_cmd(core_cmd, core_env, timeout=timeout + 30.0)
-    if p.returncode != 0:
-        if p.returncode == 4:
-            print("CORE_OPS: 寄存器读回不一致（返回 4）", file=sys.stderr)
-            return 4
+    # 寄存器读回不一致（返回 4）时帧已经画完，照样读回比对，最后再按 4 返回：
+    # 只看寄存器就停会把「帧对、某个错误位误报」和「帧错」混在一起。
+    reg_mismatch = p.returncode == 4
+    if p.returncode != 0 and not reg_mismatch:
         raise BoardRunError(f"`sru core-ops` 返回 {p.returncode}",
                             6 if p.returncode == 6 else 3)
+    if reg_mismatch:
+        print("CORE_OPS: 寄存器读回不一致（继续读回帧比对，最后返回 4）",
+              file=sys.stderr, flush=True)
     stats, _ = _parse_core_stat(p.stdout)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -524,6 +527,10 @@ def run_package(pkg: Path, *, host: Path | None = None, mock: bool = False,
     print(f"FRAME: MATCH ({FRAME_BYTES} bytes identical)", flush=True)
     print(f"FRAME: readback {readback.as_posix()}, frame {frame_png.as_posix()}, "
           f"diff {diff_png.as_posix()}", flush=True)
+    if reg_mismatch:
+        print("RESULT: 帧逐位一致，但寄存器读回有不一致（见上面的 CORE_MISMATCH），返回 4",
+              flush=True)
+        return 4
     return 0
 
 

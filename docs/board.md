@@ -1423,7 +1423,7 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 
 一句话：把仿真用例的「寄存器操作 + A 路 DDR 预装内容 + 期望帧」导出成运行包，
 经 PCIe 在板卡上回放并逐位比对的主机流程做完了；导出、`sru core-ops`、模拟后端、
-驱动脚本和离线测试都通过，**这一套还没有在板卡上执行过**。
+驱动脚本和离线测试都通过。**2026-11-27 已在板卡上执行：茶壶整帧与金模型逐位一致，112.8 帧 / 秒**（见下面「上板实测」）；遗留一个 `STATUS` 错误位误报。
 
 新增 / 改动的文件：
 
@@ -1510,7 +1510,7 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 
 #### 上板清单
 
-**以下步骤都还没有在板卡上执行过。** 由用户执行或确认；不要写配置 flash，只用
+**2026-11-27 已按这个清单在 FPGA 机上走通一遍**（结果见下一小节）。由用户执行或确认；不要写配置 flash，只用
 `.sof` 易失加载。JTAG 的写法照硬件实验室 `docs/toolchain/build-and-program.md` 与
 `projects/07_dma/README.md`。
 
@@ -1523,13 +1523,50 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 | 5 | 检查驱动与设备：设备管理器里 `1172:E003` 状态正常，驱动 1.1.0.0；在仓库根目录运行 `board/host/build/sru_host.exe probe` 和 `sru status` | `SHELL_ID 0x53525501`、`CAPS 0x00000015`、两路 `cal ok 1`、`DDR PLL: locked`、`CORE: ... id 0x5301, PR freeze 0, reset 0`。ID 是 `0x5401` 说明加载的是测试核心比特流；`id 0x0000` / `reset 1` 先看 `CORE_CTRL` 与 PLL |
 | 6 | 释放核心复位：`sru_host.exe sru core-reset off` | `core released`。如果刚才 `status` 已显示 `reset 0`，这一步是幂等的。**重复跑同一个包之前先 `core-reset on` 再 `off`**：运行包的 prologue 期望 `STATUS = 0`，而上一帧的 done 位是粘滞的（核心只在启动时清它） |
 | 7 | 导出并核对运行包（建模机或 FPGA 机均可）：`python -m tools.board_run export core_teapot_l2 tmp/board_run/core_teapot_l2`，再 `--dry-run` 看命令 | `EXPORT ... lanes=2 ... frame_bytes=1920000`；dry-run 里的 `ddr-write` 地址是 `262144`、`ddr-read` 地址是 `268435456` |
-| 8 | 在板卡上回放：`python -m tools.board_run run tmp/board_run/core_teapot_l2 --host board/host/build/sru_host.exe --timeout 60` | 每个区域 `Wrote ... bytes`、`CORE_OPS ... mismatches=0`、`FRAME: MATCH (1920000 bytes identical)`，随后是 `CYCLES: frame=...` 与 `fps`。注意这是 M6.1 要对的茶壶画面（G-buffer 低 16 位按 RGB565 解，不是贴图颜色） |
+| 8 | 在板卡上回放：`python -m tools.board_run run tmp/board_run/core_teapot_l2 --host board/host/build/sru_host.exe --timeout 60` | 每个区域 `Wrote ... bytes`、`CORE_OPS ... mismatches=0`（目前因 `err_patch_feed` 误报是 `mismatches=1`，见下一小节；寄存器不一致时脚本仍读回帧比对，最后返回 4）、`FRAME: MATCH (1920000 bytes identical)`，随后是 `CYCLES: frame=...` 与 `fps`。注意这是 M6.1 要对的茶壶画面（G-buffer 低 16 位按 RGB565 解，不是贴图颜色） |
 | 9 | 不一致时 | 先看 `core-ops` 的 `CORE_MISMATCH`（寄存器名、读值、期望）与 `STATUS` 的 8 个错误位；再看 `tmp/board_run/<用例>/diff.png` 的红色像素位置；温度超过 80 ℃ 先停。帧只错一小块时先怀疑 DDR 部分掩码 / 写后读顺序，整帧错位时先怀疑 `FB_BASE` 与字节地址换算 |
+
+#### 上板实测（2026-11-27，FPGA 机）
+
+一句话：**M6.1 的两条验收都实测达到——茶壶整帧回读与金模型逐位一致，核心计数 112.8 帧 / 秒（≥30）**；
+另有一个错误位误报（帧内容不受影响），在查。
+
+过程：JTAG 易失加载 `tmp/m6/sru_shell_66ebd08.sof`（8 分 30 秒，`Configuration succeeded`，没写 flash）
+→ 热重启 → `probe` / `sru status`：`SHELL_ID 0x53525501`、`CAPS 0x15`、PCIe Gen3 x8、两路 DDR 校准成功、
+DDR PLL 锁定、核心 ID `0x5301`、复位已释放，温度 53.1 ℃（整个过程没有变）→ `board_run run`。
+
+| 用例 | 帧 | `FRAME_CYCLES` | 150 MHz 帧率 | 清空 / 填充 / 读出着色（拍） | 仿真（`_l2_slow`，`rlat = 80`） |
+|---|---|---|---|---|---|
+| `core_teapot_l2` | **1 920 000 字节逐位一致** | 1 329 529（多次运行 1 329 529–1 329 674） | **112.8** | 243 205 / 575 651 / 510 673 | 1 329 525（243 205 / 575 584 / 510 736） |
+| `core_upper_n600_l2`（胸像前 600 个根面片，含 1 130 次贴图装载、29 542 条 A 路读） | **逐位一致** | 942 257（另一次 942 120） | **159.2** | 243 205 / 188 379 / 510 673 | — |
+
+- 板上的各项统计（四边形数、Hi-Z 剔除、缝合三角形、每路片段数、四个 DDR 命令数）与仿真相同或只差
+  个位数（两路之间的分配随时序略变）；拍数与 `rlat = 80` 的仿真相差 0.01% 以内，说明这个读延迟设定
+  接近真机。同一个包反复跑，拍数在百拍量级上抖动（真实 DDR 的刷新 / 仲裁），帧内容每次都逐位一致。
+- 帧率是核心计数的「启动到完成」，不含主机写预装数据与读回帧的 DMA（茶壶预装 8 KB、读回 1.92 MB，
+  各几毫秒以内）。
+- 回读画面：`tmp/board_run/core_teapot_l2/frame.png`（u8 / v8 按 RGB565 的花纹茶壶，这是 M6.1 约定的验收画面）。
+- `tools/board_run.py run` 改为：`core-ops` 报寄存器不一致（返回 4）时仍读回帧比对，打印 `FRAME: MATCH`
+  或差异，最后返回 4 并打印 `RESULT` 一行，免得「帧对、某个错误位误报」和「帧错」混在一起。
+
+**遗留：`STATUS` 的 `err_patch_feed`（bit 14）每帧都置位。** 现象与已经排除的：
+
+- 两个用例、每次运行都得 `STATUS = 0x4002`（done + bit 14），而帧逐位一致；同样的 op 序列在仿真里
+  （`core_teapot_l2_slow` 种子 7 / 23 / 1、反压 0 / 80 / 50，当前 HEAD）读回 `0x0002`。
+- 改运行包里的 `PATCH_COUNT` 扫面片数：0 片不置位；1、2、3、8、16、31、32 片都置位，4 片五次里一次不置位。
+  即只要根面片送入收过数据就几乎必然置位，连只有一条 4 字突发的 1 片也会。
+- `last` 在读仲裁这一侧是对的：胸像用例里贴图读与根面片读交替经过 `sru_rd_arb`，它靠 `last`
+  弹出路由队列，`last` 错了会串路或卡死，而实测帧逐位一致、不卡。根面片数据也全对（帧对）。
+  所以问题落在 pf FIFO → `sru_patch_feed` 的 `last` 位置检查这一小段。
+- 实现上：`u_rd_adapt|last_mem` 被推成 M20K（读地址寄存器吸收进 RAM、混合端口读写冲突给旧数据，
+  见 `fit.place.rpt`）；`pf_fifo_mem`（32 × 513）是触发器。在仿真里把 `last_mem` 换成「每拍重读、旧数据」
+  的 M20K 行为模型仍然一致；换成「只在弹出时重读」的模型会置位但随后卡死，与板上不符。都不是答案。
+- 下一步：在 `sru_patch_feed` 加第一次出错时的现场快照（`rx_left_r`、`rec_idx_r`、`rd_dat_last`、收到的字数 / last 数），
+  经只读寄存器读出，重新整片编译后再上板定位。需要重新加载比特流与热重启。
 
 **没做到 / 存疑：**
 
-- **没有上板。** 上面的清单一步都没执行过；`sru_host.exe` 的真机路径、DMA、BAR0 核心窗口、
-  核心的 `STATUS` 轮询都只在模拟后端上测过。模拟后端的统计值是固定数字，不是实测。
+- ~~没有上板~~ 2026-11-27 已上板，见「上板实测」。
 - **`core-ops` 等完成是「轮询 `STATUS` 直到 busy = 0 且 done = 1」**，每次轮询间隔 1 ms，
   `--timeout` 是每个 wait op 的墙钟上限；没有做超时后的中止（核心的 `CTRL` 没有 abort 位），
   超时后只能等这一帧自己结束或复位核心。
