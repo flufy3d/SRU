@@ -728,7 +728,12 @@ module sru_core #(
     localparam int PF_AHEAD   = 2;           // CMD_AHEAD
 
     logic                 pf_fifo_we, pf_fifo_re;
-    logic [512:0]         pf_fifo_mem [0:PF_FIFO-1];
+    // 数据（512 位）与 last（1 位）分开存。2026-11-27 板上查到：原来 513 位宽的一个数组被
+    // Quartus 先抽成 RAM、因异步读再退回触发器（Info 276007），其中 last 那一列只剩 16 个
+    // 寄存器、读出不看读指针 bit 0（相邻两项共用），板上 sru_patch_feed 的 last 位置检查每帧
+    // 报错（docs/board.md 3.10 节）。last 改成一个 32 位向量寄存器，按位写、按位读。
+    logic [511:0]         pf_fifo_mem [0:PF_FIFO-1];
+    logic [PF_FIFO-1:0]   pf_fifo_last;
     logic [4:0]           pf_fifo_wp, pf_fifo_rp;
     logic [5:0]           pf_fifo_cnt;
     logic                 pf_arb_dat_valid, pf_arb_dat_ready;
@@ -745,8 +750,8 @@ module sru_core #(
     // 复位期间指针还是 X（时间 0、第一个时钟沿之前），用 0 代替，避免用 X 当下标。
     wire logic [4:0] pf_fifo_raddr;
     assign pf_fifo_raddr = rst_sru ? 5'd0 : pf_fifo_rp;
-    assign pf_dat_data  = pf_fifo_mem[pf_fifo_raddr][511:0];
-    assign pf_dat_last  = pf_fifo_mem[pf_fifo_raddr][512];
+    assign pf_dat_data  = pf_fifo_mem[pf_fifo_raddr];
+    assign pf_dat_last  = pf_fifo_last[pf_fifo_raddr];
 
     always_ff @(posedge clk_sru) begin
         if (pipe_rst_pfeed) begin
@@ -755,7 +760,8 @@ module sru_core #(
             pf_fifo_cnt <= 6'd0;
         end else begin
             if (pf_fifo_we) begin
-                pf_fifo_mem[pf_fifo_wp] <= {arb_s_last, arb_s_data};
+                pf_fifo_mem[pf_fifo_wp]  <= arb_s_data;
+                pf_fifo_last[pf_fifo_wp] <= arb_s_last;
                 pf_fifo_wp <= (pf_fifo_wp == 5'(PF_FIFO - 1)) ? 5'd0 : pf_fifo_wp + 5'd1;
             end
             if (pf_fifo_re) begin

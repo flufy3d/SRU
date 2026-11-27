@@ -1575,6 +1575,27 @@ DDR PLL 锁定、核心 ID `0x5301`、复位已释放，温度 53.1 ℃（整个
   `wys~pld_clk.reg` → `hip_inf|rx_input_data_reg[72]` / `tx_st_ready_reg`，0 级逻辑，差在走线），
   上路 EMIF 用户时钟 1 个终点 −0.020 ns。用户同意只把这份当调试版加载来读诊断
   （另存 `tmp/m6/sru_shell_789f38d.sof`），正式版本仍是 `66ebd08` 那份。
+- **板上读诊断（2026-11-27，调试版 `789f38d`，三次运行，帧都逐位一致）**：
+
+  | 位置 | 字数 | last 数 | 仿真 |
+  |---|---|---|---|
+  | 外壳收进 / `sru_rd_adapt` 送出（`PF_DIAG3`） | 128 | 16 | 128 / 16 |
+  | 写进根面片弹性 FIFO（`PF_DIAG2`） | 128 | 16 | 128 / 16 |
+  | `sru_patch_feed` 从 FIFO 收下（`PF_DIAG1`） | 128 | **72 / 75 / 75** | 128 / 16 |
+
+  快照 `PF_DIAG0`：一次是 `0x80700001`（第 8 个字、`rx_left = 1` 却没有 last），两次是 `0xC0D00001`
+  （第 6 个字、`rx_left = 3` 却有 last）。即 last 进 FIFO 时对、出 FIFO 时坏，数据位不受影响。
+- **根因**：`pf_fifo_mem` 原来是 32 × 513 位一个数组（`{last, data}`），Quartus 先把它抽成 RAM、
+  因异步读再退回触发器（`Info 276007`）。布局后网表里 `sru_patch_feed` 的 last 输入只扇入
+  **16 个** `pf_fifo_mem` 寄存器和读指针 `pf_fifo_rp[4:1]`——**没有 `rp[0]`**，相邻两项共用一个 last 位，
+  与 RTL 不等价（`tmp/m6/pf_fanin.tcl` 用 `get_fanins` 查）。仿真当然看不到。
+- **修法**（`rtl/src/top/sru_core.sv`）：数据 512 位仍是数组，last 单独存成 32 位向量寄存器
+  `pf_fifo_last`，按 `wp` 位写、按读地址位读。只跑综合后用同样的方法查综合网表：last 扇入
+  32 个 `pf_fifo_last` 寄存器与完整的 `pf_fifo_rp[4:0]`。仿真 `core_teapot_l2_slow`、`core_upper_n600_l2`、
+  `core_two_frames`、`core_teapot` 通过，`PF_DIAG0 = 0`、各段 last 数一致；全量 pytest 824 passed。
+  另外两个同样「因异步读退回触发器」的存储器（`sru_zbuf_split` 的 `sw_dat`、`sru_gbuf_lanes` 的
+  `out_mem`）每一位都直接进输出像素，两个场景整帧逐位一致已覆盖，暂不改。
+  修好后的整片编译与上板复测见后续记录。
 - 注意：重启后 Claude 的进程环境里没有用户级 `LM_LICENSE_FILE`，直接调 `quartus_sh` 会报
   `No license for family Arria 10`；用 `board/shell/build.ps1`，或先把用户级变量带进进程再启动。
 
