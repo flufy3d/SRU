@@ -239,8 +239,7 @@ module sru_ddr_chan #(
     logic [2:0]    idle_cnt  [0:1];
     logic [1:0]    quiet;
 
-    logic          rr;                // 下一次优先给哪个口
-    logic          sel;
+    logic          sel;               // 寄存：这一拍只从这个口取命令（见「仲裁」一段）
     logic          grant;
     logic          p_ok, h_ok;
 
@@ -303,24 +302,17 @@ module sru_ddr_chan #(
         end
     end
 
-    // 轮转仲裁：两个口都有可发的命令时一边一条；一个口的读被预留挡住时
-    // 它自己的后续命令也不发（同一个口按序），但不影响另一个口。
+    // 仲裁：sel 是寄存器，这一拍只看被选中那个口能不能发（2026-11-27 外壳第六次编译：组合的 sel 由两个口
+    // 命令 FIFO 输出的写标志算出，再扇出到暂存级 / 输出寄存器约一千二百位的选择和两个 FIFO 的弹出，
+    // 是 EMIF 时钟域最差的路径，−0.47 ns）。sel 的下一拍：
+    //   - 这一拍从 sel 取了一条，另一个口此刻可发 → 换到另一个口（两个口都忙时一边一条，满速）；
+    //   - 这一拍 sel 不可发、另一个口可发 → 换过去（代价是换口的这一拍空着）；
+    //   - 其余情况不动（只有一个口在发时一直停在它上面，满速）。
+    // 一个口的读被预留挡住时它自己的后续命令也不发（同一个口按序），但不影响另一个口。
     always_comb begin
-        p_ok = cmd_v[0] && (cmd_wr[0] || rd_ok[0]);
-        h_ok = cmd_v[1] && (cmd_wr[1] || rd_ok[1]);
-        if (p_ok && h_ok) begin
-            sel   = rr;
-            grant = 1'b1;
-        end else if (p_ok) begin
-            sel   = 1'b0;
-            grant = 1'b1;
-        end else if (h_ok) begin
-            sel   = 1'b1;
-            grant = 1'b1;
-        end else begin
-            sel   = 1'b0;
-            grant = 1'b0;
-        end
+        p_ok  = cmd_v[0] && (cmd_wr[0] || rd_ok[0]);
+        h_ok  = cmd_v[1] && (cmd_wr[1] || rd_ok[1]);
+        grant = sel ? h_ok : p_ok;
     end
 
     wire logic o_take  = o_valid && e_ready;
@@ -361,7 +353,7 @@ module sru_ddr_chan #(
             k_write <= 1'b0;
             k_port  <= 1'b0;
             in_rdy  <= 1'b0;
-            rr      <= 1'b0;
+            sel     <= 1'b0;
             ord_wp  <= '0;
             ord_rp  <= '0;
             ord_cnt <= '0;
@@ -388,7 +380,11 @@ module sru_ddr_chan #(
             if (load) begin
                 k_write <= cmd_wr[sel];
                 k_port  <= sel;
-                rr      <= ~sel;
+            end
+            // 另一个口此刻可发，且（这一拍取了一条，或当前口不可发）就换过去。只在取走之后轮转，
+            // 不在暂存级满着等的拍里来回换，免得 EMIF 隔拍收命令时一个口总落在等的那一拍上被饿死。
+            if ((sel ? p_ok : h_ok) && (load || !grant)) begin
+                sel <= ~sel;
             end
             // 下一拍暂存级是否为空
             in_rdy <= k_valid ? o_free : !(load && !o_free);
