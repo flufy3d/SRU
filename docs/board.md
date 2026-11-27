@@ -1565,8 +1565,18 @@ DDR PLL 锁定、核心 ID `0x5301`、复位已释放，温度 53.1 ℃（整个
 - 实现上：`u_rd_adapt|last_mem` 被推成 M20K（读地址寄存器吸收进 RAM、混合端口读写冲突给旧数据，
   见 `fit.place.rpt`）；`pf_fifo_mem`（32 × 513）是触发器。在仿真里把 `last_mem` 换成「每拍重读、旧数据」
   的 M20K 行为模型仍然一致；换成「只在弹出时重读」的模型会置位但随后卡死，与板上不符。都不是答案。
-- 下一步：在 `sru_patch_feed` 加第一次出错时的现场快照（`rx_left_r`、`rec_idx_r`、`rd_dat_last`、收到的字数 / last 数），
-  经只读寄存器读出，重新整片编译后再上板定位。需要重新加载比特流与热重启。
+- 2026-11-27 加了诊断寄存器 `PF_DIAG0..3`（`0x170`–`0x17C`，见 3.8 节寄存器表；提交 `789f38d`）：
+  `sru_patch_feed` 第一次置 err 时的现场快照，以及「外壳收进 → `sru_rd_adapt` 送出 → 进弹性 FIFO →
+  `sru_patch_feed` 收下」各段的字数 / last 数。破坏实验（把期望改成 `rx_left_r == 2`）里快照读出
+  `0x80A00001`（有效、last 0、rx_left 2、word_idx 2、rec 1），与测试平台的 `TB_PF_ERR` 一致；
+  正常茶壶在仿真里应读出 `PF_DIAG0 = 0`、`PF_DIAG1/2/3 = 0x0010_0080`（128 字、16 个 last）。
+- 带诊断的整片编译（第五次，2026-11-27，4 小时 24 分）：249 542 ALM（58%）、2 502 RAM 块、375 DSP；
+  `clk_sru` +0.343 ns；**没有全部通过**：PCIe 硬核 IP 内部 2 个终点 −0.083 ns（0 ℃ 慢速角，
+  `wys~pld_clk.reg` → `hip_inf|rx_input_data_reg[72]` / `tx_st_ready_reg`，0 级逻辑，差在走线），
+  上路 EMIF 用户时钟 1 个终点 −0.020 ns。用户同意只把这份当调试版加载来读诊断
+  （另存 `tmp/m6/sru_shell_789f38d.sof`），正式版本仍是 `66ebd08` 那份。
+- 注意：重启后 Claude 的进程环境里没有用户级 `LM_LICENSE_FILE`，直接调 `quartus_sh` 会报
+  `No license for family Arria 10`；用 `board/shell/build.ps1`，或先把用户级变量带进进程再启动。
 
 **没做到 / 存疑：**
 
