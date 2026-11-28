@@ -314,13 +314,16 @@ def _run_frame(ops: Ops, *, cam: dict, sw: dict, bases: dict, scfg: dict,
 
 # --------------------------------------------------------------------------- 正式资产
 
-def _upper_export(params: dict, lanes: int):
-    """胸像机位前 600 片：期望帧就是 frame_e2e_upper 的 fb 流。"""
-    n = 600
-    label = f"core_upper_n{n}" + ("" if lanes == 1 else f"_l{lanes}")
+def _upper_export(params: dict, lanes: int, camera: str = "upper", n_default: int = 600):
+    """溟月某个机位的前 n 片（n = 0 为全部 16 128 片）：期望帧就是 frame_e2e_<机位> 的 fb 流。"""
+    n = n_default
+    if n_default > 0:
+        label = f"core_{camera}_n{n}" + ("" if lanes == 1 else f"_l{lanes}")
+    else:
+        label = f"core_mingyue_{camera}" + ("" if lanes == 1 else f"_l{lanes}")
     if int(params.get("n", 0)) > 0:
         n = int(params["n"])
-    ins, exps = _frame_e2e_export({**params, "n": n}, label, "upper")
+    ins, exps = _frame_e2e_export({**params, "n": n}, label, camera)
     byname = {s.arg: s for s in ins}
     for name in ("cfg", "img", "lut", "rlut", "cam", "in",
                  "pm", "mat", "s2l", "l2s", "rsq", "scfg"):
@@ -368,7 +371,7 @@ def _upper_export(params: dict, lanes: int):
         raise ValueError(f"{label}：frame_e2e 的 fb 流不是 0 起的 {FRAME_WORDS} 个字")
     exp_addr = FB_BASE + np.arange(FRAME_WORDS, dtype=np.int64)
     print(f"{label} 向量：{patch_count} 个根面片，LANES={lanes}，期望帧取 "
-          f"frame_e2e_upper --n {n} 的 fb 流（{exp_addr.size} 个字）；"
+          f"frame_e2e_{camera} --n {n} 的 fb 流（{exp_addr.size} 个字）；"
           f"映像 {len(img_words)} 字 @ {tex_base:#x}，根面片表 @ {patch_base:#x}，"
           f"帧缓冲 @ {FB_BASE:#x}", flush=True)
     return _streams(ops, mem_addr, mem_data, exp_addr, exp_data)
@@ -682,6 +685,13 @@ CASES["core_upper_n600_l4"] = Case(
     name="core_upper_n600_l4", top="tb_core_l4", sources=list(_SOURCES),
     export=lambda p: _upper_export(p, 4), default_n=600,
 )
+
+# 溟月整帧（全部 16 128 片，位移 / 属主复制 / 缝合 / 颜色全开），三个标准机位，2 路（上板用）。
+for _cam in ("upper", "face", "full"):
+    CASES[f"core_mingyue_{_cam}_l2"] = Case(
+        name=f"core_mingyue_{_cam}_l2", top="tb_core_l2", sources=list(_SOURCES),
+        export=(lambda c: (lambda p: _upper_export(p, 2, c, 0)))(_cam), default_n=0,
+    )
 
 CASES["core_teapot"] = Case(
     name="core_teapot", top="tb_core_l1", sources=list(_SOURCES),

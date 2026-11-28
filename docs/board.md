@@ -1642,6 +1642,31 @@ DDR PLL 锁定、核心 ID `0x5301`、复位已释放，温度 53.1 ℃（整个
 - 注意：重启后 Claude 的进程环境里没有用户级 `LM_LICENSE_FILE`，直接调 `quartus_sh` 会报
   `No license for family Arria 10`；用 `board/shell/build.ps1`，或先把用户级变量带进进程再启动。
 
+#### 溟月整帧上板（2026-11-28，`581e6af`，2 路）
+
+一句话：**溟月正式资产（全部 16 128 片，位移、属主复制、缝合、颜色全开，不含阴影）三个标准机位的整帧在板上
+与金模型逐位一致**；胸像 40.8、全身 35.6、脸部特写 21.1 帧 / 秒（2 路）。
+
+运行包是新加的 `core_mingyue_{upper,face,full}_l2`（`tools/rtl/cases_core.py`，期望帧取 `frame_e2e_<机位>`
+全部面片的 fb 流；需要 `tmp/m41_shade.sru`）。预装 A 路 30 MB 映像 + 4 MB 根面片表，导出每个约 30 秒：
+
+```
+python -m tools.board_run export core_mingyue_upper_l2 tmp/board_run/core_mingyue_upper_l2
+python -m tools.board_run run tmp/board_run/core_mingyue_upper_l2 --host board/host/build/sru_host.exe --timeout 60
+```
+
+| 机位 | 帧 | `FRAME_CYCLES` | 150 MHz 帧率 | 清空 / 填充 / 读出着色（拍） | 金模型周期估计（填充） | 4 路仿真（填充，[hardware-budget](hardware-budget.md) 2.1 节） |
+|---|---|---|---|---|---|---|
+| 胸像 `upper` | **逐位一致** | 3 673 703 | **40.8** | 243 205 / 2 919 789 / 510 709 | 2 448 095 | 2 957 204 |
+| 脸部 `face` | **逐位一致** | 7 094 583 | **21.1** | 243 205 / 6 340 666 / 510 712 | 7 572 774 | 5 562 723 |
+| 全身 `full` | **逐位一致** | 4 214 907 | **35.6** | 243 205 / 3 461 010 / 510 692 | 2 407 101 | 3 426 947 |
+
+- `CORE_OPS mismatches=0`（`STATUS` 干净），`PF_DIAG0 = 0`，根面片 64 512 字 / 8 064 个 last 在三段计数一致。温度 52.4 ℃。
+- 胸像、全身过 30 帧线；**脸部特写 21.1 帧，不到 30**（已定事项第 46 条记的已知缺口；这里是 2 路，
+  4 路仿真是 27.0）。胸像 / 全身 2 路的填充拍数与 4 路仿真只差 1%–2%，和 4.11 节「这两个机位卡在每片固定开销、不卡填充」一致。
+- 回读画面：`tmp/board_run/core_mingyue_{upper,face,full}_l2/frame.png`。
+- 这是 M6.2 的「静态」一半；片段回放（控制点逐帧更新）还没做。
+
 **没做到 / 存疑：**
 
 - ~~没有上板~~ 2026-11-27 已上板，见「上板实测」。
