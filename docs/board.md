@@ -1828,6 +1828,17 @@ python -m tools.board_clip all --clip look_around --out tmp/m6clip/nb --no-board
 - 子代理测时机器上还有别的负载，各段数字是单次实测，没做多次统计。
 
 ## 4. 已知问题与待办
+- **FPGA 机 `tmp/` 在 2026-11-28 被误删过一次。** 原因：子代理的 git worktree 里有指向主仓库 `.venv`、`tmp/`
+  的目录联接，`git worktree remove --force` 顺着联接删掉了真目录的内容。恢复情况：
+  - 资产与控制笼：从建模机重新拷来 `tmp/sru_handoff_assets.zip`（MD5 与 [setup](setup.md) 一致），
+    解压后 `tmp/mingyue_5000.sru` 的 MD5 仍是 `f399d243…`。
+  - `.venv`：按 setup 第 2 节重建，全量 pytest 862 通过、77 跳过。
+  - `tmp/m6/sru_shell_581e6af.sof`：从 `board/shell/output_files/sru_shell.sof` 重新另存。它生成于 02:43，
+    落在第八次整片编译的时间段内，之后没有 RTL / 工程改动。
+  - 运行包与片段输出：重新导出、重跑。五个用例各 4 帧、三个片段各 8 个抽帧，仍全部逐位一致，帧率不变。
+  - 没能恢复：`tmp/m6/` 里其余另存的旧比特流（`66ebd08`、`789f38d`、`35272d2`、`3f91676_seed3`）和
+    时序分析脚本。上文提到它们的地方只作历史记录；要用 `66ebd08` 得在那个提交上重编。
+  - 以后删 worktree 之前，先 `rmdir` 掉里面的联接。
 - **帧率数字只含填充；读出段已解决（2026-11-25 更新）。** [hardware-budget](hardware-budget.md) 2.1 节的
   4 路帧拍数（胸像 2 957 204 等）是「放行输入到通路空闲」的拍数。之后还要读出 G-buffer、着色、写帧：
   - G-buffer 读出已改成流式（每个 512 位字一条 DDR 读、多字在途），48 万像素约 51.1 万拍（含着色与
