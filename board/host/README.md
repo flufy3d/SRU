@@ -2,7 +2,7 @@
 
 一句话：这是从硬件实验室的主机工具 `fpga1768` 复制进来、再加 SRU 命令的版本；它按 SRU 外壳的
 BAR0（`0x0000`–`0xFFFF`）访问两路 DDR、测试核心 / 渲染核心寄存器窗口和 PR 控制器。
-**2026-11-24 起只在模拟后端上测试过，没有在板卡上运行过。** 渲染核心的上板回放流程
+**2026-11-27 起在板卡上实测**（M6 全部完成，[`docs/board.md`](../../docs/board.md) 3.10–3.15 节）。本目录另有运行时库 `sru_rt`（`build.ps1 -Lib`，同时编出 `sru_clip.exe` 与 `sru_live.exe`）。渲染核心的上板回放流程
 （运行包、`sru core-ops`、上板清单）见 [`docs/board.md`](../../docs/board.md) 3.10 节。
 
 相关文档：[`docs/board.md`](../../docs/board.md)（外壳寄存器与 DDR 地址映射）、
@@ -229,9 +229,8 @@ board/host/build/sru_host_mock.exe sru status
 
 ## 没有做到 / 上板前要注意
 
-- **没有在板卡上运行过。** 上面的数字全部来自模拟后端；渲染核心的回放流程
-  （`sru core-ops`、运行包、逐位帧比较）也只跑过模拟后端，上板清单见
-  [`docs/board.md`](../../docs/board.md) 3.10 节。
+- 上面的数字来自模拟后端；板卡实测（2026-11-27 起）见 [`docs/board.md`](../../docs/board.md) 3.10–3.15 节，
+  上板清单在 3.10 节。
 - Windows 后端依赖实验室的 KMDF 驱动 1.1（`1172:E003`）；驱动安装、签名、热重启后 64 位 BAR 的分配
   沿用实验室流程，本工具没有改动驱动。
 - Linux 后端这次没有编译、没有测试；Linux 没有 DMA 内存分配，所以 `sru ddr-*` 和 `dma run` 在 Linux 上

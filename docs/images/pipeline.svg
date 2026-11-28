@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <rect width="1200" height="430" rx="14" fill="#0e1118"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#5ac8ff"/>
+    </marker>
+  </defs>
+
+  <!-- lane labels -->
+  <text x="30" y="40" fill="#96a0b4" font-size="15" letter-spacing="1.5">OFFLINE · asset compiler (Python)</text>
+  <text x="30" y="160" fill="#96a0b4" font-size="15" letter-spacing="1.5">HOST · C runtime, ~4 ms / frame</text>
+  <text x="140" y="282" fill="#96a0b4" font-size="15" letter-spacing="1.5">FPGA · Arria 10, 2 pipes @ 150 MHz, fixed-function</text>
+
+  <g font-size="15" fill="#ebeef5" text-anchor="middle">
+    <!-- offline -->
+    <rect x="30" y="55" width="200" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="130" y="84">VRM model</text><text x="130" y="104" fill="#96a0b4" font-size="13">mesh, textures, rig</text>
+    <rect x="290" y="55" width="260" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="420" y="84">Quad control cage → bicubic fit</text><text x="420" y="104" fill="#96a0b4" font-size="13">16 128 patches, 19 446 control points</text>
+    <rect x="610" y="55" width="280" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="750" y="84">Bake displacement / colour / alpha</text><text x="750" y="104" fill="#96a0b4" font-size="13">+ skin weights, 41 expression deltas</text>
+    <rect x="950" y="55" width="220" height="66" rx="8" fill="#16304a" stroke="#5ac8ff"/>
+    <text x="1060" y="84">.sru asset</text><text x="1060" y="104" fill="#96a0b4" font-size="13">15 MB, loaded into DDR4</text>
+
+    <!-- host -->
+    <rect x="30" y="175" width="200" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="130" y="204">iPad face capture</text><text x="130" y="224" fill="#96a0b4" font-size="13">Live Link Face, UDP</text>
+    <rect x="290" y="175" width="260" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="420" y="204">Motion State (18-D)</text><text x="420" y="224" fill="#96a0b4" font-size="13">+ spring bones, body clips</text>
+    <rect x="610" y="175" width="280" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="750" y="204">Integer skinning of the cage</text><text x="750" y="224" fill="#96a0b4" font-size="13">LBS + expressions, view transform</text>
+    <rect x="950" y="175" width="220" height="66" rx="8" fill="#1a2030" stroke="#2d3750"/>
+    <text x="1060" y="204">PCIe Gen3 x8 DMA</text><text x="1060" y="224" fill="#96a0b4" font-size="13">patches in, frame out</text>
+
+    <!-- fpga -->
+    <rect x="30" y="295" width="170" height="80" rx="8" fill="#16304a" stroke="#5ac8ff"/>
+    <text x="115" y="325">Patch setup</text><text x="115" y="345" fill="#96a0b4" font-size="13">cull, pick dicing</text><text x="115" y="362" fill="#96a0b4" font-size="13">level</text>
+    <rect x="225" y="295" width="200" height="80" rx="8" fill="#16304a" stroke="#5ac8ff"/>
+    <text x="325" y="325">Forward-difference</text><text x="325" y="345">dicing</text><text x="325" y="365" fill="#96a0b4" font-size="13">adders only, no multipliers</text>
+    <rect x="450" y="295" width="180" height="80" rx="8" fill="#16304a" stroke="#5ac8ff"/>
+    <text x="540" y="325">Displacement</text><text x="540" y="345">+ perspective</text><text x="540" y="365" fill="#96a0b4" font-size="13">sub-pixel samples</text>
+    <rect x="655" y="295" width="220" height="80" rx="8" fill="#16304a" stroke="#5ac8ff"/>
+    <text x="765" y="325">Micro-quad coverage</text><text x="765" y="345">+ seam stitching</text><text x="765" y="365" fill="#96a0b4" font-size="13">watertight, z-buffer, Hi-Z</text>
+    <rect x="900" y="295" width="270" height="80" rx="8" fill="#16304a" stroke="#5ac8ff"/>
+    <text x="1035" y="325">G-buffer → MToon shading</text><text x="1035" y="345">per-material circuits</text><text x="1035" y="365" fill="#96a0b4" font-size="13">800×600 frame in DDR4</text>
+  </g>
+
+  <g stroke="#5ac8ff" stroke-width="2" fill="none" marker-end="url(#a)">
+    <path d="M230 88H286"/><path d="M550 88H606"/><path d="M890 88H946"/>
+    <path d="M230 208H286"/><path d="M550 208H606"/><path d="M890 208H946"/>
+    <path d="M1060 121V171"/>
+    <path d="M1060 241V262H115V291"/>
+    <path d="M200 335H221"/><path d="M425 335H446"/><path d="M630 335H651"/><path d="M875 335H896"/>
+  </g>
+  <text x="600" y="410" fill="#96a0b4" font-size="14" text-anchor="middle">Every FPGA stage has a bit-exact integer twin in <tspan fill="#ebeef5">sru/</tspan> (the golden model); RTL is accepted only when its output matches bit for bit.</text>
+</svg>

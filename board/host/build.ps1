@@ -68,9 +68,9 @@ try {
     $src = @('fpga1768.c', 'core.c', 'profile.c',
              'cap_temp.c', 'cap_pr.c', 'cap_sru.c', 'cap_dma.c',
              'sha256.c', $backend)
-    $lib = @()
-    if (-not $Mock) { $lib += '-lsetupapi' }
-    & $cc -O2 -Wall -Wextra -std=c99 -static -o $exe @src @lib
+    $linkLibs = @()
+    if (-not $Mock) { $linkLibs += '-lsetupapi' }
+    & $cc -O2 -Wall -Wextra -std=c99 -static -o $exe @src @linkLibs
     if ($LASTEXITCODE -ne 0) { throw "$cc failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
