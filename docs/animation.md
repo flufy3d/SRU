@@ -125,6 +125,28 @@ motion → 摇摆骨骼 → 控制点更新 → 渲染，可输出 PNG 序列、
 
 ![iPad 链路实拍：眨眼](images/ipad_live_blink.png)
 
+### C 版收包（2026-11-28，M6.3）
+
+实时路径不用 Python（计划书已定事项第 53、62 条），所以收包和 ARKit → 18 维的转换移植进了主机运行时库：
+`board/host/rt_face.c`，接口是 `sru_rt.h` 的 `sru_face_*`。
+
+- 支持两种 App 原生格式：iFacialMocap 文本（含模拟器自带的 `sru_meta` 序号与发送时刻）和 Live Link Face 二进制 v6。
+  桥自定义的 Live Link JSON 只给 M3.3 的测试用，C 不支持。
+- 收包线程只留最新一包，按序号数丢包和乱序，规则同 `UDPFaceReceiver`。
+- **与 Python 逐位一致**：`tests/test_host_face.py` 共 7 项，覆盖以下几类输入：
+  - 模拟器两种协议各 400 个包；
+  - 手写的写法变体：v2 的 `&`、`?` 前缀、`_L/_R`、大小写、指数、重复、非有限值、坏值；
+  - 3000 条随机拼的报文；
+  - Live Link 截断、版本错、曲线个数错的包；
+  - 收包线程的丢包和乱序计数。
+
+  比较的是 52 个系数、头部角、序号、发送时刻，以及 float32 的 Motion State。
+- **已知差别：** Python 的 `float()` 接受下划线分组（`1_0`）和非 ASCII 空白，C 不接受，会把该字段当解析失败跳过。
+  非有限值（`nan`、`inf`）照 Python 原样传下去，由实时程序 `sru_live` 在用之前丢掉，改用上一帧的输入。
+- 开销：Python 桥解析一包再转换，中位 40 µs（p99 70–145 µs）。C 只要几 µs，相比一帧 24.5 ms 两者都可以忽略。
+  改用 C 是为了不多一个进程、一跳进程间通信和 GC 抖动，不是为了速度。
+- 端到端（面捕 → 板卡 → 窗口）的实测见 [board](board.md) 3.13 节。
+
 ## 6. 身体动作与相机六自由度
 
 Motion State v1 启用 spine、neck、左右上臂/前臂共 6 组通道，以及 `root`、`camera`。

@@ -371,6 +371,58 @@ SRU_RT_API int sru_cage_patches(sru_cage_t *c, const int16_t *cage, const int64_
                                 uint32_t buckets, uint8_t *out, uint32_t *count,
                                 sru_patch_timing_t *t);
 
+/* ================================================================ 面捕输入（M6.3，rt_face.c）
+ *
+ * 照 sru/rig/ipad.py 与 motion.py::arkit_to_motion 移植（计划书已定事项第 62 条）。
+ * 解析与转换在 ASCII 报文、十进制数字的范围内与 Python 逐位一致（tests/test_host_face.py）。
+ */
+
+#define SRU_ARKIT_COUNT      52
+#define SRU_LIVELINK_VERSION 6
+#define SRU_LIVELINK_PORT    11111
+#define SRU_IFACIALMOCAP_PORT 49983
+
+enum { SRU_FACE_AUTO = 0, SRU_FACE_LIVELINK = 1, SRU_FACE_IFACIALMOCAP = 2 };
+
+typedef struct sru_face_packet {
+    double   arkit[SRU_ARKIT_COUNT];   /* 顺序同 motion.py 的 ARKIT_52；包里没有的项是 0 */
+    double   head_deg[3];              /* yaw, pitch, roll（度） */
+    uint32_t protocol;                 /* SRU_FACE_LIVELINK / SRU_FACE_IFACIALMOCAP */
+    uint32_t has_seq;
+    int64_t  seq;                      /* Live Link 的帧号，或 iFacialMocap 的 sru_meta 序号 */
+    uint32_t has_sent;
+    double   sent_ms;                  /* sru_meta 里发送端的 Unix 毫秒（只有模拟器发） */
+    double   recv_ms;                  /* 收包线程收到的 Unix 毫秒（sru_face_parse 不填） */
+} sru_face_packet_t;
+
+typedef struct sru_face_stats {
+    uint64_t packets;                  /* 解析成功的包 */
+    uint64_t bad;                      /* 解析失败的包 */
+    uint64_t seq_gaps;                 /* 序号跳过的个数（丢包） */
+    uint64_t reordered;                /* 序号不大于上一个的包 */
+} sru_face_stats_t;
+
+/* ARKit 第 i 个系数的名字（i >= 52 返回 NULL）。 */
+SRU_RT_API const char *sru_arkit_name(uint32_t i);
+/* 解析一个 UDP 包；protocol = SRU_FACE_AUTO 时第一个字节是 6 就当 Live Link。 */
+SRU_RT_API int  sru_face_parse(const void *data, size_t n, int protocol, sru_face_packet_t *out);
+/* ARKit → Motion State v0（18 维，结果按 float32 取整；camera 可传 NULL = 0）。 */
+SRU_RT_API int  sru_face_to_motion(const sru_face_packet_t *p, const double camera[3],
+                                   sru_motion_t *m);
+/* 当前 Unix 时间（毫秒，系统精确时钟），与 Python time.time() * 1000 同一个时基。 */
+SRU_RT_API double sru_wall_ms(void);
+
+/* 收包线程：绑定 bind_addr:port（NULL = 0.0.0.0；port = 0 让系统挑，用 sru_face_rx_port 取），
+ * 只保留最新一包。 */
+typedef struct sru_face_rx sru_face_rx_t;
+SRU_RT_API int      sru_face_rx_open(const char *bind_addr, uint16_t port, int protocol,
+                                     sru_face_rx_t **out);
+SRU_RT_API uint16_t sru_face_rx_port(const sru_face_rx_t *r);
+/* 返回 1 = 有包（*p 是最新一包），0 = 还没收到过，负数 = 失败；p / st 可传 NULL。 */
+SRU_RT_API int      sru_face_rx_latest(sru_face_rx_t *r, sru_face_packet_t *p,
+                                       sru_face_stats_t *st);
+SRU_RT_API void     sru_face_rx_close(sru_face_rx_t *r);
+
 #ifdef __cplusplus
 }
 #endif

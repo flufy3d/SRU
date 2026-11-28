@@ -31,8 +31,8 @@ from tests.test_board_host import _gcc_candidates
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "board" / "host"
 OFFICIAL = ROOT / "tmp" / "m41_shade.sru"
-RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "third_party/cjson/cJSON.c",
-              "bar_mock.c"]
+RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "rt_face.c",
+              "third_party/cjson/cJSON.c", "bar_mock.c"]
 
 
 @pytest.fixture(scope="session")
@@ -43,7 +43,7 @@ def rt(tmp_path_factory):
     out_dir = tmp_path_factory.mktemp("sru_rt")
     out = out_dir / "sru_rt_mock.dll"
     cmd = [gcc, "-O2", "-mavx2", "-Wall", "-Wextra", "-std=c11", "-DSRU_RT_BUILD_DLL",
-           "-shared", "-static", "-o", str(out)] + [str(HOST / s) for s in RT_SOURCES]
+           "-shared", "-static", "-o", str(out)] + [str(HOST / s) for s in RT_SOURCES] + ["-lws2_32"]
     env = os.environ.copy()
     env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
     proc = subprocess.run(cmd, cwd=HOST, env=env, capture_output=True, text=True, timeout=120)

@@ -41,9 +41,10 @@ Push-Location $PSScriptRoot
 try {
     if ($Lib) {
         # 运行时库：两份 DLL，后端不同，其余源文件相同。-static 让 DLL 不依赖 MinGW 运行库。
-        $rt = @('rt_asset.c', 'rt_dev.c', 'rt_skel.c', 'rt_cage.c', 'third_party/cjson/cJSON.c')
-        foreach ($pair in @(@('sru_rt.dll', 'bar_windows.c', @('-lsetupapi')),
-                            @('sru_rt_mock.dll', 'bar_mock.c', @()))) {
+        $rt = @('rt_asset.c', 'rt_dev.c', 'rt_skel.c', 'rt_cage.c', 'rt_face.c',
+                'third_party/cjson/cJSON.c')
+        foreach ($pair in @(@('sru_rt.dll', 'bar_windows.c', @('-lsetupapi', '-lws2_32')),
+                            @('sru_rt_mock.dll', 'bar_mock.c', @('-lws2_32')))) {
             $dll = Join-Path $out $pair[0]
             & $cc -O2 -mavx2 -Wall -Wextra -std=c11 -DSRU_RT_BUILD_DLL -shared -static `
                 -o $dll @rt $pair[1] @($pair[2])
@@ -52,9 +53,15 @@ try {
         }
         # 片段回放程序（静态链接运行时库，真机后端）。
         $exe2 = Join-Path $out 'sru_clip.exe'
-        & $cc -O2 -mavx2 -Wall -Wextra -std=c11 -static -o $exe2 sru_clip.c @rt bar_windows.c -lsetupapi
+        & $cc -O2 -mavx2 -Wall -Wextra -std=c11 -static -o $exe2 sru_clip.c shot_json.c @rt bar_windows.c -lsetupapi -lws2_32
         if ($LASTEXITCODE -ne 0) { throw "$cc failed with exit code $LASTEXITCODE" }
         Write-Host "Built $exe2" -ForegroundColor Green
+        # 端到端实时程序（面捕 → 动画 → 板卡 → GDI 窗口）；-Mock 时用模拟后端，不要板卡。
+        $live = Join-Path $out $(if ($Mock) { 'sru_live_mock.exe' } else { 'sru_live.exe' })
+        $lb = @(if ($Mock) { 'bar_mock.c' } else { 'bar_windows.c'; '-lsetupapi' })
+        & $cc -O2 -mavx2 -Wall -Wextra -std=c11 -static -o $live sru_live.c shot_json.c @rt @lb -lws2_32 -lgdi32 -luser32
+        if ($LASTEXITCODE -ne 0) { throw "$cc failed with exit code $LASTEXITCODE" }
+        Write-Host "Built $live" -ForegroundColor Green
         return
     }
     # Core, capability modules, one backend. Keep in sync with Makefile.

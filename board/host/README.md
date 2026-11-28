@@ -128,6 +128,11 @@ SRU 命令：
 
 动画链：`rt_skel.c`（浮点段，金模型）与 `rt_cage.c`（整数段）；`sru_clip.c` 是片段回放程序（`build.ps1 -Lib` 一起编出 `build\sru_clip.exe`，见 `docs/board.md` 3.12 节）。
 
+面捕输入：`rt_face.c`（UDP 收包线程、iFacialMocap / Live Link Face 解析、ARKit → Motion State，链接 `ws2_32`）。
+`sru_live.c` 是端到端实时程序：面捕 → 动画链 → 板卡 → 每帧读回 → Win32 GDI 窗口（不用 GPU）。
+`build.ps1 -Lib` 编出 `build\sru_live.exe`，`build.ps1 -Lib -Mock` 编出模拟后端的 `build\sru_live_mock.exe`。
+两个程序读机位 JSON 的代码共用 `shot_json.c`。说明见 `docs/board.md` 3.13 节。
+
 Python 只在测试里经 `sru/board/rt.py`（ctypes）调用它。设计、DDR 布局、上板实测见
 [`docs/board.md`](../../docs/board.md) 3.11 节，离线测试是 `tests/test_host_rt.py`。
 
