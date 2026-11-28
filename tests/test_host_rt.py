@@ -31,7 +31,8 @@ from tests.test_board_host import _gcc_candidates
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "board" / "host"
 OFFICIAL = ROOT / "tmp" / "m41_shade.sru"
-RT_SOURCES = ["rt_asset.c", "rt_dev.c", "third_party/cjson/cJSON.c", "bar_mock.c"]
+RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "third_party/cjson/cJSON.c",
+              "bar_mock.c"]
 
 
 @pytest.fixture(scope="session")

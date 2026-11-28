@@ -265,6 +265,112 @@ SRU_RT_API const uint8_t *sru_dev_read_frame(sru_dev_t *d, int fb_slot, uint32_t
 /* 计时（最近一次 DMA 的主机耗时，秒）。 */
 SRU_RT_API double sru_dev_last_dma_s(sru_dev_t *d);
 
+/* ================================================================ 动画（M6.2）
+ *
+ * 每帧：Motion State --(sru_skel_*，浮点段，rt_skel.c)--> 表情权重 Q16 + 蒙皮旋转 Q14 + 平移 Q20
+ *       --(sru_cage_*，整数段，rt_cage.c)--> 笼顶点 Q12 --> 每片 16 个控制点 --> 视图变换
+ *       --> 提交顺序 --> 邻接表 --> 根面片表（直接写进 sru_dev_patch_buf 的槽）。
+ *
+ * 浮点段以这份 C 实现为金模型（计划书已定事项第 58 条），Python 原实现（sru/rig/motion.py、
+ * spring.py）按容差对拍；整数段与 Python 金模型（sru/rig/control_update.py、sru/core/golden.py、
+ * sru/core/stitch_stream.py、sru/board/patchrec.py）逐位一致。
+ */
+
+/* ---------------------------------------------------------------- 浮点段 */
+
+#define SRU_MOTION_DIMS 18
+
+/* 一帧 Motion State（v0 18 维 + v1 可选 body / root；docs/spec/motion-state-v1.md）。 */
+typedef struct sru_motion {
+    double   dims[SRU_MOTION_DIMS];
+    uint32_t has_body;
+    double   body[6][6];          /* spine / neck / 左右上臂 / 左右下臂 …（照 motion.py 的 body 解释） */
+    uint32_t has_root;
+    double   root_position[3];
+    double   root_euler[3];
+} sru_motion_t;
+
+typedef struct sru_skel sru_skel_t;
+
+typedef struct sru_skel_info {
+    uint32_t num_bones;           /* 蒙皮矩阵个数（rot / trans 的行数） */
+    uint32_t num_expr;            /* 表情个数（weights 的长度，顺序同资产 EXPR 块） */
+    uint32_t num_joints;          /* 摇摆关节 */
+    uint32_t num_colliders;
+} sru_skel_info_t;
+
+SRU_RT_API int  sru_skel_create(const sru_asset_t *a, sru_skel_t **out);
+SRU_RT_API void sru_skel_free(sru_skel_t *s);
+SRU_RT_API int  sru_skel_get_info(const sru_skel_t *s, sru_skel_info_t *info);
+/* 摇摆状态回到静止（SpringSimulator.reset）。 */
+SRU_RT_API int  sru_skel_reset(sru_skel_t *s);
+/*
+ * 推进 dt 秒（拆成不超过 1/60 s 的子步；dt <= 0 只算姿态不推进），输出量化结果：
+ *   weights_q16[num_expr]、rot_q14[num_bones * 9]（行优先 3×3）、trans_q20[num_bones * 3]。
+ * use_spring = 0 时不做摇摆骨骼（pose_world @ ibm）。任一输出可传 NULL。
+ */
+SRU_RT_API int  sru_skel_advance(sru_skel_t *s, const sru_motion_t *m, double dt, int use_spring,
+                                 uint32_t *weights_q16, int32_t *rot_q14, int32_t *trans_q20);
+/* 诊断：当前摇摆关节末端位置（num_joints × 3，按关节拓扑序），与 Python 对拍用。 */
+SRU_RT_API int  sru_skel_tails(const sru_skel_t *s, double *xyz, uint32_t n);
+/* 诊断：最近一次 advance 的浮点蒙皮矩阵（num_bones × 16，行优先 4×4）。 */
+SRU_RT_API int  sru_skel_skin_float(const sru_skel_t *s, double *mats, uint32_t n);
+
+/* 片段（sru/data/clips/ 下的 .motion.json，格式同 sru/rig/clips.py）。 */
+typedef struct sru_clip sru_clip_t;
+SRU_RT_API int      sru_clip_load(const char *path, sru_clip_t **out);
+SRU_RT_API void     sru_clip_free(sru_clip_t *c);
+SRU_RT_API uint32_t sru_clip_frames(const sru_clip_t *c);
+SRU_RT_API double   sru_clip_fps(const sru_clip_t *c);
+SRU_RT_API int      sru_clip_frame(const sru_clip_t *c, uint32_t i, sru_motion_t *m);
+
+/* ---------------------------------------------------------------- 整数段 */
+
+typedef struct sru_cage sru_cage_t;
+
+typedef struct sru_cage_info {
+    uint32_t num_ctrl;            /* 笼顶点 V */
+    uint32_t num_expr;
+    uint32_t num_bones;           /* 蒙皮矩阵至少要有这么多行（最大骨骼号 + 1） */
+    uint32_t num_patches;         /* P */
+    uint32_t max_terms;           /* 每个控制点最多几项模板 */
+    uint32_t threads;
+} sru_cage_info_t;
+
+/* threads <= 0：按处理器数自动取。 */
+SRU_RT_API int  sru_cage_create(const sru_asset_t *a, int threads, sru_cage_t **out);
+SRU_RT_API void sru_cage_free(sru_cage_t *c);
+SRU_RT_API int  sru_cage_get_info(const sru_cage_t *c, sru_cage_info_t *info);
+
+/* 控制点更新（control_update.update）：输出笼顶点 Q12（V × 3），saturated 可传 NULL。 */
+SRU_RT_API int sru_cage_update(sru_cage_t *c, const uint32_t *weights_q16, uint32_t nexpr,
+                               const int32_t *rot_q14, const int32_t *trans_q20, uint32_t nbones,
+                               int16_t *cage_out, uint32_t *saturated);
+/* 模板展开（golden.apply_stencils）：P × 16 × 3 个 Q12。 */
+SRU_RT_API int sru_cage_stencils(sru_cage_t *c, const int16_t *cage, int32_t *ctrl_out);
+/* 视图变换（golden.view_transform）：view 是 4×4 行优先（只用前 3 行），n 个点。 */
+SRU_RT_API int sru_cage_view(sru_cage_t *c, const int32_t *ctrl, uint32_t n, const int64_t view[16],
+                             int32_t *out);
+/* 提交顺序（golden.depth_bucket_order，输入是视图空间控制点 P × 16 × 3）：order[P]。 */
+SRU_RT_API int sru_cage_order(sru_cage_t *c, const int32_t *ctrl_view, uint32_t buckets,
+                              uint32_t *order);
+/* 邻接表（stitch_stream.edge_table，输入同上）：edge_id[P*4]、flip 位 [P]（槽 s 在 bit s）、
+ * edge_count[*n_edges]（调用方给 P*4 项的空间）。 */
+SRU_RT_API int sru_cage_edges(sru_cage_t *c, const int32_t *ctrl_view, uint32_t *edge_id,
+                              uint8_t *flip_bits, uint32_t *edge_count, uint32_t *n_edges);
+
+typedef struct sru_patch_timing {
+    double stencils_s, view_s, order_s, edges_s, pack_s;
+} sru_patch_timing_t;
+
+/*
+ * 整条整数段：笼顶点 → 根面片表（每片 256 字节，sru/board/patchrec.py 的格式，按提交顺序），
+ * 写进 out（至少 P × 256 字节，一般就是 sru_dev_patch_buf）；*count = P。t 可传 NULL。
+ */
+SRU_RT_API int sru_cage_patches(sru_cage_t *c, const int16_t *cage, const int64_t view[16],
+                                uint32_t buckets, uint8_t *out, uint32_t *count,
+                                sru_patch_timing_t *t);
+
 #ifdef __cplusplus
 }
 #endif
