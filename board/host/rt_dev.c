@@ -125,6 +125,8 @@ struct sru_dev {
     uint32_t        wcache[SRU_MAT_WORDS];
     int             wcache_ok;
     double          start_t;
+    sru_tables_t   *shadow;              /* 片上七张表现在的内容（M6.4：换资产只写变化的行） */
+    int             shadow_ok[SRU_TBL_RSQ + 1];
 };
 
 /* ---------------------------------------------------------------- 寄存器 */
@@ -288,6 +290,7 @@ int sru_dev_ddr_read(sru_dev_t *d, int ch, uint64_t byte_addr, void *dst, uint64
 int sru_dev_core_reset(sru_dev_t *d)
 {
     uint32_t v;
+    memset(d->shadow_ok, 0, sizeof(d->shadow_ok));   /* 复位后不假设片上表还在 */
     if (sh_rd(d, SH_CORE_CTRL, &v) || sh_wr(d, SH_CORE_CTRL, v | 1u))
         return -1;
     plat_sleep_ms(1);
@@ -392,6 +395,7 @@ void sru_dev_close(sru_dev_t *d)
 {
     if (!d)
         return;
+    free(d->shadow);
     if (d->npool)
         bar_dma_free(d->bar);
     if (d->bar)
@@ -421,15 +425,18 @@ int sru_dev_get_info(sru_dev_t *d, sru_dev_info_t *info)
 
 /* ---------------------------------------------------------------- 表与资产 */
 
-int sru_dev_write_table(sru_dev_t *d, int sel, const uint32_t *rows, uint32_t nrows,
-                        uint32_t wpr)
+/* 写一张表；prev 非空时只写与 prev 不同的行。*written 加上写了的行数。 */
+static int write_rows(sru_dev_t *d, int sel, const uint32_t *rows, const uint32_t *prev,
+                      uint32_t nrows, uint32_t wpr, uint32_t *written)
 {
-    rt_clear_error();
-    if (sel < SRU_TBL_LUT || sel > SRU_TBL_RSQ || wpr < 1 || wpr > SRU_MAT_WORDS)
-        return rt_fail("表号 %d / 每行字数 %u 不对", sel, wpr);
-    CWR(CR_TBL_SEL, (uint32_t)sel);
-    /* TBL_WDATA 是普通寄存器：与上一行相同的字不再重写（面片表大段相同，省 IOCTL）。 */
+    int selected = 0;
     for (uint32_t i = 0; i < nrows; i++) {
+        if (prev && !memcmp(rows + (size_t)i * wpr, prev + (size_t)i * wpr, wpr * 4u))
+            continue;
+        if (!selected) {
+            CWR(CR_TBL_SEL, (uint32_t)sel);
+            selected = 1;
+        }
         CWR(CR_TBL_ADDR, i);
         for (uint32_t k = 0; k < wpr; k++) {
             uint32_t w = rows[(size_t)i * wpr + k];
@@ -440,22 +447,84 @@ int sru_dev_write_table(sru_dev_t *d, int sel, const uint32_t *rows, uint32_t nr
         }
         d->wcache_ok = 1;
         CWR(CR_TBL_WE, 1);
+        if (written)
+            (*written)++;
+    }
+    return 0;
+}
+
+int sru_dev_write_table(sru_dev_t *d, int sel, const uint32_t *rows, uint32_t nrows,
+                        uint32_t wpr)
+{
+    rt_clear_error();
+    if (sel < SRU_TBL_LUT || sel > SRU_TBL_RSQ || wpr < 1 || wpr > SRU_MAT_WORDS)
+        return rt_fail("表号 %d / 每行字数 %u 不对", sel, wpr);
+    d->shadow_ok[sel] = 0;          /* 单独写的表不进影子 */
+    /* TBL_WDATA 是普通寄存器：与上一行相同的字不再重写（面片表大段相同，省 IOCTL）。 */
+    return write_rows(d, sel, rows, NULL, nrows, wpr, NULL);
+}
+
+/* 七张表：表号、在 sru_tables_t 里的位置、行数、每行字数。 */
+static void table_view(const sru_tables_t *t, int sel, const uint32_t **p, uint32_t *n,
+                       uint32_t *w)
+{
+    *w = 1;
+    switch (sel) {
+    case SRU_TBL_LUT:  *p = t->lut;  *n = 256; break;
+    case SRU_TBL_RLUT: *p = t->rlut; *n = 256; break;
+    case SRU_TBL_PM:   *p = t->pm;   *n = SRU_PM_ROWS; break;
+    case SRU_TBL_MAT:  *p = &t->mat[0][0]; *n = SRU_MAT_ROWS; *w = SRU_MAT_WORDS; break;
+    case SRU_TBL_S2L:  *p = t->s2l;  *n = 256; break;
+    case SRU_TBL_L2S:  *p = t->l2s;  *n = 257; break;
+    default:           *p = t->rsq;  *n = 256; break;
+    }
+}
+
+static int update_tables(sru_dev_t *d, const sru_tables_t *t, int full, uint32_t pm_rows,
+                         uint32_t mat_rows, uint32_t *rows_written)
+{
+    rt_clear_error();
+    if (!t)
+        return rt_fail("表为空");
+    if (!d->shadow) {
+        d->shadow = calloc(1, sizeof(*d->shadow));
+        if (!d->shadow)
+            return rt_fail("内存不足");
+    }
+    if (rows_written)
+        *rows_written = 0;
+    d->wcache_ok = 0;
+    for (int sel = SRU_TBL_LUT; sel <= SRU_TBL_RSQ; sel++) {
+        const uint32_t *rows, *prev;
+        uint32_t n, w;
+        table_view(t, sel, &rows, &n, &w);
+        table_view(d->shadow, sel, &prev, &n, &w);
+        int use_prev = !full && d->shadow_ok[sel];
+        /* 资产只用得到面片表前 pm_rows 行、材质表前 mat_rows 行（0 = 全部）：只比、只写这些行，
+         * 其余行保持片上原样（影子同步保持）。没有影子时整张写。 */
+        uint32_t lim = n;
+        if (use_prev && sel == SRU_TBL_PM && pm_rows && pm_rows < n)
+            lim = pm_rows;
+        if (use_prev && sel == SRU_TBL_MAT && mat_rows && mat_rows < n)
+            lim = mat_rows;
+        d->shadow_ok[sel] = 0;
+        if (write_rows(d, sel, rows, use_prev ? prev : NULL, lim, w, rows_written))
+            return -1;
+        memcpy((uint32_t *)prev, rows, (size_t)lim * w * 4u);
+        d->shadow_ok[sel] = 1;
     }
     return 0;
 }
 
 int sru_dev_write_tables(sru_dev_t *d, const sru_tables_t *t)
 {
-    d->wcache_ok = 0;
-    if (sru_dev_write_table(d, SRU_TBL_LUT, t->lut, 256, 1) ||
-        sru_dev_write_table(d, SRU_TBL_RLUT, t->rlut, 256, 1) ||
-        sru_dev_write_table(d, SRU_TBL_PM, t->pm, SRU_PM_ROWS, 1) ||
-        sru_dev_write_table(d, SRU_TBL_MAT, &t->mat[0][0], SRU_MAT_ROWS, SRU_MAT_WORDS) ||
-        sru_dev_write_table(d, SRU_TBL_S2L, t->s2l, 256, 1) ||
-        sru_dev_write_table(d, SRU_TBL_L2S, t->l2s, 257, 1) ||
-        sru_dev_write_table(d, SRU_TBL_RSQ, t->rsq, 256, 1))
-        return -1;
-    return 0;
+    return update_tables(d, t, 1, 0, 0, NULL);
+}
+
+int sru_dev_update_tables(sru_dev_t *d, const sru_tables_t *t, uint32_t pm_rows,
+                          uint32_t mat_rows, uint32_t *rows_written)
+{
+    return update_tables(d, t, 0, pm_rows, mat_rows, rows_written);
 }
 
 int sru_dev_load_image(sru_dev_t *d, const sru_image_t *img, uint32_t tex_base)

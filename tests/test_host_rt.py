@@ -327,3 +327,52 @@ def test_bad_files_give_clear_errors(rt, tmp_path):
     bad.write_bytes(bytes(raw))
     with pytest.raises(rt.RtError, match="CRC"):
         rt.Asset(bad)
+
+
+def test_update_tables_writes_only_changed_rows(rt):
+    """换资产（M6.4）：增量写表只写与片上现有内容不同的行，且只看资产用得到的行。"""
+    total = 256 + 256 + rt.PM_ROWS + rt.MAT_ROWS + 256 + 257 + 256
+    old = os.environ.get("SRU_MOCK_CORE")
+    os.environ["SRU_MOCK_CORE"] = "render"               # 模拟后端挂上渲染核心
+    try:
+        _update_tables_checks(rt, total)
+    finally:
+        if old is None:
+            os.environ.pop("SRU_MOCK_CORE", None)
+        else:
+            os.environ["SRU_MOCK_CORE"] = old
+
+
+def _update_tables_checks(rt, total: int) -> None:
+    with rt.Device(mock=True) as dev:
+        t = rt.const_tables(True)
+        assert dev.update_tables(t) == total                # 第一次没有影子：整张写
+        assert dev.update_tables(t) == 0
+        t.pm[5] = 3
+        t.mat[2][7] = 1
+        assert dev.update_tables(t) == 2
+        t.pm[100] = 9
+        assert dev.update_tables(t, pm_rows=50, mat_rows=1) == 0   # 第 100 行这份资产用不到
+        assert dev.update_tables(t) == 1
+        dev.write_tables(t)                                  # 整张写后影子仍然有效
+        assert dev.update_tables(t) == 0
+        dev.core_reset()                                     # 复位后不假设片上表还在
+        assert dev.update_tables(t) == total
+
+
+def test_teapot_sru_tables_match_board_case(rt, tmp_path):
+    """`sru.asset.pack --scene teapot --material teapot` 的 .sru：C 建的表与上板茶壶用例相同。"""
+    from sru.asset import pack
+    from tools.rtl import cases_core
+
+    out = tmp_path / "teapot.sru"
+    assert pack.main(["--scene", "teapot", "--material", "teapot", "--out", str(out)]) == 0
+    a = rt.Asset(out, mock=True)
+    info = a.info()
+    assert (info["num_patches"], info["num_materials"], info["patch_mode"]) == (32, 1, 0)
+    got = a.tables()
+    want = cases_core._teapot_tables(cases_core._shade_material_row())
+    for name in ("lut", "rlut", "pm", "s2l", "l2s", "rsq"):
+        assert list(got[name]) == [int(x) for x in want[name]], name
+    assert got["mat"] == [int(x) for x in want["mat"]]
+    assert a.cfg(0)["disp_en"] == a.cfg(0)["owner_en"] == a.cfg(0)["color_en"] == 0

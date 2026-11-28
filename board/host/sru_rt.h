@@ -226,6 +226,14 @@ SRU_RT_API int sru_dev_ddr_read(sru_dev_t *d, int ch, uint64_t byte_addr, void *
 SRU_RT_API int sru_dev_write_table(sru_dev_t *d, int sel, const uint32_t *rows, uint32_t nrows,
                                    uint32_t words_per_row);
 SRU_RT_API int sru_dev_write_tables(sru_dev_t *d, const sru_tables_t *t);
+/*
+ * 换资产用（M6.4）：库记着片上七张表现在的内容，只写与之不同的行；*rows_written 可传 NULL。
+ * pm_rows / mat_rows（0 = 整张）：这份资产只用得到面片表前 pm_rows 行（= 面片数，根面片表里的
+ * 面片号都小于它）和材质表前 mat_rows 行（= 材质数），只比、只写这些行，其余行保持片上原样。
+ * 第一次（或某张表被 sru_dev_write_table 单独写过、核心复位后）整张写。
+ */
+SRU_RT_API int sru_dev_update_tables(sru_dev_t *d, const sru_tables_t *t, uint32_t pm_rows,
+                                     uint32_t mat_rows, uint32_t *rows_written);
 
 /* 把映像 DMA 到 A 路 tex_base。 */
 SRU_RT_API int sru_dev_load_image(sru_dev_t *d, const sru_image_t *img, uint32_t tex_base);

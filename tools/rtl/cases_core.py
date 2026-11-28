@@ -390,15 +390,7 @@ def _prologue(ops: Ops, lanes: int) -> None:
 # 自发光 / 描边）。runtime_params 把它变成 shade_mul_q8 = 128、a_q16 = -6554、
 # inv = 327685、class = other；与 frame_e2e 用的材质表是同一套 `shade.runtime_params`
 # 与同一张 256 位行布局。灯光用 `shade.viewer_lights`，世界空间常数与 frame_e2e 相同。
-TEAPOT_MATERIAL = {
-    "mtoon": {
-        "base_color_factor": [1.0, 1.0, 1.0],
-        "shade_color_factor": [0.5, 0.5, 0.5],
-        "shading_toony": 0.9,
-        "shading_shift": 0.0,
-    },
-    "shade_class": "other",
-}
+from sru.asset.pack import TEAPOT_MATERIAL  # noqa: E402  （唯一来源，M6.4 挪过去）
 
 
 def _shade_material_row() -> int:

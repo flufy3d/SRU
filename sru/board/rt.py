@@ -147,6 +147,8 @@ def load(mock: bool = True) -> C.CDLL:
         "sru_dev_ddr_write": (C.c_int, [VP, C.c_int, C.c_uint64, VP, C.c_uint64]),
         "sru_dev_ddr_read": (C.c_int, [VP, C.c_int, C.c_uint64, VP, C.c_uint64]),
         "sru_dev_write_tables": (C.c_int, [VP, P(Tables)]),
+        "sru_dev_update_tables": (C.c_int, [VP, P(Tables), C.c_uint32, C.c_uint32,
+                                            P(C.c_uint32)]),
         "sru_dev_load_image": (C.c_int, [VP, P(Image), C.c_uint32]),
         "sru_dev_load_asset": (C.c_int, [VP, VP, C.c_uint32, P(AssetCfg)]),
         "sru_dev_set_frame": (C.c_int, [VP, P(FrameCfg), C.c_int]),
@@ -224,10 +226,13 @@ class Asset:
             self.lib.sru_image_free(C.byref(img))
         return {n: int(getattr(cfg, n)) for n, _ in AssetCfg._fields_}
 
-    def tables(self) -> dict:
+    def tables_struct(self) -> Tables:
         t = Tables()
         _check(self.lib, self.lib.sru_asset_tables(self._h, C.byref(t)), "建表")
-        return tables_to_dict(t)
+        return t
+
+    def tables(self) -> dict:
+        return tables_to_dict(self.tables_struct())
 
 
 def tables_to_dict(t: Tables) -> dict:
@@ -329,6 +334,15 @@ class Device:
 
     def write_tables(self, t: Tables) -> None:
         _check(self.lib, self.lib.sru_dev_write_tables(self._h, C.byref(t)), "写表")
+
+    def update_tables(self, t: Tables, pm_rows: int = 0, mat_rows: int = 0) -> int:
+        """只写与片上现有内容不同的行（换资产用），返回写了的行数。
+
+        pm_rows / mat_rows：资产只用得到的面片表 / 材质表行数（0 = 整张），其余行不比不写。"""
+        n = C.c_uint32()
+        _check(self.lib, self.lib.sru_dev_update_tables(self._h, C.byref(t), pm_rows, mat_rows,
+                                                        C.byref(n)), "增量写表")
+        return int(n.value)
 
     def set_frame(self, *, cam: dict, switches: int, asset_cfg: dict, scfg: dict,
                   gbuf_base: int = GBUF_BASE, verify: bool = True) -> None:
