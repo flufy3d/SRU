@@ -2026,10 +2026,13 @@ sru_live --asset tmp/m41_shade.sru --shot <shot.json> --out <dir> --bind 0.0.0.0
 
 | 附件 | 内容 | SHA-256 |
 |---|---|---|
-| `sru-v1.0.0-bitstream.zip` | `sru_shell_581e6af.sof`（3.10 节那一份，与 `tmp/m6/sru_shell_581e6af.sof` 相同）+ Quartus 综合 / 布局 / 时序 / 功耗摘要 | zip `9435705edee04b16f764923c632d867f6424bfdd3ce83116b6ba5ca65bae13e2`；`.sof` `05575857484f688d588c823064f9752ebee089718ac61325f9577cfe847226a8` |
-| `sru-v1.0.0-host-windows.zip` | `sru_host.exe`、`sru_live.exe`、`sru_clip.exe`、`sru_rt.dll`（从发布提交重编）、`profiles/sru_shell.ini`、`sru_rt.h`、三个机位文件、内置片段；硬件实验室的 `pcie_bar` 驱动 1.1.0.0（测试签名的 `.sys/.inf/.cat` 与公钥证书 `.cer`，**不含私钥**） | `c7db2061b61869108285f9e8c25e672c4b526dbc00583b162f7b6abf95a7c192` |
+| `sru-v1.0.0-bitstream.zip` | `sru_shell_581e6af.sof`（3.10 节那一份，与 `tmp/m6/sru_shell_581e6af.sof` 相同）+ Quartus 综合 / 布局 / 时序 / 功耗摘要 | zip `67c1dd125fb261c9660d454f524bfb2cd3c3cbb1336a0d4e395fa200ce37f29f`；`.sof` `05575857484f688d588c823064f9752ebee089718ac61325f9577cfe847226a8` |
+| `sru-v1.0.0-host-windows.zip` | `sru_host.exe`、`sru_live.exe`、`sru_clip.exe`、`sru_rt.dll`（从发布提交重编）、`profiles/sru_shell.ini`、`sru_rt.h`、三个机位文件、内置片段；硬件实验室的 `pcie_bar` 驱动 1.1.0.0（测试签名的 `.sys/.inf/.cat` 与公钥证书 `.cer`，**不含私钥**） | `beb87d15dddd50e94872cfc4f9c48a6d0ee1448216de67337b2abba4d2d5012f` |
 | `sru-v1.0.0-assets.zip` | `teapot.sru`、`mingyue_5000.sru`（MD5 `f399d243c28851d43e8111feb4805bf7`）、`m41_shade.sru`；溟月两份按 CC BY-NC-SA 4.0 | `dace8d3b95a056bd23ad61bfd312b6e7e02fd5e3266bc66c28d325af4961c3d3`（各 `.sru` 的哈希见 Release 的 `SHA256SUMS.txt`） |
 
+- 2026-11-28 补发：说明文字补了新电脑的一次性准备（Windows 10 19041+、CPU 要 AVX2、BIOS 开 Above 4G 与 Gen3、关 Secure Boot、
+  Quartus Pro 25.1 Programmer 加实验室的 Catapult JTAG 插件 `scripts/install-usb-blaster-plugin.ps1`），并写明还没在全新电脑上从头验证过；
+  只改了 zip 里的 `README.txt`，二进制没变，比特流与主机两个 zip 重新上传，上表是新哈希（资产 zip 没变）。
 - 打包脚本没进 `tools/`（一次性操作）；每个 zip 里有 `README.txt` 写上板步骤，与本文 3.10 节清单一致。
 - 顺带修了 `board/host/build.ps1`：不带参数编 `sru_host.exe` 时，局部变量 `$lib` 与开关 `$Lib` 同名
   （PowerShell 变量名不分大小写），报 `Cannot convert value "System.Object[]" to type SwitchParameter`；改名 `$linkLibs` 后通过。
