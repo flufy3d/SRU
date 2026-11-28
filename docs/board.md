@@ -1690,6 +1690,88 @@ python -m tools.board_run run tmp/board_run/core_mingyue_upper_l2 --host board/h
 - **PNG 只是回读帧与差异图**，没有做颜色校正 / 缩放；`diff.png` 把相同像素压暗 4 倍、不同
   像素标红，方便找第一处差异。
 
+### 3.11 主机运行时库 `sru_rt`（2026-11-28）
+
+一句话：**主机侧有了可以直接调用的 C 运行时库**。它从 `.sru` 自己排 DDR 映像、建七张表，写寄存器，
+送根面片表，启动，等完成，再读回帧，不再依赖仿真导出的 op 序列。五个上板用例改用它重跑，
+**每个连跑 4 帧，根面片槽与帧槽轮流用 0 / 1，全部与金模型逐位一致**，帧率与 3.10 节相同。
+依据：已定事项第 52、53 条（动画与实时路径在主机上，用编译代码）。
+
+#### 结构
+
+| 文件 | 内容 |
+|---|---|
+| `board/host/sru_rt.h` | 对外接口（C11）。资产层 `sru_asset_*` 纯离线，设备层 `sru_dev_*` 经 `bar_access.h` 访问板卡 |
+| `board/host/rt_asset.c` | 解析 `.sru`（块 CRC、CTRL / PATCH / STENCIL / BAKE（含 BC1 解码）/ DISP_EDGE，JSON 块用 cJSON）、排映像（照 `ddrimage.build_image`）、边界记录（照 `dispedge.boundary_records`）、面片表 / 材质表（照 `cases_shade._pm_stream` / `_pack_mat_row`）、着色配置打包 |
+| `board/host/rt_dev.c` | 设备：外壳检查、DMA 主机内存池与描述符引擎（照 `cap_dma.c`）、两路 DDR 分段读写、写表、每帧参数、两个根面片槽、启动 / 轮询完成、读帧 |
+| `board/host/rt_tables.h` | 四张常数表与材质行位域，由 `python -m tools.gen_host_tables` 从金模型生成 |
+| `board/host/third_party/cjson/` | cJSON 1.7.18（MIT），见该目录的 README |
+| `sru/board/rt.py` | ctypes 绑定，只给测试与对拍用 |
+| `tools/board_rt.py` | 用运行时库重跑 3.10 节的运行包并逐位比较 |
+| `tests/test_host_rt.py` | 10 项离线测试（模拟后端 DLL） |
+
+- 金模型仍是 Python。C 版的映像、表、着色打包都在测试里与 Python 逐字节核对：合成资产覆盖 8 种常数块组合、
+  BC1 / RGB565、单张或两张等级表、有无共享边块；正式资产的 30 001 984 字节映像也逐字节相同。
+- 寄存器偏移在 C 里抄成常数，测试核对它们与 `profiles/sru_shell.ini`、`sru/board/coreregs.py` 一致。
+- 画面宽高从每帧参数读，没有写死 800×600；超过核心上限 800×600 时报错。
+- 驱动 1.1 没有中断，「等完成」是轮询核心 `STATUS`，每次轮询是一次 IOCTL（约 3.3 µs）。
+
+#### DDR 布局
+
+| 路 | 字地址 | 内容 |
+|---|---|---|
+| A | `0x000_1000` 起 | 资产映像（`SRU_TEX_BASE`，基址可换，M6.4 可多份常驻） |
+| A | `0x100_0000`、`0x101_0000` | 每帧输入区：根面片表槽 0 / 1，各 4 MiB（16 384 片 × 256 字节） |
+| A | `0x110_0000`、`0x111_0000` | 帧缓冲槽 0 / 1 |
+| B | `0x000_4000` 起 | G-buffer 载荷区（核心自用） |
+
+**与规范的差别**（[shell-core-interface-v0](spec/shell-core-interface-v0.md) 第 5 节）：规范写的是帧缓冲在 **B 路**两个槽、
+由外壳在帧写完后翻转 `FRAME_FRONT` 并置 `IRQ_STATUS[0]`。实际的核心把帧写在 **A 路** `FB_BASE`，外壳里没有
+`FRAME_FRONT` 和中断寄存器。这次不改 RTL，所以双槽改由主机每帧写 `FB_BASE` 来切换。这条差异留给 FPGA 结构
+优化的会话决定：要么改规范，要么改外壳。
+
+DMA 主机内存池共 12 块，每块 4 MiB：块 0 放状态记录，块 1、2 是根面片槽（调用方直接往里写记录），块 3 用于读帧，
+块 4–11 是 32 MiB 暂存区，装资产时分段走这里。
+
+#### 运行命令
+
+```
+# 编库（真机 sru_rt.dll + 模拟 sru_rt_mock.dll）
+powershell board/host/build.ps1 -Lib
+# 常数表改了之后重新生成
+python -m tools.gen_host_tables
+# 用运行时库重跑运行包（运行包先按 3.10 节 export）
+python -m tools.board_rt tmp/board_run/core_mingyue_upper_l2 --frames 4
+python -m tools.board_rt tmp/board_run/core_teapot_l2 --mock          # 不要板卡
+python -m pytest tests/test_host_rt.py -q
+```
+
+#### 上板实测（2026-11-28，`581e6af` 比特流，2 路，FPGA 机）
+
+| 用例 | 4 帧 | `FRAME_CYCLES` | 帧率 | 根面片表 DMA | 等完成（主机） | 读帧 DMA |
+|---|---|---|---|---|---|---|
+| `core_teapot_l2` | 全部一致 | 1 329 493–1 329 667 | 112.8 | 0.05 ms（88 KB） | 8.87 ms | 1.04–1.10 ms |
+| `core_upper_n600_l2` | 全部一致 | 941 919–942 253 | 159.2 | 0.10 ms | 6.29 ms | 1.12–1.22 ms |
+| `core_mingyue_upper_l2` | 全部一致 | 3 673 323–3 673 954 | 40.8 | 1.05 ms（4.13 MB） | 24.50 ms | 1.10–1.38 ms |
+| `core_mingyue_face_l2` | 全部一致 | 7 093 902–7 094 914 | 21.1 | 1.05 ms | 47.31 ms | 1.08–1.15 ms |
+| `core_mingyue_full_l2` | 全部一致 | 4 214 285–4 214 572 | 35.6 | 1.05 ms | 28.10 ms | 1.05–1.19 ms |
+
+- 装资产一次：C 读 `.sru`、排映像、建表共约 0.2 s（Python `read_sru` + `build_image` 约 2.3 s）；30 MB 映像
+  DMA 16–30 ms；七张表经寄存器口写约 0.1 s（每项至少写 `TBL_ADDR` 与 `TBL_WE`，面片表 16 384 项占大头；与上一项相同的数据字不重写）；每帧参数逐个读回约 0.3 ms。
+- 根面片表 4.13 MB 一次 DMA 1.05 ms（约 3.9 GB/s）；读帧 1.92 MB 约 1.1 ms（约 1.8 GB/s）。两者都远低于一帧的时间。
+- 每帧的拍数与 3.10 节 op 序列回放时只差几百拍（DDR 时序抖动），帧内容逐位相同。
+
+**没做到 / 存疑：**
+
+- 每帧仍由主机串行执行「送表 → 启动 → 等 → 读帧」，还没有做「主机写第 N+1 帧时板卡渲第 N 帧」的重叠。
+  两个槽和分开的 `sru_dev_start` / `sru_dev_wait` 已经备好，M6.2 的每帧循环里再接。
+- 根面片表仍由 Python 算（运行包里的预装区）。C 版的「视图变换 → 提交顺序 → 打包」在 M6.2 做。
+- 运行时库只在 Windows（驱动 1.1）上编过；`bar_linux.c` 没有 DMA，Linux 上不能用。
+- 读帧的 DMA 速度（约 1.8 GB/s）比实验室吞吐测试的 7.1 GB/s 低，原因是一次只传 1.92 MB，固定开销占比大，
+  这个量级不影响帧率，暂不优化。
+- 茶壶没有 `.sru`。上板时常数表由 C 给，面片表和一行材质取运行包里的值。M6.4 换资产时要给茶壶编一个带材质
+  runtime 参数的 `.sru`。
+
 ## 4. 已知问题与待办
 - **帧率数字只含填充；读出段已解决（2026-11-25 更新）。** [hardware-budget](hardware-budget.md) 2.1 节的
   4 路帧拍数（胸像 2 957 204 等）是「放行输入到通路空闲」的拍数。之后还要读出 G-buffer、着色、写帧：

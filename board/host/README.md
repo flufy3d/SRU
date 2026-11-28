@@ -116,6 +116,19 @@ SRU 命令：
 `CORE_OPS ops=... reads=... mismatches=...`。同目录的 `regnames.txt`（字地址 + 名字）
 用来给出寄存器名；没有这个文件时按地址打印。
 
+## 运行时库 `sru_rt`（2026-11-28）
+
+`sru_host.exe` 是命令行工具。实时程序要链接的是运行时库：接口在 `sru_rt.h`，实现在 `rt_asset.c`
+（`.sru` 解析、DDR 映像、核心的表）和 `rt_dev.c`（DMA、寄存器、每帧流程），JSON 解析用
+`third_party/cjson/`（MIT），常数表在 `rt_tables.h`（`python -m tools.gen_host_tables` 生成）。
+
+```powershell
+.\build.ps1 -Lib     # -> build\sru_rt.dll（真机）与 build\sru_rt_mock.dll（模拟后端）
+```
+
+Python 只在测试里经 `sru/board/rt.py`（ctypes）调用它。设计、DDR 布局、上板实测见
+[`docs/board.md`](../../docs/board.md) 3.11 节，离线测试是 `tests/test_host_rt.py`。
+
 ## 配置文件
 
 `profiles/sru_shell.ini` 按 `docs/board.md` 的 SRU 外壳寄存器表写成。键名沿用实验室的约定，

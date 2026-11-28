@@ -4,18 +4,21 @@
 #   - 输出改为 build\sru_host.exe；新增 -Mock 开关，改用 bar_mock.c 编出
 #     build\sru_host_mock.exe（离线模拟，不访问板卡）。
 #   - 源文件表去掉 persona/ddr/flash/i2c/retimer，加入 cap_sru.c。
+#   - 新增 -Lib 开关：编主机运行时库 build\sru_rt.dll（真机）与 build\sru_rt_mock.dll
+#     （离线模拟），源文件 rt_asset.c / rt_dev.c / third_party/cjson，接口 sru_rt.h。
 #
 # Windows build of the sru_host host tool with gcc (MSYS2 UCRT64 or
 # any MinGW-w64 gcc on PATH; set $env:CC to override).
 #
 #   .\build.ps1            ->  build\sru_host.exe      (real hardware, KMDF driver)
 #   .\build.ps1 -Mock      ->  build\sru_host_mock.exe (offline simulated shell)
+#   .\build.ps1 -Lib       ->  build\sru_rt.dll + build\sru_rt_mock.dll (runtime library)
 #
 # The Windows backend talks to the KMDF test driver in
 # projects/02_pcie_pio/driver; install that driver first.
 
 [CmdletBinding()]
-param([switch]$Mock)
+param([switch]$Mock, [switch]$Lib)
 
 $ErrorActionPreference = 'Stop'
 $cc = if ($env:CC) { $env:CC } else { 'gcc' }
@@ -36,6 +39,19 @@ $env:Path = (Split-Path (Get-Command $cc).Source) + ';' + $env:Path
 
 Push-Location $PSScriptRoot
 try {
+    if ($Lib) {
+        # 运行时库：两份 DLL，后端不同，其余源文件相同。-static 让 DLL 不依赖 MinGW 运行库。
+        $rt = @('rt_asset.c', 'rt_dev.c', 'third_party/cjson/cJSON.c')
+        foreach ($pair in @(@('sru_rt.dll', 'bar_windows.c', @('-lsetupapi')),
+                            @('sru_rt_mock.dll', 'bar_mock.c', @()))) {
+            $dll = Join-Path $out $pair[0]
+            & $cc -O2 -mavx2 -Wall -Wextra -std=c11 -DSRU_RT_BUILD_DLL -shared -static `
+                -o $dll @rt $pair[1] @($pair[2])
+            if ($LASTEXITCODE -ne 0) { throw "$cc failed with exit code $LASTEXITCODE" }
+            Write-Host "Built $dll" -ForegroundColor Green
+        }
+        return
+    }
     # Core, capability modules, one backend. Keep in sync with Makefile.
     $src = @('fpga1768.c', 'core.c', 'profile.c',
              'cap_temp.c', 'cap_pr.c', 'cap_sru.c', 'cap_dma.c',
