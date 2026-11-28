@@ -50,6 +50,11 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "$cc failed with exit code $LASTEXITCODE" }
             Write-Host "Built $dll" -ForegroundColor Green
         }
+        # 片段回放程序（静态链接运行时库，真机后端）。
+        $exe2 = Join-Path $out 'sru_clip.exe'
+        & $cc -O2 -mavx2 -Wall -Wextra -std=c11 -static -o $exe2 sru_clip.c @rt bar_windows.c -lsetupapi
+        if ($LASTEXITCODE -ne 0) { throw "$cc failed with exit code $LASTEXITCODE" }
+        Write-Host "Built $exe2" -ForegroundColor Green
         return
     }
     # Core, capability modules, one backend. Keep in sync with Makefile.

@@ -126,6 +126,8 @@ SRU 命令：
 .\build.ps1 -Lib     # -> build\sru_rt.dll（真机）与 build\sru_rt_mock.dll（模拟后端）
 ```
 
+动画链：`rt_skel.c`（浮点段，金模型）与 `rt_cage.c`（整数段）；`sru_clip.c` 是片段回放程序（`build.ps1 -Lib` 一起编出 `build\sru_clip.exe`，见 `docs/board.md` 3.12 节）。
+
 Python 只在测试里经 `sru/board/rt.py`（ctypes）调用它。设计、DDR 布局、上板实测见
 [`docs/board.md`](../../docs/board.md) 3.11 节，离线测试是 `tests/test_host_rt.py`。
 
