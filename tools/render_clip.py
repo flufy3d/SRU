@@ -180,16 +180,37 @@ def total_frames(motion, limit=None) -> int:
     return int(motion.shape[0]) if limit is None else min(int(limit), int(motion.shape[0]))
 
 
+def native_skel(asset_path):
+    """浮点段金模型（C，`sru.rig.native.NativeSkel`）；DLL 不在时报明确的错。"""
+    from sru.rig.native import NativeSkel
+
+    try:
+        return NativeSkel(asset_path)
+    except FileNotFoundError as exc:
+        raise SystemExit(f"浮点段金模型需要运行时库 DLL：{exc}；"
+                         f"或用 --python-spring 走 Python 参考实现") from None
+
+
 def control_frames(asset, data, pose, rig, motion, fps, limit=None, meta=None,
                    size=SIZE, base_cam=None, use_motion_camera=False, picks=None,
-                   use_spring=True):
+                   use_spring=True, native=None, python_spring=False):
     """父进程串行跑弹簧模拟和控制点更新（有帧间状态，不能并行）。
 
     yield (frame, ctrl, spring_s, control_update_s, camera)，按原帧序。串行和并行
     两条路都用它，模拟部分只有一份实现。`picks` 只影响出图，不影响弹簧状态；
     `use_spring=False` 时用 mesh rest（不做摇摆骨骼），用来单独量身体形变。
+
+    浮点段（表情权重、骨骼姿态、摇摆骨骼、蒙皮矩阵与量化）默认走 C 金模型 `native`
+    （`sru.rig.native.NativeSkel`，计划书已定事项第 58 条）；`python_spring=True` 时走原来的
+    Python 参考实现（`pose` / `rig`），两者按容差一致（tests/test_host_skel.py）。
+    `spring_s` 是浮点段的耗时（C 路径含权重与量化）。
     """
-    sim = SP.SpringSimulator(rig)
+    if not python_spring:
+        if native is None:
+            raise ValueError("control_frames 默认走 C 金模型：传 native=NativeSkel(资产路径)，"
+                             "或 python_spring=True 走 Python 参考")
+        native.reset()
+    sim = SP.SpringSimulator(rig) if python_spring else None
     body_frames = meta.get("body") if meta else None
     root_frames = meta.get("root") if meta else None
     # 用片段第一帧做预热，避免开场从 mesh rest 跳到碰撞平衡。
@@ -198,7 +219,10 @@ def control_frames(asset, data, pose, rig, motion, fps, limit=None, meta=None,
     first_root = root_frames[0] if root_frames is not None else None
     if use_spring:
         for _ in range(WARMUP):
-            sim.advance(first, 1.0 / 60.0, body=first_body, root=first_root)
+            if python_spring:
+                sim.advance(first, 1.0 / 60.0, body=first_body, root=first_root)
+            else:
+                native.advance(first, 1.0 / 60.0, body=first_body, root=first_root)
 
     dt = 1.0 / float(fps)
     if base_cam is None:
@@ -209,14 +233,19 @@ def control_frames(asset, data, pose, rig, motion, fps, limit=None, meta=None,
         body = body_frames[frame] if body_frames is not None else None
         root = root_frames[frame] if root_frames is not None else None
         t0 = time.perf_counter()
-        if use_spring:
-            skin = pose.skin_matrices_float(m, sim, dt, body=body, root=root)
+        if not python_spring:
+            weights_q, rot, trans = native.advance(m, dt, body=body, root=root,
+                                                   use_spring=use_spring)
+            t1 = time.perf_counter()
         else:
-            skin = pose.pose_world(m, body=body, root=root) @ pose.ibm
-        t1 = time.perf_counter()
-        weights = M.expression_weight_vector(m, asset.expression_names)
-        weights_q = M.quantize_expression_weights(weights)
-        rot, trans = M.quantize_skin_matrices(skin)
+            if use_spring:
+                skin = pose.skin_matrices_float(m, sim, dt, body=body, root=root)
+            else:
+                skin = pose.pose_world(m, body=body, root=root) @ pose.ibm
+            t1 = time.perf_counter()
+            weights = M.expression_weight_vector(m, asset.expression_names)
+            weights_q = M.quantize_expression_weights(weights)
+            rot, trans = M.quantize_skin_matrices(skin)
         ctrl = C.update(data, weights_q, rot, trans)
         t2 = time.perf_counter()
         if picks is not None and frame not in picks:
@@ -229,7 +258,8 @@ def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
                     limit=None, maps=None, meta=None, base_cam=None,
                     use_motion_camera=False, picks=None,
                     save_masks=False, use_spring=True, lit=False, table=None,
-                    alpha_map=None) -> tuple[list[dict], float]:
+                    alpha_map=None, native=None,
+                    python_spring=False) -> tuple[list[dict], float]:
     """串行渲染（--workers 1 走这里，输出与并行化之前逐像素一致）。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     t_wall = time.perf_counter()
@@ -238,7 +268,7 @@ def render_sequence(asset, data, pose, rig, motion, fps, size, out_dir,
     for frame, ctrl, spring_s, control_s, cam in control_frames(
             asset, data, pose, rig, motion, fps, limit, meta=meta, size=size,
             base_cam=base_cam, use_motion_camera=use_motion_camera, picks=picks,
-            use_spring=use_spring):
+            use_spring=use_spring, native=native, python_spring=python_spring):
         t_render = time.perf_counter()
         if lit:
             from sru.shading import lighting
@@ -322,7 +352,8 @@ def _render_frame_task(job):
 def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, size,
                              out_dir, limit=None, textured=False, workers=1,
                              meta=None, base_cam=None, use_motion_camera=False,
-                             picks=None, use_spring=True, lit=False) -> tuple[list[dict], float]:
+                             picks=None, use_spring=True, lit=False, native=None,
+                             python_spring=False) -> tuple[list[dict], float]:
     """父进程串行模拟，子进程池出图。返回 (rows, wall_seconds)。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     total = total_frames(motion, limit)
@@ -334,7 +365,7 @@ def render_sequence_parallel(asset_path, asset, data, pose, rig, motion, fps, si
         for frame, ctrl, spring_s, control_s, cam in control_frames(
                 asset, data, pose, rig, motion, fps, limit, meta=meta, size=size,
                 base_cam=base_cam, use_motion_camera=use_motion_camera, picks=picks,
-                use_spring=use_spring):
+                use_spring=use_spring, native=native, python_spring=python_spring):
             stamps[frame] = (spring_s, control_s)
             cam_spec = None if cam is None else (
                 *_camera_eye_target(cam), float(cam.fov_y_deg))
@@ -423,6 +454,9 @@ def main(argv=None) -> int:
                     help="同时写 frame_XXXX_mask.png（非背景掩码，给并排对比用）")
     ap.add_argument("--no-spring", action="store_true",
                     help="不跑摇摆骨骼（mesh rest），用来单独量身体形变")
+    ap.add_argument("--python-spring", action="store_true",
+                    help="浮点段（姿态、摇摆骨骼、表情权重、量化）走 Python 参考实现"
+                         "（sru/rig/motion.py、spring.py），默认走 C 金模型（运行时库 DLL）")
     ap.add_argument("--gif-width", type=int, default=200)
     ap.add_argument("--textured", action="store_true",
                     help="用烘焙的位移和颜色贴图出图（默认按类别着色）")
@@ -471,6 +505,8 @@ def main(argv=None) -> int:
     data = C.ControlUpdateData.from_asset(asset)
     pose = M.PoseRig.from_asset(asset)
     rig = SP.SpringRig(pose, asset.spring_data, asset.bone_nodes)
+    native = None if args.python_spring else native_skel(args.asset)
+    print(f"浮点段：{'Python 参考' if args.python_spring else 'C 金模型（运行时库）'}", flush=True)
 
     t0 = time.perf_counter()
     frame_dir = args.out_dir / "m3_3_clip_frames"
@@ -484,7 +520,8 @@ def main(argv=None) -> int:
             frame_dir, limit=args.frames,
             textured=(args.textured or args.lit), workers=args.workers,
             meta=meta, base_cam=base_cam, use_motion_camera=args.motion_camera, picks=picks,
-            use_spring=not args.no_spring, lit=args.lit)
+            use_spring=not args.no_spring, lit=args.lit, native=native,
+            python_spring=args.python_spring)
     else:
         maps = None
         alpha_map = None
@@ -502,7 +539,8 @@ def main(argv=None) -> int:
                                      use_motion_camera=args.motion_camera, picks=picks,
                                      save_masks=args.save_masks,
                                      use_spring=not args.no_spring, lit=args.lit,
-                                     table=table, alpha_map=alpha_map)
+                                     table=table, alpha_map=alpha_map, native=native,
+                                     python_spring=args.python_spring)
     total = time.perf_counter() - t0
 
     default_stem = "m3_3_clip_lit" if args.lit else "m3_3_clip"
@@ -535,6 +573,7 @@ def main(argv=None) -> int:
         "size": list(args.size),
         "workers": int(args.workers),
         "backend": str(args.backend),
+        "float_stage": "python" if args.python_spring else "native",
         "total_seconds": round(total, 2),
         # 序列渲染墙钟（并行时含子进程启动；模拟与出图有重叠，所以会小于三者之和）
         "wall_seconds": round(wall, 2),
