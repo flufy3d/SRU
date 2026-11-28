@@ -10,5 +10,7 @@
 
 /* 0 成功；失败时已往 stderr 打印原因。 */
 int sru_load_shot(const char *path, sru_frame_cfg_t *f, int64_t view[16], uint32_t *buckets);
+/* 机位文件里可选的 eye / target（浮点，世界坐标）；有就填并返回 0，没有返回 -1、不改输出。 */
+int sru_load_shot_orbit(const char *path, double eye[3], double target[3]);
 
 #endif

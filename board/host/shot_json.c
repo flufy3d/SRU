@@ -145,3 +145,27 @@ out:
     cJSON_Delete(j);
     return rc;
 }
+
+int sru_load_shot_orbit(const char *path, double eye[3], double target[3])
+{
+    char *txt = read_text(path);
+    if (!txt)
+        return -1;
+    cJSON *j = cJSON_Parse(txt);
+    free(txt);
+    if (!j)
+        return -1;
+    int rc = -1;
+    const cJSON *e = cJSON_GetObjectItemCaseSensitive(j, "eye");
+    const cJSON *t = cJSON_GetObjectItemCaseSensitive(j, "target");
+    if (cJSON_IsArray(e) && cJSON_IsArray(t) && cJSON_GetArraySize(e) == 3 &&
+        cJSON_GetArraySize(t) == 3) {
+        for (int i = 0; i < 3; i++) {
+            eye[i] = cJSON_GetArrayItem(e, i)->valuedouble;
+            target[i] = cJSON_GetArrayItem(t, i)->valuedouble;
+        }
+        rc = 0;
+    }
+    cJSON_Delete(j);
+    return rc;
+}

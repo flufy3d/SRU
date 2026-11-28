@@ -133,6 +133,8 @@ SRU 命令：
 `build.ps1 -Lib` 编出 `build\sru_live.exe`，`build.ps1 -Lib -Mock` 编出模拟后端的 `build\sru_live_mock.exe`。
 两个程序读机位 JSON 的代码共用 `shot_json.c`。说明见 `docs/board.md` 3.13 节。
 
+鼠标视角：`rt_camera.c`（`sru_camera_*`，轨道相机 → 整数视图矩阵与视图空间灯光），`sru_live` 窗口里左键转、右键平移、滚轮缩放、R 复位，见 `docs/board.md` 3.15 节。
+
 换资产：`sru_dev_update_tables` 记着片上七张表的内容，只写资产用得到的行里有变化的那些；
 多份资产的映像可以用不同 `tex_base` 常驻 A 路。验收工具 `tools/board_switch.py`，见 `docs/board.md` 3.14 节。
 

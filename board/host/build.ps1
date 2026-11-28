@@ -41,7 +41,7 @@ Push-Location $PSScriptRoot
 try {
     if ($Lib) {
         # 运行时库：两份 DLL，后端不同，其余源文件相同。-static 让 DLL 不依赖 MinGW 运行库。
-        $rt = @('rt_asset.c', 'rt_dev.c', 'rt_skel.c', 'rt_cage.c', 'rt_face.c',
+        $rt = @('rt_asset.c', 'rt_dev.c', 'rt_skel.c', 'rt_cage.c', 'rt_face.c', 'rt_camera.c',
                 'third_party/cjson/cJSON.c')
         foreach ($pair in @(@('sru_rt.dll', 'bar_windows.c', @('-lsetupapi', '-lws2_32')),
                             @('sru_rt_mock.dll', 'bar_mock.c', @('-lws2_32')))) {

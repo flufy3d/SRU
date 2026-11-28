@@ -379,6 +379,26 @@ SRU_RT_API int sru_cage_patches(sru_cage_t *c, const int16_t *cage, const int64_
                                 uint32_t buckets, uint8_t *out, uint32_t *count,
                                 sru_patch_timing_t *t);
 
+/* ================================================================ 轨道相机（rt_camera.c）
+ *
+ * sru_live 的鼠标视角（计划书已定事项第 68 条）。浮点相机 → Q12 视图矩阵（look_at +
+ * quantize_camera）与视图空间灯光方向（viewer_lights，灯固定在世界里）；属主机浮点段，以 C 为准。
+ */
+
+typedef struct sru_orbit {
+    double target[3];             /* 目标点（世界，米） */
+    double distance;              /* 相机到目标点的距离 */
+    double yaw_deg;               /* 绕 +Y：0 = 相机在目标点 +Z 方向 */
+    double pitch_deg;             /* 仰角：正 = 相机在目标点上方 */
+} sru_orbit_t;
+
+SRU_RT_API int sru_camera_orbit_eye(const sru_orbit_t *o, double eye[3]);
+/* look_at(eye, target, up = +Y) 再 rint(× 2^12)，行优先 4×4。 */
+SRU_RT_API int sru_camera_view_q12(const double eye[3], const double target[3], int64_t view_q[16]);
+/* 只改 shade 的 light_dir 与 hemi_dir（Q1.14，视图空间），其余字段不动。 */
+SRU_RT_API int sru_camera_lights(const int64_t view_q[16], sru_shade_t *shade);
+SRU_RT_API int sru_camera_orbit_frame(const sru_orbit_t *o, int64_t view_q[16], sru_shade_t *shade);
+
 /* ================================================================ 面捕输入（M6.3，rt_face.c）
  *
  * 照 sru/rig/ipad.py 与 motion.py::arkit_to_motion 移植（计划书已定事项第 62 条）。

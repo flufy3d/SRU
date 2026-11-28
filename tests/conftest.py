@@ -60,7 +60,7 @@ def point_frame_torus_800():
 # --------------------------------------------------------------------------- 主机运行时库
 
 HOST = Path(__file__).resolve().parents[1] / "board" / "host"
-RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "rt_face.c",
+RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "rt_face.c", "rt_camera.c",
               "third_party/cjson/cJSON.c", "bar_mock.c"]
 
 

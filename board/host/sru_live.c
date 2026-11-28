@@ -16,6 +16,10 @@
  *   monitor.csv  每 10 s 一行（芯片温度、本进程 CPU 占用（核数）、收包统计）
  *   summary.txt  结束时的汇总（同时打印到标准输出）
  *
+ * 鼠标视角（已定事项第 68 条）：左键拖动绕目标点转、右键拖动平移、滚轮缩放、R 复位、Esc 退出。
+ * 每帧在 C 里算整数视图矩阵与视图空间灯光（rt_camera.c）；视角变了就在启动该帧之前重写每帧参数。
+ * 存帧时另写 camera_NNNN.json（那一帧的视图矩阵与灯光方向），金模型用它们复算。
+ *
  * 用法：
  *   sru_live --asset A.sru --shot shot.json --out DIR [--seconds S] [--save-every 60]
  *            [--bind 127.0.0.1] [--port 49983] [--protocol auto|livelink|livelink-mh|ifacialmocap]
@@ -33,6 +37,10 @@
 #include "bar_access.h"
 #include "shot_json.h"
 #include "sru_rt.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 #define REG_TEMP 0x0050u              /* profiles/sru_shell.ini 的 regs.temp */
 
@@ -55,6 +63,44 @@ static volatile int g_quit;
 static const uint8_t *g_last_fb;
 static BITMAPINFO g_bi;
 static int g_w, g_h, g_scale = 1;
+
+/* 鼠标视角（已定事项第 68 条）：左键转、右键平移、滚轮缩放、R 复位。只在主线程的消息泵里改。 */
+static sru_orbit_t g_orbit, g_orbit0;
+static int    g_orbit_on;             /* 机位文件的视图矩阵与初始轨道参数一致时才开 */
+static double g_focal = 1120.0;       /* 平移：一像素对应 distance / focal 米 */
+static int    g_drag;                 /* 0 无 / 1 左键转 / 2 右键平移 */
+static int    g_mx, g_my;
+
+#define ORBIT_DEG_PER_PX 0.5
+#define ORBIT_PITCH_MAX  85.0
+#define ORBIT_DIST_MIN   0.3
+#define ORBIT_DIST_MAX   6.0
+
+static void orbit_drag(int dx, int dy)
+{
+    if (g_drag == 1) {
+        g_orbit.yaw_deg -= dx * ORBIT_DEG_PER_PX;
+        g_orbit.yaw_deg = fmod(g_orbit.yaw_deg, 360.0);
+        g_orbit.pitch_deg += dy * ORBIT_DEG_PER_PX;
+        if (g_orbit.pitch_deg > ORBIT_PITCH_MAX) g_orbit.pitch_deg = ORBIT_PITCH_MAX;
+        if (g_orbit.pitch_deg < -ORBIT_PITCH_MAX) g_orbit.pitch_deg = -ORBIT_PITCH_MAX;
+    } else if (g_drag == 2) {
+        /* 目标点沿屏幕右 / 上方向移动，一像素 = distance / focal 米（目标点处的像素尺寸）。 */
+        double y = g_orbit.yaw_deg * (M_PI / 180.0), p = g_orbit.pitch_deg * (M_PI / 180.0);
+        double right[3] = { cos(y), 0.0, -sin(y) };
+        double up[3] = { -sin(p) * sin(y), cos(p), -sin(p) * cos(y) };
+        double k = g_orbit.distance / g_focal;
+        for (int i = 0; i < 3; i++)
+            g_orbit.target[i] += (-dx * right[i] + dy * up[i]) * k;
+    }
+}
+
+static void orbit_wheel(int delta)
+{
+    g_orbit.distance *= pow(0.9, delta / 120.0);
+    if (g_orbit.distance < ORBIT_DIST_MIN) g_orbit.distance = ORBIT_DIST_MIN;
+    if (g_orbit.distance > ORBIT_DIST_MAX) g_orbit.distance = ORBIT_DIST_MAX;
+}
 
 static int die(const char *what)
 {
@@ -110,6 +156,37 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE)
             g_quit = 1;
+        else if (wp == 'R')
+            g_orbit = g_orbit0;
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        if (g_orbit_on) {
+            g_drag = msg == WM_LBUTTONDOWN ? 1 : 2;
+            g_mx = (short)LOWORD(lp);
+            g_my = (short)HIWORD(lp);
+            SetCapture(h);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+        g_drag = 0;
+        ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        g_drag = 0;
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g_drag) {
+            int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+            orbit_drag(x - g_mx, y - g_my);
+            g_mx = x;
+            g_my = y;
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (g_orbit_on)
+            orbit_wheel(GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
     default:
         return DefWindowProcW(h, msg, wp, lp);
@@ -173,6 +250,30 @@ static int write_file(const char *dir, const char *fmt, uint32_t k, const void *
         fprintf(stderr, "sru_live: 写不了 %s\n", path);
         return -1;
     }
+    fclose(f);
+    return 0;
+}
+
+/* 存帧时这一帧的相机（整数视图矩阵与视图空间灯光方向），金模型直接用它们复算。 */
+static int write_camera(const char *dir, uint32_t k, const int64_t view[16], const sru_shade_t *sh)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/camera_%04u.json", dir, (unsigned)k);
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "sru_live: 写不了 %s\n", path);
+        return -1;
+    }
+    fprintf(f, "{\"view\": [");
+    for (int i = 0; i < 16; i++)
+        fprintf(f, "%s%lld", i ? ", " : "", (long long)view[i]);
+    fprintf(f, "],\n \"shade\": {");
+    static const char *ax = "xyz";
+    for (int i = 0; i < 3; i++)
+        for (int a = 0; a < 3; a++)
+            fprintf(f, "\"l%d%c\": %d, ", i, ax[a], (int)sh->light_dir[i][a]);
+    fprintf(f, "\"hx\": %d, \"hy\": %d, \"hz\": %d}}\n", (int)sh->hemi_dir[0],
+            (int)sh->hemi_dir[1], (int)sh->hemi_dir[2]);
     fclose(f);
     return 0;
 }
@@ -252,6 +353,27 @@ int main(int argc, char **argv)
         return 2;
     g_w = (int)fc.cam.width;
     g_h = (int)fc.cam.height;
+    g_focal = fc.cam.focal ? (double)fc.cam.focal : 1120.0;
+    /* 初始轨道：机位文件里的 eye / target（没有时按胸像机位），重算的视图矩阵要与文件里的相同，
+     * 鼠标视角才打开（保证不动鼠标时与原来逐位相同）。 */
+    {
+        double eye[3] = { 0.0, 1.40, 1.75 }, tgt[3] = { 0.0, 1.40, 0.0 };
+        sru_load_shot_orbit(o.shot, eye, tgt);
+        double d[3] = { eye[0] - tgt[0], eye[1] - tgt[1], eye[2] - tgt[2] };
+        double dist = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        memcpy(g_orbit.target, tgt, sizeof(tgt));
+        g_orbit.distance = dist;
+        g_orbit.yaw_deg = atan2(d[0], d[2]) * (180.0 / M_PI);
+        g_orbit.pitch_deg = dist > 0 ? asin(d[1] / dist) * (180.0 / M_PI) : 0.0;
+        int64_t vq[16];
+        if (!o.no_window && dist > 0 && !sru_camera_orbit_frame(&g_orbit, vq, NULL) &&
+            !memcmp(vq, view, sizeof(vq))) {
+            g_orbit_on = 1;
+        } else if (!o.no_window) {
+            fprintf(stderr, "sru_live: 机位文件的视图矩阵与轨道相机重算的不同，鼠标视角关闭\n");
+        }
+        g_orbit0 = g_orbit;
+    }
     g_scale = o.scale;
     size_t fbytes = SRU_FRAME_BYTES(fc.cam.width, fc.cam.height);
 
@@ -365,6 +487,13 @@ int main(int argc, char **argv)
     rec_t rec[2];
     memset(rec, 0, sizeof(rec));
     int pending = 0, slot_p = 0, rc = 0;
+    /* 每个槽的相机：视图矩阵与每帧参数（灯光随视角变）；view_reg 是核心寄存器里现在的视图。 */
+    int64_t view_s[2][16], view_reg[16];
+    sru_frame_cfg_t fc_s[2];
+    memcpy(view_reg, view, sizeof(view_reg));
+    fc_s[0] = fc_s[1] = fc;
+    memcpy(view_s[0], view, sizeof(view_reg));
+    memcpy(view_s[1], view, sizeof(view_reg));
     uint32_t bad_wait = 0, nonfinite = 0, saved = 0, k = 0;
     uint64_t sum_cycles = 0;
     double next_save = 0.0, next_mon = 0.0, next_title = 1.0, prev_start = 0.0, prev_shown = 0.0;
@@ -414,10 +543,17 @@ int main(int argc, char **argv)
                                 NULL))
                 return die("控制点更新");
             double c = plat_now();
+            fc_s[slot] = fc;
+            if (g_orbit_on) {
+                if (sru_camera_orbit_frame(&g_orbit, view_s[slot], &fc_s[slot].shade))
+                    return die("轨道相机");
+            } else {
+                memcpy(view_s[slot], view, sizeof(view_reg));
+            }
             uint8_t *buf = o.no_board ? local_patch : sru_dev_patch_buf(dev, slot);
             uint32_t count = 0;
             sru_patch_timing_t pt;
-            if (sru_cage_patches(cage, cg, view, buckets, buf, &count, &pt))
+            if (sru_cage_patches(cage, cg, view_s[slot], buckets, buf, &count, &pt))
                 return die("根面片表");
             r->skel = (b - a) * 1e3;
             r->update = (c - b) * 1e3;
@@ -449,6 +585,12 @@ int main(int argc, char **argv)
             wait_ms = (plat_now() - e) * 1e3;
             sum_wait += wait_ms;
         }
+        /* 视角变了：等上一帧画完之后、启动这一帧之前改灯光等每帧参数。 */
+        if (!stop && !o.no_board && memcmp(view_s[slot], view_reg, sizeof(view_reg))) {
+            if (sru_dev_set_frame(dev, &fc_s[slot], 0))
+                return die("写每帧参数");
+            memcpy(view_reg, view_s[slot], sizeof(view_reg));
+        }
         if (!stop && !o.no_board && sru_dev_start(dev, slot, P, slot))
             return die("启动");
         if (pending) {
@@ -475,6 +617,8 @@ int main(int argc, char **argv)
                 fwrite(rot[slot_p], sizeof(int32_t), nr, inp);
                 fwrite(tr[slot_p], sizeof(int32_t), nt, inp);
                 fprintf(sav, "%u,%u\n", saved, r->k);
+                if (write_camera(o.out, saved, view_s[slot_p], &fc_s[slot_p].shade))
+                    return 2;
                 saved++;
                 while (next_save <= t_rel)
                     next_save += o.save_every;

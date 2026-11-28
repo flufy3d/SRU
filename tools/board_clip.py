@@ -78,8 +78,14 @@ def shot(camera: str) -> dict:
     from sru.board import rt
 
     sw = rt.SW_HIZ | rt.SW_STITCH | rt.SW_DISP | rt.SW_OWNER | rt.SW_COLOR
+    from sru.asset.bake import PRESETS
+
+    eye, target, fov = PRESETS[camera]
     return {
         "camera_name": camera,
+        "eye": [float(v) for v in eye],
+        "target": [float(v) for v in target],
+        "fov_y_deg": float(fov),
         "camera": {"focal": focal, "near16": int(cam_q.near) * 16,
                    "near16_ctrl": int(cam_q.near) * 16, "width": WIDTH, "height": HEIGHT,
                    "g_q4": G_Q4, "bspline": 0},
@@ -162,8 +168,32 @@ class Golden:
         pm = np.asarray(a.patch_material, dtype=np.int64)
         self.pmat_full = pm[np.minimum(np.arange(16384), pm.size - 1)]
         self.lights = shade.viewer_lights(self.cam_q.view)
+        self._cam0, self._lights0 = self.cam_q, self.lights
         P = int(a.num_patches)
         self.index = np.arange(P * 16, dtype=np.int64).reshape(P, 4, 4)
+
+    def set_camera(self, cam: dict | None) -> None:
+        """换成 `sru_live` 存下的整数相机（`camera_NNNN.json`：视图矩阵与视图空间灯光方向）。
+
+        鼠标视角（计划书已定事项第 68 条）下，浮点相机 → 整数这一步以 C 为准，这里直接用
+        C 算出的整数；焦距、近平面、灯光颜色不随视角变，沿用机位文件。cam = None 时回到机位文件的相机。
+        """
+        from sru.core import golden
+        from sru.shading import shade
+
+        if cam is None:
+            self.cam_q, self.lights = self._cam0, self._lights0
+            return
+        c0 = self._cam0
+        view = np.asarray(cam["view"], dtype=np.int64).reshape(4, 4)
+        self.cam_q = golden.CameraI(width=c0.width, height=c0.height, view=view,
+                                    focal=c0.focal, near=c0.near, rate=c0.rate)
+        sh = cam["shade"]
+        dirs = np.array([[sh[f"l{i}{a}"] for a in "xyz"] for i in range(3)], dtype=np.int64)
+        hemi = np.array([sh["hx"], sh["hy"], sh["hz"]], dtype=np.int64)
+        l0 = self._lights0
+        self.lights = shade.Lights(dirs_q14=dirs, weights_q12=l0.weights_q12, hemi_dir_q14=hemi,
+                                   hemi_sky_q12=l0.hemi_sky_q12, hemi_ground_q12=l0.hemi_ground_q12)
 
     def cage(self, w, rot, trans) -> np.ndarray:
         from sru.rig import control_update as C
@@ -209,11 +239,15 @@ class Golden:
 
 
 def expect(run: Path, frames: list[int], sh: dict, asset_path: Path = ASSET) -> list[str]:
-    """按 inputs.bin 离线渲染抽中帧的期望帧；有 C 的根面片表时逐字节比较。"""
+    """按 inputs.bin 离线渲染抽中帧的期望帧；有 C 的根面片表时逐字节比较。
+
+    有 `camera_NNNN.json`（`sru_live` 鼠标视角下存的那一帧的整数相机）时用它。"""
     w, rot, trans = read_inputs(run / "inputs.bin")
     g = Golden(asset_path, sh)
     lines = []
     for k in frames:
+        cfile = run / f"camera_{k:04d}.json"
+        g.set_camera(json.loads(cfile.read_text(encoding="utf-8")) if cfile.is_file() else None)
         if k >= w.shape[0]:
             raise ValueError(f"帧 {k} 超出片段（{w.shape[0]} 帧）")
         t0 = time.perf_counter()
