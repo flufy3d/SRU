@@ -86,29 +86,34 @@ motion → 摇摆骨骼 → 控制点更新 → 渲染，可输出 PNG 序列、
 
 ## 5. iPad 面捕桥
 
-`sru/rig/ipad.py`，入口 `python -m sru.rig.ipad`。两条链路都是 App 原生格式：
+`sru/rig/ipad.py`，入口 `python -m sru.rig.ipad`。支持三种 App 原生包格式（`--protocol auto` 自动识别）：
 
 | App | 端口 | 包格式 |
 |---|---:|---|
 | iFacialMocap v1/v2 | UDP **49983** | 文本 `name-value|...|=head#...|rightEye#...|leftEye#...|`，参数 0–100，角度为度 |
-| Live Link Face（Epic，UE 5） | UDP **11111** | 二进制 v6，大端；61 个 float = 52 ARKit + HeadYaw/Pitch/Roll + 6 个眼角度 |
+| Live Link Face（ARKit，TrueDepth） | UDP **11111** | 二进制 v6，大端；61 个 float = 52 ARKit + HeadYaw/Pitch/Roll + 6 个眼角度 |
+| Live Link Face 1.5+（MetaHuman，含非 TrueDepth） | UDP **11111** | 二进制 v1，小端（584 B）；251 个 uint16 `CTRL_expressions.*` + 6 个 float32 头部姿态（`yaw, -roll, -pitch` 度 + 3 平移 cm） |
 
 52 ARKit → 18 维的映射与 [`spec/motion-state-v0.md`](spec/motion-state-v0.md) 第 3 节同一张表
-（`sru/rig/motion.py::arkit_to_motion`）。桥把 Motion State 经本地 WebSocket 推给查看器
-（查看器打开 `?ws=8765`），也可 `--record` 落盘成片段 JSON。
+（`sru/rig/motion.py::arkit_to_motion`）；MetaHuman 251 通道先按 `Ada.dna` 索引映射到对应 ARKit 通道再进同一张表。
+桥把 Motion State 经本地 WebSocket 推给查看器（查看器打开 `?ws=8765` 或 `?ws=ws://<host>:8765`），
+也可 `--record` 落盘成片段 JSON。
 
-实测（2026-11-18，模拟发送端）：480 包，UDP **0 丢包 / 0 乱序**；桥 24 fps；
-查看器端到端中位 **146.4 ms**、p95 **188.5 ms**；断线 2 s 重连；故意丢包/乱序计数正确。
-**真机 iPad 未测**（用户决定）；端到端延迟等真机时再看。
+实测：
+- 2026-11-18（模拟发送端）：480 包，UDP **0 丢包 / 0 乱序**；桥 24 fps；
+  查看器端到端中位 **146.4 ms**、p95 **188.5 ms**；断线 2 s 重连；故意丢包/乱序计数正确。
+- 2026-11-28（真机 **iPad Air 4**，无 TrueDepth，家庭网络经 Tailscale DERP 中继约 97 ms 连入公司内网 PC）：
+  Live Link Face 1.5+ 发 584 B v1 MetaHuman 251 通道 UDP 包至 11111，桥 24 fps 经 WebSocket 驱动
+  `vrm-viewer`，实测表情以及头部左右摇头、上下点头、左右歪头六个方向全部对齐；端到端实机延迟未单独打点测量。
 
 ```bash
 # 模拟发送端
 .venv/Scripts/python.exe -X utf8 -m tools.fake_ipad --protocol ifacialmocap --seconds 1 --port 49999
 # 桥（片段源）
 .venv/Scripts/python.exe -X utf8 -m sru.rig.ipad --source clip --clip look_around --fps 24 --ws-port 8765
-# 桥（iPad 源）
-.venv/Scripts/python.exe -X utf8 -m sru.rig.ipad --source udp --protocol ifacialmocap \
-    --udp-port 49983 --ws-port 8765 --fps 24
+# 桥（iPad 源，auto 同时识别 Live Link Face ARKit v6 / MetaHuman v1 / JSON / iFacialMocap）
+.venv/Scripts/python.exe -X utf8 -m sru.rig.ipad --source udp --protocol auto \
+    --udp-port 11111 --ws-host 0.0.0.0 --ws-port 8765 --fps 24
 # 查看器截图接收端（对照/评审用）
 .venv/Scripts/python.exe -X utf8 -m tools.capture_server --port 8899
 ```
@@ -164,9 +169,9 @@ body_twist 带位移：内部孔洞 0.0299%、轮廓 0.154 px、公共边 0 不�
 | 片段回放 | 8 帧并排 face 机位 IoU 0.9932–0.9990；1.29 s/帧 | 2026-11-18 |
 | 身体动作 | body_twist 0.9815、body_orbit 0.9812 | 2026-11-18 |
 | 运动孔洞 | 0.0345% / 0.156 px / 0 不一致（带位移） | 2026-11-18 |
-| iPad | 模拟发送端全链路通；真机未测 | 2026-11-18 |
+| iPad | 模拟发送端全链路通；真机 iPad Air 4（Live Link Face 1.5+ MetaHuman 251 通道）跨 Tailscale 表情与三轴转头全通 | 2026-11-28 |
 
-遗留：真机 iPad 与端到端延迟；髋部通道；嘴部两个表情幅度；`mouth_close` 等通道在极端组合下的
+遗留：真机端到端延迟打点；髋部通道；嘴部两个表情幅度；`mouth_close` 等通道在极端组合下的
 穿模只能靠权重合限制约；深度阴影下片段出图约 30 s/帧，只用于对照帧。
 
 ## 9. 试过但没采用的路线

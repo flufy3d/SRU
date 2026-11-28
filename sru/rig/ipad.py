@@ -1,13 +1,13 @@
 """iPad face-capture receivers for SRU.
 
-Supports three wire formats:
+Supports four wire formats:
 
 - **iFacialMocap v1/v2** text protocol, default UDP port 49983. Format documented at
   https://www.ifacialmocap.com/for-developer/ (accessed 2026-11-18):
   `name-value|...|=head#ex,ey,ez,px,py,pz|rightEye#...|leftEye#...|`,
   parameters 0–100 (divided by 100 here), angles in degrees.  The v2 variant
   introduced with app 1.1.8 uses `&` instead of `-` between name and value.
-- **Live Link Face native UDP** (Epic's iPhone app), default port 11111.
+- **Live Link Face native UDP (ARKit)** (Epic's iOS app, TrueDepth), default port 11111.
   Packet version 6, big-endian:
   `u8 version | i32 device_id_len | device_id | i32 subject_len | subject |
     u32 frame | f32 subframe | u32 fps_num | u32 fps_den | u8 count |
@@ -16,6 +16,15 @@ Supports three wire formats:
   reference and the `aelzeiny/Animoji` deserializer:
   https://github.com/aelzeiny/Animoji/blob/main/livelink.py (accessed 2026-11-18),
   which cites `AppleARKitLiveLinkSource.cpp`.  No packet-order guessing.
+- **Live Link Face MetaHuman realtime UDP** (Live Link Face 1.5+ / UE 5.6+,
+  including non-TrueDepth devices such as iPad Air 4), default port 11111.
+  Packet version 1, little-endian:
+  `u16 version (=1) | u16 device_id_len | device_id | u32 frame | f32 subframe |
+    u32 fps_num | u32 fps_den | u16 count (251) | u16[count] (0..65535 -> 0..1) |
+    f32[6] head pose (yaw, -roll, -pitch in deg + 3 translation cm)`.
+  Control-curve indices follow `EpicGames/MetaHuman-DNA-Calibration`
+  `data/mh4/dna_files/Ada.dna` (accessed 2026-11-28) and were verified live
+  against an iPad Air 4 on 2026-11-28.
 - **Live Link Face JSON** (bridge-defined, kept for the M3.3 tests): field names
   are the CSV export columns (`FaceBlendShape.*`, `HeadYaw/Pitch/Roll`).
 
@@ -48,11 +57,37 @@ IFACIALMOCAP_MAGIC = "iFacialMocap_sahuasouryya9218sauhuiayeta91555dy3719"
 # curves).  Source: aelzeiny/Animoji `livelink.py`, which follows
 # `AppleARKitLiveLinkSource.cpp` (UE 5).
 LIVELINK_PACKET_VERSION = 6
+LIVELINK_MH_PACKET_VERSION = 1
 LIVELINK_CURVES: tuple[str, ...] = ARKIT_52 + (
     "HeadYaw", "HeadPitch", "HeadRoll",
     "LeftEyeYaw", "LeftEyePitch", "LeftEyeRoll",
     "RightEyeYaw", "RightEyePitch", "RightEyeRoll",
 )
+
+# Live Link Face 1.5+ (UE 5.6+ MetaHuman realtime animation, e.g. non-TrueDepth
+# iPad Air 4) streams a little-endian v1 UDP packet with 251 uint16 RigLogic
+# `CTRL_expressions.*` weights + 6 float32 head pose values (3 Euler deg + 3 cm).
+# Indices match EpicGames/MetaHuman-DNA-Calibration `data/mh4/dna_files/Ada.dna`
+# (verified against live iPad Air 4 packets 2026-11-28).
+_MH_IDX = {
+    "browDownL": 0, "browDownR": 1,
+    "browRaiseInL": 4, "browRaiseInR": 5,
+    "browRaiseOuterL": 6, "browRaiseOuterR": 7,
+    "eyeBlinkL": 10, "eyeBlinkR": 11,
+    "eyeLookUpL": 30, "eyeLookUpR": 31,
+    "eyeLookDownL": 32, "eyeLookDownR": 33,
+    "eyeLookLeftL": 34, "eyeLookLeftR": 35,
+    "eyeLookRightL": 36, "eyeLookRightR": 37,
+    "mouthCornerPullL": 77, "mouthCornerPullR": 78,
+    "mouthCornerDepressL": 85, "mouthCornerDepressR": 86,
+    "mouthLipsPurseUL": 91, "mouthLipsPurseUR": 92,
+    "mouthLipsPurseDL": 93, "mouthLipsPurseDR": 94,
+    "mouthFunnelUL": 99, "mouthFunnelUR": 100,
+    "mouthFunnelDL": 101, "mouthFunnelDR": 102,
+    "mouthLipsTogetherUL": 103, "mouthLipsTogetherUR": 104,
+    "mouthLipsTogetherDL": 105, "mouthLipsTogetherDR": 106,
+    "jawOpen": 191,
+}
 
 
 _ARKIT_LOWER = {name.lower(): name for name in ARKIT_52}
@@ -175,6 +210,69 @@ def parse_livelink_udp(data: bytes) -> FacePacket:
                       seq=int(frame_number))
 
 
+def parse_livelink_mh_udp(data: bytes) -> FacePacket:
+    """Parse Live Link Face 1.5+ MetaHuman realtime UDP packet (v1, little-endian).
+
+    Layout:
+      u16 version (=1) | u16 device_id_len | device_id |
+      u32 frame | f32 subframe | u32 fps_num | u32 fps_den |
+      u16 count (251) | u16[count] (0..65535 -> 0..1) |
+      f32[6] head pose (3 Euler deg + 3 translation cm; optional).
+    """
+    if len(data) < 4:
+        raise ValueError("truncated Live Link MetaHuman packet")
+    version, device_len = struct.unpack_from("<HH", data, 0)
+    if version != LIVELINK_MH_PACKET_VERSION:
+        raise ValueError(f"unsupported Live Link MetaHuman version {version}")
+    offset = 4 + device_len
+    if not 0 <= device_len <= 4096 or offset + 18 > len(data):
+        raise ValueError("bad MetaHuman device id length or truncated header")
+    frame_number, _subframe, _fps_num, _fps_den, count = struct.unpack_from("<IfIIH", data, offset)
+    offset += 18
+    if count < 192 or offset + count * 2 > len(data):
+        raise ValueError(f"unexpected Live Link MetaHuman curve count {count}")
+    vals = np.frombuffer(data, dtype="<u2", count=count, offset=offset).astype(np.float64) / 65535.0
+    offset += count * 2
+
+    v = lambda name: float(vals[_MH_IDX[name]])  # noqa: E731
+    arkit = {
+        "browDownLeft": v("browDownL"),
+        "browDownRight": v("browDownR"),
+        "browInnerUp": 0.5 * (v("browRaiseInL") + v("browRaiseInR")),
+        "browOuterUpLeft": v("browRaiseOuterL"),
+        "browOuterUpRight": v("browRaiseOuterR"),
+        "eyeBlinkLeft": v("eyeBlinkL"),
+        "eyeBlinkRight": v("eyeBlinkR"),
+        "eyeLookUpLeft": v("eyeLookUpL"),
+        "eyeLookUpRight": v("eyeLookUpR"),
+        "eyeLookDownLeft": v("eyeLookDownL"),
+        "eyeLookDownRight": v("eyeLookDownR"),
+        "eyeLookOutLeft": v("eyeLookLeftL"),
+        "eyeLookInRight": v("eyeLookLeftR"),
+        "eyeLookInLeft": v("eyeLookRightL"),
+        "eyeLookOutRight": v("eyeLookRightR"),
+        "mouthSmileLeft": v("mouthCornerPullL"),
+        "mouthSmileRight": v("mouthCornerPullR"),
+        "mouthFrownLeft": v("mouthCornerDepressL"),
+        "mouthFrownRight": v("mouthCornerDepressR"),
+        "mouthPucker": 0.25 * (v("mouthLipsPurseUL") + v("mouthLipsPurseUR")
+                               + v("mouthLipsPurseDL") + v("mouthLipsPurseDR")),
+        "mouthFunnel": 0.25 * (v("mouthFunnelUL") + v("mouthFunnelUR")
+                               + v("mouthFunnelDL") + v("mouthFunnelDR")),
+        "mouthClose": 0.25 * (v("mouthLipsTogetherUL") + v("mouthLipsTogetherUR")
+                              + v("mouthLipsTogetherDL") + v("mouthLipsTogetherDR")),
+        "jawOpen": v("jawOpen"),
+    }
+    head = (0.0, 0.0, 0.0)
+    if offset + 24 <= len(data):
+        pose = struct.unpack_from("<6f", data, offset)
+        # Live iPad Air 4 empirical check (2026-11-28):
+        # pose[0]=yaw, pose[1]=-roll, pose[2]=-pitch (deg) -> (yaw, pitch, roll)
+        head = (float(pose[0]), -float(pose[2]), -float(pose[1]))
+    return FacePacket(arkit=arkit, head_deg=head, timestamp=time.time(), source="livelink-mh",
+                      seq=int(frame_number))
+
+
 def parse_ifacialmocap(text: str) -> FacePacket:
     """Parse the pipe / dash format documented by iFacialMocap.
 
@@ -225,14 +323,19 @@ def parse_ifacialmocap(text: str) -> FacePacket:
 
 
 def parse_packet(data: bytes, protocol: str = "auto") -> FacePacket:
-    text = data.decode("utf-8", errors="replace").strip()
     if protocol == "auto":
         if data[:1] == bytes([LIVELINK_PACKET_VERSION]):
             protocol = "livelink"
+        elif len(data) >= 4 and data[:2] == b"\x01\x00":
+            protocol = "livelink-mh"
         else:
+            text = data.decode("utf-8", errors="replace").strip()
             protocol = "livelink-json" if text.startswith("{") else "ifacialmocap"
     if protocol == "livelink":
         return parse_livelink_udp(data)
+    if protocol == "livelink-mh":
+        return parse_livelink_mh_udp(data)
+    text = data.decode("utf-8", errors="replace").strip()
     if protocol == "livelink-json":
         return parse_livelink(json.loads(text))
     return parse_ifacialmocap(text)
@@ -517,7 +620,8 @@ def run_bridge(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SRU iPad face capture receiver")
     parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--protocol", choices=["auto", "livelink", "livelink-json", "ifacialmocap"],
+    parser.add_argument("--protocol",
+                        choices=["auto", "livelink", "livelink-mh", "livelink-json", "ifacialmocap"],
                         default="auto")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="桥运行秒数，0 = 一直运行")
@@ -554,10 +658,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.source == "udp":
-        protocol = "livelink-json" if args.protocol == "auto" else args.protocol
         args.udp_port = args.udp_port or args.port or (
-            LIVELINK_PORT if protocol in ("livelink", "livelink-json") else IFACIALMOCAP_PORT)
-        args.protocol = protocol
+            IFACIALMOCAP_PORT if args.protocol == "ifacialmocap" else LIVELINK_PORT)
     if args.source == "clip" or args.ws_port >= 0:
         return run_bridge(args)
 

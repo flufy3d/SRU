@@ -42,6 +42,48 @@ def test_livelink_native_roundtrip():
     assert 0.0 <= motion[M.DIM_INDEX["mouth_smile"]] <= 1.0
 
 
+def test_livelink_mh_udp_parse_and_auto():
+    import struct
+
+    uuid = b"336FD889-2780-4E42-8903-909EE4379844"
+    curves = np.zeros(251, dtype="<u2")
+    curves[10] = 32768  # eyeBlinkL ~ 0.5
+    curves[11] = 65535  # eyeBlinkR = 1.0
+    curves[77] = 52428  # mouthCornerPullL ~ 0.8
+    curves[78] = 52428  # mouthCornerPullR ~ 0.8
+    curves[191] = 45875  # jawOpen ~ 0.7
+    curves[36] = 65535  # eyeLookRightL (eyeLookInLeft)
+    curves[37] = 65535  # eyeLookRightR (eyeLookOutRight)
+    # pose = (yaw=+15 deg, -roll=+10 deg => roll=-10, -pitch=+5 deg => pitch=-5, tx, ty, tz)
+    pose = struct.pack("<6f", 15.0, 10.0, 5.0, -5.0, -40.0, 1.0)
+    pkt = (
+        struct.pack("<HH", 1, len(uuid))
+        + uuid
+        + struct.pack("<IfIIH", 4358082, 0.25, 60, 1, 251)
+        + curves.tobytes()
+        + pose
+    )
+    assert len(pkt) == 584
+
+    packet = ipad.parse_packet(pkt, "auto")
+    assert packet.source == "livelink-mh"
+    assert packet.seq == 4358082
+    motion = packet.motion()
+    assert motion[M.DIM_INDEX["eye_blink_l"]] == pytest.approx(32768 / 65535.0, abs=1e-4)
+    assert motion[M.DIM_INDEX["eye_blink_r"]] == pytest.approx(1.0, abs=1e-4)
+    assert motion[M.DIM_INDEX["mouth_smile"]] == pytest.approx(52428 / 65535.0, abs=1e-4)
+    assert motion[M.DIM_INDEX["mouth_open"]] == pytest.approx(45875 / 65535.0, abs=1e-4)
+    assert motion[M.DIM_INDEX["eye_gaze_x"]] == pytest.approx(1.0, abs=1e-4)
+    assert motion[M.DIM_INDEX["head_yaw"]] == pytest.approx(15.0 / 30.0, abs=1e-5)
+    assert motion[M.DIM_INDEX["head_pitch"]] == pytest.approx(-5.0 / 20.0, abs=1e-5)
+    assert motion[M.DIM_INDEX["head_roll"]] == pytest.approx(-10.0 / 20.0, abs=1e-5)
+
+    with pytest.raises(ValueError):
+        ipad.parse_livelink_mh_udp(pkt[:20])
+    with pytest.raises(ValueError):
+        ipad.parse_livelink_mh_udp(b"\x02\x00" + pkt[2:])
+
+
 def test_fake_ipad_to_motion_state():
     from tools import fake_ipad as send
 
