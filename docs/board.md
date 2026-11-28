@@ -1524,18 +1524,18 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 |---|---|---|
 | 1 | 确认散热风扇对着散热器吹；给板卡上电（整机 PSU 打开） | 风扇转；Windows 在几分钟内枚举到 PCIe 设备 `1172:E003`。没枚举：先查卡是否上电、槽位、BIOS 的 Above 4G Decoding 与 Gen3 设置 |
 | 2 | 确认 JTAG 链：`jtagconfig` | `Microsoft Catapult (64) [USB-0]` 下读出 `02E060DD 10AX115`。读不到或 `Unable to read device chain`：按实验室做法整机 PSU 断电再上电（FT232H 会锁死，重启电脑不够） |
-| 3 | 加载比特流（约 9 分钟，5 MHz TCK）：`quartus_pgm -m jtag -o "p;tmp\m6\sru_shell_66ebd08.sof"`（与实验室 `scripts/program.ps1 -Sof ...` 同一条命令；只有一根 JTAG 线时不用 `-c`） | `Configuration succeeded`。`.sof` 不在仓库里：时序全部通过的那一份（`66ebd08`，3.9 节第四次）在 FPGA 机上另存为 `tmp/m6/sru_shell_66ebd08.sof`，`board/shell/output_files/` 里的会被下一次编译覆盖；不要用 `-Mock` 版工具，也不要写 flash |
+| 3 | 加载比特流（约 9 分钟，5 MHz TCK）：`quartus_pgm -m jtag -o "p;tmp\m6\sru_shell_581e6af.sof"`（2026-11-28 起用这一份，修了 `err_patch_feed` 误报；之前是 `66ebd08`）（与实验室 `scripts/program.ps1 -Sof ...` 同一条命令；只有一根 JTAG 线时不用 `-c`） | `Configuration succeeded`。`.sof` 不在仓库里：时序全部通过的那一份（`66ebd08`，3.9 节第四次）在 FPGA 机上另存为 `tmp/m6/sru_shell_66ebd08.sof`，`board/shell/output_files/` 里的会被下一次编译覆盖；不要用 `-Mock` 版工具，也不要写 flash |
 | 4 | 热重启，让 BIOS 重新分配 64 位 BAR：`shutdown /r /t 0` | 重启后设备仍在，BAR0 有地址。热重启不会丢 FPGA 的易失配置；不要断电 |
 | 5 | 检查驱动与设备：设备管理器里 `1172:E003` 状态正常，驱动 1.1.0.0；在仓库根目录运行 `board/host/build/sru_host.exe probe` 和 `sru status` | `SHELL_ID 0x53525501`、`CAPS 0x00000015`、两路 `cal ok 1`、`DDR PLL: locked`、`CORE: ... id 0x5301, PR freeze 0, reset 0`。ID 是 `0x5401` 说明加载的是测试核心比特流；`id 0x0000` / `reset 1` 先看 `CORE_CTRL` 与 PLL |
 | 6 | 释放核心复位：`sru_host.exe sru core-reset off` | `core released`。如果刚才 `status` 已显示 `reset 0`，这一步是幂等的。**重复跑同一个包之前先 `core-reset on` 再 `off`**：运行包的 prologue 期望 `STATUS = 0`，而上一帧的 done 位是粘滞的（核心只在启动时清它） |
 | 7 | 导出并核对运行包（建模机或 FPGA 机均可）：`python -m tools.board_run export core_teapot_l2 tmp/board_run/core_teapot_l2`，再 `--dry-run` 看命令 | `EXPORT ... lanes=2 ... frame_bytes=1920000`；dry-run 里的 `ddr-write` 地址是 `262144`、`ddr-read` 地址是 `268435456` |
-| 8 | 在板卡上回放：`python -m tools.board_run run tmp/board_run/core_teapot_l2 --host board/host/build/sru_host.exe --timeout 60` | 每个区域 `Wrote ... bytes`、`CORE_OPS ... mismatches=0`（目前因 `err_patch_feed` 误报是 `mismatches=1`，见下一小节；寄存器不一致时脚本仍读回帧比对，最后返回 4）、`FRAME: MATCH (1920000 bytes identical)`，随后是 `CYCLES: frame=...` 与 `fps`。注意这是 M6.1 要对的茶壶画面（G-buffer 低 16 位按 RGB565 解，不是贴图颜色） |
+| 8 | 在板卡上回放：`python -m tools.board_run run tmp/board_run/core_teapot_l2 --host board/host/build/sru_host.exe --timeout 60` | 每个区域 `Wrote ... bytes`、`CORE_OPS ... mismatches=0`（2026-11-27 之前的比特流因 `err_patch_feed` 误报是 `mismatches=1`，已修，见下一小节；寄存器不一致时脚本仍读回帧比对，最后返回 4）、`FRAME: MATCH (1920000 bytes identical)`，随后是 `CYCLES: frame=...` 与 `fps`。注意这是 M6.1 要对的茶壶画面（G-buffer 低 16 位按 RGB565 解，不是贴图颜色） |
 | 9 | 不一致时 | 先看 `core-ops` 的 `CORE_MISMATCH`（寄存器名、读值、期望）与 `STATUS` 的 8 个错误位；再看 `tmp/board_run/<用例>/diff.png` 的红色像素位置；温度超过 80 ℃ 先停。帧只错一小块时先怀疑 DDR 部分掩码 / 写后读顺序，整帧错位时先怀疑 `FB_BASE` 与字节地址换算 |
 
 #### 上板实测（2026-11-27，FPGA 机）
 
 一句话：**M6.1 的两条验收都实测达到——茶壶整帧回读与金模型逐位一致，核心计数 112.8 帧 / 秒（≥30）**；
-另有一个错误位误报（帧内容不受影响），在查。
+另有一个错误位误报（帧内容不受影响），已查到根因并修好，2026-11-28 复测 `STATUS` 干净（本小节末尾）。
 
 过程：JTAG 易失加载 `tmp/m6/sru_shell_66ebd08.sof`（8 分 30 秒，`Configuration succeeded`，没写 flash）
 → 热重启 → `probe` / `sru status`：`SHELL_ID 0x53525501`、`CAPS 0x15`、PCIe Gen3 x8、两路 DDR 校准成功、
@@ -1622,6 +1622,23 @@ DDR PLL 锁定、核心 ID `0x5301`、复位已释放，温度 53.1 ℃（整个
   建立时间剩上路 EMIF 3 个终点 −0.164 ns（`ret_data` → 主机返回 FIFO）与 PCIe 硬核内部 2 个 −0.087 ns。
   第五、六次的保持时间都通过，判断是布局运气（RAM 块 92%）。没有加载（另存 `tmp/m6/sru_shell_3f91676_seed3.sof`）；
   用户决定 RTL 不动、布局种子 3 → 4 重编。
+- **第八次整片编译（`581e6af`，种子 4，2026-11-27 22:02 – 11-28 02:45）**：布线约 1 小时，没有拥塞；
+  251 673 ALM（59%）、2 502 RAM 块；last 修复在布局后网表里仍在（`tmp/m6/shell_chk8.tcl`）。
+  `clk_sru` +0.296 ns，两路 EMIF 用户时钟 +0.217 / +0.186 ns。剩两处小违例：PCIe 时钟慢速 100 ℃ 角建立时间
+  6 个终点 −0.106 ns（外壳 DMA 单元 `u_port|u_ddr` 的 `rq_head[2]` → 写缓冲 `bmem`，5 级逻辑），下路 EMIF
+  慢速 0 ℃ 角保持时间 1 个终点 −0.008 ns（`u_chan_b|u_h_cmd|rdata_r[154]` → `k_wdata[90]`）；其他角都过。
+  用户同意加载（另存 `tmp/m6/sru_shell_581e6af.sof`）。
+- **修好后上板复测（2026-11-28，`581e6af`）**：JTAG 易失加载、热重启，`probe` 正常（两路 DDR 校准成功、
+  PLL 锁定、核心 ID `0x5301`），温度 52.4–53.1 ℃。两个用例各跑三次，**每次 `CORE_OPS mismatches=0`
+  （`STATUS = 0x0002`，误报消失）、帧 1 920 000 字节逐位一致**：
+
+  | 用例 | `FRAME_CYCLES`（三次） | 帧率 | `PF_DIAG0` | `PF_DIAG1`（last / 字） |
+  |---|---|---|---|---|
+  | `core_teapot_l2` | 1 329 618 / 1 329 610 / 1 329 708 | 112.8 | 0 | 16 / 128，与 `PF_DIAG2/3` 相同 |
+  | `core_upper_n600_l2` | 942 214 / 942 562 / 942 156 | 159.2 | 0 | 300 / 2 400，与 `PF_DIAG2` 相同 |
+
+  拍数与修之前（1 329 529 / 942 257）相差不到 0.02%，各项统计不变。胸像的 `PF_DIAG3` 是 4 600 / 28 452，
+  因为它数的是 A 路读适配器送出的全部字（含贴图读），不只根面片。
 - 注意：重启后 Claude 的进程环境里没有用户级 `LM_LICENSE_FILE`，直接调 `quartus_sh` 会报
   `No license for family Arria 10`；用 `board/shell/build.ps1`，或先把用户级变量带进进程再启动。
 
