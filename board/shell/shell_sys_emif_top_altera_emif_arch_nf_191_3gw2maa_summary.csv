@@ -1,29 +1,29 @@
 Core: shell_sys_emif_top_altera_emif_arch_nf_191_3gw2maa - Instance: u_sys|emif_top|emif_top
 Path, Setup Margin, Hold Margin
 "Address/Command (Slow 900mV 100C Model)",0.195,0.195
-"Core (Slow 900mV 100C Model)",0.335,0.135
-"Core Recovery/Removal (Slow 900mV 100C Model)",0.877,0.396
+"Core (Slow 900mV 100C Model)",0.217,0.073
+"Core Recovery/Removal (Slow 900mV 100C Model)",2.624,0.381
 "DQS Gating (Slow 900mV 100C Model)",0.625,0.625
 "Read Capture (Slow 900mV 100C Model)",0.035,0.035
 "Write (Slow 900mV 100C Model)",0.042,0.042
 "Write Levelling (Slow 900mV 100C Model)",0.143,0.143
 "Address/Command (Slow 900mV 0C Model)",0.195,0.195
-"Core (Slow 900mV 0C Model)",0.364,0.106
-"Core Recovery/Removal (Slow 900mV 0C Model)",1.055,0.38
+"Core (Slow 900mV 0C Model)",0.221,0.07
+"Core Recovery/Removal (Slow 900mV 0C Model)",2.638,0.378
 "DQS Gating (Slow 900mV 0C Model)",0.625,0.625
 "Read Capture (Slow 900mV 0C Model)",0.035,0.035
 "Write (Slow 900mV 0C Model)",0.042,0.042
 "Write Levelling (Slow 900mV 0C Model)",0.143,0.143
 "Address/Command (Fast 900mV 100C Model)",0.195,0.195
-"Core (Fast 900mV 100C Model)",1.312,0.034
-"Core Recovery/Removal (Fast 900mV 100C Model)",1.699,0.196
+"Core (Fast 900mV 100C Model)",1.245,0.027
+"Core Recovery/Removal (Fast 900mV 100C Model)",3.135,0.212
 "DQS Gating (Fast 900mV 100C Model)",0.625,0.625
 "Read Capture (Fast 900mV 100C Model)",0.035,0.035
 "Write (Fast 900mV 100C Model)",0.042,0.042
 "Write Levelling (Fast 900mV 100C Model)",0.143,0.143
 "Address/Command (Fast 900mV 0C Model)",0.195,0.195
-"Core (Fast 900mV 0C Model)",1.624,0.031
-"Core Recovery/Removal (Fast 900mV 0C Model)",2.062,0.164
+"Core (Fast 900mV 0C Model)",1.545,0.025
+"Core Recovery/Removal (Fast 900mV 0C Model)",3.206,0.18
 "DQS Gating (Fast 900mV 0C Model)",0.625,0.625
 "Read Capture (Fast 900mV 0C Model)",0.035,0.035
 "Write (Fast 900mV 0C Model)",0.042,0.042
