@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -53,3 +55,35 @@ def point_frame_torus_800():
     scene = torus()
     cam = _cam()
     return quantize.render_scene(scene, cam, rate=1.0, visibility="point"), scene, cam
+
+
+# --------------------------------------------------------------------------- 主机运行时库
+
+HOST = Path(__file__).resolve().parents[1] / "board" / "host"
+RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "rt_face.c",
+              "third_party/cjson/cJSON.c", "bar_mock.c"]
+
+
+@pytest.fixture(scope="session")
+def rt(tmp_path_factory):
+    """编出模拟后端的运行时库 DLL（与 build.ps1 -Lib 同样的源文件与选项），整个会话只编一次。"""
+    from tests.test_board_host import _gcc_candidates
+
+    gcc = next((p for p in _gcc_candidates() if Path(p).is_file()), None)
+    if not gcc:
+        pytest.skip("找不到 gcc")
+    out_dir = tmp_path_factory.mktemp("sru_rt")
+    out = out_dir / "sru_rt_mock.dll"
+    cmd = [gcc, "-O2", "-mavx2", "-Wall", "-Wextra", "-std=c11", "-DSRU_RT_BUILD_DLL",
+           "-shared", "-static", "-o", str(out)] + [str(HOST / s) for s in RT_SOURCES] + ["-lws2_32"]
+    env = os.environ.copy()
+    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
+    proc = subprocess.run(cmd, cwd=HOST, env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, f"编译运行时库失败：\n{proc.stdout}\n{proc.stderr}"
+    assert "warning:" not in proc.stderr, f"编译有警告：\n{proc.stderr}"
+    os.environ["SRU_RT_DLL_DIR"] = str(out_dir)
+    os.environ["SRU_MOCK_DDR"] = str(out_dir / "mock_ddr.bin")
+    from sru.board import rt as rtmod
+
+    rtmod.load(mock=True)
+    return rtmod

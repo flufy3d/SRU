@@ -13,48 +13,22 @@
   渲染 → 读帧）；
 - 坏文件给出明确错误。
 
-找不到 gcc 时整个文件跳过。
+`rt` fixture（编模拟后端 DLL，全量只编一次）在 tests/conftest.py；找不到 gcc 时这些测试跳过。
 """
 
 from __future__ import annotations
 
 import os
 import re
-import subprocess
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from tests.test_board_host import _gcc_candidates
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = ROOT / "board" / "host"
 OFFICIAL = ROOT / "tmp" / "m41_shade.sru"
-RT_SOURCES = ["rt_asset.c", "rt_dev.c", "rt_skel.c", "rt_cage.c", "rt_face.c",
-              "third_party/cjson/cJSON.c", "bar_mock.c"]
-
-
-@pytest.fixture(scope="session")
-def rt(tmp_path_factory):
-    gcc = next((p for p in _gcc_candidates() if Path(p).is_file()), None)
-    if not gcc:
-        pytest.skip("找不到 gcc")
-    out_dir = tmp_path_factory.mktemp("sru_rt")
-    out = out_dir / "sru_rt_mock.dll"
-    cmd = [gcc, "-O2", "-mavx2", "-Wall", "-Wextra", "-std=c11", "-DSRU_RT_BUILD_DLL",
-           "-shared", "-static", "-o", str(out)] + [str(HOST / s) for s in RT_SOURCES] + ["-lws2_32"]
-    env = os.environ.copy()
-    env["PATH"] = str(Path(gcc).parent) + os.pathsep + env.get("PATH", "")
-    proc = subprocess.run(cmd, cwd=HOST, env=env, capture_output=True, text=True, timeout=120)
-    assert proc.returncode == 0, f"编译运行时库失败：\n{proc.stdout}\n{proc.stderr}"
-    assert "warning:" not in proc.stderr, f"编译有警告：\n{proc.stderr}"
-    os.environ["SRU_RT_DLL_DIR"] = str(out_dir)
-    os.environ["SRU_MOCK_DDR"] = str(out_dir / "mock_ddr.bin")
-    from sru.board import rt as rtmod
-
-    rtmod.load(mock=True)
-    return rtmod
 
 
 # --------------------------------------------------------------------------- 合成资产

@@ -2,8 +2,9 @@
  * rt_face.c — 面捕 UDP 收包与 ARKit → Motion State（运行时库，M6.3）
  *
  * 照 sru/rig/ipad.py 与 sru/rig/motion.py::arkit_to_motion 移植，计划书已定事项第 62 条。
- * 支持两种 App 原生格式：
- *   - Live Link Face 原生 UDP（版本 6，大端），ipad.py::parse_livelink_udp；
+ * 支持三种 App 原生格式：
+ *   - Live Link Face 原生 UDP（ARKit，版本 6，大端），ipad.py::parse_livelink_udp；
+ *   - Live Link Face 1.5+ MetaHuman 实时 UDP（版本 1，小端，251 通道），ipad.py::parse_livelink_mh_udp；
  *   - iFacialMocap v1/v2 文本（`name-value|...|=head#x,y,z,...|`），ipad.py::parse_ifacialmocap，
  *     含桥自用的 `sru_meta-<seq>,<sent_ms>` 扩展（tools/fake_ipad.py 发，App 不发）。
  * ipad.py 里桥自定义的 Live Link JSON 只给 M3.3 的测试用，这里不支持（auto 遇到 `{` 开头报错）。
@@ -381,6 +382,78 @@ static int parse_livelink(const uint8_t *d, size_t n, sru_face_packet_t *out)
     return 0;
 }
 
+/* ---------------------------------------------------------------- Live Link Face 1.5+ MetaHuman */
+
+static uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/*
+ * ipad.py::parse_livelink_mh_udp（小端 v1）：
+ *   u16 version (=1) | u16 device_id_len | device_id | u32 frame | f32 subframe | u32 fps_num |
+ *   u32 fps_den | u16 count | u16[count]（0..65535 → 0..1）| f32[6] 头部姿态（可选）
+ * 251 个 CTRL_expressions 通道按 Ada.dna 的下标（ipad.py 的 _MH_IDX）映射到 ARKit 通道。
+ */
+static int parse_livelink_mh(const uint8_t *d, size_t n, sru_face_packet_t *out)
+{
+    if (n < 4)
+        return rt_fail("Live Link MetaHuman 包被截断");
+    uint32_t version = le16(d), dev = le16(d + 2);
+    if (version != SRU_LIVELINK_MH_VERSION)
+        return rt_fail("不支持的 Live Link MetaHuman 版本 %u", version);
+    size_t off = 4 + (size_t)dev;
+    if (dev > 4096 || off + 18 > n)
+        return rt_fail("Live Link MetaHuman 设备号长度不对或包头被截断");
+    uint32_t frame = le32(d + off);
+    uint32_t count = le16(d + off + 16);
+    off += 18;
+    if (count < 192 || off + (size_t)count * 2 > n)
+        return rt_fail("Live Link MetaHuman 曲线个数 %u 不对", count);
+#define V(i) ((double)le16(d + off + 2 * (i)) / 65535.0)
+    double *a = out->arkit;
+    a[A_browDownLeft] = V(0);
+    a[A_browDownRight] = V(1);
+    a[A_browInnerUp] = 0.5 * (V(4) + V(5));
+    a[A_browOuterUpLeft] = V(6);
+    a[A_browOuterUpRight] = V(7);
+    a[A_eyeBlinkLeft] = V(10);
+    a[A_eyeBlinkRight] = V(11);
+    a[A_eyeLookUpLeft] = V(30);
+    a[A_eyeLookUpRight] = V(31);
+    a[A_eyeLookDownLeft] = V(32);
+    a[A_eyeLookDownRight] = V(33);
+    a[A_eyeLookOutLeft] = V(34);      /* eyeLookLeftL */
+    a[A_eyeLookInRight] = V(35);      /* eyeLookLeftR */
+    a[A_eyeLookInLeft] = V(36);       /* eyeLookRightL */
+    a[A_eyeLookOutRight] = V(37);     /* eyeLookRightR */
+    a[A_mouthSmileLeft] = V(77);
+    a[A_mouthSmileRight] = V(78);
+    a[A_mouthFrownLeft] = V(85);
+    a[A_mouthFrownRight] = V(86);
+    a[A_mouthPucker] = 0.25 * (V(91) + V(92) + V(93) + V(94));
+    a[A_mouthFunnel] = 0.25 * (V(99) + V(100) + V(101) + V(102));
+    a[A_mouthClose] = 0.25 * (V(103) + V(104) + V(105) + V(106));
+    a[A_jawOpen] = V(191);
+#undef V
+    off += (size_t)count * 2;
+    if (off + 24 <= n) {
+        float pose[3];
+        for (int i = 0; i < 3; i++) {
+            uint32_t u = le32(d + off + 4 * i);
+            memcpy(&pose[i], &u, 4);
+        }
+        /* iPad Air 4 实测（ipad.py）：pose[0] = yaw、pose[1] = -roll、pose[2] = -pitch */
+        out->head_deg[0] = (double)pose[0];
+        out->head_deg[1] = -(double)pose[2];
+        out->head_deg[2] = -(double)pose[1];
+    }
+    out->has_seq = 1;
+    out->seq = frame;
+    return 0;
+}
+
 int sru_face_parse(const void *data, size_t n, int protocol, sru_face_packet_t *out)
 {
     rt_clear_error();
@@ -391,6 +464,8 @@ int sru_face_parse(const void *data, size_t n, int protocol, sru_face_packet_t *
     if (protocol == SRU_FACE_AUTO) {
         if (n >= 1 && d[0] == SRU_LIVELINK_VERSION) {
             protocol = SRU_FACE_LIVELINK;
+        } else if (n >= 4 && d[0] == 0x01 && d[1] == 0x00) {
+            protocol = SRU_FACE_LIVELINK_MH;
         } else {
             span_t t = sp_strip((span_t){ (const char *)d, n });
             if (t.n && t.p[0] == '{')
@@ -401,6 +476,8 @@ int sru_face_parse(const void *data, size_t n, int protocol, sru_face_packet_t *
     out->protocol = (uint32_t)protocol;
     if (protocol == SRU_FACE_LIVELINK)
         return parse_livelink(d, n, out);
+    if (protocol == SRU_FACE_LIVELINK_MH)
+        return parse_livelink_mh(d, n, out);
     if (protocol == SRU_FACE_IFACIALMOCAP)
         return parse_ifm(sp_strip((span_t){ (const char *)d, n }), out);
     return rt_fail("未知协议 %d", protocol);

@@ -130,14 +130,19 @@ motion → 摇摆骨骼 → 控制点更新 → 渲染，可输出 PNG 序列、
 实时路径不用 Python（计划书已定事项第 53、62 条），所以收包和 ARKit → 18 维的转换移植进了主机运行时库：
 `board/host/rt_face.c`，接口是 `sru_rt.h` 的 `sru_face_*`。
 
-- 支持两种 App 原生格式：iFacialMocap 文本（含模拟器自带的 `sru_meta` 序号与发送时刻）和 Live Link Face 二进制 v6。
+- 支持上表三种 App 原生格式，`auto` 的识别规则与 Python 相同：
+  - iFacialMocap 文本，含模拟器自带的 `sru_meta` 序号与发送时刻；
+  - Live Link Face ARKit v6；
+  - Live Link Face 1.5+ MetaHuman v1（251 通道），2026-11-28 跟进 `08b2625`。
+
   桥自定义的 Live Link JSON 只给 M3.3 的测试用，C 不支持。
 - 收包线程只留最新一包，按序号数丢包和乱序，规则同 `UDPFaceReceiver`。
-- **与 Python 逐位一致**：`tests/test_host_face.py` 共 7 项，覆盖以下几类输入：
+- **与 Python 逐位一致**：`tests/test_host_face.py` 共 8 项，覆盖以下几类输入：
   - 模拟器两种协议各 400 个包；
   - 手写的写法变体：v2 的 `&`、`?` 前缀、`_L/_R`、大小写、指数、重复、非有限值、坏值；
   - 3000 条随机拼的报文；
   - Live Link 截断、版本错、曲线个数错的包；
+  - MetaHuman 包：300 个随机通道值与头部姿态（有的不带姿态），以及截断、曲线数不足 192、声明比实际多、版本错；
   - 收包线程的丢包和乱序计数。
 
   比较的是 52 个系数、头部角、序号、发送时刻，以及 float32 的 Motion State。

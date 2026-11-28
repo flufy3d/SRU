@@ -14,8 +14,9 @@ import numpy as np
 from sru.rig.native import Motion
 
 ARKIT_COUNT = 52
-AUTO, LIVELINK, IFACIALMOCAP = 0, 1, 2
-PROTOCOLS = {"auto": AUTO, "livelink": LIVELINK, "ifacialmocap": IFACIALMOCAP}
+AUTO, LIVELINK, IFACIALMOCAP, LIVELINK_MH = 0, 1, 2, 3
+PROTOCOLS = {"auto": AUTO, "livelink": LIVELINK, "ifacialmocap": IFACIALMOCAP,
+             "livelink-mh": LIVELINK_MH}
 
 
 class FacePacket(C.Structure):

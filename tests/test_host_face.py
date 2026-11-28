@@ -1,14 +1,14 @@
 """面捕收包（运行时库 `board/host/rt_face.c`）与 Python 桥逐位对拍。
 
 核对：
-- C 解析 iFacialMocap 文本 / Live Link Face 二进制得到的 52 个系数、头部角、序号、发送时刻
+- C 解析 iFacialMocap 文本 / Live Link Face ARKit v6 / MetaHuman v1（251 通道）得到的 52 个系数、头部角、序号、发送时刻
   与 `sru/rig/ipad.py::parse_packet` 相同；
 - C 的 ARKit → Motion State 与 `sru/rig/motion.py::arkit_to_motion` 的 float32 结果逐位相同；
 - 模拟器（`tools/fake_ipad.py`）两种协议的包、手写的各种写法、随机拼出的报文、坏包；
 - 收包线程的丢包 / 乱序计数与 `UDPFaceReceiver` 的规则一致。
 
 已知差别（rt_face.c 文件头）：Python float() 接受的下划线分组和非 ASCII 空白，C 不接受，
-随机报文里不生成这两类。`rt` fixture（编模拟后端 DLL）复用 tests/test_host_rt.py。
+随机报文里不生成这两类。`rt` fixture（编模拟后端 DLL）在 tests/conftest.py。
 """
 
 from __future__ import annotations
@@ -24,12 +24,11 @@ import pytest
 
 from sru.rig import ipad
 from sru.rig.motion import ARKIT_52, arkit_to_motion
-from tests.test_host_rt import rt  # noqa: F401  （session fixture：编模拟后端 DLL）
 from tools import fake_ipad
 
 
 @pytest.fixture(scope="module")
-def face(rt):  # noqa: F811
+def face(rt):
     from sru.board import rt_face
 
     return rt_face
@@ -144,6 +143,45 @@ def test_livelink_malformed(face):
     _check(face, pkt + bytes([52]) + values.tobytes())
     with pytest.raises(ValueError, match="JSON"):
         face.parse(b'{"jawOpen": 1}')
+
+
+def _mh_packet(curves, pose=None, frame=4358082, device=b"336FD889-2780-4E42-8903-909EE4379844",
+               count=None) -> bytes:
+    """Live Link Face 1.5+ MetaHuman v1 包（格式同 ipad.py::parse_livelink_mh_udp）。"""
+    curves = np.asarray(curves, dtype="<u2")
+    n = len(curves) if count is None else count
+    pkt = struct.pack("<HH", 1, len(device)) + device + struct.pack("<IfIIH", frame, 0.25, 60, 1, n)
+    pkt += curves.tobytes()
+    if pose is not None:
+        pkt += struct.pack("<6f", *pose)
+    return pkt
+
+
+def test_livelink_metahuman(face):
+    """MetaHuman 251 通道：随机通道值与头部姿态、没有姿态、截断、曲线数不对、版本不对。"""
+    rng = np.random.default_rng(2026)
+    for i in range(300):
+        curves = rng.integers(0, 65536, 251)
+        if i % 5 == 0:
+            curves[rng.random(251) < 0.5] = 0
+        pose = tuple(float(x) for x in rng.uniform(-90, 90, 6).astype(np.float32))
+        pkt = _mh_packet(curves, pose if i % 7 else None, frame=int(rng.integers(0, 2**32)))
+        _check(face, pkt)
+        assert face.parse(pkt).protocol == face.LIVELINK_MH
+    good = _mh_packet(rng.integers(0, 65536, 251), (15.0, 10.0, 5.0, -5.0, -40.0, 1.0))
+    assert len(good) == 584
+    c = face.parse(good)
+    assert (c.head_deg[0], c.head_deg[1], c.head_deg[2]) == (15.0, -5.0, -10.0)
+    _check(face, _mh_packet(np.full(192, 40000)))                                  # 最少 192 条
+    _check(face, _mh_packet(np.full(191, 40000)))                                  # 191 条：两边都失败
+    _check(face, _mh_packet(np.full(251, 7), count=252))                           # 声明比实际多
+    _check(face, good + b"\x00" * 3)
+    for cut in (2, 4, 10, 40, 57, 400, 559, 560, 583):
+        _check(face, good[:cut])
+    _check(face, b"\x02\x00" + good[2:])                                           # 版本 2 → 走文本
+    with pytest.raises(ValueError):
+        face.parse(b"\x02\x00" + good[2:], "livelink-mh")
+    _check(face, b"\x01\x00\x00")                                                  # 不到 4 字节 → 文本
 
 
 def test_receiver_counts(face):

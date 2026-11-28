@@ -11,7 +11,7 @@
 - 同一输入跑两次逐位相同；
 - 片段解析与 `clips.clip_argument` 相同；超出量化范围时报错。
 
-`rt` fixture（编模拟后端 DLL、设 SRU_RT_DLL_DIR）复用 tests/test_host_rt.py。
+`rt` fixture（编模拟后端 DLL、设 SRU_RT_DLL_DIR）在 tests/conftest.py。
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.test_host_rt import rt  # noqa: F401  (session fixture)
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFICIAL = ROOT / "tmp" / "m41_shade.sru"

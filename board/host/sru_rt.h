@@ -379,15 +379,17 @@ SRU_RT_API int sru_cage_patches(sru_cage_t *c, const int16_t *cage, const int64_
 
 #define SRU_ARKIT_COUNT      52
 #define SRU_LIVELINK_VERSION 6
+#define SRU_LIVELINK_MH_VERSION 1         /* Live Link Face 1.5+ MetaHuman 实时包（小端） */
 #define SRU_LIVELINK_PORT    11111
 #define SRU_IFACIALMOCAP_PORT 49983
 
-enum { SRU_FACE_AUTO = 0, SRU_FACE_LIVELINK = 1, SRU_FACE_IFACIALMOCAP = 2 };
+enum { SRU_FACE_AUTO = 0, SRU_FACE_LIVELINK = 1, SRU_FACE_IFACIALMOCAP = 2,
+       SRU_FACE_LIVELINK_MH = 3 };
 
 typedef struct sru_face_packet {
     double   arkit[SRU_ARKIT_COUNT];   /* 顺序同 motion.py 的 ARKIT_52；包里没有的项是 0 */
     double   head_deg[3];              /* yaw, pitch, roll（度） */
-    uint32_t protocol;                 /* SRU_FACE_LIVELINK / SRU_FACE_IFACIALMOCAP */
+    uint32_t protocol;                 /* SRU_FACE_LIVELINK / _LIVELINK_MH / _IFACIALMOCAP */
     uint32_t has_seq;
     int64_t  seq;                      /* Live Link 的帧号，或 iFacialMocap 的 sru_meta 序号 */
     uint32_t has_sent;
@@ -404,7 +406,8 @@ typedef struct sru_face_stats {
 
 /* ARKit 第 i 个系数的名字（i >= 52 返回 NULL）。 */
 SRU_RT_API const char *sru_arkit_name(uint32_t i);
-/* 解析一个 UDP 包；protocol = SRU_FACE_AUTO 时第一个字节是 6 就当 Live Link。 */
+/* 解析一个 UDP 包。protocol = SRU_FACE_AUTO 时：第一个字节是 6 → Live Link ARKit v6；
+ * 前两个字节是 01 00（且至少 4 字节）→ Live Link MetaHuman v1；其余按 iFacialMocap 文本。 */
 SRU_RT_API int  sru_face_parse(const void *data, size_t n, int protocol, sru_face_packet_t *out);
 /* ARKit → Motion State v0（18 维，结果按 float32 取整；camera 可传 NULL = 0）。 */
 SRU_RT_API int  sru_face_to_motion(const sru_face_packet_t *p, const double camera[3],

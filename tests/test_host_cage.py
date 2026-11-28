@@ -22,7 +22,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.test_host_rt import rt  # noqa: F401  （session fixture：编模拟后端 DLL）
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFICIAL = ROOT / "tmp" / "m41_shade.sru"

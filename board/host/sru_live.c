@@ -18,7 +18,7 @@
  *
  * 用法：
  *   sru_live --asset A.sru --shot shot.json --out DIR [--seconds S] [--save-every 60]
- *            [--bind 127.0.0.1] [--port 49983] [--protocol auto|livelink|ifacialmocap]
+ *            [--bind 127.0.0.1] [--port 49983] [--protocol auto|livelink|livelink-mh|ifacialmocap]
  *            [--threads N] [--timeout SEC] [--warmup 120] [--scale N] [--no-window] [--no-board]
  * 返回 0 成功；2 用法；3 资产 / 设备 / 核心错误（含任何一帧等待失败）。
  */
@@ -195,7 +195,7 @@ static void usage(void)
 {
     fprintf(stderr,
             "用法：sru_live --asset A.sru --shot shot.json --out DIR [--seconds S] [--save-every 60]\n"
-            "              [--bind 127.0.0.1] [--port 49983] [--protocol auto|livelink|ifacialmocap]\n"
+            "              [--bind 127.0.0.1] [--port 49983] [--protocol auto|livelink|livelink-mh|ifacialmocap]\n"
             "              [--threads N] [--timeout SEC] [--warmup 120] [--scale N]\n"
             "              [--no-window] [--no-board]\n");
 }
@@ -225,6 +225,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--protocol")) {
             if (!strcmp(v, "auto")) o.protocol = SRU_FACE_AUTO;
             else if (!strcmp(v, "livelink")) o.protocol = SRU_FACE_LIVELINK;
+            else if (!strcmp(v, "livelink-mh")) o.protocol = SRU_FACE_LIVELINK_MH;
             else if (!strcmp(v, "ifacialmocap")) o.protocol = SRU_FACE_IFACIALMOCAP;
             else { usage(); return 2; }
         }

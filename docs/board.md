@@ -1843,10 +1843,10 @@ python -m tools.board_clip all --clip look_around --out tmp/m6clip/nb --no-board
 
 | 部分 | 文件 | 内容 |
 |---|---|---|
-| 收包 | `board/host/rt_face.c`（运行时库，`sru_face_*`） | UDP 收包线程只留最新一包，解析 iFacialMocap 文本和 Live Link Face 二进制，转成 Motion State。与 `sru/rig/ipad.py`、`arkit_to_motion` 逐位一致（[animation](animation.md) 第 5 节） |
+| 收包 | `board/host/rt_face.c`（运行时库，`sru_face_*`） | UDP 收包线程只留最新一包，解析 iFacialMocap 文本、Live Link Face ARKit v6 与 MetaHuman v1，转成 Motion State。与 `sru/rig/ipad.py`、`arkit_to_motion` 逐位一致（[animation](animation.md) 第 5 节） |
 | 实时程序 | `board/host/sru_live.c` | 每帧取最新一包 → 浮点段 → 整数段 → 根面片表 → 双缓冲上板（同 3.12 节）→ 读回 → CRC32 → `SetDIBitsToDevice` 贴窗口 |
 | 编排与验收 | `tools/board_live.py` | 导出机位，启动 `tools/fake_ipad.py` 和 `sru_live`，用 `typeperf` / `nvidia-smi` 采样 GPU，事后用金模型渲染存下的帧并比较，写 `report.json` |
-| 测试 | `tests/test_host_face.py` | 7 项（解析、转换、随机报文、坏包、收包计数） |
+| 测试 | `tests/test_host_face.py` | 8 项（三种格式的解析、转换、随机报文、坏包、收包计数） |
 
 - **显示不用 GPU。** 板卡回读的帧是 32 位 BGRx，正好是 GDI 的 32 位 DIB 格式，不转换直接贴，800×600 贴一次平均 0.31 ms。
   Windows 桌面合成器（DWM）本身总会用 GPU 合成整个桌面，这不属于本进程。
@@ -1881,6 +1881,7 @@ python -m tools.board_live analyze tmp/m6live/run30     # 只重做比较与汇�
 | 主机计算 | 平均 4.32 ms / 帧，最大 12.3 ms |
 | 芯片温度 | 53.1–53.8 ℃（每 10 s 读一次，风扇常开） |
 | CPU | `sru_live` 平均占 2.18 个逻辑核；按占用率 × TDP 粗估 **约 25 W**（2.18 / 12 × 140 W，估算，不是实测） |
+| 板卡（FPGA 片上，估算） | `quartus_pow` 对 `581e6af` 的编译结果做无向量估算：**整片 20.9 W**，其中核心动态 7.46 W、器件静态 4.78 W、I/O 动态 3.90 W / 待机 2.30 W、收发器动态 1.40 W / 待机 1.07 W。Quartus 标为低可信度（默认翻转率 12.5%，没有实测翻转数据）。结温用 `--set` 固定为 55 ℃（自动推算按「不带散热器」超过 100 ℃，报错）；跑前跑后 `sru_shell.qsf` 的哈希相同，工程没改。只算 FPGA 芯片，不含板上 DDR4 颗粒、电源转换损耗和风扇 |
 | GPU | 本进程在 `typeperf` 的「GPU Engine」计数器里**没有任何引擎实例**（354 次采样），即 3D 占用 0；全系统 3D 平均 2.0%（桌面合成）；显卡整卡占用 1.1%、功耗 50.8 W（空闲水平，这台机器有 RTX 3070，目标机器没有独立显卡） |
 
 各段耗时（平均 / 最大，ms）：
@@ -1898,7 +1899,9 @@ python -m tools.board_live analyze tmp/m6live/run30     # 只重做比较与汇�
 
 **没做到 / 存疑：**
 
-- **输入是模拟器，不是真 iPad**（已定事项第 60 条）。真机的网络延迟、抖动和 Wi-Fi 丢包都没测。
+- **输入是模拟器，不是真 iPad**（已定事项第 60 条），真机的网络延迟、抖动和 Wi-Fi 丢包都没测。
+  - 用户 2026-11-28 在另一台机器上用真机 iPad Air 4（Live Link Face 1.5+ MetaHuman）经 Python 桥驱动查看器，已经跑通（[animation](animation.md) 第 5 节）。
+  - C 版收包已跟进这个格式并与 Python 逐位一致。真机接 `sru_live` 的命令：`--bind 0.0.0.0 --port 11111 --protocol auto`。
 - **延迟约两帧，来自双缓冲。** 第 k 帧的输入在开始计算时取。算完（约 4.3 ms）还要等第 k−1 帧画完（平均 14.6 ms），
   然后第 k 帧自己再画 24.5 ms。
   - 改成「等第 k−1 帧画完再取输入、再计算」，延迟能降到约 30 ms；
@@ -1906,7 +1909,7 @@ python -m tools.board_live analyze tmp/m6live/run30     # 只重做比较与汇�
   - 这次按已定事项第 63 条取帧率优先，没做。
 - **功耗都是估算：**
   - CPU 是占用率 × TDP；
-  - 板卡只有芯片温度，另有 Quartus 的功耗估算（见下）。
+  - 板卡只有芯片温度，另有 Quartus 的功耗估算（20.9 W，低可信度，见上表）。
   - 板上 LM25066 能测 12 V 输入功率，但 SRU 外壳没有 I2C 主控，读它要改外壳。
 - **「等板卡」是轮询。** 驱动 1.1 没有中断，`sru_live` 平均 2.18 个核里约有 1 个花在轮询 `STATUS` 上。
 - **只跑了胸像机位。** 脸部特写（21 帧 / 秒）和全身没有做长跑。
