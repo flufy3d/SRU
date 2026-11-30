@@ -80,6 +80,22 @@ M0–M6 与关卡 G3、G4 已完成（M5 按现状收口，alpha、描边没进 
 4. `sru_host.exe sru core-reset off`，然后
    `sru_live.exe --asset m41_shade.sru --shot shot_upper.json --out tmp/live --bind 0.0.0.0 --port 11111 --protocol auto`，
    iPad 上的 Live Link Face 把目标设成这台机器的 11111 端口。
+5. 没有 iPad 时用模拟面捕（需要本仓库的 Python 环境）：`sru_live.exe` 去掉 `--bind/--port/--protocol` 三个参数，
+   默认监听本机 iFacialMocap 端口 49983；另开一个窗口运行
+   `.venv/Scripts/python.exe -m tools.fake_ipad --seconds 600`（60 包 / 秒，循环发送眨眼、张嘴、笑、转头）。
+   没收到包时角色保持中性表情，两边谁先启动都可以。
+6. 窗口里左键拖动旋转、右键拖动平移、滚轮缩放、R 复位到胸像机位；每 60 秒往 `--out` 目录存一帧（`--save-every` 可改），
+   `--seconds N` 跑 N 秒后自动退出。
+
+从源码运行时，主机工具用 `powershell board/host/build.ps1 -Lib` 编到 `board/host/build/`，
+资产放在 `tmp/`（`tmp/m41_shade.sru`，见 [setup](docs/setup.md)）；机位文件用发布包里的，
+或由 `python -m tools.board_live run --out <目录>` 导出到 `<目录>/shot.json`。例如：
+
+```powershell
+board\host\build\sru_host.exe sru core-reset off
+board\host\build\sru_live.exe --asset tmp/m41_shade.sru --shot shot_upper.json --out tmp/live
+.venv\Scripts\python.exe -m tools.fake_ipad --seconds 600     # 另一个窗口
+```
 
 ## 快速开始
 

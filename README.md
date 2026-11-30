@@ -77,6 +77,24 @@ You can also rebuild it from the VRM by following [docs/setup.md](docs/setup.md)
 host tools, the PCIe driver and the assets, with step-by-step instructions in its notes. The full bring-up checklist is in
 [docs/board.md](docs/board.md) §3.10, and live mode is described in §3.13 / §3.15.
 
+Once the bitstream is loaded and the driver is installed (`sru_host.exe probe` shows `SHELL_ID 0x53525501`), start live rendering:
+
+```powershell
+sru_host.exe sru core-reset off
+# Real iPad: point Live Link Face at this machine, UDP port 11111
+sru_live.exe --asset m41_shade.sru --shot shot_upper.json --out tmp/live --bind 0.0.0.0 --port 11111 --protocol auto
+# No iPad: listen on the default local iFacialMocap port 49983 and run the fake sender in a second window
+sru_live.exe --asset m41_shade.sru --shot shot_upper.json --out tmp/live
+.venv/Scripts/python.exe -m tools.fake_ipad --seconds 600      # 60 packets/s: blink, open mouth, smile, turn head
+```
+
+- In the window, left-drag orbits, right-drag pans, the wheel zooms, and R resets to the bust shot.
+- A frame is saved to `--out` every 60 s (change with `--save-every`); `--seconds N` exits after N seconds.
+- The character stays neutral until packets arrive, so either side can start first.
+- Running from source: build the host tools with `powershell board/host/build.ps1 -Lib` (output in `board/host/build/`),
+  keep the asset at `tmp/m41_shade.sru` (see [docs/setup.md](docs/setup.md)), and use the shot file from the release or
+  the one `python -m tools.board_live run --out <dir>` exports to `<dir>/shot.json`.
+
 ## Repository layout
 
 ```text
