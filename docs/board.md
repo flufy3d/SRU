@@ -1529,7 +1529,7 @@ EMIF 上路 −0.055 ns（1 个），保持全部通过。剩下的：
 | 3 | 加载比特流（约 9 分钟，5 MHz TCK）：`quartus_pgm -m jtag -o "p;tmp\m6\sru_shell_581e6af.sof"`（2026-11-28 起用这一份，修了 `err_patch_feed` 误报；之前是 `66ebd08`）（与实验室 `scripts/program.ps1 -Sof ...` 同一条命令；只有一根 JTAG 线时不用 `-c`） | `Configuration succeeded`。`.sof` 不在仓库里：时序全部通过的那一份（`66ebd08`，3.9 节第四次）在 FPGA 机上另存为 `tmp/m6/sru_shell_66ebd08.sof`，`board/shell/output_files/` 里的会被下一次编译覆盖；不要用 `-Mock` 版工具，也不要写 flash |
 | 4 | 热重启，让 BIOS 重新分配 64 位 BAR：`shutdown /r /t 0` | 重启后设备仍在，BAR0 有地址。热重启不会丢 FPGA 的易失配置；不要断电 |
 | 5 | 检查驱动与设备：设备管理器里 `1172:E003` 状态正常，驱动 1.1.0.0；在仓库根目录运行 `board/host/build/sru_host.exe probe` 和 `sru status` | `SHELL_ID 0x53525501`、`CAPS 0x00000015`、两路 `cal ok 1`、`DDR PLL: locked`、`CORE: ... id 0x5301, PR freeze 0, reset 0`。ID 是 `0x5401` 说明加载的是测试核心比特流；`id 0x0000` / `reset 1` 先看 `CORE_CTRL` 与 PLL |
-| 6 | 释放核心复位：`sru_host.exe sru core-reset off` | `core released`。如果刚才 `status` 已显示 `reset 0`，这一步是幂等的。**重复跑同一个包之前先 `core-reset on` 再 `off`**：运行包的 prologue 期望 `STATUS = 0`，而上一帧的 done 位是粘滞的（核心只在启动时清它） |
+| 6 | 释放核心复位：`sru_host.exe sru core-reset off` | `core released`。如果刚才 `status` 已显示 `reset 0`，这一步是幂等的。运行包的 prologue 期望 `STATUS = 0`，而上一帧的 done 位是粘滞的（核心只在启动时清它）；2026-12-05 起 `board_run run` 在 `core-ops` 之前自己做 `core-reset on` / `off`，连着跑多个包不用再手动复位 |
 | 7 | 导出并核对运行包（建模机或 FPGA 机均可）：`python -m tools.board_run export core_teapot_l2 tmp/board_run/core_teapot_l2`，再 `--dry-run` 看命令 | `EXPORT ... lanes=2 ... frame_bytes=1920000`；dry-run 里的 `ddr-write` 地址是 `262144`、`ddr-read` 地址是 `268435456` |
 | 8 | 在板卡上回放：`python -m tools.board_run run tmp/board_run/core_teapot_l2 --host board/host/build/sru_host.exe --timeout 60` | 每个区域 `Wrote ... bytes`、`CORE_OPS ... mismatches=0`（2026-11-27 之前的比特流因 `err_patch_feed` 误报是 `mismatches=1`，已修，见下一小节；寄存器不一致时脚本仍读回帧比对，最后返回 4）、`FRAME: MATCH (1920000 bytes identical)`，随后是 `CYCLES: frame=...` 与 `fps`。注意这是 M6.1 要对的茶壶画面（G-buffer 低 16 位按 RGB565 解，不是贴图颜色） |
 | 9 | 不一致时 | 先看 `core-ops` 的 `CORE_MISMATCH`（寄存器名、读值、期望）与 `STATUS` 的 8 个错误位；再看 `tmp/board_run/<用例>/diff.png` 的红色像素位置；温度超过 80 ℃ 先停。帧只错一小块时先怀疑 DDR 部分掩码 / 写后读顺序，整帧错位时先怀疑 `FB_BASE` 与字节地址换算 |
@@ -1643,6 +1643,12 @@ DDR PLL 锁定、核心 ID `0x5301`、复位已释放，温度 53.1 ℃（整个
   因为它数的是 A 路读适配器送出的全部字（含贴图读），不只根面片。
 - 注意：重启后 Claude 的进程环境里没有用户级 `LM_LICENSE_FILE`，直接调 `quartus_sh` 会报
   `No license for family Arria 10`；用 `board/shell/build.ps1`，或先把用户级变量带进进程再启动。
+
+- **运行前自动复位核心（2026-12-05）**：板卡上连续跑第二个运行包时，op 序列第 3 条（开头检查 `STATUS == 0`）读到
+  `0x0002`——只是上一帧留下的 done 位，8 个错误位都是 0，帧仍逐位一致，但脚本返回 4。`board_run run` 现在在
+  区域写完之后、`core-ops` 之前执行 `sru core-reset on` 再 `off`（只复位核心，不动 DDR）。实测：同一份比特流上
+  不手动复位、连续跑茶壶 → 胸像 → 茶壶，三次都 `mismatches=0`、返回码 0、帧逐位一致，
+  112.82 / 40.83 / 112.81 帧 / 秒（1 329 599 / 3 673 764 / 1 329 614 拍），温度 51 ℃。
 
 #### 溟月整帧上板（2026-11-28，`581e6af`，2 路）
 

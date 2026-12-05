@@ -22,7 +22,8 @@ op 码与 `rtl/tb/top/tb_core.sv` 相同：
     0 写；1 读并比较（掩码为 0 时只读不比较）；2 等完成；3 延时；4 导出；5 打印统计
 
 `run` 依次执行：`sru status`（两路 DDR 校准、核心不在复位）→ 每个区域
-`sru ddr-write a` → `sru core-ops` → `sru ddr-read a` 读回 1 920 000 字节 →
+`sru ddr-write a` → `sru core-reset on` / `off`（清掉上一帧留下的 `STATUS.done`，
+op 序列开头按复位后的空闲状态检查 `STATUS == 0`）→ `sru core-ops` → `sru ddr-read a` 读回 1 920 000 字节 →
 逐字节比较 → 存回读帧 / 差异图 PNG → 打印拍数与 150 MHz 下的帧率。
 
 返回码：0 逐位一致；4 不一致；其它为错误。`--dry-run` 只打印命令。
@@ -438,6 +439,11 @@ def run_package(pkg: Path, *, host: Path | None = None, mock: bool = False,
          str(pkg / reg["file"])]
         for reg in regions
     ]
+    # 核心复位脉冲：板卡上核心不会在两次运行之间自己复位，上一帧的 done 位一直留着，
+    # 连着跑第二个运行包时 op 序列开头的 `STATUS == 0` 检查会误报不一致。复位只动核心，
+    # 不清 DDR，所以放在区域写完之后、core-ops 之前。
+    reset_cmds = [[str(exe), "sru", "core-reset", "on"],
+                  [str(exe), "sru", "core-reset", "off"]]
     core_env = env.copy()
     if mock:
         core_env["SRU_MOCK_CORE_FRAME"] = env.get(
@@ -454,7 +460,7 @@ def run_package(pkg: Path, *, host: Path | None = None, mock: bool = False,
                   f"SRU_MOCK_DDR={env.get('SRU_MOCK_DDR')}")
             print(f"[dry-run] core-ops env SRU_MOCK_CORE_FRAME="
                   f"{core_env.get('SRU_MOCK_CORE_FRAME')}")
-        for cmd in [status_cmd, *region_cmds, core_cmd, read_cmd]:
+        for cmd in [status_cmd, *region_cmds, *reset_cmds, core_cmd, read_cmd]:
             print(f"[dry-run] {_cmdline(cmd)}")
         print(f"[dry-run] frame out: {readback.as_posix()} "
               f"({FRAME_BYTES} bytes), compare with {frame_path.as_posix()}")
@@ -473,6 +479,11 @@ def run_package(pkg: Path, *, host: Path | None = None, mock: bool = False,
         if p.returncode != 0:
             raise BoardRunError(f"写 A 路区域 {reg['file']} 失败"
                                 f"（返回 {p.returncode}）", 3)
+
+    for cmd in reset_cmds:
+        p = _run_cmd(cmd, env, timeout=max(timeout, 30.0))
+        if p.returncode != 0:
+            raise BoardRunError(f"`{' '.join(cmd[1:])}` 返回 {p.returncode}", 3)
 
     p = _run_cmd(core_cmd, core_env, timeout=timeout + 30.0)
     # 寄存器读回不一致（返回 4）时帧已经画完，照样读回比对，最后再按 4 返回：

@@ -286,3 +286,12 @@ def test_run_dry_run_prints_commands(run_pkg, mock_exe, tmp_path):
     assert p.stdout.count("[dry-run]") >= 5
     assert "core-ops" in p.stdout
     assert not out.exists()
+    # 核心复位脉冲在区域写完之后、core-ops 之前（清掉上一帧留下的 STATUS.done）。
+    lines = [ln for ln in p.stdout.splitlines() if ln.startswith("[dry-run] ")
+             and " sru " in ln]
+    subs = [ln.split(" sru ", 1)[1].split()[0:2] for ln in lines]
+    i_on = subs.index(["core-reset", "on"])
+    i_off = subs.index(["core-reset", "off"])
+    i_ops = next(i for i, s in enumerate(subs) if s[0] == "core-ops")
+    i_last_wr = max(i for i, s in enumerate(subs) if s[0] == "ddr-write")
+    assert i_last_wr < i_on < i_off < i_ops
